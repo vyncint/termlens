@@ -966,6 +966,7 @@ impl Emulator for Vt100Emulator {
             // Asked before the step, which leaves the sequence, and used
             // after it (#764).
             let spaced = self.tracker.spaced_csi(byte);
+            let omitted = self.tracker.omitted_params(byte);
             // Asked before the step, because whether this byte is a character
             // at all depends on the state the tracker is in before it — and
             // a designation's own final byte must not be drawn.
@@ -1105,6 +1106,21 @@ impl Emulator for Vt100Emulator {
                     None
                 }
             };
+            // A CSI with a parameter the application left empty reaches the
+            // record with a 0 in its place, so the record is told which,
+            // between the bytes before the final byte and that byte (#827).
+            // The byte goes alone, so what the record was told ends with
+            // it whether or not vt100 reports the CSI: the spaced form and
+            // a query feed it alone below.
+            if let Some(omitted) = omitted.filter(|_| fed <= i) {
+                self.feed_staged(&bytes[fed..i]);
+                self.parser.callbacks_mut().expect_omitted(omitted);
+                fed = i;
+                if spaced.is_none() && stop.is_none() {
+                    self.feed_staged(&bytes[i..=i]);
+                    fed = i + 1;
+                }
+            }
             // A CSI whose first intermediate is `SP` reaches the record
             // without it, so the record is told what vte collected, between
             // the bytes before the final byte and that byte (#764). A query
@@ -3426,6 +3442,42 @@ mod tests {
         // and stays listed.
         let s = emu_with(b"\x1b[18;0t").snapshot();
         assert_eq!(s.unsupported(), ["^[[18;0t"]);
+    }
+
+    /// vte hands an omitted parameter on as 0, and an entry listed it as a
+    /// written `0` whenever it was not the only one: `CSI 22 ; t` was
+    /// `^[[22;0t` (#827). An entry shows what the application wrote. Whole
+    /// and split at every byte, behind a sequence vt100 carries out with an
+    /// omitted parameter of its own, which must lend the next entry
+    /// nothing.
+    #[test]
+    fn an_omitted_parameter_is_listed_as_written() {
+        for (sequence, shape) in [
+            ("\x1b[22;t", "^[[22;t"),
+            ("\x1b[;5h", "^[[;5h"),
+            ("\x1b[20;h", "^[[20;h"),
+            ("\x1b[?;12h", "^[[?;12h"),
+            ("\x1b[1;;2;59m", "^[[1;;2;59m"),
+            ("\x1b[;2 @", "^[[;2 @"),
+            // Written out, a 0 is listed.
+            ("\x1b[22;0t", "^[[22;0t"),
+            ("\x1b[0;5h", "^[[0;5h"),
+        ] {
+            let stream = format!("\x1b[;3H{sequence}\x1b[1;h");
+            for cut in 0..stream.len() {
+                let mut emu = Vt100Emulator::new(4, 10, 0, crate::graphics::DEFAULT_CAPTURE, false);
+                for piece in [&stream[..cut], &stream[cut..]] {
+                    feed_all(&mut emu, piece.as_bytes());
+                }
+                let s = emu.snapshot();
+                assert_eq!(
+                    s.unsupported(),
+                    [shape, "^[[1;h"],
+                    "{sequence:?} cut at {cut}"
+                );
+                assert_eq!(s.cursor(), (0, 2, true), "{sequence:?} cut at {cut}");
+            }
+        }
     }
 
     /// vt100 reports a CSI whose first intermediate is `SP` without it, all

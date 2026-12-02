@@ -19,8 +19,9 @@
 //! also filtered on the tracker's word, which the emulator passes on just
 //! before vt100 dispatches it, since vte can read a query in a shape the
 //! tracker does not (#763); and the same way the tracker supplies the
-//! intermediates of a CSI vt100 reports without them (#764), and says which
-//! `OSC` set an icon name (#760).
+//! intermediates of a CSI vt100 reports without them (#764) and which of
+//! its parameters were left empty, which vte reports as 0 (#827), and says
+//! which `OSC` set an icon name (#760).
 //!
 //! The same callback set counts the rows vt100 drops off the front of the
 //! main screen's history, which is the one thing its history cannot tell
@@ -81,6 +82,10 @@ pub(super) struct Unhandled {
     /// which it reports without the intermediates, or with another final —
     /// see [`expect_spaced`](Self::expect_spaced).
     spaced: Option<([u8; 2], u8)>,
+    /// The parameters of the CSI vt100 reports next that the application
+    /// wrote nothing in, as bits by position — see
+    /// [`expect_omitted`](Self::expect_omitted).
+    omitted: u32,
     /// The content length of the last OSC recorded, before its entry was
     /// cut: how much of a body reached vt100, which the capture-bound
     /// tests read now that the entry no longer shows it (#694, #695).
@@ -101,6 +106,7 @@ impl Default for Unhandled {
             cut_osc: None,
             query: false,
             spaced: None,
+            omitted: 0,
             #[cfg(test)]
             last_osc_len: 0,
         }
@@ -146,6 +152,7 @@ impl Unhandled {
     pub(super) fn settle(&mut self) {
         self.query = false;
         self.spaced = None;
+        self.omitted = 0;
     }
 
     /// Tell the record that the sequence vt100 reports next is a query the
@@ -174,6 +181,15 @@ impl Unhandled {
     /// reports instead (#804).
     pub(super) fn expect_spaced(&mut self, intermediates: [u8; 2], fin: u8) {
         self.spaced = Some((intermediates, fin));
+    }
+
+    /// Tell the record which parameters of the CSI vt100 reports next the
+    /// application wrote nothing in, as bits by position. vte hands each
+    /// on as 0, and the entry listed `CSI 22 ; t` as `^[[22;0t`, with a 0
+    /// nobody wrote (#827). The emulator says so just before it feeds the
+    /// final byte, alone, as for [`expect_spaced`](Self::expect_spaced).
+    pub(super) fn expect_omitted(&mut self, omitted: u32) {
+        self.omitted = omitted;
     }
 
     /// Tell the record what the tracker saw of the next `OSC` vte
@@ -230,8 +246,9 @@ impl Unhandled {
 }
 
 /// `params` as they were written: `;` between parameters, `:` between the
-/// sub-parameters of one.
-fn params_text(params: &[&[u16]]) -> String {
+/// sub-parameters of one, and nothing for a parameter in `omitted` (bits
+/// by position), which the application left empty and vte reads as 0.
+fn params_text(params: &[&[u16]], omitted: u32) -> String {
     // vte exposes an omitted parameter as one zeroed accumulator. Omitted
     // and explicit zero have the same default meaning, so keep the recorded
     // shape parameterless instead of inventing a `0` the application did
@@ -242,7 +259,18 @@ fn params_text(params: &[&[u16]]) -> String {
 
     params
         .iter()
-        .map(|p| p.iter().map(u16::to_string).collect::<Vec<_>>().join(":"))
+        .enumerate()
+        .map(|(i, p)| {
+            let empty = u32::try_from(i)
+                .ok()
+                .and_then(|i| omitted.checked_shr(i))
+                .is_some_and(|bits| bits & 1 == 1);
+            if empty && **p == [0] {
+                String::new()
+            } else {
+                p.iter().map(u16::to_string).collect::<Vec<_>>().join(":")
+            }
+        })
         .collect::<Vec<_>>()
         .join(";")
 }
@@ -457,6 +485,9 @@ impl Callbacks for Unhandled {
         c: char,
     ) {
         let spaced = self.spaced.take();
+        // Read, not taken: vt100 reports a mode list once for each mode
+        // it declines, all from one dispatch, and `settle` ends it.
+        let omitted = self.omitted;
         if std::mem::take(&mut self.query) {
             return;
         }
@@ -464,7 +495,7 @@ impl Callbacks for Unhandled {
         // DECSCUSR and not with a sub-parameter, so each is on record, as
         // vte collected it and with the final the application wrote.
         if let Some((intermediates, fin)) = spaced {
-            let mut shape = format!("^[[{}", params_text(params));
+            let mut shape = format!("^[[{}", params_text(params, omitted));
             shape.extend(
                 intermediates
                     .into_iter()
@@ -556,7 +587,7 @@ impl Callbacks for Unhandled {
         }
         let mut shape = String::from("^[[");
         shape.extend(prefix.map(char::from));
-        shape.push_str(&params_text(params));
+        shape.push_str(&params_text(params, omitted));
         shape.extend(intermediate.map(char::from));
         shape.push(c);
         self.record(shape);

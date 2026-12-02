@@ -52,6 +52,11 @@ reads that marker.
 
 ### Fixed
 
+- `Screen::unsupported()` lists a parameter the application left empty
+  as empty: `CSI 22 ; t` is `^[[22;t`, `CSI ; 5 h` is `^[[;5h`. Every
+  empty parameter but a sole one was listed as a `0` the application
+  never wrote. A `0` it wrote is still listed. A test that expected
+  `^[[22;0t` for `CSI 22 ; t` should expect `^[[22;t`. (#827)
 - An empty regex match at the end of a row is reported one past the
   last cell the text covers, by one rule for every row, as `find` reports
   a match after a wide character: on six columns `find_all_matches($)`

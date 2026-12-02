@@ -848,6 +848,11 @@ pub(crate) struct SeqTracker {
     csi_param: u32,
     csi_has_digits: bool,
     csi_first_param: u32,
+    /// The parameters of the current CSI written with nothing in them
+    /// (`CSI 22 ; t`), as bits by position, the first 32: vte hands each on
+    /// as a 0 the application did not write — see
+    /// [`omitted_params`](Self::omitted_params).
+    csi_omitted: u32,
     /// The second parameter, for `DECSTBM`'s bottom margin.
     csi_second_param: u32,
     csi_param_count: u8,
@@ -1092,6 +1097,7 @@ impl SeqTracker {
             csi_param: 0,
             csi_has_digits: false,
             csi_first_param: 0,
+            csi_omitted: 0,
             csi_second_param: 0,
             csi_param_count: 0,
             csi_frame_modes: [0; 4],
@@ -1552,6 +1558,30 @@ impl SeqTracker {
             .then_some(self.csi_collected)
     }
 
+    /// The parameters of the CSI `b` ends that the application wrote
+    /// nothing in, as bits by position (the first 32), when there are any
+    /// and the sequence has more than one parameter. vte hands an omitted
+    /// parameter on as 0, so the record would list `CSI 22 ; t` as
+    /// `^[[22;0t`, with a 0 the application never wrote (#827). A sole
+    /// omitted parameter the record already reads as none (`CSI t`).
+    ///
+    /// Consulted **before** the byte is stepped, as
+    /// [`spaced_csi`](Self::spaced_csi) is.
+    pub(crate) fn omitted_params(&self, b: u8) -> Option<u32> {
+        if self.state != State::Csi || !(0x40..=0x7e).contains(&b) || self.csi_param_count == 0 {
+            return None;
+        }
+        let mut omitted = self.csi_omitted;
+        // vte keeps the parameter being written when the final byte comes,
+        // empty or not, as it keeps one ended by `;`.
+        if !self.csi_has_digits && !self.csi_in_subparam {
+            omitted |= 1u32
+                .checked_shl(u32::from(self.csi_param_count))
+                .unwrap_or(0);
+        }
+        (omitted != 0).then_some(omitted)
+    }
+
     /// The glyph `b` draws in the invoked character set, when that set
     /// redefines `b` — the 32 bytes DEC Special Graphics redraws, or `#` in
     /// the UK set — or `None` when the byte draws as itself, or is not a
@@ -1676,6 +1706,7 @@ impl SeqTracker {
         self.csi_param = 0;
         self.csi_has_digits = false;
         self.csi_first_param = 0;
+        self.csi_omitted = 0;
         self.csi_second_param = 0;
         self.csi_param_count = 0;
         self.csi_frame_mode_count = 0;
@@ -1736,6 +1767,11 @@ impl SeqTracker {
                 self.csi_frame_modes[at] = mode;
                 self.csi_frame_mode_count += 1;
             }
+        }
+        if !self.csi_has_digits && !self.csi_in_subparam {
+            self.csi_omitted |= 1u32
+                .checked_shl(u32::from(self.csi_param_count))
+                .unwrap_or(0);
         }
         match self.csi_param_count {
             0 => self.csi_first_param = self.csi_param,
