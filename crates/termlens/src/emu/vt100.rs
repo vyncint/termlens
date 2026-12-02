@@ -3864,6 +3864,55 @@ mod tests {
         }
     }
 
+    /// [`graphics_emu`] fed one byte at a time, and [`observed`] of both
+    /// feeds checked equal: no kitty escape may read differently for where
+    /// the PTY split it.
+    fn graphics_emu_bytewise(
+        support: Graphics,
+        rows: u16,
+        cols: u16,
+        bytes: &[u8],
+    ) -> Vt100Emulator {
+        let whole = graphics_emu(support, rows, cols, bytes);
+        let mut bytewise =
+            Vt100Emulator::new(rows, cols, 100, crate::graphics::DEFAULT_CAPTURE, false);
+        bytewise.declare_graphics(support, Some((10, 20)));
+        for &byte in bytes {
+            feed_all(&mut bytewise, &[byte]);
+        }
+        assert_eq!(
+            observed(&whole),
+            observed(&bytewise),
+            "{}",
+            String::from_utf8_lossy(bytes)
+        );
+        assert_eq!(
+            whole.snapshot().graphics().total(),
+            bytewise.snapshot().graphics().total()
+        );
+        whole
+    }
+
+    /// A control block that repeats a key is read with the key's last
+    /// value, as kitty's `parse_graphics_code` stores each value over the
+    /// last (#843): the action, the size in cells, and whether the escape is
+    /// a query at all. The first value was read.
+    #[test]
+    fn a_repeated_kitty_key_takes_its_last_value() {
+        for (control, images, x) in [
+            ("a=t,f=24,s=1,v=1,c=3,r=2,a=T", 1, (1, 3)),
+            ("a=T,f=24,s=1,v=1,c=3,r=2,c=5", 1, (1, 5)),
+            ("a=q,i=31,f=24,s=1,v=1,c=3,r=2,a=T", 1, (1, 3)),
+            ("a=T,f=24,s=1,v=1,c=3,r=2,a=q,i=31", 0, (0, 0)),
+            ("a=T,f=24,s=1,v=1,c=3,r=2,C=0,C=1", 1, (0, 0)),
+        ] {
+            let wire = format!("\x1b_G{control};AAAA\x1b\\X");
+            let emu = graphics_emu_bytewise(Graphics::Kitty, 5, 20, wire.as_bytes());
+            assert_eq!(x_at(&emu), Some(x), "{control}");
+            assert_eq!(emu.snapshot().graphics().total(), images, "{control}");
+        }
+    }
+
     #[test]
     fn a_kitty_placement_wraps_and_scrolls_as_kitty_does() {
         // Past the right edge: the start of the next row.

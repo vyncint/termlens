@@ -1302,10 +1302,10 @@ impl GraphicsBuilder {
     /// Take on the facts of a kitty control block. Only the first escape of
     /// a chunked transmission carries one; the continuations carry `m=` and
     /// nothing else, so nothing here overwrites what is already known.
-    pub(crate) fn kitty(&mut self, control: &[u8]) {
+    pub(crate) fn kitty(&mut self, control: &KittyControl) {
         if self.protocol.is_none() {
             self.protocol = Some(GraphicsProtocol::Kitty);
-            self.action = match key(control, b"a") {
+            self.action = match control.raw(b'a') {
                 // `a=t`, transmit only, is the protocol's default: a
                 // transmission that names no action shows nothing (#588).
                 Some(b"t") | None => GraphicsAction::Transmit,
@@ -1314,48 +1314,55 @@ impl GraphicsBuilder {
                 Some(b"d") => GraphicsAction::Delete,
                 Some(_) => GraphicsAction::Other,
             };
-            self.format = match number(control, b"f") {
+            self.format = match control.number(b'f') {
                 Some(24) => GraphicsFormat::Rgb,
                 // 32 is the protocol's default.
                 Some(32) | None => GraphicsFormat::Rgba,
                 Some(100) => GraphicsFormat::Png,
                 Some(other) => GraphicsFormat::Other(other),
             };
-            self.compressed = key(control, b"o") == Some(b"z");
-            self.transmission = key(control, b"t")
+            self.compressed = control.raw(b'o') == Some(b"z");
+            self.transmission = control
+                .raw(b't')
                 .and_then(|value| value.first().copied())
                 .map(GraphicsTransmission::from_code);
-            self.id = number(control, b"i");
-            self.size = match (number(control, b"s"), number(control, b"v")) {
+            self.id = control.number(b'i');
+            self.size = match (control.number(b's'), control.number(b'v')) {
                 (Some(width), Some(height)) => Some((width, height)),
                 _ => None,
             };
-            self.cells = match (number(control, b"c"), number(control, b"r")) {
+            self.cells = match (control.number(b'c'), control.number(b'r')) {
                 (Some(cols), Some(rows)) => Some((
                     cols.min(u32::from(u16::MAX)) as u16,
                     rows.min(u32::from(u16::MAX)) as u16,
                 )),
                 _ => None,
             };
-            let value = |name: &[u8]| number(control, name).unwrap_or(0);
+            let value = |key: u8| control.number(key).unwrap_or(0);
             self.placement = Placement {
-                cols: value(b"c"),
-                rows: value(b"r"),
-                src_width: value(b"w"),
-                src_height: value(b"h"),
-                src_x: value(b"x"),
-                src_y: value(b"y"),
-                cell_x: value(b"X"),
-                cell_y: value(b"Y"),
-                moves: value(b"C") != 1 && value(b"U") == 0 && value(b"P") == 0,
+                cols: value(b'c'),
+                rows: value(b'r'),
+                src_width: value(b'w'),
+                src_height: value(b'h'),
+                src_x: value(b'x'),
+                src_y: value(b'y'),
+                cell_x: value(b'X'),
+                cell_y: value(b'Y'),
+                moves: value(b'C') != 1 && value(b'U') == 0 && value(b'P') == 0,
                 height: 0,
                 forgets: None,
-                number: value(b"I"),
+                number: value(b'I'),
             };
             if self.action == GraphicsAction::Delete {
                 self.placement.forgets = forgets(control);
             }
         }
+    }
+
+    /// [`kitty`](Self::kitty) on the keys of a control block, unparsed.
+    #[cfg(test)]
+    pub(crate) fn kitty_keys(&mut self, keys: &[u8]) {
+        self.kitty(&KittyControl::parse(keys));
     }
 
     /// Take on the facts of a sixel header: the raster attributes are inside
@@ -1622,17 +1629,17 @@ impl SixelMeter {
 /// only if it was the last, and the deletes by position, number or frame
 /// free what is placed there — facts about placements, which termlens does
 /// not keep; `docs/LIMITATIONS.md` says so.
-fn forgets(control: &[u8]) -> Option<(u32, u32)> {
-    let value = |name: &[u8]| number(control, name).unwrap_or(0);
-    if value(b"p") != 0 {
+fn forgets(control: &KittyControl) -> Option<(u32, u32)> {
+    let value = |key: u8| control.number(key).unwrap_or(0);
+    if value(b'p') != 0 {
         return None;
     }
-    match key(control, b"d") {
-        Some(b"I") => Some((value(b"i"), value(b"i"))).filter(|&(id, _)| id != 0),
+    match control.raw(b'd') {
+        Some(b"I") => Some((value(b'i'), value(b'i'))).filter(|&(id, _)| id != 0),
         // An image without an id is in no range: kitty's filter asks for a
         // client id first.
         Some(b"R") => {
-            Some((value(b"x").max(1), value(b"y"))).filter(|&(first, last)| first <= last)
+            Some((value(b'x').max(1), value(b'y'))).filter(|&(first, last)| first <= last)
         }
         _ => None,
     }
@@ -1712,22 +1719,65 @@ pub(crate) fn kitty_cells(
     Some((saturate(out_cols), saturate(out_rows)))
 }
 
-/// The raw value of `name` in a kitty control block (`a=T,i=3,f=32`).
-fn key<'a>(control: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    control.split(|&b| b == b',').find_map(|pair| {
-        let (found, value) = split_once(pair, b'=')?;
-        (found == name).then_some(value)
-    })
+/// A kitty control block (`a=T,i=3,f=32`), read once (#843).
+///
+/// Each key keeps the *last* value the block gave it: kitty's
+/// `parse_graphics_code` (`kitty/parse-graphics-command.h`, 0.49.2) stores
+/// every value into its field as it reads it (`U(x) case x: g.x = code`), so
+/// a later one replaces an earlier one. Every reader used to search the
+/// block for itself and stop at the first pair naming its key, and the query
+/// test took any `a=q` at all, so a client that appended overrides to a set
+/// of defaults got the defaults here and the overrides in kitty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KittyControl {
+    /// The raw value of each key, by [`slot`]: a flag's byte or an
+    /// integer's digits, kept as written so that a reader decides what to
+    /// make of a value it cannot parse.
+    values: [Option<Box<[u8]>>; 52],
 }
 
-/// The numeric value of `name`, if it carries one.
-fn number(control: &[u8], name: &[u8]) -> Option<u32> {
-    std::str::from_utf8(key(control, name)?).ok()?.parse().ok()
+/// Where a key's value lives in [`KittyControl`]: kitty's keys are single
+/// ASCII letters, lower case first.
+fn slot(key: u8) -> Option<usize> {
+    match key {
+        b'a'..=b'z' => Some(usize::from(key - b'a')),
+        b'A'..=b'Z' => Some(26 + usize::from(key - b'A')),
+        _ => None,
+    }
 }
 
-fn split_once(bytes: &[u8], separator: u8) -> Option<(&[u8], &[u8])> {
-    let at = bytes.iter().position(|&b| b == separator)?;
-    Some((&bytes[..at], &bytes[at + 1..]))
+impl Default for KittyControl {
+    fn default() -> Self {
+        Self {
+            values: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl KittyControl {
+    /// Read the keys of a control block, the bytes after its `G` and
+    /// before its `;`.
+    pub(crate) fn parse(keys: &[u8]) -> Self {
+        let mut control = Self::default();
+        for pair in keys.split(|&b| b == b',') {
+            if let [key, b'=', value @ ..] = pair {
+                if let Some(at) = slot(*key) {
+                    control.values[at] = Some(value.into());
+                }
+            }
+        }
+        control
+    }
+
+    /// The raw value of `key`, if the block gave it one.
+    pub(crate) fn raw(&self, key: u8) -> Option<&[u8]> {
+        self.values[slot(key)?].as_deref()
+    }
+
+    /// The numeric value of `key`, if it carries one.
+    pub(crate) fn number(&self, key: u8) -> Option<u32> {
+        std::str::from_utf8(self.raw(key)?).ok()?.parse().ok()
+    }
 }
 
 #[cfg(test)]
@@ -1736,7 +1786,7 @@ mod tests {
 
     fn kitty_payload(control: &[u8], data: &[u8]) -> GraphicsPayload {
         let mut builder = GraphicsBuilder::default();
-        builder.kitty(control);
+        builder.kitty_keys(control);
         builder.chunk(data.len() as u64, data, true, usize::MAX);
         builder.finish().expect("a payload")
     }
@@ -1771,7 +1821,7 @@ mod tests {
     #[test]
     fn a_kitty_placement_records_its_size_source_and_whether_it_moves() {
         let mut builder = GraphicsBuilder::default();
-        builder.kitty(b"a=T,f=24,s=8,v=4,c=3,w=6,h=2,x=1,y=1,X=4,Y=5,I=9");
+        builder.kitty_keys(b"a=T,f=24,s=8,v=4,c=3,w=6,h=2,x=1,y=1,X=4,Y=5,I=9");
         builder.chunk(4, b"AAAA", true, usize::MAX);
         let (_, placement) = builder.finish_placed().expect("a payload");
         assert_eq!(
@@ -1793,7 +1843,7 @@ mod tests {
         );
         for control in [&b"a=T,C=1"[..], b"a=T,U=1", b"a=p,i=1,P=2"] {
             let mut builder = GraphicsBuilder::default();
-            builder.kitty(control);
+            builder.kitty_keys(control);
             builder.chunk(0, b"", true, usize::MAX);
             let (_, placement) = builder.finish_placed().expect("a payload");
             assert!(!placement.moves, "{}", String::from_utf8_lossy(control));
@@ -1807,7 +1857,7 @@ mod tests {
     fn p_and_u_decide_the_cursor_move_by_value() {
         let moves = |control: &[u8]| {
             let mut builder = GraphicsBuilder::default();
-            builder.kitty(control);
+            builder.kitty_keys(control);
             builder.chunk(0, b"", true, usize::MAX);
             builder.finish_placed().expect("a payload").1.moves
         };
@@ -1824,7 +1874,7 @@ mod tests {
     fn a_kitty_delete_says_which_images_it_frees() {
         let forgotten = |control: &[u8]| {
             let mut builder = GraphicsBuilder::default();
-            builder.kitty(control);
+            builder.kitty_keys(control);
             builder.chunk(0, b"", true, usize::MAX);
             builder.finish_placed().expect("a payload").1.forgets
         };
@@ -2080,7 +2130,7 @@ mod tests {
     #[test]
     fn chunks_join_into_one_payload() {
         let mut builder = GraphicsBuilder::default();
-        builder.kitty(b"a=T,f=32,s=2,v=1,m=1");
+        builder.kitty_keys(b"a=T,f=32,s=2,v=1,m=1");
         builder.chunk(20, b"AAAA", true, usize::MAX);
         builder.chunk(10, b"BBBB", true, usize::MAX);
         let payload = builder.finish().expect("a payload");
@@ -2092,7 +2142,7 @@ mod tests {
     #[test]
     fn a_payload_past_the_bound_is_counted_and_not_kept() {
         let mut builder = GraphicsBuilder::default();
-        builder.kitty(b"a=T,f=32,s=2,v=1");
+        builder.kitty_keys(b"a=T,f=32,s=2,v=1");
         builder.chunk(64, b"AAAABBBB", false, usize::MAX);
         let payload = builder.finish().expect("a payload");
         assert_eq!(payload.bytes(), 64, "the cost is still known");
@@ -2298,10 +2348,10 @@ mod tests {
                 // rest, each chunk its own base64, fed as the tracker feeds
                 // the two escapes.
                 let mut builder = GraphicsBuilder::default();
-                builder.kitty(format!("{control},m=1").as_bytes());
+                builder.kitty_keys(format!("{control},m=1").as_bytes());
                 let first = base64(&raw[..channels]);
                 builder.chunk(first.len() as u64, first.as_bytes(), true, usize::MAX);
-                builder.kitty(b"m=0");
+                builder.kitty_keys(b"m=0");
                 let rest = base64(&raw[channels..]);
                 builder.chunk(rest.len() as u64, rest.as_bytes(), true, usize::MAX);
                 let chunked = builder.finish().expect("a payload");
@@ -2425,10 +2475,10 @@ mod tests {
             assert_eq!(size <= limit, decodes, "{padding}: {size} bytes");
             let whole = kitty_payload(control.as_bytes(), base64(&zlib).as_bytes());
             let mut builder = GraphicsBuilder::default();
-            builder.kitty(format!("{control},m=1").as_bytes());
+            builder.kitty_keys(format!("{control},m=1").as_bytes());
             let first = base64(&zlib[..size / 2]);
             builder.chunk(first.len() as u64, first.as_bytes(), true, usize::MAX);
-            builder.kitty(b"m=0");
+            builder.kitty_keys(b"m=0");
             let rest = base64(&zlib[size / 2..]);
             builder.chunk(rest.len() as u64, rest.as_bytes(), true, usize::MAX);
             let chunked = builder.finish().expect("a payload");
@@ -2492,7 +2542,7 @@ mod tests {
         assert!(matches!(sizeless.decode(), Err(DecodeError::Malformed(_))));
 
         let mut builder = GraphicsBuilder::default();
-        builder.kitty(b"a=T,f=32,s=2,v=1");
+        builder.kitty_keys(b"a=T,f=32,s=2,v=1");
         builder.chunk(64, b"AAAABBBB", false, usize::MAX);
         let dropped = builder.finish().expect("a payload");
         assert_eq!(dropped.decode(), Err(DecodeError::NotCaptured));

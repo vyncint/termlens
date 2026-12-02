@@ -102,6 +102,14 @@ reads that marker.
   `xterm-256color`, and a recording with no frame takes the terminal's
   size at `record` rather than 80x24. A test that bounded `timestamp` by
   the export should bound it by the call to `record`. (#850)
+- A kitty control block that repeats a key is read with the key's last
+  value, as kitty reads it: `a=t,…,a=T` transmits and places,
+  `a=T,c=3,…,c=5` covers five columns, `a=q,…,a=T` is a transmission and
+  not a query, and `a=q,i=31,…,i=32` is answered `i=32`. Each reader took
+  the first value, and the query test took any `a=q` in the block, so an
+  application that appends overrides to a set of defaults was read with
+  the defaults. A test that relied on the first of two values should
+  expect the last. (#843)
 
 ### Fixed
 
