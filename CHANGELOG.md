@@ -102,6 +102,12 @@ reads that marker.
   `xterm-256color`, and a recording with no frame takes the terminal's
   size at `record` rather than 80x24. A test that bounded `timestamp` by
   the export should bound it by the call to `record`. (#850)
+- `ICH` (`CSI @`) with the cursor on the second half of a wide character
+  erases the character before it inserts, as xterm's `InsertChar` does:
+  `漢x`, `CSI 2 G`, `CSI @` shows three blank columns and then `x`.
+  termlens kept the character whole and inserted the blank after it,
+  `漢 x`. A test that expected the character after such an insert should
+  expect blanks in its place. (#822)
 
 ### Fixed
 

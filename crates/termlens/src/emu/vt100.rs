@@ -7,7 +7,7 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::seq::{SeqEvent, SeqTracker, TabOp};
+use super::seq::{Motion, SeqEvent, SeqTracker, TabOp};
 use super::shadow::{AttrShadow, ColorNormalizer};
 use super::unhandled::{CutOsc, Unhandled};
 use super::{Emulator, FrameSpan, InputModes, ModeState, MouseEncoding, Processed, Stop};
@@ -971,6 +971,45 @@ fn primary_sgr(cell: &::vt100::Cell) -> String {
     sgr
 }
 
+/// What ends a CSI the emulator carries out itself in place of its final
+/// byte: [`REP_IGNORED`], which vte ignores, so neither parser acts on the
+/// sequence and the record lists nothing.
+const CSI_IGNORED: &[u8] = REP_IGNORED;
+
+impl Vt100Emulator {
+    /// Carry out a [`Motion`] whose bytes before the final one are fed:
+    /// `last` is that final byte, fed as it is when vt100 does what xterm
+    /// does from this cursor, and replaced by [`CSI_IGNORED`] and moves
+    /// vt100 gets right when it does not. Both parsers are fed either way,
+    /// so the shadow keeps the same shape.
+    fn carry_out(&mut self, motion: Motion, last: &[u8]) {
+        let screen = self.parser.screen();
+        let (row, col) = screen.cursor_position();
+        match motion {
+            Motion::InsertChars(n) => {
+                // xterm's `InsertChar` (util.c 1887) repairs a wide
+                // character the cursor splits before it shifts the row:
+                // `DamagedCurCells` finds it and `RepairInsertChar` clears
+                // it with `ClearInLine2`. vt100's `Row::insert` moves the
+                // continuation flag onto the inserted blank instead, and
+                // the character stayed whole on the far side of it (#822).
+                // So the character is erased first, by `ECH` from its first
+                // half in the attributes in force, and the `ICH` follows.
+                let splits = col > 0
+                    && screen
+                        .cell(row, col)
+                        .is_some_and(::vt100::Cell::is_wide_continuation);
+                if splits {
+                    self.feed(CSI_IGNORED);
+                    self.feed(format!("\x1b[{col}G\x1b[2X\x1b[{}G\x1b[{n}@", col + 1).as_bytes());
+                } else {
+                    self.feed(last);
+                }
+            }
+        }
+    }
+}
+
 impl Emulator for Vt100Emulator {
     fn process(&mut self, bytes: &[u8]) -> Processed {
         // How much of this segment the grid has already been given. A
@@ -1183,6 +1222,12 @@ impl Emulator for Vt100Emulator {
                     self.feed(ESC_IGNORED);
                     fed = i + 1;
                     self.feed(if next_line { b"\r\n" } else { b"\n" });
+                    None
+                }
+                SeqEvent::Motion(motion) => {
+                    self.feed_staged(&bytes[fed..i]);
+                    fed = i + 1;
+                    self.carry_out(motion, &bytes[i..=i]);
                     None
                 }
                 SeqEvent::None => None,
@@ -5421,6 +5466,78 @@ mod tests {
                     "case {case}, row {row}: {ops:?}"
                 );
             }
+        }
+    }
+
+    /// `ICH` with the cursor on the second half of a wide character erases
+    /// the character before it shifts the row, as xterm's `InsertChar`
+    /// does (`RepairInsertChar`, util.c 1887). vt100 kept the character
+    /// whole and inserted after it (#822). On the first half nothing is
+    /// split, and the character moves right whole in both.
+    #[test]
+    fn ich_on_the_second_half_of_a_wide_character_erases_it() {
+        for (stream, text, cursor) in [
+            ("\u{6f22}x\x1b[2G\x1b[@", "   x", (0, 1)),
+            ("\u{6f22}x\x1b[2G\x1b[2@", "    x", (0, 1)),
+            ("\u{6f22}x\x1b[2G\x1b[0@", "   x", (0, 1)),
+            ("\u{6f22}x\x1b[1G\x1b[@", " \u{6f22}x", (0, 0)),
+            ("ab\u{6f22}x\x1b[4G\x1b[@y", "ab y x", (0, 4)),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(2, 10, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
+            assert_eq!((s.cursor().0, s.cursor().1), cursor, "{stream:?}: {s}");
+            assert!(
+                s.unsupported().is_empty(),
+                "{stream:?}: {:?}",
+                s.unsupported()
+            );
+        }
+        // The erase is in the attributes in force, as xterm's
+        // `ClearInLine2` clears with the current background.
+        let s = emu_with_size(2, 10, "\u{6f22}x\x1b[2G\x1b[41m\x1b[@".as_bytes()).snapshot();
+        assert_eq!(s.cell(0, 0).unwrap().style().bg, Color::Indexed(1), "{s}");
+    }
+
+    /// Random short streams of the motions and edits the emulator carries
+    /// out itself (#814, #820, #821, #822), mixed with text, wide
+    /// characters, controls and SGR, fed whole and a character at a time:
+    /// no screen may depend on where a read split. Ignored for its run
+    /// time; `cargo test -- --ignored motions_never_depend` runs it.
+    #[test]
+    #[ignore = "a bounded random search, run by hand"]
+    fn motions_never_depend_on_the_split() {
+        const PIECES: &[&str] = &[
+            "abcde",
+            "x",
+            "\u{6f22}",
+            "\r",
+            "\n",
+            "\r\n",
+            "\x1b[41m",
+            "\x1b[0m",
+            "\x1b[2G",
+            "\x1b[5G",
+            "\x1b[@",
+            "\x1b[2@",
+            "\x1b[3;2H",
+        ];
+        let mut seed: u64 = 0x0814_0820_0821_0822;
+        let mut next = move |n: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap() % n
+        };
+        for case in 0..4000 {
+            let stream: String = (0..12).map(|_| PIECES[next(PIECES.len())]).collect();
+            let (whole, bytewise) = whole_and_bytewise(4, 6, 2, stream.as_bytes());
+            assert_eq!(
+                observed(&whole),
+                observed(&bytewise),
+                "case {case}: {stream:?}"
+            );
         }
     }
 }

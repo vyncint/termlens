@@ -299,6 +299,17 @@ pub(crate) enum TabOp {
     Back(u16),
 }
 
+/// A cursor motion or a character edit the emulator carries out in place
+/// of vt100, which starts it from somewhere xterm does not. Whether it
+/// differs depends on the cursor, which lives in the grid, so the tracker
+/// names the operation and its count and the emulator resolves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Motion {
+    /// `ICH` (`CSI Ps @`): insert `n` blank cells at the cursor. xterm
+    /// erases a wide character the cursor splits first (#822).
+    InsertChars(u16),
+}
+
 /// Which glyph set a G0–G3 designation currently names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Charset {
@@ -509,6 +520,11 @@ pub(crate) enum SeqEvent {
     /// The emulator takes the escape from vt100 and feeds both parsers the
     /// line feed, as it draws `REP`'s characters (#816).
     Index { next_line: bool },
+    /// A [`Motion`] completed, which the emulator carries out from the
+    /// cursor xterm would start it from: the bytes before the final byte
+    /// are fed, the cursor read, and the final byte either fed as it is or
+    /// replaced by the motion written out in moves vt100 gets right.
+    Motion(Motion),
 }
 
 /// A terminal query the application issued. The tracker classifies;
@@ -2168,6 +2184,8 @@ impl SeqTracker {
                 }
                 b'I' => return SeqEvent::Tabs(TabOp::Forward(count)),
                 b'Z' => return SeqEvent::Tabs(TabOp::Back(count)),
+                // ICH by its first parameter, as vt100 and xterm read it.
+                b'@' => return SeqEvent::Motion(Motion::InsertChars(count)),
                 // ED 3, erase the saved lines. vt100 reads the first
                 // parameter alone, and so does this.
                 b'J' if ps == 3 => return SeqEvent::ScrollbackErased,
