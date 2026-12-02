@@ -123,6 +123,20 @@ reads that marker.
   value meaning more chunks follow, where only `m=1` did. A test that
   expected an image or an `OK` from such an escape should expect none.
   (#841)
+- `wait_until` (and the waits built on it: `snapshot_after`,
+  `resize_and_wait`, the regex waits) spaces its evaluations by their own
+  cost: after one that took d, the next waits until d has passed, then
+  looks at the screen as it is by then. An evaluation snapshots the grid
+  under the lock the reader needs for every read, so on a large grid the
+  reader got one read of at most 8 KiB in per snapshot, and one paint of
+  a 1000x1000 grid took 8 to 14 s to wait through, past the default 5 s
+  timeout; it now takes 1.7 s in release and 3.3 s in debug. On an
+  ordinary screen d is microseconds and nothing changes. The
+  `TerminalBuilder::size` table is measured again: a 1000x1000 snapshot
+  costs about 90 ms in release and 620 ms in debug, not the 10 ms and
+  297 ms it claimed. A predicate that counted its evaluations, or that
+  held only on a screen lasting less than one evaluation on a large grid,
+  should wait on the last thing painted instead. (#854)
 
 ### Fixed
 

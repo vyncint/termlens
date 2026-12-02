@@ -43,6 +43,16 @@ pub(crate) fn deadline_after(timeout: Duration) -> Instant {
     }
 }
 
+/// What a [`Monitor::wait_paced`] check found.
+pub(crate) enum Check<T> {
+    /// The wait is over.
+    Done(T),
+    /// Nothing yet: look again on the next change or poll tick.
+    Wait,
+    /// Nothing yet, and look again by this time even if nothing changes.
+    WaitUntil(Instant),
+}
+
 /// Marker error: the deadline expired inside [`Monitor::wait_until`].
 #[derive(Debug)]
 pub(crate) struct Expired;
@@ -102,16 +112,32 @@ impl<S> Monitor<S> {
         deadline: Instant,
         mut check: impl FnMut(&mut S) -> Option<T>,
     ) -> Result<T, Expired> {
+        self.wait_paced(deadline, |state| match check(state) {
+            Some(value) => Check::Done(value),
+            None => Check::Wait,
+        })
+    }
+
+    /// [`wait_until`](Self::wait_until), with a `check` that can also ask
+    /// to be woken by a time of its own, sooner than the poll tick, after
+    /// putting off a look it will want to take then (#854).
+    pub(crate) fn wait_paced<T>(
+        &self,
+        deadline: Instant,
+        mut check: impl FnMut(&mut S) -> Check<T>,
+    ) -> Result<T, Expired> {
         let mut guard = self.lock();
         loop {
-            if let Some(v) = check(&mut guard) {
-                return Ok(v);
-            }
+            let wake = match check(&mut guard) {
+                Check::Done(value) => return Ok(value),
+                Check::Wait => deadline,
+                Check::WaitUntil(by) => by.min(deadline),
+            };
             let now = Instant::now();
             if now >= deadline {
                 return Err(Expired);
             }
-            let sleep = (deadline - now).min(POLL_CAP);
+            let sleep = wake.saturating_duration_since(now).min(POLL_CAP);
             guard = self.wait_timeout(guard, sleep);
         }
     }
@@ -137,6 +163,29 @@ mod tests {
             .ok();
         handle.join().unwrap();
         assert_eq!(got, Some(7));
+    }
+
+    /// A check that puts off a look is woken by the time it asked for,
+    /// sooner than the poll tick and with nothing notified (#854).
+    #[test]
+    fn a_paced_wait_wakes_by_the_time_its_check_asked_for() {
+        let monitor = Monitor::new(());
+        let start = Instant::now();
+        let by = start + Duration::from_millis(5);
+        let mut looks = 0;
+        let woke = monitor
+            .wait_paced(start + Duration::from_secs(5), |()| {
+                looks += 1;
+                if Instant::now() >= by {
+                    Check::Done(Instant::now())
+                } else {
+                    Check::WaitUntil(by)
+                }
+            })
+            .unwrap();
+        assert!(woke >= by);
+        assert!(woke - start < POLL_CAP, "{:?}", woke - start);
+        assert!(looks >= 2);
     }
 
     #[test]

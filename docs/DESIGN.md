@@ -400,7 +400,14 @@ screen dump** — a CI log alone answers "what was the app showing?".
 
 - `wait_until(pred)` — re-evaluates `pred` on a fresh snapshot whenever the
   reader delivers bytes (condvar notification), with a 50ms poll cap as a
-  missed-wakeup backstop. Fails fast with `Error::Eof` the moment the PTY
+  missed-wakeup backstop. An evaluation holds the state lock the reader
+  needs for every read, so the next one waits for as long as the last
+  took, then looks at the screen as it is by then (#854): evaluating keeps
+  to at most half the lock's time. On an ordinary screen that is
+  microseconds; at 1000x1000, about 90 ms a snapshot in release, it is
+  what lets one full-screen paint be waited through in 1.7 s rather than
+  13, when the reader got one 8 KiB read in per snapshot. The wait still
+  evaluates every screen it stops on, and the last before its deadline. Fails fast with `Error::Eof` the moment the PTY
   closes while `pred` is false: more waiting can never succeed. When rows
   have scrolled into history, both errors say how many and point at
   `full_text` — a content predicate cannot see them and neither can the
