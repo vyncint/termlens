@@ -893,9 +893,32 @@ impl RecordingState {
 pub struct Recorder {
     state: Arc<Mutex<RecordingState>>,
     shared: Arc<Monitor<EmuState>>,
-    /// The command being recorded, for the asciicast `title` (#309). Carried
-    /// from the terminal because `stop` has no other way back to it.
+    /// What the asciicast header says about the recording, taken from the
+    /// terminal at [`Terminal::record`] because `stop` has no other way back
+    /// to it.
+    header: CastHeader,
+}
+
+/// The asciicast header fields that are not derived from the frames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CastHeader {
+    /// The command being recorded, for the `title` (#309).
     title: String,
+    /// The `TERM` the child was given, for `env.TERM`. The v2 spec calls
+    /// `env` "a map of captured environment variables", and termlens already
+    /// makes XTGETTCAP's `TN` agree with the child's `TERM`; a constant here
+    /// gave a third answer that could be neither (#850).
+    term: String,
+    /// The grid's (cols, rows) when recording began: the header's size for a
+    /// recording with no frame, which otherwise described an 80x24 terminal
+    /// that never existed (#850).
+    size: (u16, u16),
+    /// Unix seconds when recording began, `None` for a clock set before the
+    /// epoch. The v2 spec defines `timestamp` as the "Unix timestamp of the
+    /// beginning of the recording session"; #309 wrote the export time,
+    /// which is later by the recording's length and any wait before the
+    /// export, and made two exports of one recording differ (#555, #850).
+    started: Option<u64>,
 }
 
 impl fmt::Debug for Recorder {
@@ -943,7 +966,7 @@ impl Recorder {
         Ok(Recording {
             frames: state.frames.iter().cloned().collect(),
             dropped: state.dropped,
-            title: self.title.clone(),
+            header: self.header.clone(),
         })
     }
 
@@ -978,7 +1001,7 @@ impl Drop for Recorder {
 pub struct Recording {
     frames: Vec<(Duration, Screen)>,
     dropped: u64,
-    title: String,
+    header: CastHeader,
 }
 
 impl Recording {
@@ -1033,13 +1056,20 @@ impl Recording {
     /// termlens ships no image encoder; this is the file those tools turn
     /// into a GIF.
     ///
+    /// The header's `width` and `height` are the first frame's size, or the
+    /// terminal's size at [`Terminal::record`] when no frame was recorded;
+    /// `timestamp` is the second `record` was called in, the "beginning of
+    /// the recording session" the format defines, so exporting one
+    /// recording twice writes the same document; `env.TERM` is the `TERM`
+    /// the child was given; `title` is the command.
+    ///
     /// [asciicast v2]: https://docs.asciinema.org/manual/asciicast/v2/
     #[must_use]
     pub fn to_asciicast(&self) -> String {
         let (cols, rows) = self
             .frames
             .first()
-            .map_or((80, 24), |(_, frame)| frame.size());
+            .map_or(self.header.size, |(_, frame)| frame.size());
         // The header is one line of JSON, assembled key by key because two of
         // the four optional keys the v2 spec defines may be absent (#309).
         // Without them a player shows a recording with no date and no name,
@@ -1049,14 +1079,18 @@ impl Recording {
         // A clock set before the epoch has no honest unix timestamp, so the
         // key is omitted rather than written as 0 — a reader that meets no
         // timestamp shows none, where one that meets 1970 shows a wrong date.
-        if let Ok(since_epoch) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
-            let _ = write!(out, ", \"timestamp\": {}", since_epoch.as_secs());
+        if let Some(started) = self.header.started {
+            let _ = write!(out, ", \"timestamp\": {started}");
         }
         let _ = write!(out, ", \"duration\": {:.6}", self.duration().as_secs_f64());
-        if !self.title.is_empty() {
-            let _ = write!(out, ", \"title\": {}", json_string(&self.title));
+        if !self.header.title.is_empty() {
+            let _ = write!(out, ", \"title\": {}", json_string(&self.header.title));
         }
-        out.push_str(", \"env\": {\"TERM\": \"xterm-256color\"}}\n");
+        let _ = writeln!(
+            out,
+            ", \"env\": {{\"TERM\": {}}}}}",
+            json_string(&self.header.term)
+        );
         let mut previous_size = self.frames.first().map(|(_, frame)| frame.size());
         for (at, frame) in &self.frames {
             let size = frame.size();
@@ -3184,12 +3218,23 @@ impl Terminal {
             budget: self.record_budget,
             dropped: 0,
         }));
-        self.shared
-            .mutate(|shared| shared.recorders.push(Arc::clone(&state)));
+        let started = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .map(|since_epoch| since_epoch.as_secs());
+        let (term, size) = self.shared.mutate(|shared| {
+            shared.recorders.push(Arc::clone(&state));
+            (shared.term_name.clone(), shared.snapshot().size())
+        });
         Recorder {
             state,
             shared: Arc::clone(&self.shared),
-            title: self.command_desc.clone(),
+            header: CastHeader {
+                title: self.command_desc.clone(),
+                term,
+                size,
+                started,
+            },
         }
     }
 
@@ -5918,7 +5963,12 @@ mod tests {
                 })
                 .collect(),
             dropped: 0,
-            title: String::new(),
+            header: super::CastHeader {
+                title: String::new(),
+                term: "xterm-256color".into(),
+                size: (10, 3),
+                started: None,
+            },
         };
         let cast = recording.to_asciicast();
         let events: Vec<&str> = cast.lines().skip(1).collect();

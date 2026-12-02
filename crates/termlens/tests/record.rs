@@ -19,20 +19,12 @@ fn emit(builder: termlens::TerminalBuilder, steps: &[&str]) -> termlens::Result<
     common::spawn_emit(builder.size(40, 6).timeout(Duration::from_secs(10)), steps)
 }
 
-/// The cast with its header's `"timestamp"` key taken out.
-///
-/// The key is the wall clock at *export* — `the_header_timestamp_is_the_export_time`
-/// pins that — so two exports of one recording are the same document except
-/// where a second boundary fell between them, which failed the file-equals-
-/// string comparison on a CI runner (#555). What that comparison is about is
-/// everything else.
-fn without_timestamp(cast: &str) -> String {
-    let (header, events) = cast.split_once('\n').expect("a header line, then events");
-    let Some((before, rest)) = header.split_once(", \"timestamp\": ") else {
-        return cast.to_owned();
-    };
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    format!("{before}{}\n{events}", &rest[digits..])
+/// Unix seconds now.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock after 1970")
+        .as_secs()
 }
 
 #[test]
@@ -151,13 +143,11 @@ fn the_asciicast_is_a_v2_header_and_one_full_repaint_per_frame() -> termlens::Re
     frames.write_asciicast(&path)?;
     let written = std::fs::read_to_string(&path)?;
     let _ = std::fs::remove_file(&path);
-    // The same document, not the same second: `write_asciicast` exports again.
-    assert_ne!(
-        without_timestamp(&cast),
-        cast,
-        "the helper must remove something, or the comparison below proves nothing"
-    );
-    assert_eq!(without_timestamp(&written), without_timestamp(&cast));
+    // The same document, to the byte. While the header's timestamp was the
+    // export time, a second boundary falling between the two exports made
+    // them differ, which failed this comparison on a CI runner (#555); it is
+    // the recording's start now, so the comparison is exact (#850).
+    assert_eq!(written, cast);
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())
@@ -337,28 +327,29 @@ fn the_asciicast_header_dates_and_names_the_recording() -> termlens::Result<()> 
         &["READY", "--wait", "--raw", BURST, " DONE", "--wait"],
     )?;
     t.wait_until(|s| s.contains("READY"))?;
-    let before = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("a clock after 1970")
-        .as_secs();
+    let before = unix_now();
     let rec = t.record();
+    let after = unix_now();
     t.send(Key::Enter)?;
     t.wait_until(|s| s.contains("DONE"))?;
     let frames = rec.stop()?;
+    // Into the next second before exporting, so an export-time timestamp
+    // cannot pass for the recording's start.
+    while unix_now() <= after {
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     let cast = frames.to_asciicast();
     let header = cast.lines().next().expect("a header line");
     let parsed: serde_json::Value =
         serde_json::from_str(header).expect("the header is still one line of valid JSON");
 
+    // The v2 spec's "beginning of the recording session": the second
+    // `record()` was called in, not the export (#850).
     let timestamp = parsed["timestamp"].as_u64().expect("unix seconds");
-    let after = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("a clock after 1970")
-        .as_secs();
     assert!(
         (before..=after).contains(&timestamp),
-        "exported now, not at some other time: {timestamp} outside {before}..={after}"
+        "dated when recording began: {timestamp} outside {before}..={after}"
     );
 
     // The title is the command, which here carries the fixture's own
@@ -379,6 +370,54 @@ fn the_asciicast_header_dates_and_names_the_recording() -> termlens::Result<()> 
     assert_eq!(parsed["width"], 40);
     assert_eq!(parsed["height"], 6);
     assert_eq!(parsed["env"]["TERM"], "xterm-256color");
+
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// The header describes the terminal that was recorded: the `TERM` the
+/// child was given, and for a recording with no frame the terminal's own
+/// size rather than 80x24 (#850).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+)]
+fn the_asciicast_header_describes_the_recorded_terminal() -> termlens::Result<()> {
+    let mut t = common::spawn_emit(
+        Terminal::builder()
+            .size(30, 4)
+            .env("TERM", "vt100")
+            .timeout(Duration::from_secs(10)),
+        &["READY", "--wait", "--raw", BURST, " DONE", "--wait"],
+    )?;
+    t.wait_until(|s| s.contains("READY"))?;
+    let rec = t.record();
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("DONE"))?;
+    let header = |recording: &termlens::Recording| -> serde_json::Value {
+        let cast = recording.to_asciicast();
+        let line = cast.lines().next().expect("a header line");
+        serde_json::from_str(line).expect("one line of valid JSON")
+    };
+    let full = header(&rec.stop()?);
+    assert_eq!(full["env"]["TERM"], "vt100", "{full}");
+    assert_eq!(
+        (full["width"].clone(), full["height"].clone()),
+        (30.into(), 4.into())
+    );
+
+    // The application has drawn frames, but none since this `record()`.
+    let empty = t.record().stop()?;
+    assert!(empty.is_empty());
+    let empty = header(&empty);
+    assert_eq!(
+        (empty["width"].clone(), empty["height"].clone()),
+        (30.into(), 4.into()),
+        "the terminal's size, not 80x24: {empty}"
+    );
+    assert_eq!(empty["env"]["TERM"], "vt100", "{empty}");
 
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());

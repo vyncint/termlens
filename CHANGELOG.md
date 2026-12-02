@@ -49,6 +49,14 @@ reads that marker.
   a payload that long, since deflate output for a picture is far smaller
   than the picture. A test that decoded such a payload should expect
   `Malformed`, or the application should send it unpadded. (#810)
+- The asciicast header describes the recording it heads. `timestamp` is
+  the second `Terminal::record` was called in, the "beginning of the
+  recording session" the asciicast v2 spec defines, rather than the time
+  of the export, so two exports of one recording are the same document.
+  `env.TERM` is the `TERM` the child was given, where it was always
+  `xterm-256color`, and a recording with no frame takes the terminal's
+  size at `record` rather than 80x24. A test that bounded `timestamp` by
+  the export should bound it by the call to `record`. (#850)
 
 ### Fixed
 
