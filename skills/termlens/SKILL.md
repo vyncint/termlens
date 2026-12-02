@@ -161,7 +161,8 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
 12. **The grid is Unicode-aware; think in cells.** A double-width character
     (CJK, most emoji) occupies two cells: the leading one `is_wide()`, the
     next `is_wide_continuation()`. `find` reports real terminal columns.
-    `contains` and `find` fold both sides to NFC and search the **visible
+    `contains`, `find` and the `regex` methods fold both sides to NFC
+    (a pattern too: give its flags inline, `(?i)`) and search the **visible
     screen only** — text that scrolled off is in `full_text()` (and
     `locate` says which region holds a needle), and a line that wrapped is
     two rows, so a needle spanning the wrap is found by `logical_text()`,

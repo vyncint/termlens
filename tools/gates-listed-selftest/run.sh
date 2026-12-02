@@ -16,6 +16,14 @@
 # multi-line blocks are the named plumbing. Dropping a listed line from a
 # copy of CONTRIBUTING.md must fail, as it always did.
 #
+# §1 must also say what CI gives a gate (#858). Each of these passed, and
+# tools/preflight.sh then ran a weaker gate than CI's:
+#
+#   - `RUSTDOCFLAGS='-D warnings'` dropped from §1's `cargo doc` lines
+#   - §1's MSRV checks on `+1.70`, or on no toolchain at all, where CI runs
+#     them under RUSTUP_TOOLCHAIN set to Cargo.toml's rust-version
+#   - a gate CI no longer runs, still listed in §1
+#
 # Usage: tools/gates-listed-selftest/run.sh
 set -euo pipefail
 
@@ -84,6 +92,20 @@ sed 's/^\(    needs: \[fmt, \)clippy, /\1/' "$ci" > "$scratch/ci.yml"
 expect "§7 naming a job required-green does not need fails" nonzero "$scratch/ci.yml" "$doc"
 sed 's/`commit-policy` (DCO/`commit-policy` and `nightly` (DCO/' "$doc" > "$scratch/CONTRIBUTING.md"
 expect "a name after commit-policy in §7 is not a job" zero "$ci" "$scratch/CONTRIBUTING.md"
+
+# What CI gives a step is part of the gate (#858).
+sed "s/^RUSTDOCFLAGS='-D warnings' cargo doc/cargo doc/" "$doc" > "$scratch/CONTRIBUTING.md"
+expect "§1's cargo doc without RUSTDOCFLAGS fails" nonzero "$ci" "$scratch/CONTRIBUTING.md"
+sed 's/^cargo +1\.85 check/cargo +1.70 check/' "$doc" > "$scratch/CONTRIBUTING.md"
+expect "§1's MSRV checks on another toolchain fail" nonzero "$ci" "$scratch/CONTRIBUTING.md"
+sed 's/^cargo +1\.85 check/cargo check/' "$doc" > "$scratch/CONTRIBUTING.md"
+expect "§1's MSRV checks on no toolchain fail" nonzero "$ci" "$scratch/CONTRIBUTING.md"
+with_step "a listed gate under a toolchain §1 does not name fails" nonzero \
+  '- run: cargo fmt --all --check' '  env:' '    RUSTUP_TOOLCHAIN: nightly'
+with_step "a listed gate with RUSTDOCFLAGS on the step passes" zero \
+  '- run: cargo doc --no-deps' '  env:' "    RUSTDOCFLAGS: '-D warnings'"
+grep -Fv 'run: .github/scripts/check-unsafe-blocks.sh' "$ci" > "$scratch/ci.yml"
+expect "a gate §1 lists and CI no longer runs fails" nonzero "$scratch/ci.yml" "$doc"
 
 expect "this repository's ci.yml and CONTRIBUTING.md pass" zero "$ci" "$doc"
 

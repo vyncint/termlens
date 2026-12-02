@@ -156,7 +156,10 @@ CHANGELOG entry.
   redefines it, and only `P2 = 1` leaves it transparent. A sixel without
   raster attributes is filled nowhere, as in xterm, where Windows Terminal
   fills to the edge of the screen. A JSON screen saved by a release before
-  0.11.11 did not record `P2`, and its sixels decode as `P2 = 0`.
+  0.11.11 did not record `P2`, and its sixels decode as `P2 = 0`. Every
+  pixel, painted or filled, decodes in its register's colour as the data
+  leaves it, as xterm draws it: a register redefined after painting
+  recolours what it painted.
 - **The cursor moves past an image as the declared terminal moves it**,
   and only as far as the escape says. A `Graphics::Kitty` terminal moves
   it for a placement whose size in cells is known: from `c=` and `r=`, or
@@ -360,7 +363,8 @@ CHANGELOG entry.
 - Exotic grapheme clusters render as the vt100 crate renders them; the
   unicode-torture fixture pins the current behaviour.
 - **Needle matching is NFC, then substring, not grapheme matching.**
-  `contains`, `find` and `mask_matching` fold both sides to NFC, which
+  `contains`, `find` and `mask_matching` fold both sides to NFC, as the
+  `regex` methods fold the row and the pattern (#847), which
   joins a base and a mark only where Unicode has a precomposed character
   (`e` + U+0301 is `é`, so `contains("e")` misses it). Any other mark —
   U+0353, Thai and Devanagari vowel signs — stays a character of its

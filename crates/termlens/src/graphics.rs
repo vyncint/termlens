@@ -432,6 +432,11 @@ impl GraphicsPayload {
     /// Decoding is done here, on demand, and never as the bytes arrive: a
     /// test that only counts payloads should not pay for inflating them.
     ///
+    /// A sixel decodes in the colours its registers hold where its data
+    /// ends, as xterm draws it: a register redefined after painting
+    /// recolours every pixel painted with it, and the background filled
+    /// from register 0 (see [`Bitmap::pixel`]).
+    ///
     /// # Errors
     ///
     /// Returns [`DecodeError::NotCaptured`] when the payload exceeded the
@@ -786,8 +791,10 @@ fn decode_chunked_base64(data: &[u8]) -> Option<Vec<u8>> {
 /// The format in one paragraph: optional raster attributes
 /// (`"Pan;Pad;Ph;Pv`) declare the size; `#n;2;r;g;b` defines colour register
 /// `n` in percent; `#n` selects it; a byte `?`..`~` paints the six pixels of
-/// the current band whose bits it sets; `!<count>` repeats the next such
-/// byte; `$` returns to the left margin within the band; `-` ends the band.
+/// the current band whose bits it sets with the selected register;
+/// `!<count>` repeats the next such byte; `$` returns to the left margin
+/// within the band; `-` ends the band. Each pixel takes its register's
+/// colour as the stream ends, not as it is painted (#842).
 ///
 /// `background` is the area the header's background select has filled
 /// with colour register 0 before anything is painted, `None` for none
@@ -840,10 +847,16 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
     // a register: 15, the grey of its bold foreground. xterm starts on 3,
     // under a `FIXME` that calls it a guess (`graphics_sixel.c`); Windows
     // Terminal's sixel parser starts on 15 as well.
-    let mut current = 15usize;
+    let mut current: u16 = 15;
     // Rows of runs, grown as the data addresses them: a sixel need not
-    // declare its size, and one that does can still overrun it.
-    let mut rows: Vec<Vec<Option<[u8; 4]>>> = Vec::new();
+    // declare its size, and one that does can still overrun it. A pixel
+    // holds the register it was painted with, not that register's colour:
+    // xterm's `set_sixel` stores the register number (`graphics_sixel.c`)
+    // and `refresh_graphic` draws each pixel from the colour table as it
+    // stands (`graphics.c`), so a register redefined after painting
+    // repaints every pixel drawn with it. Resolving the colour at paint time
+    // decoded one register in two colours (#842).
+    let mut rows: Vec<Vec<Option<u16>>> = Vec::new();
     let mut band_top = 0usize;
     let mut x = 0usize;
     let mut width_seen = 0usize;
@@ -909,7 +922,8 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
                         _ => {}
                     }
                 }
-                current = index;
+                // Below `MAX_SIXEL_REGISTERS`, refused above, so it fits.
+                current = index as u16;
             }
             b'!' => {
                 at += 1;
@@ -929,7 +943,7 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
                         &mut x,
                         bits,
                         count,
-                        registers[current],
+                        current,
                     )?;
                 }
             }
@@ -943,7 +957,7 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
                     &mut x,
                     bits,
                     1,
-                    registers[current],
+                    current,
                 )?;
             }
             b'$' => {
@@ -962,13 +976,13 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
     }
 
     fn paint(
-        rows: &mut Vec<Vec<Option<[u8; 4]>>>,
+        rows: &mut Vec<Vec<Option<u16>>>,
         width_seen: &mut usize,
         band_top: usize,
         x: &mut usize,
         bits: u8,
         count: usize,
-        colour: [u8; 4],
+        register: u16,
     ) -> Result<(), DecodeError> {
         for _ in 0..count {
             // Checked every step rather than once against `count`: `!n` gives
@@ -992,7 +1006,7 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
                     if row.len() <= *x {
                         row.resize(*x + 1, None);
                     }
-                    row[*x] = Some(colour);
+                    row[*x] = Some(register);
                 }
             }
             *x += 1;
@@ -1027,9 +1041,10 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
             "a sixel declaring more than 4096x4096",
         ));
     }
-    // Register 0 as the image left it: xterm and Windows Terminal fill the
-    // area with the register itself, not its colour, and draw it through
-    // the palette.
+    // Every pixel through the registers as the image left them. xterm and
+    // Windows Terminal fill the background with register 0 itself, not its
+    // colour, and draw it through the palette, just as they draw a painted
+    // pixel (#842).
     let background = background.map(|(width, height)| (width as usize, height as usize));
     let mut pixels = Vec::with_capacity((width as usize).saturating_mul(height as usize));
     for y in 0..height as usize {
@@ -1039,6 +1054,7 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
                     .and_then(|row| row.get(x))
                     .copied()
                     .flatten()
+                    .map(|register| registers[usize::from(register)])
                     .unwrap_or_else(|| match background {
                         Some((width, height)) if x < width && y < height => registers[0],
                         // Untouched: sixel has no alpha, so a pixel never
@@ -2965,6 +2981,37 @@ mod tests {
         // 100 itself is in range.
         let bitmap = sixel_payload(b"#1;2;100;0;0#1~").decode().expect("decodes");
         assert_eq!(bitmap.pixel(0, 0), Some([255, 0, 0, 255]));
+    }
+
+    /// xterm keeps the register each pixel was painted with, not its colour,
+    /// and draws the image through the registers as the stream leaves them
+    /// (`set_sixel` in `graphics_sixel.c`, `refresh_graphic` in
+    /// `graphics.c`): a register redefined after painting repaints all of
+    /// it, and a painted pixel and the background fill drawn from one
+    /// register are never two colours (#842).
+    #[cfg(feature = "decode")]
+    #[test]
+    fn a_register_redefined_after_painting_draws_in_its_last_colour() {
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let top = |bitmap: Bitmap| -> Vec<[u8; 4]> {
+            (0..bitmap.width())
+                .map(|x| bitmap.pixel(x, 0).unwrap())
+                .collect()
+        };
+        // Register 1 paints three columns red, is redefined blue, and paints
+        // three more.
+        let redefined = sixel_under_header(b"0;1", b"#1;2;100;0;0#1!3~#1;2;0;0;100!3~")
+            .decode()
+            .expect("decodes");
+        assert_eq!(top(redefined), [BLUE; 6]);
+        // Register 0 paints two columns red and is redefined green; the
+        // default background fills the other two columns of the 4x6 raster
+        // with it.
+        let background = sixel_under_header(b"0;0", b"\"1;1;4;6#0;2;100;0;0#0!2~#0;2;0;100;0")
+            .decode()
+            .expect("decodes");
+        assert_eq!(top(background), [GREEN; 4]);
     }
 
     #[test]
