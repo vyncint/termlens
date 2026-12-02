@@ -110,6 +110,19 @@ reads that marker.
   application that appends overrides to a set of defaults was read with
   the defaults. A test that relied on the first of two values should
   expect the last. (#843)
+- A kitty graphics escape that kitty 0.49's parser refuses is no command:
+  an unknown key (`W=`, or `e=`, the feature query kitty 0.50 added), a
+  flag value outside its set (`o=x`), a value with no digits (`X=-1`) or
+  past `u32`, anything but `,` or `;` after a value, and a `,` right
+  before the `;`. Its bytes are counted, but no image is captured or
+  placed, the cursor does not move, an upload in progress goes on, and a
+  query is not answered: a malformed or feature query got `OK`. A
+  transmission or query declaring more than 10000 pixels a side (`s=`,
+  `v=`) is refused as kitty refuses it, and the query is answered with
+  kitty's `EINVAL` error. `m=` is read as kitty reads it, any nonzero
+  value meaning more chunks follow, where only `m=1` did. A test that
+  expected an image or an `OK` from such an escape should expect none.
+  (#841)
 
 ### Fixed
 

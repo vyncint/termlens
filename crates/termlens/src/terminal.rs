@@ -534,7 +534,8 @@ pub enum Graphics {
     /// Kitty graphics: the `a=q` capability probe is answered as kitty
     /// answers it — `OK` echoing its `i=`, kitty's error where kitty refuses
     /// it, and not at all when it names no image id, asks for quiet with
-    /// `q=`, or joins an upload still waiting for chunks.
+    /// `q=`, joins an upload still waiting for chunks, or is an escape
+    /// kitty 0.49's parser refuses, such as a feature query (`e=`).
     Kitty,
 }
 
@@ -1695,6 +1696,17 @@ impl EmuState {
                         }
                         format!(
                             "\x1b_Gi={id};EILSEQ:More payload loading refers to non-existent image\x1b\\"
+                        )
+                        .into_bytes()
+                    }
+                    // kitty's `handle_add_command` refuses an image over
+                    // 10000 pixels a side before it loads anything (#841).
+                    (Some(id), KittyLoad::TooLarge) => {
+                        if *quiet >= 2 {
+                            return None;
+                        }
+                        format!(
+                            "\x1b_Gi={id};EINVAL:Image too large, width or height greater than 10000\x1b\\"
                         )
                         .into_bytes()
                     }

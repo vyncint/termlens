@@ -3913,6 +3913,101 @@ mod tests {
         }
     }
 
+    /// An escape kitty's parser refuses is no command (#841): no image,
+    /// and the cursor stays, whole or a byte at a time. Each was placed.
+    #[test]
+    fn a_kitty_escape_kittys_parser_refuses_moves_nothing() {
+        for control in [
+            "a=T,f=24,s=1,v=1,c=3,r=2,",
+            "a=T,f=24,s=1,v=1,c=3,r=2,W=5",
+            "a=T,f=24,s=1,v=1,c=3,r=2,o=x",
+            "a=T,f=24,s=1,v=1,c=3,r=2,X=-1",
+            "a=T,f=24,s=1,v=1,c=3,r=2,i=4294967296",
+            "a=T,f=24,s=20000,v=1,c=3,r=2",
+            "a=T,f=24,s=1,v=1,c=3,r=2,e=T",
+        ] {
+            let wire = format!("\x1b_G{control};AAAA\x1b\\X");
+            let emu = graphics_emu_bytewise(Graphics::Kitty, 5, 20, wire.as_bytes());
+            assert_eq!(x_at(&emu), Some((0, 0)), "{control}");
+            assert_eq!(emu.snapshot().graphics().total(), 0, "{control}");
+        }
+    }
+
+    /// A bounded random check of kitty control blocks, valid and not, mixed
+    /// with text, CR/LF and SGR: every stream reads the same whole as a
+    /// byte at a time (#841, #843). Ignored for its run time; run it with
+    /// `--ignored` after a change to the kitty parsing.
+    #[test]
+    #[ignore = "a random-stream sweep, run by hand"]
+    fn kitty_control_blocks_read_the_same_whole_and_bytewise() {
+        const PIECES: &[&str] = &[
+            "a=T",
+            "a=t",
+            "a=q",
+            "a=p",
+            "a=d",
+            "a=x",
+            "a=",
+            "i=1",
+            "i=31",
+            "i=4294967296",
+            "I=7",
+            "f=24",
+            "f=32",
+            "s=1",
+            "v=1",
+            "s=20000",
+            "c=3",
+            "r=2",
+            "c=",
+            "C=1",
+            "X=-1",
+            "z=-1",
+            "m=1",
+            "m=0",
+            "q=1",
+            "q=2",
+            "e=T",
+            "W=5",
+            "o=z",
+            "o=x",
+            "t=d",
+            "t=f",
+            "d=I",
+            "d=b",
+            "p=1",
+            "U=1",
+        ];
+        const FILLER: &[&str] = &["X", "ab", "\r\n", "\n", "\x1b[1m", "\x1b[0m", "\x1b[31;4m"];
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |bound: usize| {
+            // xorshift64*: deterministic, so a failure reproduces.
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % bound
+        };
+        for _ in 0..4000 {
+            let mut wire = String::new();
+            for _ in 0..1 + next(4) {
+                wire.push_str(FILLER[next(FILLER.len())]);
+                let keys: Vec<&str> = (0..next(6)).map(|_| PIECES[next(PIECES.len())]).collect();
+                let mut control = keys.join(",");
+                if next(5) == 0 {
+                    control.push(',');
+                }
+                wire.push_str("\x1b_G");
+                wire.push_str(&control);
+                if next(4) != 0 {
+                    wire.push_str(";AAAA");
+                }
+                wire.push_str("\x1b\\");
+            }
+            wire.push('X');
+            graphics_emu_bytewise(Graphics::Kitty, 5, 20, wire.as_bytes());
+        }
+    }
+
     #[test]
     fn a_kitty_placement_wraps_and_scrolls_as_kitty_does() {
         // Past the right edge: the start of the next row.
@@ -4390,10 +4485,14 @@ mod tests {
             // the cursor wraps: the last row's start.
             ("s=1,v=1,c=4294967295", (5, 0)),
             ("s=1,v=1,r=4294967295", (5, 0)),
-            // 429496730 columns, one row: wraps to the next row.
-            ("s=4294967295,v=1,X=5", (1, 0)),
-            // One column, 214748366 rows: to the bottom, one column on.
-            ("s=1,v=4294967295,Y=7", (5, 1)),
+            // The largest image kitty loads, 10000 pixels a side (#841):
+            // 1001 columns, one row, wraps to the next row.
+            ("s=10000,v=1,X=5", (1, 0)),
+            // One column, 501 rows: to the bottom, one column on.
+            ("s=1,v=10000,Y=7", (5, 1)),
+            // Past it, kitty refuses the image, which then moves nothing.
+            ("s=4294967295,v=1,X=5", (0, 0)),
+            ("s=1,v=4294967295,Y=7", (0, 0)),
         ] {
             let wire = format!("\x1b_Ga=T,f=24,{keys};AAAA\x1b\\X");
             let emu = graphics_emu(Graphics::Kitty, 6, 10, wire.as_bytes());

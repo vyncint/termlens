@@ -1305,13 +1305,13 @@ impl GraphicsBuilder {
     pub(crate) fn kitty(&mut self, control: &KittyControl) {
         if self.protocol.is_none() {
             self.protocol = Some(GraphicsProtocol::Kitty);
-            self.action = match control.raw(b'a') {
+            self.action = match control.flag(b'a') {
                 // `a=t`, transmit only, is the protocol's default: a
                 // transmission that names no action shows nothing (#588).
-                Some(b"t") | None => GraphicsAction::Transmit,
-                Some(b"p") => GraphicsAction::Place,
-                Some(b"T") => GraphicsAction::TransmitAndPlace,
-                Some(b"d") => GraphicsAction::Delete,
+                Some(b't') | None => GraphicsAction::Transmit,
+                Some(b'p') => GraphicsAction::Place,
+                Some(b'T') => GraphicsAction::TransmitAndPlace,
+                Some(b'd') => GraphicsAction::Delete,
                 Some(_) => GraphicsAction::Other,
             };
             self.format = match control.number(b'f') {
@@ -1321,11 +1321,8 @@ impl GraphicsBuilder {
                 Some(100) => GraphicsFormat::Png,
                 Some(other) => GraphicsFormat::Other(other),
             };
-            self.compressed = control.raw(b'o') == Some(b"z");
-            self.transmission = control
-                .raw(b't')
-                .and_then(|value| value.first().copied())
-                .map(GraphicsTransmission::from_code);
+            self.compressed = control.flag(b'o') == Some(b'z');
+            self.transmission = control.flag(b't').map(GraphicsTransmission::from_code);
             self.id = control.number(b'i');
             self.size = match (control.number(b's'), control.number(b'v')) {
                 (Some(width), Some(height)) => Some((width, height)),
@@ -1362,7 +1359,7 @@ impl GraphicsBuilder {
     /// [`kitty`](Self::kitty) on the keys of a control block, unparsed.
     #[cfg(test)]
     pub(crate) fn kitty_keys(&mut self, keys: &[u8]) {
-        self.kitty(&KittyControl::parse(keys));
+        self.kitty(&KittyControl::parse(keys, true).expect("a control block kitty reads"));
     }
 
     /// Take on the facts of a sixel header: the raster attributes are inside
@@ -1634,11 +1631,11 @@ fn forgets(control: &KittyControl) -> Option<(u32, u32)> {
     if value(b'p') != 0 {
         return None;
     }
-    match control.raw(b'd') {
-        Some(b"I") => Some((value(b'i'), value(b'i'))).filter(|&(id, _)| id != 0),
+    match control.flag(b'd') {
+        Some(b'I') => Some((value(b'i'), value(b'i'))).filter(|&(id, _)| id != 0),
         // An image without an id is in no range: kitty's filter asks for a
         // client id first.
-        Some(b"R") => {
+        Some(b'R') => {
             Some((value(b'x').max(1), value(b'y'))).filter(|&(first, last)| first <= last)
         }
         _ => None,
@@ -1719,7 +1716,8 @@ pub(crate) fn kitty_cells(
     Some((saturate(out_cols), saturate(out_rows)))
 }
 
-/// A kitty control block (`a=T,i=3,f=32`), read once (#843).
+/// A kitty control block (`a=T,i=3,f=32`), read once (#843), and only if
+/// kitty would read it (#841).
 ///
 /// Each key keeps the *last* value the block gave it: kitty's
 /// `parse_graphics_code` (`kitty/parse-graphics-command.h`, 0.49.2) stores
@@ -1730,10 +1728,15 @@ pub(crate) fn kitty_cells(
 /// of defaults got the defaults here and the overrides in kitty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KittyControl {
-    /// The raw value of each key, by [`slot`]: a flag's byte or an
-    /// integer's digits, kept as written so that a reader decides what to
-    /// make of a value it cannot parse.
-    values: [Option<Box<[u8]>>; 52],
+    /// The value of each key, by [`slot`]: a flag's byte, an unsigned
+    /// integer, or a signed one's two's-complement bits.
+    values: [Option<u32>; 52],
+}
+
+impl Default for KittyControl {
+    fn default() -> Self {
+        Self { values: [None; 52] }
+    }
 }
 
 /// Where a key's value lives in [`KittyControl`]: kitty's keys are single
@@ -1746,37 +1749,118 @@ fn slot(key: u8) -> Option<usize> {
     }
 }
 
-impl Default for KittyControl {
-    fn default() -> Self {
-        Self {
-            values: std::array::from_fn(|_| None),
+/// What kind of value a kitty key takes, from the `enum KEYS` of kitty's
+/// `parse_graphics_code` (0.49.2); `None` for a byte that is no key there.
+/// `e` (`report_supported`) is one from kitty 0.50 only, so a feature query
+/// is refused here as 0.49 refuses it.
+#[derive(Clone, Copy)]
+enum KittyValue {
+    /// One byte from the set kitty accepts for that key.
+    Flag(&'static [u8]),
+    /// 1 to 10 digits, within `u32`.
+    Unsigned,
+    /// The same, after an optional `-`.
+    Signed,
+}
+
+fn kitty_value(key: u8) -> Option<KittyValue> {
+    Some(match key {
+        b'a' => KittyValue::Flag(b"Tacdfpqt"),
+        b'd' => KittyValue::Flag(b"ACFINPQRXYZacfinpqrxyz"),
+        b't' => KittyValue::Flag(b"dfst"),
+        b'o' => KittyValue::Flag(b"z"),
+        b'z' | b'H' | b'V' => KittyValue::Signed,
+        b'f' | b'm' | b'i' | b'I' | b'p' | b'q' | b'w' | b'h' | b'x' | b'y' | b'v' | b's'
+        | b'S' | b'O' | b'c' | b'r' | b'X' | b'Y' | b'C' | b'U' | b'P' | b'Q' | b'N' => {
+            KittyValue::Unsigned
         }
+        _ => return None,
+    })
+}
+
+/// kitty's `READ_UINT`: up to ten digits, refused when there are none or
+/// when they pass `UINT32_MAX`. An eleventh digit is left where it is, for
+/// the separator test after it to refuse.
+fn kitty_digits(bytes: &[u8]) -> Option<(u32, &[u8])> {
+    let count = bytes
+        .iter()
+        .take(10)
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if count == 0 {
+        return None;
     }
+    let value = bytes[..count]
+        .iter()
+        .fold(0u64, |value, &b| value * 10 + u64::from(b - b'0'));
+    Some((u32::try_from(value).ok()?, &bytes[count..]))
 }
 
 impl KittyControl {
     /// Read the keys of a control block, the bytes after its `G` and
-    /// before its `;`.
-    pub(crate) fn parse(keys: &[u8]) -> Self {
+    /// before its `;`, as kitty's `parse_graphics_code` (0.49.2) reads
+    /// them; `payload` says whether a `;` ended them.
+    ///
+    /// `None` where kitty refuses the escape: a byte that is no key
+    /// (`REPORT_ERROR` at line 92 of `parse-graphics-command.h`), no `=`
+    /// after it, a flag value outside its set (140), a value with no digits
+    /// (159) or past `u32` (161), and anything but `,` or `;` after a value
+    /// (190) — a `,` before the `;` included, since kitty then reads the `;`
+    /// as a key. kitty's `REPORT_ERROR` only logs (`vt-parser.c:171`), and
+    /// the command never reaches `screen_handle_graphics_command`: nothing
+    /// is loaded, placed or answered (#841). Every such escape was read a
+    /// key at a time, and went ahead.
+    pub(crate) fn parse(keys: &[u8], payload: bool) -> Option<Self> {
         let mut control = Self::default();
-        for pair in keys.split(|&b| b == b',') {
-            if let [key, b'=', value @ ..] = pair {
-                if let Some(at) = slot(*key) {
-                    control.values[at] = Some(value.into());
+        let mut rest = keys;
+        // kitty's `if (parser_buf[pos] == ';') state = AFTER_VALUE`: a
+        // block with no keys is fine, `;` or not. One that ends on a `,`
+        // is too, unless a `;` follows it.
+        let mut after_comma = false;
+        while let [key, after @ ..] = rest {
+            let [b'=', after @ ..] = after else {
+                return None;
+            };
+            let (value, after) = match kitty_value(*key)? {
+                KittyValue::Flag(set) => match after {
+                    [value, after @ ..] if set.contains(value) => (u32::from(*value), after),
+                    _ => return None,
+                },
+                KittyValue::Unsigned => kitty_digits(after)?,
+                KittyValue::Signed => {
+                    let (negative, after) = match after {
+                        [b'-', after @ ..] => (true, after),
+                        _ => (false, after),
+                    };
+                    let (code, after) = kitty_digits(after)?;
+                    // `0 - (int32_t)code`, kept as its bits.
+                    (if negative { code.wrapping_neg() } else { code }, after)
                 }
+            };
+            control.values[slot(*key)?] = Some(value);
+            match after {
+                [] => {
+                    after_comma = false;
+                    rest = after;
+                }
+                [b',', after @ ..] => {
+                    after_comma = true;
+                    rest = after;
+                }
+                _ => return None,
             }
         }
-        control
+        (!(after_comma && payload)).then_some(control)
     }
 
-    /// The raw value of `key`, if the block gave it one.
-    pub(crate) fn raw(&self, key: u8) -> Option<&[u8]> {
-        self.values[slot(key)?].as_deref()
+    /// The byte a flag key (`a`, `d`, `t`, `o`) was set to.
+    pub(crate) fn flag(&self, key: u8) -> Option<u8> {
+        self.values[slot(key)?].and_then(|value| u8::try_from(value).ok())
     }
 
-    /// The numeric value of `key`, if it carries one.
+    /// The value of an unsigned key, if the block gave it one.
     pub(crate) fn number(&self, key: u8) -> Option<u32> {
-        std::str::from_utf8(self.raw(key)?).ok()?.parse().ok()
+        self.values[slot(key)?]
     }
 }
 
@@ -2120,9 +2204,62 @@ mod tests {
         assert!(!payload.action().carries_image());
     }
 
+    /// kitty 0.49's flag sets, its signed keys and the value bounds, read
+    /// as its `parse_graphics_code` reads them (#841); and a key given
+    /// twice keeps its last value (#843).
+    #[test]
+    fn a_kitty_control_block_is_read_as_kittys_parser_reads_it() {
+        let parse = |keys: &[u8]| KittyControl::parse(keys, true);
+        for (key, set) in [
+            (b'a', &b"Tacdfpqt"[..]),
+            (b'd', b"ACFINPQRXYZacfinpqrxyz"),
+            (b't', b"dfst"),
+            (b'o', b"z"),
+        ] {
+            for value in 0x21..0x7f_u8 {
+                let keys = [key, b'=', value];
+                let read = parse(&keys).and_then(|control| control.flag(key));
+                let expected = set.contains(&value).then_some(value);
+                assert_eq!(read, expected, "{}", String::from_utf8_lossy(&keys));
+            }
+        }
+        let control = parse(b"z=-1,H=-2147483648,V=7,i=1,i=4294967295").unwrap();
+        assert_eq!(control.number(b'z'), Some(u32::MAX), "-1 kept as its bits");
+        assert_eq!(control.number(b'H'), Some(1 << 31));
+        assert_eq!(control.number(b'V'), Some(7));
+        assert_eq!(control.number(b'i'), Some(u32::MAX), "the last of two");
+        // Every key of 0.49, and none besides.
+        let keys = b"adtofmiIpqwhxyvsSOcrXYzCUPQNHV";
+        for key in (b'A'..=b'Z').chain(b'a'..=b'z') {
+            let value: &[u8] = match key {
+                b'a' => b"T",
+                b'd' => b"a",
+                b't' => b"d",
+                b'o' => b"z",
+                _ => b"1",
+            };
+            let block = [&[key, b'='][..], value].concat();
+            assert_eq!(
+                parse(&block).is_some(),
+                keys.contains(&key),
+                "{}",
+                key as char
+            );
+        }
+        // The end of the block: a `,` is accepted only when no `;` follows.
+        assert!(KittyControl::parse(b"a=d,", false).is_some());
+        assert!(KittyControl::parse(b"a=d,", true).is_none());
+        assert!(KittyControl::parse(b"", true).is_some());
+        assert!(KittyControl::parse(b"a=", false).is_none());
+        assert!(KittyControl::parse(b"i", false).is_none());
+    }
+
+    /// An action termlens does not classify, here `a=a` (animate), is not
+    /// guessed to carry an image. One kitty does not know at all, such as
+    /// `a=z`, is no command (#841).
     #[test]
     fn an_unknown_action_is_not_guessed_to_carry_one() {
-        let payload = kitty_payload(b"a=z,i=1", b"");
+        let payload = kitty_payload(b"a=a,i=1", b"");
         assert_eq!(payload.action(), GraphicsAction::Other);
         assert!(!payload.action().carries_image());
     }
