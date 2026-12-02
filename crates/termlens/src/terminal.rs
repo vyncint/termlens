@@ -6,7 +6,7 @@
 //! the test thread. Screens are immutable snapshots taken under that lock,
 //! so no output is ever lost between two waits.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 // The asciicast header is assembled key by key because two of its keys
@@ -862,20 +862,77 @@ struct RecordingState {
     frames: VecDeque<(Duration, Screen)>,
     cells: usize,
     budget: usize,
+    /// The image data the frames hold, each payload once: the frames share
+    /// it through `Arc`s, keyed by the data's address and length, with how
+    /// many frames hold each. An address cannot be reused while a frame
+    /// here keeps the allocation alive, and the entry goes with the last.
+    images: HashMap<(usize, usize), usize>,
+    image_bytes: usize,
+    /// [`TerminalBuilder::capture_graphics`]: the recording keeps no more
+    /// image data than the terminal does (#855).
+    image_budget: usize,
     dropped: u64,
 }
 
 impl RecordingState {
+    fn new(budget: usize, image_budget: usize) -> Self {
+        Self {
+            started: Instant::now(),
+            frames: VecDeque::new(),
+            cells: 0,
+            budget,
+            images: HashMap::new(),
+            image_bytes: 0,
+            image_budget,
+            dropped: 0,
+        }
+    }
+
     fn push(&mut self, frame: Screen) {
-        let cells = usize::from(frame.cols()) * usize::from(frame.rows());
-        while !self.frames.is_empty() && self.cells + cells > self.budget {
+        self.cells += usize::from(frame.cols()) * usize::from(frame.rows());
+        self.hold_images(&frame, true);
+        self.frames.push_back((self.started.elapsed(), frame));
+        // Oldest first, on both bounds, and never the frame just pushed: a
+        // frame larger than the cell budget alone is kept, as it always was,
+        // and its images are within `capture_graphics` already, since the
+        // terminal's own log is.
+        //
+        // Every frame holds the graphics log as it stood (#855), and with
+        // it each image's data; cells alone left a recording of an
+        // image-heavy application holding every image it showed, far past
+        // the capture bound the terminal keeps.
+        while self.frames.len() > 1
+            && (self.cells > self.budget || self.image_bytes > self.image_budget)
+        {
             if let Some((_, gone)) = self.frames.pop_front() {
                 self.cells -= usize::from(gone.cols()) * usize::from(gone.rows());
+                self.hold_images(&gone, false);
                 self.dropped += 1;
             }
         }
-        self.cells += cells;
-        self.frames.push_back((self.started.elapsed(), frame));
+    }
+
+    /// Count `frame`'s image data in, or out, once per distinct payload.
+    fn hold_images(&mut self, frame: &Screen, hold: bool) {
+        for payload in frame.graphics().payloads() {
+            let Some(data) = payload.data() else {
+                continue;
+            };
+            let key = (data.as_ptr() as usize, data.len());
+            if hold {
+                let holders = self.images.entry(key).or_insert(0);
+                if *holders == 0 {
+                    self.image_bytes += data.len();
+                }
+                *holders += 1;
+            } else if let Some(holders) = self.images.get_mut(&key) {
+                *holders -= 1;
+                if *holders == 0 {
+                    self.images.remove(&key);
+                    self.image_bytes -= data.len();
+                }
+            }
+        }
     }
 }
 
@@ -893,9 +950,32 @@ impl RecordingState {
 pub struct Recorder {
     state: Arc<Mutex<RecordingState>>,
     shared: Arc<Monitor<EmuState>>,
-    /// The command being recorded, for the asciicast `title` (#309). Carried
-    /// from the terminal because `stop` has no other way back to it.
+    /// What the asciicast header says about the recording, taken from the
+    /// terminal at [`Terminal::record`] because `stop` has no other way back
+    /// to it.
+    header: CastHeader,
+}
+
+/// The asciicast header fields that are not derived from the frames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CastHeader {
+    /// The command being recorded, for the `title` (#309).
     title: String,
+    /// The `TERM` the child was given, for `env.TERM`. The v2 spec calls
+    /// `env` "a map of captured environment variables", and termlens already
+    /// makes XTGETTCAP's `TN` agree with the child's `TERM`; a constant here
+    /// gave a third answer that could be neither (#850).
+    term: String,
+    /// The grid's (cols, rows) when recording began: the header's size for a
+    /// recording with no frame, which otherwise described an 80x24 terminal
+    /// that never existed (#850).
+    size: (u16, u16),
+    /// Unix seconds when recording began, `None` for a clock set before the
+    /// epoch. The v2 spec defines `timestamp` as the "Unix timestamp of the
+    /// beginning of the recording session"; #309 wrote the export time,
+    /// which is later by the recording's length and any wait before the
+    /// export, and made two exports of one recording differ (#555, #850).
+    started: Option<u64>,
 }
 
 impl fmt::Debug for Recorder {
@@ -913,15 +993,16 @@ impl Recorder {
     ///
     /// # Errors
     ///
-    /// [`Error::Input`] when the application has never emitted a DEC 2026
+    /// [`Error::Input`] when the application has never completed a DEC 2026
     /// synchronized update — the diagnosis [`wait_frame`](Terminal::wait_frame)
-    /// gives. A recording is made of complete frames; sampling the grid on a
+    /// gives, which names an update begun and not yet ended apart from one
+    /// never emitted. A recording is made of complete frames; sampling the grid on a
     /// timer instead would be the torn-frame problem in a new hat.
     /// [`Error::Emulator`] once the emulation has failed, as every wait
     /// returns it: no frame after the failure was seen, so the recording
     /// would end there without saying so.
     pub fn stop(self) -> Result<Recording> {
-        let frames_seen = self.deregister();
+        let (frames_seen, open) = self.deregister();
         // Ahead of the count, as `resize` puts it ahead of its own refusal
         // (#702): frames completed after the panic were never seen, so
         // "never emitted a synchronized update" could be false, and frames
@@ -930,6 +1011,17 @@ impl Recorder {
             return Err(failure);
         }
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if frames_seen == 0 && open {
+            // It emitted one and stalled inside it, which "never emitted"
+            // misdescribed (#837): the wording wait_frame gives.
+            return Err(Error::Input(
+                "nothing to record yet — the application began a DEC 2026 synchronized \
+                 update and has not ended it (Begin with no End), so no frame has completed. \
+                 A recording is made of complete frames, as wait_frame is; stop once the \
+                 application has ended the update."
+                    .to_owned(),
+            ));
+        }
         if frames_seen == 0 {
             return Err(Error::Input(
                 "nothing to record — the application never emitted a DEC 2026 synchronized \
@@ -943,22 +1035,23 @@ impl Recorder {
         Ok(Recording {
             frames: state.frames.iter().cloned().collect(),
             dropped: state.dropped,
-            title: self.title.clone(),
+            header: self.header.clone(),
         })
     }
 
     /// Take this recorder out of the reader thread's delivery list, and
-    /// report how many complete frames the terminal has seen in total.
+    /// report how many complete frames the terminal has seen in total and
+    /// whether an update is open now.
     ///
     /// One definition for the two callers — `stop`, and `Drop` when a
     /// recorder is abandoned before `stop` — so the two cannot deregister
     /// by different rules.
-    fn deregister(&self) -> u64 {
+    fn deregister(&self) -> (u64, bool) {
         self.shared.mutate(|state| {
             state
                 .recorders
                 .retain(|recorder| !Arc::ptr_eq(recorder, &self.state));
-            state.frames_seen
+            (state.frames_seen, state.in_open_update())
         })
     }
 }
@@ -978,7 +1071,7 @@ impl Drop for Recorder {
 pub struct Recording {
     frames: Vec<(Duration, Screen)>,
     dropped: u64,
-    title: String,
+    header: CastHeader,
 }
 
 impl Recording {
@@ -1001,8 +1094,10 @@ impl Recording {
         self.frames.is_empty()
     }
 
-    /// Frames dropped to stay within [`TerminalBuilder::record_budget`] —
-    /// the oldest ones, so the recording is honest about being a tail.
+    /// Frames dropped to stay within [`TerminalBuilder::record_budget`], or
+    /// within [`TerminalBuilder::capture_graphics`] for the image data the
+    /// frames keep — the oldest ones, so the recording is honest about being
+    /// a tail.
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.dropped
@@ -1033,13 +1128,20 @@ impl Recording {
     /// termlens ships no image encoder; this is the file those tools turn
     /// into a GIF.
     ///
+    /// The header's `width` and `height` are the first frame's size, or the
+    /// terminal's size at [`Terminal::record`] when no frame was recorded;
+    /// `timestamp` is the second `record` was called in, the "beginning of
+    /// the recording session" the format defines, so exporting one
+    /// recording twice writes the same document; `env.TERM` is the `TERM`
+    /// the child was given; `title` is the command.
+    ///
     /// [asciicast v2]: https://docs.asciinema.org/manual/asciicast/v2/
     #[must_use]
     pub fn to_asciicast(&self) -> String {
         let (cols, rows) = self
             .frames
             .first()
-            .map_or((80, 24), |(_, frame)| frame.size());
+            .map_or(self.header.size, |(_, frame)| frame.size());
         // The header is one line of JSON, assembled key by key because two of
         // the four optional keys the v2 spec defines may be absent (#309).
         // Without them a player shows a recording with no date and no name,
@@ -1049,14 +1151,18 @@ impl Recording {
         // A clock set before the epoch has no honest unix timestamp, so the
         // key is omitted rather than written as 0 — a reader that meets no
         // timestamp shows none, where one that meets 1970 shows a wrong date.
-        if let Ok(since_epoch) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
-            let _ = write!(out, ", \"timestamp\": {}", since_epoch.as_secs());
+        if let Some(started) = self.header.started {
+            let _ = write!(out, ", \"timestamp\": {started}");
         }
         let _ = write!(out, ", \"duration\": {:.6}", self.duration().as_secs_f64());
-        if !self.title.is_empty() {
-            let _ = write!(out, ", \"title\": {}", json_string(&self.title));
+        if !self.header.title.is_empty() {
+            let _ = write!(out, ", \"title\": {}", json_string(&self.header.title));
         }
-        out.push_str(", \"env\": {\"TERM\": \"xterm-256color\"}}\n");
+        let _ = writeln!(
+            out,
+            ", \"env\": {{\"TERM\": {}}}}}",
+            json_string(&self.header.term)
+        );
         let mut previous_size = self.frames.first().map(|(_, frame)| frame.size());
         for (at, frame) in &self.frames {
             let size = frame.size();
@@ -1291,6 +1397,14 @@ struct EmuState {
     snapshot_cache: Option<(u64, Screen)>,
     /// Completed synchronized updates (DEC 2026) observed so far.
     frames_seen: u64,
+    /// A DEC 2026 update was open when the last resize landed and has
+    /// neither completed nor been abandoned since. It was begun at the old
+    /// size, so its frame is not the repaint that answers the resize (#836).
+    open_at_resize: bool,
+    /// The index of the frame that completed the update open at the last
+    /// resize, once it has: `wait_frame` steps past it while no frame has
+    /// been returned since that resize. Cleared by every resize.
+    stale_frame: Option<u64>,
     /// The most recent completed frames, oldest first, capped at
     /// [`FRAME_HISTORY`]. Several frames can complete inside one read, so
     /// keeping only the newest made rapid intermediate states — a
@@ -1394,6 +1508,8 @@ impl EmuState {
             // spawned with is exactly that.
             snapshot_cache: Some((0, emu_snapshot)),
             frames_seen: 0,
+            open_at_resize: false,
+            stale_frame: None,
             frames: VecDeque::with_capacity(FRAME_HISTORY),
             timings: VecDeque::new(),
             recorders: Vec::new(),
@@ -1638,7 +1754,11 @@ impl EmuState {
                 format!("\x1b[{mode};{value}$y").into_bytes()
             }
             Query::RequestTermcap { names, shape } => {
-                match termcap_reply(names, &self.term_name) {
+                // The mode as of this query: processing stops at each query,
+                // so a DECCKM ahead of it in the same read is applied and
+                // one after it is not, as for DECRPM above.
+                let application_cursor = self.emu.input_modes().application_cursor;
+                match termcap_reply(names, &self.term_name, application_cursor) {
                     Some(reply) => reply,
                     None => {
                         // Nothing in the request was even readable as a hex
@@ -1714,6 +1834,14 @@ impl EmuState {
 
     /// The error every screen-based wait returns once the emulator has
     /// failed. `None` while it is healthy.
+    /// Whether the application is inside a DEC 2026 update it began and has
+    /// not ended. False once the emulator has panicked, since it is never
+    /// asked again (#211), and an emulator failure is reported ahead of
+    /// anything this decides.
+    fn in_open_update(&self) -> bool {
+        self.emu_panic.is_none() && self.emu.in_sync_update()
+    }
+
     fn emulator_failure(&self) -> Option<Error> {
         self.emu_panic.as_ref().map(|detail| {
             Error::Emulator {
@@ -2100,6 +2228,12 @@ impl TerminalBuilder {
     /// The default is 4 MiB. `0` keeps no data at all — the counters and
     /// every declared fact stay exact, which is all a test that only asks
     /// "did an image go out?" ever reads.
+    ///
+    /// The bound holds for a [`record`](Terminal::record)ing too. Every
+    /// recorded frame keeps the images the terminal held when it completed,
+    /// so a recording drops its oldest frames, and reports them dropped, to
+    /// keep no more image data than this across all its frames, each image
+    /// counted once however many frames share it.
     #[must_use]
     pub fn capture_graphics(mut self, bytes: usize) -> Self {
         self.capture_graphics = bytes;
@@ -2111,6 +2245,11 @@ impl TerminalBuilder {
     /// reported as dropped. The default, two million cells, is about a
     /// thousand 80x24 frames; an animation test wants a few, a session
     /// recording wants them all and knows how long it runs.
+    ///
+    /// A recorded frame keeps the inline images the terminal held when it
+    /// completed, as well as its cells. Their data is bounded by
+    /// [`capture_graphics`](Self::capture_graphics), not by this: the
+    /// oldest frames are dropped for whichever bound is passed first.
     #[must_use]
     pub fn record_budget(mut self, cells: usize) -> Self {
         self.record_budget = cells;
@@ -2495,6 +2634,7 @@ impl TerminalBuilder {
             frame_cursor_resize: None,
             last_frame: None,
             record_budget: self.record_budget,
+            capture_graphics: self.capture_graphics,
             cell_size: self.cell_size,
             mouse_held: Vec::new(),
         })
@@ -2535,31 +2675,48 @@ const MIN_DIMENSION: u16 = 2;
 ///
 /// Every entry is something the crate genuinely implements, checked against
 /// the code that implements it rather than copied from a terminfo file. The
-/// key capabilities are the exact bytes [`Key::encode`](crate::Key::encode)
-/// produces in default mode, so an application that reads them and then
-/// matches incoming input against them will match what we actually send.
+/// key capabilities are the exact bytes [`Terminal::send`] writes for the key
+/// in the cursor-key mode the application has set now, so an application
+/// that reads them and then matches incoming input against them will match
+/// what we actually send. Each is known by its terminfo and its termcap
+/// name, as `colors`/`Co` and `name`/`TN` are.
 ///
 /// Declining is the default for everything else, and it is not a shrug: a
 /// guessed capability is worse than an absent one, because the application
 /// will believe it.
-fn termcap_value(name: &str, term_name: &str) -> Option<String> {
+fn termcap_value(name: &str, term_name: &str, application_cursor: bool) -> Option<String> {
+    // Key capabilities: what `send` writes for the key now. xterm answers
+    // with "the corresponding string that xterm would send" (ctlseqs.txt):
+    // it runs the capability's keysym through its own key input
+    // (`misc.c` XTGETTCAP, `input.c` `Input()`), which picks SS3 for the
+    // cursor keys under DECCKM. Answering the normal-mode bytes taught an
+    // application that set DECCKM, as ncurses does through `smkx` for
+    // `keypad()`, `\e[A` for Up while Up sent `\eOA` (#831). The termcap
+    // names are the ones Vim asks by (`key_names[]` in its `term.c`).
+    use crate::Key;
+    let key = match name {
+        "kbs" | "kb" => Some(Key::Backspace),
+        "kcuu1" | "ku" => Some(Key::Up),
+        "kcud1" | "kd" => Some(Key::Down),
+        "kcuf1" | "kr" => Some(Key::Right),
+        "kcub1" | "kl" => Some(Key::Left),
+        "khome" | "kh" => Some(Key::Home),
+        "kend" | "@7" => Some(Key::End),
+        "kdch1" | "kD" => Some(Key::Delete),
+        "kpp" | "kP" => Some(Key::PageUp),
+        "knp" | "kN" => Some(Key::PageDown),
+        _ => None,
+    };
+    if let Some(key) = key {
+        // Every key above encodes to ASCII, so the bytes are a string.
+        return String::from_utf8(key.encode_modal(application_cursor)).ok();
+    }
     Some(match name {
         // The terminal name we told the child, so `TN` and `$TERM` agree.
         "TN" | "name" => term_name.to_owned(),
         // 256 indexed colours, which is what `xterm-256color` promises and
         // what the emulator renders.
         "Co" | "colors" => "256".to_owned(),
-        // Key capabilities: exactly what `Key::encode` emits.
-        "kbs" => "\u{7f}".to_owned(),
-        "kcuu1" => "\u{1b}[A".to_owned(),
-        "kcud1" => "\u{1b}[B".to_owned(),
-        "kcuf1" => "\u{1b}[C".to_owned(),
-        "kcub1" => "\u{1b}[D".to_owned(),
-        "khome" => "\u{1b}[H".to_owned(),
-        "kend" => "\u{1b}[F".to_owned(),
-        "kdch1" => "\u{1b}[3~".to_owned(),
-        "kpp" => "\u{1b}[5~".to_owned(),
-        "knp" => "\u{1b}[6~".to_owned(),
         _ => return None,
     })
 }
@@ -2570,7 +2727,7 @@ fn termcap_value(name: &str, term_name: &str) -> Option<String> {
 /// known, `0` = unsupported), so a mixed request cannot be answered in a
 /// single frame without lying about one half of it. `None` when nothing in
 /// the request decoded as a name at all.
-fn termcap_reply(names: &str, term_name: &str) -> Option<Vec<u8>> {
+fn termcap_reply(names: &str, term_name: &str, application_cursor: bool) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut decoded_any = false;
     for hex_name in names.split(';').filter(|s| !s.is_empty()) {
@@ -2578,7 +2735,7 @@ fn termcap_reply(names: &str, term_name: &str) -> Option<Vec<u8>> {
             continue;
         };
         decoded_any = true;
-        match termcap_value(&name, term_name) {
+        match termcap_value(&name, term_name, application_cursor) {
             Some(value) => out.extend_from_slice(
                 format!("\x1bP1+r{hex_name}={}\x1b\\", encode_hex(value.as_bytes())).as_bytes(),
             ),
@@ -2914,6 +3071,12 @@ fn reader_loop(
                         match processed.stop {
                             Some(Stop::FrameComplete(span)) => {
                                 state.frames_seen += 1;
+                                // The update open at the resize ended here,
+                                // and every later one began after it (#836).
+                                if state.open_at_resize {
+                                    state.open_at_resize = false;
+                                    state.stale_frame = Some(state.frames_seen);
+                                }
                                 // Through `build_snapshot`, so a retained
                                 // frame carries the repaint count like every
                                 // other snapshot. Taking it straight from the
@@ -2949,6 +3112,16 @@ fn reader_loop(
                                 }
                             }
                             None => {}
+                        }
+                        // Closed without a frame, by a hard reset: the next
+                        // frame was begun after the resize and is offered
+                        // (#836). Processing stops at each frame's End, so
+                        // an update that ended above was handled there, and
+                        // one closed and another begun inside this call is
+                        // the one case read as still open: it costs that
+                        // frame, never offers a stale one.
+                        if state.open_at_resize && !state.emu.in_sync_update() {
+                            state.open_at_resize = false;
                         }
                     }
                 }));
@@ -3115,7 +3288,9 @@ pub struct Terminal {
     /// already returned from this terminal. Each call looks only past it,
     /// so N successive calls observe N distinct frames and a frame cannot
     /// satisfy two waits. Advanced by a resize too: a frame drawn at the
-    /// old size is not the repaint that answers the new one.
+    /// old size is not the repaint that answers the new one. A `wait_frame`
+    /// after the resize steps it past the frame of an update open at the
+    /// resize, once that has ended (#836).
     frame_cursor: u64,
     /// The size (cols, rows) of the resize that last moved `frame_cursor`,
     /// while no frame has been returned since. A `wait_frame` timeout says
@@ -3127,6 +3302,9 @@ pub struct Terminal {
     last_frame: Option<Screen>,
     /// The builder's recording budget, handed to each `record()`.
     record_budget: usize,
+    /// The builder's graphics capture budget, which bounds a recording's
+    /// image data too (#855).
+    capture_graphics: usize,
     /// Declared pixels per cell, kept so a resize can recompute the PTY's
     /// pixel geometry rather than silently dropping it.
     cell_size: Option<(u16, u16)>,
@@ -3203,25 +3381,34 @@ impl Terminal {
     ///
     /// The recorder receives what the frame ring receives: complete DEC 2026
     /// synchronized updates, and only those. Bounded by
-    /// [`record_budget`](TerminalBuilder::record_budget), oldest frames
-    /// dropped and the drop reported. The recorder holds no borrow of the
+    /// [`record_budget`](TerminalBuilder::record_budget) in cells and by
+    /// [`capture_graphics`](TerminalBuilder::capture_graphics) in the image
+    /// data the frames keep, oldest frames dropped and the drop reported. The recorder holds no borrow of the
     /// terminal; drive the application as usual while it runs, and drop it
     /// — or [`stop`](Recorder::stop) it — when the recording is over; a
     /// recorder that goes out of scope stops collecting.
     pub fn record(&mut self) -> Recorder {
-        let state = Arc::new(Mutex::new(RecordingState {
-            started: Instant::now(),
-            frames: VecDeque::new(),
-            cells: 0,
-            budget: self.record_budget,
-            dropped: 0,
-        }));
-        self.shared
-            .mutate(|shared| shared.recorders.push(Arc::clone(&state)));
+        let state = Arc::new(Mutex::new(RecordingState::new(
+            self.record_budget,
+            self.capture_graphics,
+        )));
+        let started = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .map(|since_epoch| since_epoch.as_secs());
+        let (term, size) = self.shared.mutate(|shared| {
+            shared.recorders.push(Arc::clone(&state));
+            (shared.term_name.clone(), shared.snapshot().size())
+        });
         Recorder {
             state,
             shared: Arc::clone(&self.shared),
-            title: self.command_desc.clone(),
+            header: CastHeader {
+                title: self.command_desc.clone(),
+                term,
+                size,
+                started,
+            },
         }
     }
 
@@ -4381,7 +4568,8 @@ impl Terminal {
     ///
     /// A [`resize`](Self::resize) that changes a dimension also advances the
     /// cursor: a frame drawn at the old size is not the repaint that answers
-    /// the new one. A resize to the size the grid already has is a true
+    /// the new one, and neither is the frame of an update open when the
+    /// resize landed, begun at the old size and ended after it (#836). A resize to the size the grid already has is a true
     /// no-op — no `SIGWINCH`, no repaint — so it leaves the cursor where it
     /// was, and the frame the application last drew is still offered.
     ///
@@ -4448,6 +4636,9 @@ impl Terminal {
     /// [`Error::Timeout`] at the deadline — with a pointed message when the
     /// application never emitted a single synchronized update, since
     /// `wait_frame` can then never succeed; use `wait_until` for such apps.
+    /// An application that began an update and has not ended it, stalled on
+    /// a read or on a query's reply, is named as that instead, as
+    /// [`wait_idle`](Self::wait_idle) names it.
     /// [`Error::Eof`] as soon as the PTY closes with no matching frame.
     pub fn wait_frame(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<Screen> {
         self.wait_frame_deadline(predicate, self.default_timeout)
@@ -4475,7 +4666,11 @@ impl Terminal {
     ) -> Result<Screen> {
         const WHAT: &str = "a complete frame matching the predicate";
         let deadline = deadline_after(timeout);
-        let cursor = self.frame_cursor;
+        // Advanced past the frame of an update that was open at the resize
+        // which last moved the cursor, once the reader has marked it, and
+        // only while no frame has been returned since that resize (#836).
+        let mut cursor = self.frame_cursor;
+        let after_resize = self.frame_cursor_resize.is_some();
         let mut seen_frame = None;
         // Frames past the cursor that left the ring before this wait could
         // offer them: a burst longer than FRAME_HISTORY drops its oldest
@@ -4488,6 +4683,10 @@ impl Terminal {
                 .tick(&mut self.child, &mut self.exit_status, state);
             if let Some(failure) = state.emulator_failure() {
                 return Some(Err(failure));
+            }
+            if after_resize && state.stale_frame == Some(cursor + 1) {
+                cursor += 1;
+                next_unoffered = next_unoffered.max(cursor + 1);
             }
             if state.frames_seen > cursor && seen_frame != Some(state.frames_seen) {
                 seen_frame = Some(state.frames_seen);
@@ -4528,6 +4727,8 @@ impl Terminal {
             }
             None
         });
+        // Kept across calls: the stale frame stays behind the cursor.
+        self.frame_cursor = cursor;
         match outcome {
             Ok(Ok((index, frame))) => {
                 self.frame_cursor = index;
@@ -4545,10 +4746,18 @@ impl Terminal {
                 // picture that claims to be current — and what changed
                 // between that frame and the live grid is shown as a diff,
                 // which is the question a stuck wait actually asks.
-                let (frames, screen, query) = {
+                let (frames, screen, query, open, open_at_resize) = {
                     let mut guard = self.shared.lock();
                     let screen = guard.snapshot();
-                    (guard.frames_seen, screen, guard.query_note())
+                    let open = guard.in_open_update();
+                    let open_at_resize = after_resize && guard.open_at_resize;
+                    (
+                        guard.frames_seen,
+                        screen,
+                        guard.query_note(),
+                        open,
+                        open_at_resize,
+                    )
                 };
                 let dropped_note = match dropped {
                     0 => String::new(),
@@ -4562,11 +4771,51 @@ impl Terminal {
                     ),
                 };
                 let note = format!("{query}{}{}", self.unread_note(), history_note(&screen));
+                let open_note = if open {
+                    "; the next one is open, begun and not yet ended"
+                } else {
+                    ""
+                };
                 // What put the cursor where it is: the resize that moved it
                 // last, or else a frame an earlier wait returned. The message
                 // names that one, since the other never happened (#705).
                 let resized = self.frame_cursor_resize;
-                let waiting_for = if frames > 0 && frames == cursor {
+                // What the application has not repainted since, for the
+                // messages that name an update left open.
+                let since = match resized {
+                    Some((cols, rows)) => format!("the resize to {cols}x{rows}"),
+                    None => "the frame this terminal last returned".to_owned(),
+                };
+                let waiting_for = if let (true, Some((cols, rows))) = (open_at_resize, resized) {
+                    // Begun at the old size, so not "since the resize": its
+                    // frame will not be offered, and the repaint for the new
+                    // size is a later one (#836).
+                    format!(
+                        "{WHAT} — the DEC 2026 synchronized update the application began \
+                         before the resize to {cols}x{rows} has not ended (Begin with no \
+                         End), and its frame, begun at the old size, will not be offered; \
+                         the screen below is a half-painted frame ({} in total){note}",
+                        frames_phrase(frames)
+                    )
+                } else if open && frames == 0 {
+                    // It did emit one, and stalled inside it: on a read, or
+                    // on a query's reply, which the note then names.
+                    // "Never emitted" and the advice to use wait_until sent
+                    // the reader away from the cause, while wait_idle on the
+                    // same terminal named it (#837).
+                    format!(
+                        "a complete frame — the application began a DEC 2026 synchronized \
+                         update and has not ended it (Begin with no End), so no frame has \
+                         completed and the screen below is a half-painted one{note}"
+                    )
+                } else if open && frames == cursor {
+                    format!(
+                        "{WHAT} — since {since}, the application began a DEC 2026 \
+                         synchronized update and has not ended it (Begin with no End), so \
+                         the screen below is a half-painted frame ({} in total){note}",
+                        frames_phrase(frames)
+                    )
+                } else if frames > 0 && frames == cursor {
                     // Every frame the application drew is behind the cursor,
                     // handed to an earlier wait or drawn before a resize, so
                     // it has not repainted since. Naming that is the
@@ -4575,7 +4824,7 @@ impl Terminal {
                     match resized {
                         Some((cols, rows)) => format!(
                             "{WHAT} — the application has not completed a repaint since the \
-                             resize to {cols}x{rows} ({} in total), and a frame drawn at \
+                             resize to {cols}x{rows} ({} in total), and a frame begun at \
                              the old size is not offered. If it does not repaint when \
                              resized, assert on the screen with wait_until instead{note}",
                             frames_phrase(frames)
@@ -4601,19 +4850,19 @@ impl Terminal {
                     )
                 } else if cursor == 0 {
                     format!(
-                        "{WHAT} ({} observed{dropped_note}){note}",
+                        "{WHAT} ({} observed{dropped_note}{open_note}){note}",
                         frames_phrase(frames)
                     )
                 } else if let Some((cols, rows)) = resized {
                     format!(
                         "{WHAT} ({} since the resize to {cols}x{rows}, {frames} in total\
-                         {dropped_note}){note}",
+                         {dropped_note}{open_note}){note}",
                         frames_phrase(frames - cursor)
                     )
                 } else {
                     format!(
                         "{WHAT} ({} since the last one returned, {frames} in total\
-                         {dropped_note}){note}",
+                         {dropped_note}{open_note}){note}",
                         frames_phrase(frames - cursor)
                     )
                 };
@@ -5152,8 +5401,13 @@ impl Terminal {
     /// that needs the new width, a complete status bar on the new bottom
     /// row — or use [`wait_frame`](Self::wait_frame) where the app emits
     /// synchronized updates, which is safe here when the size actually
-    /// changes: the frame cursor advances, so only a frame completed
-    /// *after* it can satisfy the wait. For any application,
+    /// changes: the frame cursor advances, so only a frame begun and
+    /// completed *after* it can satisfy the wait — an update open when the
+    /// resize lands was begun at the old size, and its frame is not offered
+    /// however late it ends (#836). An application that repaints for the
+    /// new size inside the update it had already begun therefore needs one
+    /// more frame: its repaint cannot be told from one drawn at the old
+    /// size. For any application,
     /// [`resize_and_wait`](Self::resize_and_wait) resizes and asks its
     /// predicate only once the application has drawn something after the
     /// resize. A resize to the size the grid
@@ -5296,6 +5550,14 @@ impl Terminal {
                 return Err(Error::Pty(format!("resize failed: {e}")));
             }
             state.touch();
+            // An update open now was begun at the old size; the frame it
+            // completes is drawn there, however late it ends, so it is not
+            // offered either. The application finishes such a frame before
+            // it handles SIGWINCH (#836). Its index is unknown until it
+            // ends, and it may never end (RIS closes it with no frame), so
+            // the reader marks it rather than the cursor counting it here.
+            state.open_at_resize = state.in_open_update();
+            state.stale_frame = None;
             // Built, not stored: the screen an emulator panic freezes is the
             // last one a test took (#775), and no test has taken this one.
             let left = keep_left.then(|| state.build_snapshot());
@@ -5625,8 +5887,19 @@ fn stop_group(child: &mut PtyChild, id: u32, pid: libc::pid_t, deadline: Instant
     let group = -pid;
     // `Drop` has not reaped the child, and only this thread reaps it.
     let mut state = child_state(id);
+    // The other groups of the child's session, found while the child holds
+    // the session's id; a child reaped elsewhere before the stop returns
+    // below without signalling anything, as it did (#630).
+    let others = if state == ChildState::Gone {
+        Vec::new()
+    } else {
+        session_groups(pid)
+    };
     if state == ChildState::Running {
         let _ = send_signal(group, libc::SIGHUP);
+        for &other in &others {
+            let _ = send_signal(-other, libc::SIGHUP);
+        }
         state = settled_by(id, (Instant::now() + HANGUP_GRACE).min(deadline));
         if state == ChildState::Gone {
             // The hang-up ended the child and the kernel reaped it (SIGCHLD
@@ -5637,6 +5910,7 @@ fn stop_group(child: &mut PtyChild, id: u32, pid: libc::pid_t, deadline: Instant
             // the window `send_signal` accepts. Stopping here left that
             // member running where the default disposition killed it (#774).
             let _ = send_signal(group, libc::SIGKILL);
+            kill_session_groups(pid, &others);
             return;
         }
     }
@@ -5647,7 +5921,89 @@ fn stop_group(child: &mut PtyChild, id: u32, pid: libc::pid_t, deadline: Instant
     // group id is still the child's. Whatever in the group ignored the
     // hangup, the child's or the kernel's, is killed, and the child reaped.
     let _ = send_signal(group, libc::SIGKILL);
+    kill_session_groups(pid, &others);
     reaped_by(child, deadline);
+}
+
+/// Kill the process groups of the child's session other than its own.
+///
+/// A shell with job control, every interactive one and `sh` after `set -m`,
+/// starts each job in a process group of its own, in the child's session.
+/// The kernel's hang-up as the session leader exits reaches the foreground
+/// group only, and a job that ignores `SIGHUP` ran on, on a PTY nobody
+/// held: #714's group kill never reached it (#835).
+///
+/// The session is scanned again first, so a group that emptied during the
+/// hang-up grace is not signalled by a stale id, and a job started during
+/// it is not missed. When `first`, the scan before the hang-up, found none,
+/// the second is skipped: a scan reads every process's `stat`, about 2 ms
+/// with 500 processes, and most drops have no job to find. What that skips
+/// is a first job started by the child's own group during the grace, while
+/// it is being hung up, which then outlives the drop.
+#[cfg(unix)]
+fn kill_session_groups(sid: libc::pid_t, first: &[libc::pid_t]) {
+    if first.is_empty() {
+        return;
+    }
+    for group in session_groups(sid) {
+        // A group id read from the session a moment ago: it names a group
+        // while a member lives, and POSIX reuses no group id until then. One
+        // that emptied between the scan and this call frees its id in a
+        // window no portable call closes, the window `send_signal` accepts.
+        let _ = send_signal(-group, libc::SIGKILL);
+    }
+}
+
+/// The process groups in session `sid` other than the one its leader leads,
+/// read from `/proc/<pid>/stat`, whose fields after the command name are
+/// state, ppid, pgrp and session (proc(5)). The session's id is the child's
+/// pid, which no other process can take while the child is unreaped or a
+/// member of the session lives: Linux frees a pid only once nothing uses it
+/// as a process, group or session id.
+///
+/// Elsewhere it is empty: macOS lists a session's processes through
+/// `sysctl` with `KERN_PROC_SESSION`, which is not done yet, and a job in a
+/// group of its own outlives the drop there (docs/LIMITATIONS.md).
+#[cfg(target_os = "linux")]
+fn session_groups(sid: libc::pid_t) -> Vec<libc::pid_t> {
+    let mut groups = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return groups;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<libc::pid_t>().ok()) else {
+            continue;
+        };
+        // Gone since the listing, or another user's under hidepid: neither
+        // is a member this process could signal.
+        let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // The command name is parenthesised and may itself hold `)`, so
+        // the fields start after the last one.
+        let Some(close) = stat.iter().rposition(|&b| b == b')') else {
+            continue;
+        };
+        let tail = String::from_utf8_lossy(&stat[close + 1..]);
+        let mut fields = tail.split_ascii_whitespace().skip(2);
+        let (Some(pgrp), Some(session)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let (Ok(pgrp), Ok(session)) = (pgrp.parse::<libc::pid_t>(), session.parse::<libc::pid_t>())
+        else {
+            continue;
+        };
+        if session == sid && pgrp > 0 && pgrp != sid && !groups.contains(&pgrp) {
+            groups.push(pgrp);
+        }
+    }
+    groups
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn session_groups(_sid: libc::pid_t) -> Vec<libc::pid_t> {
+    Vec::new()
 }
 
 /// Poll `id`, our own unreaped child, until it is no longer running or
@@ -5950,7 +6306,12 @@ mod tests {
                 })
                 .collect(),
             dropped: 0,
-            title: String::new(),
+            header: super::CastHeader {
+                title: String::new(),
+                term: "xterm-256color".into(),
+                size: (10, 3),
+                started: None,
+            },
         };
         let cast = recording.to_asciicast();
         let events: Vec<&str> = cast.lines().skip(1).collect();

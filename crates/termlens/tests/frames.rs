@@ -305,6 +305,76 @@ fn an_unmatched_end_publishes_no_frame() {
     );
 }
 
+/// An application stalled inside a DEC 2026 update, on a read or on a
+/// query's reply, did emit one: the timeout names the open update, as
+/// `wait_idle`'s does, rather than "never emitted" and advice to use
+/// `wait_until` (#837).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
+fn a_wait_frame_timeout_names_an_update_left_open_before_any_frame() -> termlens::Result<()> {
+    let mut t = emit(
+        Terminal::builder().timeout(Duration::from_secs(10)),
+        &["--raw", r"\e[?2026hhalf a frame", "--wait"],
+    )?;
+    t.wait_until(|s| s.contains("half a frame"))?;
+    let err = t
+        .wait_frame_for(|s| s.contains("half"), Duration::from_millis(300))
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(!msg.contains("never emitted"), "it emitted one: {msg}");
+    assert!(
+        msg.contains("began a DEC 2026 synchronized update and has not ended it"),
+        "the open update is named: {msg}"
+    );
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// The same once a frame was returned: the next repaint is open, which is
+/// not "has not completed a repaint ... if it does not repaint in response
+/// to this input" (#837).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
+fn a_wait_frame_timeout_names_an_update_left_open_after_a_frame() -> termlens::Result<()> {
+    let mut t = emit(
+        Terminal::builder().timeout(Duration::from_secs(10)),
+        &[
+            "--raw",
+            r"\e[?2026h\e[Hone\e[?2026l",
+            "--wait",
+            "--raw",
+            r"\e[?2026h\e[Htwo",
+            "--wait",
+        ],
+    )?;
+    t.wait_frame(|s| s.contains("one"))?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("two"))?;
+    let err = t
+        .wait_frame_for(|s| s.contains("two"), Duration::from_millis(300))
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("began a DEC 2026 synchronized update and has not ended it"),
+        "the open update is named: {msg}"
+    );
+    assert!(!msg.contains("use wait_until"), "{msg}");
+    assert!(
+        !msg.contains("assert on the screen with wait_until"),
+        "{msg}"
+    );
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 #[test]
 fn a_defensive_mode_reset_keeps_the_never_emitted_diagnosis() {
     // Verbatim from a real crash handler: applications reset terminal modes
@@ -705,6 +775,130 @@ fn the_repaint_answering_a_resize_is_offered_to_wait_frame() -> termlens::Result
         assert_eq!(frame.size(), (cols, rows), "{frame}");
     }
     t.send(Key::Esc)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// An update open when the resize lands was begun at the old size: the
+/// application finishes that frame before it handles `SIGWINCH`, as one
+/// with a spinner or a clock does, so its frame is not offered as the
+/// repaint answering the resize (#836).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
+fn a_resize_inside_an_update_does_not_offer_that_update() -> termlens::Result<()> {
+    let mut t = emit(
+        Terminal::builder()
+            .size(80, 24)
+            .timeout(Duration::from_secs(10)),
+        // Opens an update at 80x24 and waits for a line; then closes it, and
+        // repaints at the size the terminal has by then.
+        &[
+            "--raw-mode",
+            "--raw",
+            r"\e[?2026h\e[H\e[2Jlayout ",
+            "--winsize",
+            "--wait",
+            "--raw",
+            r"\e[?2026l",
+            "--sleep",
+            "200ms",
+            "--raw",
+            r"\e[?2026h\e[H\e[2Jlayout ",
+            "--winsize",
+            "--raw",
+            r"\e[?2026l",
+            "--wait",
+        ],
+    )?;
+    t.wait_until(|s| s.contains("layout 80x24"))?; // inside the update
+    t.resize(100, 30)?;
+    t.send(Key::Enter)?;
+    let frame = t.wait_frame(|s| s.contains("layout"))?;
+    assert!(
+        frame.row_text(0).starts_with("layout 100x30"),
+        "the update begun before the resize is not offered:\n{frame}"
+    );
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// The update open at the resize may never end: a hard reset (RIS) closes
+/// it without a frame. The next frame was begun after the resize, so it is
+/// the one offered, not skipped in the old update's place (#836).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
+fn a_resize_inside_an_update_a_reset_abandons_offers_the_next_frame() -> termlens::Result<()> {
+    let mut t = emit(
+        Terminal::builder()
+            .size(80, 24)
+            .timeout(Duration::from_secs(10)),
+        &[
+            "--raw-mode",
+            "--raw",
+            r"\e[?2026h\e[H\e[2Jstale ",
+            "--winsize",
+            "--wait",
+            // RIS ends the open update with no frame.
+            "--raw",
+            r"\ec",
+            "--sleep",
+            "200ms",
+            "--raw",
+            r"\e[?2026h\e[H\e[2Jlayout ",
+            "--winsize",
+            "--raw",
+            r"\e[?2026l",
+            "--wait",
+        ],
+    )?;
+    t.wait_until(|s| s.contains("stale 80x24"))?;
+    t.resize(100, 30)?;
+    t.send(Key::Enter)?;
+    let frame = t.wait_frame_for(|s| s.contains("layout"), Duration::from_secs(3))?;
+    assert!(frame.row_text(0).starts_with("layout 100x30"), "{frame}");
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// An update still open at the timeout, begun before the resize, is named
+/// as that: its frame will not be offered (#836).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
+fn a_timeout_names_the_update_open_across_a_resize() -> termlens::Result<()> {
+    let mut t = emit(
+        Terminal::builder()
+            .size(80, 24)
+            .timeout(Duration::from_secs(10)),
+        &[
+            "--raw",
+            r"\e[?2026h\e[Hone\e[?2026l",
+            "--raw",
+            r"\e[?2026h\e[Htwo",
+            "--wait",
+        ],
+    )?;
+    t.wait_until(|s| s.repaints() == 1 && s.contains("two"))?;
+    t.resize(100, 30)?;
+    let msg = t
+        .wait_frame_for(|s| s.contains("two"), Duration::from_millis(300))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        msg.contains("began before the resize to 100x30 has not ended"),
+        "{msg}"
+    );
+    t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())
 }

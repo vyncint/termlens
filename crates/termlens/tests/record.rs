@@ -19,20 +19,12 @@ fn emit(builder: termlens::TerminalBuilder, steps: &[&str]) -> termlens::Result<
     common::spawn_emit(builder.size(40, 6).timeout(Duration::from_secs(10)), steps)
 }
 
-/// The cast with its header's `"timestamp"` key taken out.
-///
-/// The key is the wall clock at *export* — `the_header_timestamp_is_the_export_time`
-/// pins that — so two exports of one recording are the same document except
-/// where a second boundary fell between them, which failed the file-equals-
-/// string comparison on a CI runner (#555). What that comparison is about is
-/// everything else.
-fn without_timestamp(cast: &str) -> String {
-    let (header, events) = cast.split_once('\n').expect("a header line, then events");
-    let Some((before, rest)) = header.split_once(", \"timestamp\": ") else {
-        return cast.to_owned();
-    };
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    format!("{before}{}\n{events}", &rest[digits..])
+/// Unix seconds now.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock after 1970")
+        .as_secs()
 }
 
 #[test]
@@ -151,13 +143,11 @@ fn the_asciicast_is_a_v2_header_and_one_full_repaint_per_frame() -> termlens::Re
     frames.write_asciicast(&path)?;
     let written = std::fs::read_to_string(&path)?;
     let _ = std::fs::remove_file(&path);
-    // The same document, not the same second: `write_asciicast` exports again.
-    assert_ne!(
-        without_timestamp(&cast),
-        cast,
-        "the helper must remove something, or the comparison below proves nothing"
-    );
-    assert_eq!(without_timestamp(&written), without_timestamp(&cast));
+    // The same document, to the byte. While the header's timestamp was the
+    // export time, a second boundary falling between the two exports made
+    // them differ, which failed this comparison on a CI runner (#555); it is
+    // the recording's start now, so the comparison is exact (#850).
+    assert_eq!(written, cast);
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())
@@ -326,6 +316,33 @@ fn a_recording_spans_up_to_its_last_frame() -> termlens::Result<()> {
 /// The asciicast header carries the optional keys a player shows: when the
 /// recording was taken and what was recorded (#309). Without them a file
 /// attached to a bug report answers neither question.
+/// An application stalled inside its first DEC 2026 update did emit one:
+/// `stop` names the open update rather than "never emitted" (#837).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+)]
+fn stop_names_an_update_left_open() -> termlens::Result<()> {
+    let mut t = emit(
+        Terminal::builder(),
+        &["--raw", r"\e[?2026hhalf a frame", "--wait"],
+    )?;
+    t.wait_until(|s| s.contains("half a frame"))?;
+    let rec = t.record();
+    let err = rec.stop().expect_err("no frame has completed");
+    assert!(matches!(err, termlens::Error::Input(_)), "{err}");
+    let msg = err.to_string();
+    assert!(!msg.contains("never emitted"), "it emitted one: {msg}");
+    assert!(
+        msg.contains("began a DEC 2026 synchronized update and has not ended it"),
+        "the open update is named: {msg}"
+    );
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 #[test]
 #[cfg_attr(
     windows,
@@ -337,28 +354,29 @@ fn the_asciicast_header_dates_and_names_the_recording() -> termlens::Result<()> 
         &["READY", "--wait", "--raw", BURST, " DONE", "--wait"],
     )?;
     t.wait_until(|s| s.contains("READY"))?;
-    let before = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("a clock after 1970")
-        .as_secs();
+    let before = unix_now();
     let rec = t.record();
+    let after = unix_now();
     t.send(Key::Enter)?;
     t.wait_until(|s| s.contains("DONE"))?;
     let frames = rec.stop()?;
+    // Into the next second before exporting, so an export-time timestamp
+    // cannot pass for the recording's start.
+    while unix_now() <= after {
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     let cast = frames.to_asciicast();
     let header = cast.lines().next().expect("a header line");
     let parsed: serde_json::Value =
         serde_json::from_str(header).expect("the header is still one line of valid JSON");
 
+    // The v2 spec's "beginning of the recording session": the second
+    // `record()` was called in, not the export (#850).
     let timestamp = parsed["timestamp"].as_u64().expect("unix seconds");
-    let after = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("a clock after 1970")
-        .as_secs();
     assert!(
         (before..=after).contains(&timestamp),
-        "exported now, not at some other time: {timestamp} outside {before}..={after}"
+        "dated when recording began: {timestamp} outside {before}..={after}"
     );
 
     // The title is the command, which here carries the fixture's own
@@ -379,6 +397,139 @@ fn the_asciicast_header_dates_and_names_the_recording() -> termlens::Result<()> 
     assert_eq!(parsed["width"], 40);
     assert_eq!(parsed["height"], 6);
     assert_eq!(parsed["env"]["TERM"], "xterm-256color");
+
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// The header describes the terminal that was recorded: the `TERM` the
+/// child was given, and for a recording with no frame the terminal's own
+/// size rather than 80x24 (#850).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+)]
+fn the_asciicast_header_describes_the_recorded_terminal() -> termlens::Result<()> {
+    let mut t = common::spawn_emit(
+        Terminal::builder()
+            .size(30, 4)
+            .env("TERM", "vt100")
+            .timeout(Duration::from_secs(10)),
+        &["READY", "--wait", "--raw", BURST, " DONE", "--wait"],
+    )?;
+    t.wait_until(|s| s.contains("READY"))?;
+    let rec = t.record();
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("DONE"))?;
+    let header = |recording: &termlens::Recording| -> serde_json::Value {
+        let cast = recording.to_asciicast();
+        let line = cast.lines().next().expect("a header line");
+        serde_json::from_str(line).expect("one line of valid JSON")
+    };
+    let full = header(&rec.stop()?);
+    assert_eq!(full["env"]["TERM"], "vt100", "{full}");
+    assert_eq!(
+        (full["width"].clone(), full["height"].clone()),
+        (30.into(), 4.into())
+    );
+
+    // The application has drawn frames, but none since this `record()`.
+    let empty = t.record().stop()?;
+    assert!(empty.is_empty());
+    let empty = header(&empty);
+    assert_eq!(
+        (empty["width"].clone(), empty["height"].clone()),
+        (30.into(), 4.into()),
+        "the terminal's size, not 80x24: {empty}"
+    );
+    assert_eq!(empty["env"]["TERM"], "vt100", "{empty}");
+
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// A recorded frame holds the terminal's graphics log as it stood, and with
+/// it every image's data, so a running recorder kept every image the
+/// application sent while the terminal kept only `capture_graphics` of
+/// them (#855). The recording is bounded by the same budget, counting each
+/// image once however many frames share it, and drops its oldest frames,
+/// reported, to stay within it.
+///
+/// Small by design, as a test of a bound must be: twenty 1 KiB images
+/// against a 4 KiB budget, 20 KiB held at worst.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY does not forward kitty or sixel payloads, and closes a DEC 2026 bracket before the content it wrapped (#149)"
+)]
+fn a_recording_keeps_no_more_image_data_than_capture_graphics() -> termlens::Result<()> {
+    const BUDGET: usize = 4096;
+    const FRAMES: usize = 20;
+    let image = "A".repeat(1024);
+    // Each repaint a DEC 2026 update carrying one quiet kitty transmission.
+    let repaints: Vec<String> = (1..=FRAMES)
+        .map(|k| format!(r"\e[?2026h\e[1;1Hframe {k}\e_Ga=t,f=100,q=2,i={k};{image}\e\\\e[?2026l"))
+        .collect();
+    let mut steps = vec!["--wait"];
+    for repaint in &repaints {
+        steps.extend(["--raw", repaint]);
+    }
+    steps.extend([" END", "--wait"]);
+    let mut t = emit(Terminal::builder().capture_graphics(BUDGET), &steps)?;
+    let rec = t.record();
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("END"))?;
+    let recording = rec.stop()?;
+
+    let held_by_terminal: usize = t
+        .screen()
+        .graphics()
+        .payloads()
+        .iter()
+        .filter_map(|p| p.data())
+        .map(<[u8]>::len)
+        .sum();
+    assert!(
+        held_by_terminal > 0 && held_by_terminal <= BUDGET,
+        "the terminal keeps images within its budget: {held_by_terminal}"
+    );
+
+    // Distinct payloads, by the address of their data, as the frames share
+    // them through `Arc`s.
+    let mut held = std::collections::HashSet::new();
+    let mut bytes = 0;
+    for (_, frame) in recording.frames() {
+        for payload in frame.graphics().payloads() {
+            if let Some(data) = payload.data() {
+                if held.insert(data.as_ptr()) {
+                    bytes += data.len();
+                }
+            }
+        }
+    }
+    assert!(
+        bytes <= BUDGET,
+        "the recording holds {bytes} bytes of image data in {} images over {} frames, \
+         {} dropped; capture_graphics is {BUDGET}",
+        held.len(),
+        recording.len(),
+        recording.dropped()
+    );
+    assert!(recording.dropped() > 0, "the drop is reported");
+    assert_eq!(
+        recording.len() + usize::try_from(recording.dropped()).unwrap(),
+        FRAMES,
+        "every frame is kept or counted as dropped"
+    );
+    let last = &recording
+        .frames()
+        .last()
+        .expect("the newest frame is kept")
+        .1;
+    assert!(last.contains(&format!("frame {FRAMES}")), "{last}");
 
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());

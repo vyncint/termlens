@@ -440,6 +440,7 @@ included in `X`, and `terminal closed (EOF) while waiting for X` is
 | ``failed to send … to `…` (the child released the terminal (EOF) before this write of 4096 bytes finished; …)`` | the child exited while the send was blocked on input it had stopped reading | the embedded screen is its last; if the exit is expected, `wait_exit()` instead of typing into it |
 | `… note: the application left 100 bytes of input unread` (Linux, macOS) | the app has stopped reading: what you sent sits in the terminal's input queue — in canonical mode, complete lines only; `at least 4095 bytes` on Linux means the 4 KiB read buffer is full and more may wait behind it | find why it stopped reading (a blocking call, a stalled read loop: crossterm 0.29 can stall after 1,024 bytes arrive at once, crossterm#1142) rather than lengthening the wait |
 | `the application never emitted a DEC 2026 synchronized update` | `wait_frame` or `record().stop()` against an app without synchronized output | use `snapshot_after` / `wait_until` (rule 8) |
+| `the application began a DEC 2026 synchronized update and has not ended it (Begin with no End)` | `wait_frame` or `record().stop()` while the app is stalled inside a repaint, on a read or on a query's reply (a query note names it) | find what it is blocked on; `wait_frame` returns once the update ends |
 | `--- last returned frame → live screen ---` under a `wait_frame` timeout | the app repainted, but never into the predicate | the diff shows what did change; the predicate is looking at the wrong thing |
 | `input not receivable: the application has not enabled mouse tracking` | `click`/`drag`/`scroll` before the app enabled the mouse, or after it reset a tracking mode: `CSI ? 1000 l` ends reporting whichever of `?9`, `?1000`, `?1002`, `?1003` was set, as in xterm | `wait_until(|s| s.mouse_mode() != MouseMode::None)` first; an app that resets one mode to keep another must set that one again |
 | `input not receivable: mouse at (50, 2) is outside the 20x5 grid` | coordinates swapped or out of range | rule 6 |
@@ -463,7 +464,7 @@ included in `X`, and `terminal closed (EOF) while waiting for X` is
 | `.current_dir(path)` | default: the test process's directory |
 | `.scrollback(rows)` | history retained (default 1000, text only) |
 | `.scrollback_styles(true)` | retain scrolled rows as cells too, so `scrollback_cell` keeps a masked-field assertion alive after it scrolls (measured cost in the rustdoc) |
-| `.record_budget(cells)` | how much `record()` retains, in cells (frames × grid size), before dropping the oldest frames; default 2,000,000, about a thousand 80x24 frames — `Recording::dropped()` counts what went |
+| `.record_budget(cells)` | how much `record()` retains, in cells (frames × grid size), before dropping the oldest frames; default 2,000,000, about a thousand 80x24 frames — `Recording::dropped()` counts what went. The images the frames keep are bounded by `capture_graphics` too |
 | `.spawn(program) -> Result<Terminal>` | program is a path or a name on `PATH` |
 
 **Wait** (the waits all return `termlens::Result`, all embed the screen on failure, all have a `_for(…, timeout)` twin; the last two rows are about frames over time rather than waits):
@@ -478,7 +479,7 @@ included in `X`, and `terminal closed (EOF) while waiting for X` is
 | `resize_and_wait(cols, rows, \|s\| bool)` | `Screen` | a resize: the predicate is asked only once the app has drawn after it (a printable character, or a changed cell; a cursor hide, a mode or a query alone does not count), so on Linux and macOS the old screen at the new size cannot pass it. On Windows ConPTY repaints the old screen after a resize, so there, and where the app paints on its own, name what only the new layout has |
 | `wait_exit()` | `ExitStatus` | the child's exit; `success()`, `code() -> Option<u32>`, `signal() -> Option<&str>` |
 | `wait_until_matches(&Regex)` | `Screen` | feature `regex`: a pattern over a row of the screen — the expect-style wait, on the grid |
-| `record()` … `.stop()` | `Recording` | every complete DEC 2026 frame with its time; `frames()`, `duration()` (to the last frame), `write_asciicast(path)` for a file `asciinema` plays — its header carries when and what was recorded |
+| `record()` … `.stop()` | `Recording` | every complete DEC 2026 frame with its time; `frames()`, `duration()` (to the last frame), `write_asciicast(path)` for a file `asciinema` plays — its header carries when recording began, what was recorded and the child's `TERM` |
 | `frame_timings()` | `Vec<FrameTiming>` | not a wait: what each of the last 512 repaints cost, span and size between its DEC 2026 markers, kept apart from the eight frames `wait_frame` retains — measured through a PTY, so a trend to hold a line on, not a render benchmark |
 
 **Drive**: `send(Key)`, `send_str("text")` (no Enter — send `Key::Enter`

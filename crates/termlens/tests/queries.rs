@@ -1200,3 +1200,118 @@ fn xtgettcap_key_capabilities_match_what_send_emits() -> termlens::Result<()> {
     assert!(t.wait_exit()?.success());
     Ok(())
 }
+
+/// The key capabilities are what the key sends *now*: after DECCKM
+/// (`CSI ? 1 h`, which ncurses sends through `smkx` when a program calls
+/// `keypad()`), the cursor keys and Home and End send SS3 forms, and
+/// XTGETTCAP answers them, as xterm does by running the capability's keysym
+/// through its own key input (#831).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn xtgettcap_key_answers_follow_cursor_key_mode() -> termlens::Result<()> {
+    // kcuu1, khome, kend; each reply is 4 + 10 + 1 + 6 + 2 = about 30 bytes.
+    let ask = |deckcm: &str| {
+        common::spawn_emit(
+            Terminal::builder()
+                .size(200, 6)
+                .timeout(Duration::from_secs(10)),
+            &[
+                "--raw-mode",
+                "--raw",
+                &format!(r"{deckcm}\eP+q6b63757531;6b686f6d65;6b656e64\e\\"),
+                "--read-quiet",
+                "200",
+                " DONE",
+                "--read",
+                "3",
+                " END",
+                "--wait",
+            ],
+        )
+    };
+    let mut t = ask(r"\e[?1h")?;
+    t.wait_until(|s| s.contains("DONE"))?;
+    let text = t.screen().text();
+    for reply in [
+        "P1+r6b63757531=1b4f41",
+        "P1+r6b686f6d65=1b4f48",
+        "P1+r6b656e64=1b4f46",
+    ] {
+        assert!(text.contains(reply), "{reply} in {text}");
+    }
+    // And `send` writes those bytes in this mode (`--read` shows ESC as E).
+    t.send(Key::Up)?;
+    t.wait_until(|s| s.contains("DONEEOA END"))?;
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+
+    // Without DECCKM, the normal-mode bytes, as before.
+    let mut t = ask("")?;
+    t.wait_until(|s| s.contains("DONE"))?;
+    let text = t.screen().text();
+    for reply in [
+        "P1+r6b63757531=1b5b41",
+        "P1+r6b686f6d65=1b5b48",
+        "P1+r6b656e64=1b5b46",
+    ] {
+        assert!(text.contains(reply), "{reply} in {text}");
+    }
+    t.send(Key::Up)?;
+    t.wait_until(|s| s.contains("DONEE[A END"))?;
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// Each key capability is answered by its termcap name as well, as `Co`
+/// and `TN` are: ctlseqs.txt names "termcap or terminfo capability names",
+/// and Vim asks by the termcap names (`ku`, `kd`, `kr`, `kl`, …) (#831).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn xtgettcap_answers_the_termcap_names_of_keys() -> termlens::Result<()> {
+    // termcap name, then the bytes `Key::encode` gives that key.
+    let keys: [(&str, Key); 10] = [
+        ("kb", Key::Backspace),
+        ("ku", Key::Up),
+        ("kd", Key::Down),
+        ("kr", Key::Right),
+        ("kl", Key::Left),
+        ("kh", Key::Home),
+        ("@7", Key::End),
+        ("kD", Key::Delete),
+        ("kP", Key::PageUp),
+        ("kN", Key::PageDown),
+    ];
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let request: Vec<String> = keys.iter().map(|(name, _)| hex(name.as_bytes())).collect();
+    let mut t = common::spawn_emit(
+        Terminal::builder()
+            .size(200, 10)
+            .timeout(Duration::from_secs(10)),
+        &[
+            "--raw-mode",
+            "--raw",
+            &format!(r"\eP+q{}\e\\", request.join(";")),
+            "--read-quiet",
+            "400",
+            " DONE",
+            "--wait",
+        ],
+    )?;
+    t.wait_until(|s| s.contains("DONE"))?;
+    // The replies wrap across rows; join them back.
+    let text: String = t.screen().text().replace('\n', "");
+    for (name, key) in keys {
+        let reply = format!("P1+r{}={}", hex(name.as_bytes()), hex(&key.encode()));
+        assert!(text.contains(&reply), "{name}: {reply} in {text}");
+    }
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
