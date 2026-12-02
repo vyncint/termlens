@@ -1173,17 +1173,28 @@ impl SeqTracker {
     /// Follow a resize of the grid. The tab-stop set grows or shrinks with
     /// it — see [`TabStops::set_cols`] for what happens to the columns on
     /// either side of the change — and a change of size clears both
-    /// screens' margins, as vt100's does (xterm's too). Origin mode stays.
-    pub(crate) fn set_size(&mut self, rows: u16, cols: u16) {
+    /// screens' margins, as vt100's does, and their origin mode, which
+    /// vt100 keeps: xterm's `ScreenResize` does both together
+    /// (`resetMargins(xw); UIntClr(*flags, ORIGIN);`, screen.c 2458), and
+    /// with origin mode kept the next region a program set moved where
+    /// `CUP` counted from (#826). The origin mode a `DECSC` saved stays, as
+    /// xterm's saved cursor keeps its own flags.
+    ///
+    /// Returns which screens, main then alternate, had origin mode on, for
+    /// the emulator to clear in vt100's grids too.
+    pub(crate) fn set_size(&mut self, rows: u16, cols: u16) -> [bool; 2] {
         // vt100 makes a zero dimension one, so both are compared that way.
         let size = (rows.max(1), cols.max(1));
+        let mut cleared = [false; 2];
         if size != (self.rows, self.cols) {
-            for screen in &mut self.screens {
+            for (screen, cleared) in self.screens.iter_mut().zip(&mut cleared) {
                 (screen.top, screen.bottom) = (0, None);
+                *cleared = std::mem::take(&mut screen.origin);
             }
         }
         (self.rows, self.cols) = size;
         self.tabs.set_cols(cols);
+        cleared
     }
 
     /// The frame of the screen on display.

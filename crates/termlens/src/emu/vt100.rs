@@ -75,6 +75,11 @@ pub(crate) struct Vt100Emulator {
     /// the parsers see is then no longer a sub-slice of the read. Kept
     /// between calls only for its allocation.
     staged: Vec<u8>,
+    /// vt100's grids, main then alternate, whose origin mode a resize
+    /// ended in the tracker and not yet in vt100, which is told with bytes
+    /// and so only between sequences — see
+    /// [`end_origin_mode`](Self::end_origin_mode).
+    origin_owed: [bool; 2],
 }
 
 /// The images a logged kitty escape names, as its [`Placement`] carried
@@ -148,6 +153,7 @@ impl Vt100Emulator {
             image_support: Graphics::None,
             cell_size: None,
             staged: Vec::new(),
+            origin_owed: [false; 2],
         }
     }
 
@@ -617,6 +623,64 @@ impl Vt100Emulator {
         }
     }
 
+    /// End origin mode in the vt100 grids a resize ended it on in the
+    /// tracker, as xterm's `ScreenResize` does (#826), and leave each
+    /// cursor where it was: vt100 homes the cursor when origin mode is
+    /// reset, and xterm's resize moves none. A grid behind the one on
+    /// display is put on display for it, as [`set_size`] does for the
+    /// resize itself.
+    ///
+    /// The reset is bytes, so it waits while the stream is inside a
+    /// sequence, which it would break, and is carried out where that
+    /// sequence ends: the next byte it could change the meaning of is one
+    /// after it.
+    ///
+    /// [`set_size`]: Emulator::set_size
+    fn end_origin_mode(&mut self) {
+        if self.origin_owed == [false; 2] || self.tracker.mid_sequence() {
+            return;
+        }
+        let owed = std::mem::take(&mut self.origin_owed);
+        let alternate = self.parser.screen().alternate_screen();
+        for (grid_is_alternate, owed) in [(false, owed[0]), (true, owed[1])] {
+            if !owed {
+                continue;
+            }
+            let behind = grid_is_alternate != alternate;
+            let (show, hide) = if grid_is_alternate {
+                (SHOW_ALTERNATE_GRID, SHOW_MAIN_GRID)
+            } else {
+                (SHOW_MAIN_GRID, SHOW_ALTERNATE_GRID)
+            };
+            if behind {
+                self.parser.process(show);
+                self.shadow.feed_verbatim(show);
+            }
+            let (row, col) = self.parser.screen().cursor_position();
+            self.feed(b"\x1b[?6l");
+            self.put_cursor_back(row, col);
+            if behind {
+                self.parser.process(hide);
+                self.shadow.feed_verbatim(hide);
+            }
+        }
+    }
+
+    /// Move the cursor to `row`, `col` of the grid on display, a column
+    /// past the last included, with origin mode off. `CUP` cannot address
+    /// the column past the margin, where vt100 keeps a cursor pending
+    /// wrap, so for that one the last column is drawn again, which is the
+    /// one way to put a cursor back there (#753).
+    fn put_cursor_back(&mut self, row: u16, col: u16) {
+        let (_, cols) = size(self.parser.screen());
+        if col < cols {
+            self.feed(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+        } else {
+            self.feed(format!("\x1b[{}d", row + 1).as_bytes());
+            self.redraw_last_column(row);
+        }
+    }
+
     /// The cursor as a snapshot should report it: a column pending wrap
     /// sits one past the last cell inside the backend, and no terminal
     /// reports a column its own width does not have (#401). Clamping here
@@ -919,6 +983,13 @@ impl Emulator for Vt100Emulator {
         // end, so each character is looked at once.
         let mut run_until = 0;
         for (i, &byte) in bytes.iter().enumerate() {
+            // A resize inside a sequence ended origin mode in the tracker
+            // and owes it to vt100, where the sequence has ended (#826).
+            if self.origin_owed != [false; 2] && !self.tracker.mid_sequence() {
+                self.feed_staged(&bytes[fed..i]);
+                fed = i;
+                self.end_origin_mode();
+            }
             // A character is handled at the live cursor, with everything
             // owed to the grid fed first, wherever it falls in the read:
             // the screen must not depend on where the PTY split the output
@@ -1182,6 +1253,7 @@ impl Emulator for Vt100Emulator {
             }
         }
         self.feed_staged(&bytes[fed..]);
+        self.end_origin_mode();
         Processed {
             consumed: bytes.len(),
             stop: None,
@@ -1380,7 +1452,10 @@ impl Emulator for Vt100Emulator {
         // are resized the same way, so their grids stay in step.
         resize_as_xterm(&mut self.parser, rows, cols);
         self.shadow.set_size(rows, cols);
-        self.tracker.set_size(rows, cols);
+        let cleared = self.tracker.set_size(rows, cols);
+        for (owed, cleared) in self.origin_owed.iter_mut().zip(cleared) {
+            *owed |= cleared;
+        }
         // A resize can push rows into history on its own, drop rows from
         // its front, or pull rows back out of it.
         self.capture_scrolled_rows();
@@ -1388,6 +1463,7 @@ impl Emulator for Vt100Emulator {
             self.parser.process(SHOW_ALTERNATE_GRID);
             self.shadow.feed_verbatim(SHOW_ALTERNATE_GRID);
         }
+        self.end_origin_mode();
     }
 }
 
@@ -4385,6 +4461,67 @@ mod tests {
         let screen = emu.snapshot();
         assert_eq!(screen.size(), (5, 2));
         assert_eq!(screen.text(), "hello\n");
+    }
+
+    /// What [`x_after_a_resize`] saw at one cut: the position reported once
+    /// the tail was in, and where `X` was after each later piece.
+    type AfterResize = ((u16, u16), Vec<Option<(u16, u16)>>);
+
+    /// `setup`, then `tail` with a resize from 6 rows to 7 at every cut of
+    /// it, so the resize also comes while the stream is inside a sequence,
+    /// then each of `after` in turn: the position reported once `tail` is
+    /// all in, and where `X` is after each of `after`.
+    fn x_after_a_resize(setup: &str, tail: &str, after: &[&str]) -> Vec<AfterResize> {
+        (0..=tail.len())
+            .map(|cut| {
+                let mut emu = Vt100Emulator::new(6, 10, 0, crate::graphics::DEFAULT_CAPTURE, false);
+                feed_all(&mut emu, setup.as_bytes());
+                feed_all(&mut emu, &tail.as_bytes()[..cut]);
+                emu.set_size(7, 10);
+                feed_all(&mut emu, &tail.as_bytes()[cut..]);
+                let at = emu.reported_position();
+                let xs = after
+                    .iter()
+                    .map(|bytes| {
+                        feed_all(&mut emu, bytes.as_bytes());
+                        emu.snapshot().find("X")
+                    })
+                    .collect();
+                (at, xs)
+            })
+            .collect()
+    }
+
+    /// xterm's `ScreenResize` clears origin mode with the margins
+    /// (`resetMargins(xw); UIntClr(*flags, ORIGIN);`, screen.c 2458), and
+    /// termlens cleared only the margins, as vt100 does: once the program
+    /// set a region again, `CUP 1;1` counted from its top (#826). The
+    /// cursor stays where it was, though vt100 homes it when origin mode
+    /// is reset.
+    #[test]
+    fn a_resize_ends_origin_mode_on_both_screens() {
+        // Origin mode on, the cursor at row 2, column 4 of the screen; then
+        // a new region, and `CUP 1;1`.
+        let runs = x_after_a_resize(
+            "\x1b[2;5r\x1b[?6h\x1b[2;5H",
+            "\x1b[1m",
+            &["\x1b[3;5r\x1b[1;1HX"],
+        );
+        for (cut, (at, xs)) in runs.into_iter().enumerate() {
+            assert_eq!(xs, [Some((0, 0))], "cut at {cut}");
+            // Inside the SGR, the resize is settled where the SGR ends.
+            assert_eq!(at, (2, 4), "cut at {cut}");
+        }
+        // Set on the alternate screen and on the main one behind it.
+        let runs = x_after_a_resize(
+            "\x1b[2;5r\x1b[?6h\x1b[?47h\x1b[2;5r\x1b[?6h\x1b[2;5H",
+            "\x1b[1m",
+            &["\x1b[3;5r\x1b[1;1HX", "\x1b[?47l\x1b[3;5r\x1b[1;2HX"],
+        );
+        for (cut, (at, xs)) in runs.into_iter().enumerate() {
+            assert_eq!(xs, [Some((0, 0)), Some((0, 1))], "cut at {cut}");
+            assert_eq!(at, (2, 4), "cut at {cut}");
+        }
     }
 
     /// A 24-column emulator, the width the issue's reproductions use.

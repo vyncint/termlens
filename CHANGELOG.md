@@ -52,6 +52,10 @@ reads that marker.
 
 ### Fixed
 
+- A change of size ends origin mode (`DECOM`) with the scroll margins, as
+  xterm's resize does, and leaves the cursor where it was. Origin mode
+  stayed on, so once the program set a new region, `CUP 1;1` drew at
+  that region's top row rather than the screen's corner. (#826)
 - IND (`ESC D`) and NEL (`ESC E`) are carried out, as xterm carries them
   out: IND moves the cursor down a row and NEL to the start of the next,
   each scrolling at the bottom margin as a line feed does. Both were

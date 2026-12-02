@@ -440,3 +440,36 @@ fn an_unreadable_clipboard_payload_is_reported_as_such() -> termlens::Result<()>
     assert!(t.wait_exit()?.success());
     Ok(())
 }
+
+/// xterm's `ScreenResize` ends origin mode with the margins, so after a
+/// resize `CUP 1;1` is the screen's corner again, whatever region the
+/// program sets next. termlens kept origin mode on, and the `X` landed on
+/// the new region's top row (#826).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY applies a resize on its own thread and re-renders the screen itself, so the rows termlens holds after it are conhost's layout (#149)"
+)]
+fn a_resize_ends_origin_mode() -> termlens::Result<()> {
+    let mut t = common::spawn_emit(
+        Terminal::builder()
+            .size(10, 6)
+            .timeout(Duration::from_secs(10)),
+        &[
+            "--raw",
+            r"\e[2;5r\e[?6hready",
+            "--wait",
+            "--raw",
+            r"\e[3;5r\e[1;1HX",
+            "--wait",
+        ],
+    )?;
+    t.wait_until(|s| s.contains("ready"))?;
+    t.resize(10, 7)?;
+    t.send(Key::Enter)?;
+    let s = t.snapshot_after(|s| s.contains("X"))?;
+    assert_eq!(s.find("X"), Some((0, 0)), "\n{s}");
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
