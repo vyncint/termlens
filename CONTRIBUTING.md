@@ -61,7 +61,7 @@ RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 .github/scripts/check-candidate-statement.sh              # README, CHANGELOG and STABILITY state the candidate in the same words
 .github/scripts/check-report-pin.sh                       # the three report@v refs agree with the workspace version
 .github/scripts/check-package-contents.sh                 # neither published crate ships its tests/, which cannot pass outside the workspace, and both ship LICENSE-MIT and LICENSE-APACHE
-.github/scripts/check-unsafe-blocks.sh                    # SECURITY.md's audited unsafe block count matches the codebase
+.github/scripts/check-unsafe-blocks.sh                    # SECURITY.md's audited unsafe block count matches the codebase, and there is no other unsafe code
 .github/scripts/check-skill-snippets.sh                   # every Rust block in SKILL.md and README.md still compiles
 cargo deny check                          # cargo install cargo-deny
 pipx run zizmor==1.29.0 --persona=pedantic .github/   # workflow and action audit; needs GH_TOKEN for the online checks
@@ -80,6 +80,7 @@ tools/report-action-selftest/run.sh                     # …and the report acti
 tools/gates-listed-selftest/run.sh                      # …and the gates-listed gate, named, quoted and folded gates included
 tools/snippet-gate-selftest/run.sh                      # …and the snippet gate reads indented, tilde-fenced and variant-tagged Rust blocks
 tools/release-notes-selftest/run.sh                     # …and the release notes carry the link definitions their section uses
+tools/unsafe-gate-selftest/run.sh                       # …and the unsafe gate counts two blocks on one line, and fails an `unsafe impl`
 .github/scripts/check-semver.sh 0.11.11                 # …and the public API is compatible with the last published release
 ```
 

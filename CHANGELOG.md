@@ -149,6 +149,14 @@ reads that marker.
   compiled now, `~~~rust,no_run` fails by name as `rust,no_run` does, and
   a fence closes only on its own character, so a backtick line inside a
   `~~~text` example opens nothing. (#860)
+- The unsafe-count gate counts `unsafe` code rather than lines holding
+  `unsafe {`. An `unsafe impl Send` passed it at SECURITY.md's count of
+  nine blocks, and two blocks on one line counted once, so it passed only
+  when SECURITY.md was wrong. Every `unsafe` keyword outside comments and
+  literals is counted: one opening a block counts once, wherever it sits,
+  and an `unsafe impl`, `fn`, `trait` or `extern` fails the gate, since
+  SECURITY.md documents blocks alone and now says what is counted. A
+  selftest, `tools/unsafe-gate-selftest/run.sh`, holds both cases. (#864)
 
 ## [0.11.11] - 2026-11-25
 

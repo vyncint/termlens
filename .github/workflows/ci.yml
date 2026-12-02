@@ -264,6 +264,10 @@ jobs:
       # the foot definitions it names showed v0.11.0's `[Unsupported]` in
       # brackets on the GitHub Release.
       - run: tools/release-notes-selftest/run.sh
+      # …and the unsafe-count gate (#864): it counted lines holding
+      # `unsafe {`, so an `unsafe impl` passed at the documented count and
+      # two blocks on one line counted once. Python only, no toolchain.
+      - run: tools/unsafe-gate-selftest/run.sh
       # The emit fixture's documented steps against the ones it implements
       # (#318). It lives in this job because it needs no toolchain — it is
       # two greps and a `comm` — and the fixture is what almost every
@@ -413,7 +417,7 @@ jobs:
       # Both must ship the licence texts their licences require (#863).
       - run: .github/scripts/check-package-contents.sh
       # The audited unsafe block count documented in SECURITY.md matches the
-      # codebase (#706).
+      # codebase (#706), and there is no unsafe code but those blocks (#864).
       - run: .github/scripts/check-unsafe-blocks.sh
 
   deny:
