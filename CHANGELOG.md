@@ -52,6 +52,13 @@ reads that marker.
 
 ### Fixed
 
+- An empty regex match at the end of a row is reported one past the
+  last cell the text covers, by one rule for every row, as `find` reports
+  a match after a wide character: on six columns `find_all_matches($)`
+  gave `(0, 5, "")` on `abcdef`, the column of `f`, and `(2, 5, "")` on
+  `abcd中`, the second column of `中`, where `ab` gave `(1, 2, "")`. It
+  now gives `(0, 6, "")` and `(2, 6, "")`. A test that expected the last
+  cell's column for such a match should expect the column after it. (#853)
 - The HTML rendering stops a blinking run under `prefers-reduced-motion`.
   The run's `animation` is in its own `style` attribute, which outranks
   every normal declaration from a style sheet, so the `animation:none`
