@@ -47,7 +47,12 @@ CHANGELOG entry.
   the `SO`/`SI` locking shifts, and `ESC N`/`ESC O` (SS2/SS3, one character)
   are modelled; the DEC Special Graphics set (`0`) and the UK set (`A`,
   `£` at `#`) are translated, and every other designation — the alternate
-  ROMs, the other national sets — is acknowledged and reads as ASCII.
+  ROMs, the other national sets, the 96-character ISO Latin-1 set
+  (`ESC - A`, `ESC . A`, `ESC / A` into G1–G3) and the `%` sets
+  (`ESC ( % 5`, DEC Supplemental Graphics, and the others xterm takes at
+  its default VT420 level) — is acknowledged and reads as ASCII. A
+  designation xterm ignores at that level, such as the VT5xx `"` and `&`
+  sets, leaves the set in force.
   `DECSC`/`DECRC` save and restore this state with the cursor, in one
   slot per screen as xterm keeps it, and `?1049h`/`l` save and restore it
   around the alternate screen. xterm's other cursor saves, `CSI s`/`CSI u`

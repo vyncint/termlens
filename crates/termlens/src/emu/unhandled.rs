@@ -466,8 +466,17 @@ impl Callbacks for Unhandled {
         // (`ESC \`), which is not a sequence of its own but the terminator
         // of the OSC, DCS or APC string that came before it — the string
         // parser hands the ESC back and the backslash arrives here.
-        // DECID (`ESC Z`) is a query the responder answers (#833).
-        let designation = matches!(i1, Some(b'(' | b')' | b'*' | b'+')) && i2.is_none();
+        // DECID (`ESC Z`) is a query the responder answers (#833). The
+        // 96-character and `%` designations the tracker takes are the
+        // tracker's too, in the shapes it takes them in (#824).
+        let designation = match (i1, i2) {
+            (Some(b'(' | b')' | b'*' | b'+'), None) => true,
+            (Some(b'(' | b')' | b'*' | b'+'), Some(b'%')) => {
+                matches!(b, b'0' | b'2' | b'3' | b'5' | b'6' | b'=')
+            }
+            (Some(b'-' | b'.' | b'/'), None) => b == b'A',
+            _ => false,
+        };
         if designation || (i1.is_none() && matches!(b, b'H' | b'N' | b'O' | b'Z' | b'\\')) {
             return;
         }

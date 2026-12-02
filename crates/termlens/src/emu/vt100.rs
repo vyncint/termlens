@@ -1974,6 +1974,25 @@ mod tests {
         assert!(s.cell(0, 0).unwrap().style().strikethrough, "{s}");
     }
 
+    /// A 96-character or a `%` designation replaces the set in force, as
+    /// xterm's does, and is not listed: both rows of #824's table draw
+    /// `─q`, whole and split at every byte.
+    #[test]
+    fn a_96_character_or_percent_designation_ends_line_drawing() {
+        for stream in ["\x1b(0q\x1b(%5q\x1b(B", "\x1b)0\x0eq\x1b-Aq\x0f"] {
+            let (whole, bytewise) = whole_and_bytewise(2, 10, 0, stream.as_bytes());
+            for emu in [whole, bytewise] {
+                let s = emu.snapshot();
+                assert_eq!(s.row_text(0).trim_end(), "\u{2500}q", "{stream:?}");
+                assert!(
+                    s.unsupported().is_empty(),
+                    "{stream:?}: {:?}",
+                    s.unsupported()
+                );
+            }
+        }
+    }
+
     /// `ESC ( 0 l q q q k` is a box. Both parsers receive the translated
     /// stream — the snapshot's correspondence check would fail otherwise.
     #[test]

@@ -1023,10 +1023,16 @@ pub(crate) struct SeqTracker {
     /// from every value it could have asked for.
     cursor_style: Option<u8>,
     /// The intermediate byte of the current `ESC <intermediate> <final>`
-    /// sequence — `(` `)` `*` `+` for a G0–G3 designation — so the final
-    /// byte knows which set it designates. Zero once a second intermediate
-    /// makes it something else.
+    /// sequence — `(` `)` `*` `+` for a 94-character G0–G3 designation,
+    /// `-` `.` `/` for a 96-character G1–G3 one — so the final byte knows
+    /// which set it designates. Zero once a second intermediate makes it
+    /// something else, but for the `%` of a 94-character one
+    /// ([`esc_percent`](Self::esc_percent)).
     esc_intermediate: u8,
+    /// The current designation is `ESC ( % F` (or `)`, `*`, `+`): a `%`
+    /// second intermediate, which xterm takes for the DEC Supplemental,
+    /// Portuguese, Turkish and Hebrew sets (#824).
+    esc_percent: bool,
     /// What `ESC ( ) * + Ps` last designated into G0–G3.
     g0: Charset,
     g1: Charset,
@@ -1167,6 +1173,7 @@ impl SeqTracker {
             mouse_encoding: MouseEncoding::Legacy,
             cursor_style: None,
             esc_intermediate: 0,
+            esc_percent: false,
             g0: Charset::Ascii,
             g1: Charset::Ascii,
             g2: Charset::Ascii,
@@ -1711,17 +1718,38 @@ impl SeqTracker {
     /// as ASCII: a designation acknowledged and left untranslated, which is
     /// close enough for every one of them that guessing at the odd position
     /// would be a worse answer than the plain one.
+    ///
+    /// A 96-character set (`ESC - A`, `ESC . A`, `ESC / A` into G1–G3) and
+    /// a `%` one (`ESC ( % 5`) read as ASCII too, for the finals xterm's
+    /// tables take at its default VT420 level: `A`, ISO Latin-1
+    /// Supplemental, after `-`, `.` and `/` (`scs96table`, where the
+    /// others are VT5xx sets or none), and `0`, `2`, `3`, `5`, `6` and `=`
+    /// after `%` (`scs_pct_table`), which `xtermDecodeSCS` makes DEC
+    /// Supplemental Graphics for `5`, and ASCII for the rest at that
+    /// level, since they need a VT5xx or national-replacement mode. Each
+    /// replaces the set in its slot. They kept it, so a slot holding DEC
+    /// Special Graphics went on drawing lines (#824). A final xterm does
+    /// not take leaves the slot as it was, there as here.
     fn designate(&mut self, final_byte: u8) {
-        let set = match final_byte {
-            b'0' => Charset::DecSpecialGraphics,
-            b'A' => Charset::Uk,
-            _ => Charset::Ascii,
+        let set = if self.esc_percent {
+            matches!(final_byte, b'0' | b'2' | b'3' | b'5' | b'6' | b'=').then_some(Charset::Ascii)
+        } else if matches!(self.esc_intermediate, b'-' | b'.' | b'/') {
+            (final_byte == b'A').then_some(Charset::Ascii)
+        } else {
+            Some(match final_byte {
+                b'0' => Charset::DecSpecialGraphics,
+                b'A' => Charset::Uk,
+                _ => Charset::Ascii,
+            })
+        };
+        let Some(set) = set else {
+            return;
         };
         match self.esc_intermediate {
             b'(' => self.g0 = set,
-            b')' => self.g1 = set,
-            b'*' => self.g2 = set,
-            b'+' => self.g3 = set,
+            b')' | b'-' => self.g1 = set,
+            b'*' | b'.' => self.g2 = set,
+            b'+' | b'/' => self.g3 = set,
             _ => {}
         }
     }
@@ -2897,6 +2925,7 @@ impl SeqTracker {
                 }
                 0x20..=0x2f => {
                     self.esc_intermediate = b;
+                    self.esc_percent = false;
                     State::EscIntermediate
                 }
                 ESC => State::Esc,
@@ -3016,9 +3045,19 @@ impl SeqTracker {
             },
             State::EscIntermediate => match b {
                 // A second intermediate makes this something other than a
-                // G0–G3 designation (`ESC % G` selects UTF-8, for one).
+                // G0–G3 designation (`ESC % G` selects UTF-8, for one), but
+                // for the `%` of `ESC ( % 5`, which xterm reads as one
+                // (`scs_pct_table`, #824). The `"` and `&` sets are VT5xx
+                // sets, which xterm at its default VT420 level ignores.
                 0x20..=0x2f => {
-                    self.esc_intermediate = 0;
+                    if b == b'%'
+                        && !self.esc_percent
+                        && matches!(self.esc_intermediate, b'(' | b')' | b'*' | b'+')
+                    {
+                        self.esc_percent = true;
+                    } else {
+                        self.esc_intermediate = 0;
+                    }
                     State::EscIntermediate
                 }
                 ESC => State::Esc,
@@ -4695,6 +4734,38 @@ mod tests {
         // Same for a national set in G2/G3, invoked by the single shift.
         assert_eq!(drawn(b"\x1b*A\x1bNq"), "q");
         assert_eq!(drawn(b"\x1b+A\x1bOq"), "q");
+    }
+
+    /// A 96-character designation (`ESC - A` into G1, `ESC .` G2, `ESC /`
+    /// G3) and a `%` one (`ESC ( % 5`) replace the set in their slot, as
+    /// xterm's `xtermDecodeSCS` does for each final its tables take at its
+    /// default VT420 level: `A` after `-`, `.` and `/` (`scs96table`), and
+    /// `0`, `2`, `3`, `5`, `6` and `=` after `%` (`scs_pct_table`), each
+    /// read as ASCII here. They kept the previous set, and a slot holding
+    /// DEC Special Graphics went on drawing lines (#824). The finals
+    /// xterm's tables do not take, and the VT5xx `"` and `&` sets, change
+    /// nothing, there as here.
+    #[test]
+    fn a_96_character_or_percent_designation_replaces_the_set() {
+        for (seq, expected) in [
+            (&b"\x1b(0\x1b(%5q"[..], "q"),
+            (b"\x1b(0\x1b(%=q", "q"),
+            (b"\x1b)0\x0e\x1b-Aq", "q"),
+            (b"\x1b*0\x1b.A\x1bNq", "q"),
+            (b"\x1b+0\x1b/A\x1bOq", "q"),
+            (b"\x1b+0\x1b+%6\x1bOq", "q"),
+            // Not taken: the slot keeps its set.
+            (b"\x1b)0\x0e\x1b-Bq", "\u{2500}"),
+            (b"\x1b)0\x0e\x1b-0q", "\u{2500}"),
+            (b"\x1b(0\x1b(%8q", "\u{2500}"),
+            (b"\x1b(0\x1b(\"4q", "\u{2500}"),
+            (b"\x1b(0\x1b(&5q", "\u{2500}"),
+            (b"\x1b(0\x1b(%%5q", "\u{2500}"),
+            // A 96-character set names no G0, and `-` is G1's alone.
+            (b"\x1b(0\x1b-Aq", "\u{2500}"),
+        ] {
+            assert_eq!(drawn(seq), expected, "{seq:?}");
+        }
     }
 
     #[test]

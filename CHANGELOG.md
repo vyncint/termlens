@@ -78,6 +78,13 @@ reads that marker.
 
 ### Fixed
 
+- A 96-character designation (`ESC - A`, `ESC . A`, `ESC / A`) and a
+  `%` one (`ESC ( % 5` and the other finals xterm takes at its default
+  level) replace the set in their slot and read as ASCII, as
+  `docs/LIMITATIONS.md` says of every designation but `0` and `A`. They
+  kept the previous set, so a program that left line drawing that way
+  went on drawing box characters, and `Screen::unsupported()` listed
+  them. (#824)
 - A change of size ends origin mode (`DECOM`) with the scroll margins, as
   xterm's resize does, and leaves the cursor where it was. Origin mode
   stayed on, so once the program set a new region, `CUP 1;1` drew at
