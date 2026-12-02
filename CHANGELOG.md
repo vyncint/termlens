@@ -108,6 +108,17 @@ reads that marker.
   termlens kept the character whole and inserted the blank after it,
   `漢 x`. A test that expected the character after such an insert should
   expect blanks in its place. (#822)
+- The scroll region and origin mode move the cursor as xterm's do.
+  `DECSTBM` homes the cursor to row 0 outside origin mode, where it went
+  to the top margin, and a region whose bottom is not below its top is
+  ignored, where it removed the region. `CUD`, `CNL`, `CUU` and `CPL`
+  from outside the region stop at its near margin, where they went on to
+  the screen's edge. `RI` above the region moves the cursor up and
+  scrolls nothing, where at row 0 it scrolled the region down. And `VPA`
+  under origin mode counts from the top margin and stops at the bottom
+  one, where it counted from row 0. A test that expected the old
+  positions should expect xterm's: a program that writes a header with
+  `CSI 3;5 r` then text now draws it at the top-left. (#821)
 
 ### Fixed
 

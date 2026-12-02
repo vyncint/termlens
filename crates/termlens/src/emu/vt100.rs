@@ -984,7 +984,36 @@ impl Vt100Emulator {
     /// so the shadow keeps the same shape.
     fn carry_out(&mut self, motion: Motion, last: &[u8]) {
         let screen = self.parser.screen();
+        let (_, cols) = size(screen);
         let (row, col) = screen.cursor_position();
+        let (top, bottom) = (self.tracker.top_margin(), self.tracker.bottom_margin());
+        let origin = self.tracker.origin_mode();
+        // The column a vertical motion keeps, and the row xterm's leaves
+        // the cursor on, when vt100's would differ: from outside the
+        // region xterm stops at the near margin where vt100 goes on to
+        // the screen's edge, and under origin mode VPA counts from the top
+        // margin where vt100 counts from row 0. Inside the region and
+        // outside origin mode vt100 already does what xterm does.
+        let col_kept = col.min(cols - 1);
+        let vertical = match motion {
+            Motion::Up(n) | Motion::PrevLine(n) if row > bottom => {
+                Some(row.saturating_sub(n).max(top))
+            }
+            Motion::Down(n) | Motion::NextLine(n) if row < top => {
+                Some(row.saturating_add(n).min(bottom))
+            }
+            Motion::Row(n) if origin => Some((n - 1).saturating_add(top).min(bottom)),
+            _ => None,
+        };
+        if let Some(to) = vertical {
+            let col = match motion {
+                Motion::NextLine(_) | Motion::PrevLine(_) => 0,
+                _ => col_kept,
+            };
+            self.feed(CSI_IGNORED);
+            self.move_to(to, col);
+            return;
+        }
         match motion {
             Motion::InsertChars(n) => {
                 // xterm's `InsertChar` (util.c 1887) repairs a wide
@@ -1006,7 +1035,37 @@ impl Vt100Emulator {
                     self.feed(last);
                 }
             }
+            // Above the region xterm's `RI` is `CursorUp`, which stops at
+            // row 0; vt100 scrolled the region down from there. The escape
+            // is taken from vt100 as `IND`'s is.
+            Motion::ReverseIndex if row < top => {
+                self.feed(ESC_IGNORED);
+                self.move_to(row.saturating_sub(1), col_kept);
+            }
+            // An ignored region is ignored whole, the cursor included. A
+            // region set homes the cursor to row 0 outside origin mode;
+            // vt100 homes it to the top margin, where origin mode puts it.
+            Motion::Margins { valid: false } => self.feed(CSI_IGNORED),
+            Motion::Margins { valid: true } => {
+                self.feed(last);
+                if !origin {
+                    self.feed(b"\x1b[H");
+                }
+            }
+            Motion::Up(_)
+            | Motion::Down(_)
+            | Motion::NextLine(_)
+            | Motion::PrevLine(_)
+            | Motion::Row(_)
+            | Motion::ReverseIndex => self.feed(last),
         }
+    }
+
+    /// Move the cursor to `row`, `col` of the screen, whatever the margins
+    /// and origin mode: vt100's `VPA` and `CHA` count from the top-left
+    /// corner in every mode.
+    fn move_to(&mut self, row: u16, col: u16) {
+        self.feed(format!("\x1b[{}d\x1b[{}G", row + 1, col + 1).as_bytes());
     }
 }
 
@@ -3219,7 +3278,16 @@ mod tests {
                     // xterm's: at a pending wrap, from the last column
                     // (#809).
                     let pending = raw.screen().cursor_position().1 >= cols;
-                    raw.process(piece.as_bytes());
+                    // And sets a region as xterm does: one whose bottom is
+                    // not below its top is ignored, and a region set homes
+                    // the cursor to row 0 (#821).
+                    let region = piece.ends_with('r');
+                    if !region || piece == "\x1b[r" || rows > 2 {
+                        raw.process(piece.as_bytes());
+                        if region {
+                            raw.process(b"\x1b[H");
+                        }
+                    }
                     if piece == "\x1b[K" && pending {
                         raw.process(format!("\x1b[{cols}G\x1b[K").as_bytes());
                     }
@@ -5371,9 +5439,10 @@ mod tests {
                 (3, 0),
             ),
             // A resize clears the region, and a region that is no region
-            // leaves the whole screen one.
+            // is ignored, as xterm ignores it (#821): the one before stays.
             ("\x1b[1;2r\x1b[3;3rRESIZE\x1b[4;5H\x1b[LX", (3, 0)),
-            ("\x1b[1;2r\x1b[3;3r\x1b[4;5H\x1b[LX", (3, 0)),
+            ("\x1b[1;2r\x1b[3;3r\x1b[4;5H\x1b[LX", (3, 4)),
+            ("\x1b[3;3r\x1b[4;5H\x1b[LX", (3, 0)),
             ("\x1b[1;2r\x1b[4;5H\x1b[LX", (3, 4)),
         ] {
             let (before, after) = stream.split_once("RESIZE").unwrap_or((stream, ""));
@@ -5500,6 +5569,112 @@ mod tests {
         assert_eq!(s.cell(0, 0).unwrap().style().bg, Color::Indexed(1), "{s}");
     }
 
+    /// The scroll region and origin mode move the cursor as xterm's do
+    /// (#821): `DECSTBM` sets a region only when its bottom is below its
+    /// top and homes to row 0 outside origin mode (`CASE_DECSTBM`,
+    /// charproc.c 4773); `CUD`, `CUU`, `CNL` and `CPL` stop at the near
+    /// margin from outside the region (`CursorDown` and `CursorUp`,
+    /// cursor.c 251 and 271); `RI` above the region is `CursorUp`
+    /// (`RevIndex`, cursor.c 319); and `VPA` under origin mode counts from
+    /// the top margin and stops at the bottom one (`CASE_VPA`, charproc.c
+    /// 3952). One case per row of the issue's table, on 10x6.
+    #[test]
+    fn the_scroll_region_and_origin_mode_move_the_cursor_as_xterm_does() {
+        let rows = "0\r\n1\r\n2\r\n3\r\n4\r\n5";
+        for (stream, text, cursor) in [
+            // a
+            ("top\x1b[3;5rX".to_owned(), "Xop\n\n\n\n\n", (0, 1)),
+            // b
+            (
+                format!("{rows}\x1b[2;4r\x1b[4;4r\x1b[4;1H\nX"),
+                "0\n2\n3\nX\n4\n5",
+                (3, 1),
+            ),
+            (
+                format!("{rows}\x1b[2;4r\x1b[9;99r\x1b[4;1H\nX"),
+                "0\n2\n3\nX\n4\n5",
+                (3, 1),
+            ),
+            // c
+            (
+                "\x1b[3;4r\x1b[1;1H\x1b[10BX".to_owned(),
+                "\n\n\nX\n\n",
+                (3, 1),
+            ),
+            (
+                "\x1b[2;3r\x1b[6;1H\x1b[10AX".to_owned(),
+                "\nX\n\n\n\n",
+                (1, 1),
+            ),
+            (
+                "\x1b[3;4r\x1b[1;5H\x1b[10EX".to_owned(),
+                "\n\n\nX\n\n",
+                (3, 1),
+            ),
+            (
+                "\x1b[2;3r\x1b[6;5H\x1b[10FX".to_owned(),
+                "\nX\n\n\n\n",
+                (1, 1),
+            ),
+            // From inside the region the margins stop them, as before.
+            (
+                "\x1b[2;3r\x1b[2;1H\x1b[10BX".to_owned(),
+                "\n\nX\n\n\n",
+                (2, 1),
+            ),
+            (
+                "\x1b[2;3r\x1b[3;1H\x1b[10AX".to_owned(),
+                "\nX\n\n\n\n",
+                (1, 1),
+            ),
+            // d
+            (
+                format!("{rows}\x1b[3;5r\x1b[1;1H\x1bM"),
+                "0\n1\n2\n3\n4\n5",
+                (0, 0),
+            ),
+            (
+                format!("{rows}\x1b[3;5r\x1b[2;3H\x1bMX"),
+                "0 X\n1\n2\n3\n4\n5",
+                (0, 3),
+            ),
+            // At the top margin it still scrolls the region.
+            (
+                format!("{rows}\x1b[3;5r\x1b[3;1H\x1bM"),
+                "0\n1\n\n2\n3\n5",
+                (2, 0),
+            ),
+            // e
+            (
+                "\x1b[3;5r\x1b[?6h\x1b[1dX".to_owned(),
+                "\n\nX\n\n\n",
+                (2, 1),
+            ),
+            (
+                "\x1b[3;5r\x1b[?6h\x1b[9dX".to_owned(),
+                "\n\n\n\nX\n",
+                (4, 1),
+            ),
+            ("\x1b[3;5r\x1b[1dX".to_owned(), "X\n\n\n\n\n", (0, 1)),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(6, 10, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert_eq!(s.text(), text, "{stream:?}: {s}");
+            assert_eq!((s.cursor().0, s.cursor().1), cursor, "{stream:?}: {s}");
+            assert!(
+                s.unsupported().is_empty(),
+                "{stream:?}: {:?}",
+                s.unsupported()
+            );
+        }
+        // The report counts from the margin xterm's `DECSTBM` left set,
+        // under origin mode: an ignored region leaves the one before.
+        let emu = emu_with_size(6, 10, b"\x1b[2;4r\x1b[4;4r\x1b[?6h\x1b[2;3H");
+        assert_eq!(emu.reported_position(), (1, 2));
+        assert_eq!(emu.snapshot().cursor(), (2, 2, true));
+    }
+
     /// Random short streams of the motions and edits the emulator carries
     /// out itself (#814, #820, #821, #822), mixed with text, wide
     /// characters, controls and SGR, fed whole and a character at a time:
@@ -5522,6 +5697,18 @@ mod tests {
             "\x1b[@",
             "\x1b[2@",
             "\x1b[3;2H",
+            "\x1b[2;3r",
+            "\x1b[3;3r",
+            "\x1b[r",
+            "\x1b[?6h",
+            "\x1b[?6l",
+            "\x1b[3A",
+            "\x1b[3B",
+            "\x1b[2E",
+            "\x1b[2F",
+            "\x1b[2d",
+            "\x1b[9d",
+            "\x1bM",
         ];
         let mut seed: u64 = 0x0814_0820_0821_0822;
         let mut next = move |n: usize| {

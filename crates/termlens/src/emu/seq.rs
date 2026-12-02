@@ -308,6 +308,34 @@ pub(crate) enum Motion {
     /// `ICH` (`CSI Ps @`): insert `n` blank cells at the cursor. xterm
     /// erases a wide character the cursor splits first (#822).
     InsertChars(u16),
+    /// `CUU` (`CSI Ps A`): up `n` rows. xterm stops at the top margin
+    /// unless the cursor starts above it (`CursorUp`, cursor.c 271);
+    /// vt100 stops there only from inside the region (#821).
+    Up(u16),
+    /// `CUD` (`CSI Ps B`): down `n` rows, stopping at the bottom margin
+    /// unless the cursor starts below it (`CursorDown`, cursor.c 251).
+    Down(u16),
+    /// `CNL` (`CSI Ps E`): [`Down`](Self::Down) and a carriage return
+    /// (`CursorNextLine`, cursor.c 527).
+    NextLine(u16),
+    /// `CPL` (`CSI Ps F`): [`Up`](Self::Up) and a carriage return.
+    PrevLine(u16),
+    /// `VPA` (`CSI Ps d`): to row `n`, counted from one. xterm counts it
+    /// from the top margin under origin mode and clamps it to the bottom
+    /// one (`CASE_VPA` through `CursorSet`, charproc.c 3952); vt100 counts
+    /// from the top of the screen whatever the mode (#821).
+    Row(u16),
+    /// `RI` (`ESC M`). xterm scrolls only at the top margin, and above
+    /// the region it is `CursorUp` (`RevIndex`, cursor.c 319); vt100
+    /// scrolled the region from row 0 above it (#821).
+    ReverseIndex,
+    /// `DECSTBM` (`CSI Pt ; Pb r`). xterm sets a region only when its
+    /// bottom is below its top, ignores the sequence otherwise, and homes
+    /// the cursor to row 0 outside origin mode (`CASE_DECSTBM`, charproc.c
+    /// 4773). vt100 took an invalid region for none and homed to the top
+    /// margin (#821). `valid` is xterm's test, which the tracker has
+    /// already applied to the margins it holds.
+    Margins { valid: bool },
 }
 
 /// Which glyph set a G0–G3 designation currently names.
@@ -343,7 +371,9 @@ struct SavedCharsets {
 /// region (#686). They follow vt100's rules rather than xterm's wherever
 /// the two differ, since a report is read back as a `CUP` that vt100
 /// carries out, and vt100 decides whether a line moves: a region per grid,
-/// `1049` clearing the alternate grid's, a resize clearing both.
+/// `1049` clearing the alternate grid's, a resize clearing both. The one
+/// exception is `DECSTBM` itself, which follows xterm's rule: the emulator
+/// keeps a region xterm ignores from vt100, so the two agree (#821).
 /// The charset slot is xterm's `screen->sc[screen->whichBuf]`, one per
 /// screen, so a restore on the main screen never reads what the alternate
 /// screen saved (#685).
@@ -1281,6 +1311,12 @@ impl SeqTracker {
         self.frame().bottom.unwrap_or(self.rows - 1)
     }
 
+    /// The top margin of the screen on display, 0-based: the region's
+    /// first row, or 0 with no region set.
+    pub(crate) fn top_margin(&self) -> u16 {
+        self.frame().top
+    }
+
     /// Whether origin mode (`DECOM`) is set on the screen on display.
     pub(crate) fn origin_mode(&self) -> bool {
         self.frame().origin
@@ -1329,11 +1365,13 @@ impl SeqTracker {
         frame.origin = frame.saved_origin;
     }
 
-    /// `DECSTBM` (`CSI Pt ; Pb r`), read as vt100 reads it: an omitted or
-    /// zero margin is the screen's edge, a bottom past the screen is its
-    /// last row, and a region that does not have its top above its bottom
-    /// is no region at all.
-    fn set_margins(&mut self) {
+    /// `DECSTBM` (`CSI Pt ; Pb r`), read as xterm reads it (`CASE_DECSTBM`,
+    /// charproc.c 4773): an omitted or zero margin is the screen's edge, a
+    /// bottom past the screen is its last row, and a region that does not
+    /// have its top above its bottom is ignored, leaving the region as it
+    /// was. vt100 took that one for no region at all, and the emulator now
+    /// keeps it from vt100 (#821). Returns whether the region was set.
+    fn set_margins(&mut self) -> bool {
         let given = |param: u32, default: u16| match u16::try_from(param).unwrap_or(u16::MAX) {
             0 => default,
             value => value,
@@ -1349,12 +1387,12 @@ impl SeqTracker {
             given(self.csi_second_param, self.rows)
         };
         let (top, bottom) = (top - 1, (bottom - 1).min(self.rows - 1));
+        if top >= bottom {
+            return false;
+        }
         let frame = self.frame_mut();
-        (frame.top, frame.bottom) = if top < bottom {
-            (top, Some(bottom))
-        } else {
-            (0, None)
-        };
+        (frame.top, frame.bottom) = (top, Some(bottom));
+        true
     }
 
     /// Set or reset one of the modes that move a [`ScreenFrame`], in vt100's
@@ -2042,7 +2080,10 @@ impl SeqTracker {
         // of 2026, whose Begin returns from a list that names one of these
         // too.
         match (self.csi_prefix, b) {
-            (0, b'r') => self.set_margins(),
+            (0, b'r') => {
+                let valid = self.set_margins();
+                return SeqEvent::Motion(Motion::Margins { valid });
+            }
             // SCOSC / SCORC. With a parameter `CSI s` is DECSLRM in xterm
             // and `CSI u` belongs to kitty's keyboard protocol.
             (0, b's') if params_empty => self.save_charsets(),
@@ -2184,8 +2225,14 @@ impl SeqTracker {
                 }
                 b'I' => return SeqEvent::Tabs(TabOp::Forward(count)),
                 b'Z' => return SeqEvent::Tabs(TabOp::Back(count)),
-                // ICH by its first parameter, as vt100 and xterm read it.
+                // ICH and the vertical motions by their first parameter,
+                // as vt100 and xterm read them.
                 b'@' => return SeqEvent::Motion(Motion::InsertChars(count)),
+                b'A' => return SeqEvent::Motion(Motion::Up(count)),
+                b'B' => return SeqEvent::Motion(Motion::Down(count)),
+                b'E' => return SeqEvent::Motion(Motion::NextLine(count)),
+                b'F' => return SeqEvent::Motion(Motion::PrevLine(count)),
+                b'd' => return SeqEvent::Motion(Motion::Row(count)),
                 // ED 3, erase the saved lines. vt100 reads the first
                 // parameter alone, and so does this.
                 b'J' if ps == 3 => return SeqEvent::ScrollbackErased,
@@ -3051,6 +3098,12 @@ impl SeqTracker {
                     event = SeqEvent::Index {
                         next_line: b == b'E',
                     };
+                    State::Ground
+                }
+                // RI, which the emulator carries out where it differs from
+                // vt100's (#821).
+                b'M' => {
+                    event = SeqEvent::Motion(Motion::ReverseIndex);
                     State::Ground
                 }
                 // DECID, the VT100's DA1 (#833).
