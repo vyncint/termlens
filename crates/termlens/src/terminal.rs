@@ -6,7 +6,7 @@
 //! the test thread. Screens are immutable snapshots taken under that lock,
 //! so no output is ever lost between two waits.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 // The asciicast header is assembled key by key because two of its keys
@@ -862,20 +862,77 @@ struct RecordingState {
     frames: VecDeque<(Duration, Screen)>,
     cells: usize,
     budget: usize,
+    /// The image data the frames hold, each payload once: the frames share
+    /// it through `Arc`s, keyed by the data's address and length, with how
+    /// many frames hold each. An address cannot be reused while a frame
+    /// here keeps the allocation alive, and the entry goes with the last.
+    images: HashMap<(usize, usize), usize>,
+    image_bytes: usize,
+    /// [`TerminalBuilder::capture_graphics`]: the recording keeps no more
+    /// image data than the terminal does (#855).
+    image_budget: usize,
     dropped: u64,
 }
 
 impl RecordingState {
+    fn new(budget: usize, image_budget: usize) -> Self {
+        Self {
+            started: Instant::now(),
+            frames: VecDeque::new(),
+            cells: 0,
+            budget,
+            images: HashMap::new(),
+            image_bytes: 0,
+            image_budget,
+            dropped: 0,
+        }
+    }
+
     fn push(&mut self, frame: Screen) {
-        let cells = usize::from(frame.cols()) * usize::from(frame.rows());
-        while !self.frames.is_empty() && self.cells + cells > self.budget {
+        self.cells += usize::from(frame.cols()) * usize::from(frame.rows());
+        self.hold_images(&frame, true);
+        self.frames.push_back((self.started.elapsed(), frame));
+        // Oldest first, on both bounds, and never the frame just pushed: a
+        // frame larger than the cell budget alone is kept, as it always was,
+        // and its images are within `capture_graphics` already, since the
+        // terminal's own log is.
+        //
+        // Every frame holds the graphics log as it stood (#855), and with
+        // it each image's data; cells alone left a recording of an
+        // image-heavy application holding every image it showed, far past
+        // the capture bound the terminal keeps.
+        while self.frames.len() > 1
+            && (self.cells > self.budget || self.image_bytes > self.image_budget)
+        {
             if let Some((_, gone)) = self.frames.pop_front() {
                 self.cells -= usize::from(gone.cols()) * usize::from(gone.rows());
+                self.hold_images(&gone, false);
                 self.dropped += 1;
             }
         }
-        self.cells += cells;
-        self.frames.push_back((self.started.elapsed(), frame));
+    }
+
+    /// Count `frame`'s image data in, or out, once per distinct payload.
+    fn hold_images(&mut self, frame: &Screen, hold: bool) {
+        for payload in frame.graphics().payloads() {
+            let Some(data) = payload.data() else {
+                continue;
+            };
+            let key = (data.as_ptr() as usize, data.len());
+            if hold {
+                let holders = self.images.entry(key).or_insert(0);
+                if *holders == 0 {
+                    self.image_bytes += data.len();
+                }
+                *holders += 1;
+            } else if let Some(holders) = self.images.get_mut(&key) {
+                *holders -= 1;
+                if *holders == 0 {
+                    self.images.remove(&key);
+                    self.image_bytes -= data.len();
+                }
+            }
+        }
     }
 }
 
@@ -1037,8 +1094,10 @@ impl Recording {
         self.frames.is_empty()
     }
 
-    /// Frames dropped to stay within [`TerminalBuilder::record_budget`] —
-    /// the oldest ones, so the recording is honest about being a tail.
+    /// Frames dropped to stay within [`TerminalBuilder::record_budget`], or
+    /// within [`TerminalBuilder::capture_graphics`] for the image data the
+    /// frames keep — the oldest ones, so the recording is honest about being
+    /// a tail.
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.dropped
@@ -2140,6 +2199,12 @@ impl TerminalBuilder {
     /// The default is 4 MiB. `0` keeps no data at all — the counters and
     /// every declared fact stay exact, which is all a test that only asks
     /// "did an image go out?" ever reads.
+    ///
+    /// The bound holds for a [`record`](Terminal::record)ing too. Every
+    /// recorded frame keeps the images the terminal held when it completed,
+    /// so a recording drops its oldest frames, and reports them dropped, to
+    /// keep no more image data than this across all its frames, each image
+    /// counted once however many frames share it.
     #[must_use]
     pub fn capture_graphics(mut self, bytes: usize) -> Self {
         self.capture_graphics = bytes;
@@ -2151,6 +2216,11 @@ impl TerminalBuilder {
     /// reported as dropped. The default, two million cells, is about a
     /// thousand 80x24 frames; an animation test wants a few, a session
     /// recording wants them all and knows how long it runs.
+    ///
+    /// A recorded frame keeps the inline images the terminal held when it
+    /// completed, as well as its cells. Their data is bounded by
+    /// [`capture_graphics`](Self::capture_graphics), not by this: the
+    /// oldest frames are dropped for whichever bound is passed first.
     #[must_use]
     pub fn record_budget(mut self, cells: usize) -> Self {
         self.record_budget = cells;
@@ -2535,6 +2605,7 @@ impl TerminalBuilder {
             frame_cursor_resize: None,
             last_frame: None,
             record_budget: self.record_budget,
+            capture_graphics: self.capture_graphics,
             cell_size: self.cell_size,
             mouse_held: Vec::new(),
         })
@@ -3199,6 +3270,9 @@ pub struct Terminal {
     last_frame: Option<Screen>,
     /// The builder's recording budget, handed to each `record()`.
     record_budget: usize,
+    /// The builder's graphics capture budget, which bounds a recording's
+    /// image data too (#855).
+    capture_graphics: usize,
     /// Declared pixels per cell, kept so a resize can recompute the PTY's
     /// pixel geometry rather than silently dropping it.
     cell_size: Option<(u16, u16)>,
@@ -3275,19 +3349,17 @@ impl Terminal {
     ///
     /// The recorder receives what the frame ring receives: complete DEC 2026
     /// synchronized updates, and only those. Bounded by
-    /// [`record_budget`](TerminalBuilder::record_budget), oldest frames
-    /// dropped and the drop reported. The recorder holds no borrow of the
+    /// [`record_budget`](TerminalBuilder::record_budget) in cells and by
+    /// [`capture_graphics`](TerminalBuilder::capture_graphics) in the image
+    /// data the frames keep, oldest frames dropped and the drop reported. The recorder holds no borrow of the
     /// terminal; drive the application as usual while it runs, and drop it
     /// — or [`stop`](Recorder::stop) it — when the recording is over; a
     /// recorder that goes out of scope stops collecting.
     pub fn record(&mut self) -> Recorder {
-        let state = Arc::new(Mutex::new(RecordingState {
-            started: Instant::now(),
-            frames: VecDeque::new(),
-            cells: 0,
-            budget: self.record_budget,
-            dropped: 0,
-        }));
+        let state = Arc::new(Mutex::new(RecordingState::new(
+            self.record_budget,
+            self.capture_graphics,
+        )));
         let started = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .ok()

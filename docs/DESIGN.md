@@ -956,7 +956,9 @@ Rules:
    composited onto the grid, so nothing termlens reports about the screen
    changes because an image was decoded. Retention is bounded like scrollback
    (4 MiB and 512 payloads by default, `TerminalBuilder::capture_graphics`),
-   and a payload past the bound reports `None` data and refuses to decode
+   and a recording keeps no more image data than that across its frames,
+   each of which holds the log as it stood: it drops its oldest frames,
+   reported, to stay within it (#855). A payload past the bound reports `None` data and refuses to decode
    with `DecodeError::NotCaptured` rather than handing back a prefix that
    would decode into a plausible-looking wrong picture. `f=100` (PNG) is
    refused for the same reason a guessed query reply is: termlens carries no

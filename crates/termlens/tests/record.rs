@@ -451,6 +451,91 @@ fn the_asciicast_header_describes_the_recorded_terminal() -> termlens::Result<()
     Ok(())
 }
 
+/// A recorded frame holds the terminal's graphics log as it stood, and with
+/// it every image's data, so a running recorder kept every image the
+/// application sent while the terminal kept only `capture_graphics` of
+/// them (#855). The recording is bounded by the same budget, counting each
+/// image once however many frames share it, and drops its oldest frames,
+/// reported, to stay within it.
+///
+/// Small by design, as a test of a bound must be: twenty 1 KiB images
+/// against a 4 KiB budget, 20 KiB held at worst.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY does not forward kitty or sixel payloads, and closes a DEC 2026 bracket before the content it wrapped (#149)"
+)]
+fn a_recording_keeps_no_more_image_data_than_capture_graphics() -> termlens::Result<()> {
+    const BUDGET: usize = 4096;
+    const FRAMES: usize = 20;
+    let image = "A".repeat(1024);
+    // Each repaint a DEC 2026 update carrying one quiet kitty transmission.
+    let repaints: Vec<String> = (1..=FRAMES)
+        .map(|k| format!(r"\e[?2026h\e[1;1Hframe {k}\e_Ga=t,f=100,q=2,i={k};{image}\e\\\e[?2026l"))
+        .collect();
+    let mut steps = vec!["--wait"];
+    for repaint in &repaints {
+        steps.extend(["--raw", repaint]);
+    }
+    steps.extend([" END", "--wait"]);
+    let mut t = emit(Terminal::builder().capture_graphics(BUDGET), &steps)?;
+    let rec = t.record();
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("END"))?;
+    let recording = rec.stop()?;
+
+    let held_by_terminal: usize = t
+        .screen()
+        .graphics()
+        .payloads()
+        .iter()
+        .filter_map(|p| p.data())
+        .map(<[u8]>::len)
+        .sum();
+    assert!(
+        held_by_terminal > 0 && held_by_terminal <= BUDGET,
+        "the terminal keeps images within its budget: {held_by_terminal}"
+    );
+
+    // Distinct payloads, by the address of their data, as the frames share
+    // them through `Arc`s.
+    let mut held = std::collections::HashSet::new();
+    let mut bytes = 0;
+    for (_, frame) in recording.frames() {
+        for payload in frame.graphics().payloads() {
+            if let Some(data) = payload.data() {
+                if held.insert(data.as_ptr()) {
+                    bytes += data.len();
+                }
+            }
+        }
+    }
+    assert!(
+        bytes <= BUDGET,
+        "the recording holds {bytes} bytes of image data in {} images over {} frames, \
+         {} dropped; capture_graphics is {BUDGET}",
+        held.len(),
+        recording.len(),
+        recording.dropped()
+    );
+    assert!(recording.dropped() > 0, "the drop is reported");
+    assert_eq!(
+        recording.len() + usize::try_from(recording.dropped()).unwrap(),
+        FRAMES,
+        "every frame is kept or counted as dropped"
+    );
+    let last = &recording
+        .frames()
+        .last()
+        .expect("the newest frame is kept")
+        .1;
+    assert!(last.contains(&format!("frame {FRAMES}")), "{last}");
+
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 /// Live heap bytes in this test process, for the dropped-recorder test
 /// below.
 ///

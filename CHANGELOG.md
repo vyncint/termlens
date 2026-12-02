@@ -171,6 +171,13 @@ reads that marker.
   satisfied passed on it. A timeout while that update is still open
   names it. An update a hard reset closes without a frame leaves the
   next frame offered. (#836)
+- A running `Recorder` no longer keeps every image the application sent.
+  Each recorded frame holds the graphics log as it stood, so a recording
+  of 400 repaints each carrying a 1 MiB image held 400 MiB while the
+  terminal kept 4. A recording now keeps no more image data than
+  `capture_graphics` across its frames, each image counted once, and
+  drops its oldest frames, counted in `Recording::dropped()`, to stay
+  within it. (#855)
 
 ## [0.11.11] - 2026-11-25
 
