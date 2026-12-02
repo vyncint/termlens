@@ -390,8 +390,9 @@ pub(super) const SHADOW_SGR_PARAMS: &[u16] = &[5, 6, 8, 9, 25, 28, 29];
 /// the extended colours vt100 reads in that form: the shadow carries none
 /// (#688), so `^[[5:6m` is a gap too. The extended colours are read as
 /// vt100 reads them, a form and its arguments together, and one vt100
-/// cannot read — no colour form, an index or a channel past 255, an
-/// argument missing — is a gap.
+/// cannot read — no colour form, an argument missing — is a gap. One with
+/// an index or a channel past 255 does not get here: the emulator drops
+/// it before vt100 reads the SGR, as xterm ignores it (#823).
 fn sgr_honoured(params: &[&[u16]]) -> bool {
     let byte = |value: u16| value <= u16::from(u8::MAX);
     let mut rest = params;

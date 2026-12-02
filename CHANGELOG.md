@@ -52,6 +52,11 @@ reads that marker.
 
 ### Fixed
 
+- An extended colour with an index or a channel past 255 (`38;5;256`,
+  `48;2;300;0;0`, either form) is ignored and the rest of the SGR
+  applies, as xterm applies it: `CSI 38;5;256;1 m` draws bold and keeps
+  the colour in force. Every parameter after such a colour was lost, and
+  `Screen::unsupported()` named nothing. (#823)
 - `Screen::unsupported()` lists a parameter the application left empty
   as empty: `CSI 22 ; t` is `^[[22;t`, `CSI ; 5 h` is `^[[;5h`. Every
   empty parameter but a sole one was listed as a `0` the application

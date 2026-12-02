@@ -1784,6 +1784,42 @@ mod tests {
         assert!(!y.conceal && !y.strikethrough);
     }
 
+    /// vt100 gives up on the whole SGR at an extended colour whose index or
+    /// channel does not fit a byte, so every parameter after it was lost,
+    /// and nothing was listed. xterm's `parse_extended_colors`
+    /// (charproc.c 2122) consumes the colour's values, leaves the colour as
+    /// it was, and goes on to the next parameter (#823). Whole and split at
+    /// every byte.
+    #[test]
+    fn an_out_of_range_colour_is_ignored_and_the_rest_of_the_sgr_applies() {
+        for (sgr, bold, underline) in [
+            ("\x1b[38;5;256;1m", true, false),
+            ("\x1b[38;2;300;0;0;1m", true, false),
+            ("\x1b[48;5;999;4m", false, true),
+            ("\x1b[38:5:256;1m", true, false),
+            ("\x1b[38:2::0:0:256;4m", false, true),
+            ("\x1b[1;48;2;0;65535;0m", true, false),
+            ("\x1b[38;5;99999;4;48;5;256;1m", true, true),
+            // Nothing but the colour: nothing changes, not even a reset.
+            ("\x1b[38;5;256m", false, false),
+        ] {
+            let stream = format!("\x1b[31;42m{sgr}X");
+            let (whole, bytewise) = whole_and_bytewise(2, 10, 0, stream.as_bytes());
+            for emu in [whole, bytewise] {
+                let s = emu.snapshot();
+                let style = *s.cell(0, 0).unwrap().style();
+                assert_eq!(
+                    (style.bold, style.underline),
+                    (bold, underline),
+                    "{sgr:?}: {style:?}"
+                );
+                assert_eq!(style.fg, Color::Indexed(1), "{sgr:?}");
+                assert_eq!(style.bg, Color::Indexed(2), "{sgr:?}");
+                assert!(s.unsupported().is_empty(), "{sgr:?}: {:?}", s.unsupported());
+            }
+        }
+    }
+
     #[test]
     fn colon_form_rgb_colours_match_semicolon_form() {
         let emu = emu_with(b"\x1b[38;2;10;20;30mA\x1b[0m\x1b[38:2::10:20:30mB");

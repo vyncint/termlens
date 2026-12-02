@@ -465,13 +465,26 @@ fn dispatch(
 /// `58;5;0` a reset. As one parameter it is skipped whole, and the
 /// sequence is still recorded as one nobody honoured (#579). crossterm
 /// writes the semicolon form for `SetUnderlineColor`.
+///
+/// And an extended colour (`38`, `48`, in either form) with an index or a
+/// channel past 255 is dropped. vt100 returns from the whole SGR when a
+/// value does not fit a byte, so every parameter after it was lost: in
+/// `38;5;256;1` the bold. xterm's `parse_extended_colors` (charproc.c
+/// 2122) consumes the colour's values, leaves the colour as it was when
+/// one is out of range (`okIndexedColor`, and its `< 256` checks for a
+/// channel), and goes on to the next parameter (#823). An SGR with nothing
+/// left becomes [`SGR_IGNORED`], which no parser carries out: an empty one
+/// would be a reset.
 fn normalize_for_grid(seq: &[u8]) -> Option<Vec<u8>> {
     let params = seq.get(2..seq.len().checked_sub(1)?)?;
     if !params.iter().all(|&b| plain_param(b)) {
         return None;
     }
-    // The common case, checked without allocating: neither form is here.
-    if !params.contains(&b':') && !params.split(|&b| b == b';').any(|group| group == b"58") {
+    // The common case, checked without allocating: no form is here.
+    if !params.contains(&b':')
+        && !params.split(|&b| b == b';').any(|group| group == b"58")
+        && !has_wide_colour(params)
+    {
         return None;
     }
 
@@ -501,6 +514,23 @@ fn normalize_for_grid(seq: &[u8]) -> Option<Vec<u8>> {
                 continue;
             }
         }
+        if matches!(group, b"38" | b"48") {
+            let arguments = match groups.get(next).copied() {
+                Some(b"5") => 2,
+                Some(b"2") => 4,
+                _ => 0,
+            };
+            let end = (next + arguments).min(groups.len());
+            if groups[next.min(end)..end]
+                .iter()
+                .skip(1)
+                .any(|v| past_a_byte(v))
+            {
+                next = end;
+                changed = true;
+                continue;
+            }
+        }
         let parts: Vec<&[u8]> = group.split(|&b| b == b':').collect();
         let replacement = match parts.as_slice() {
             [first @ (b"38" | b"48"), b"2", b"", red, green, blue]
@@ -511,7 +541,10 @@ fn normalize_for_grid(seq: &[u8]) -> Option<Vec<u8>> {
             _ => None,
         };
         if let Some(replacement) = replacement {
-            normalized.extend(replacement.into_iter().map(<[u8]>::to_vec));
+            // The values after the form, which xterm drops the colour for.
+            if !replacement[2..].iter().any(|v| past_a_byte(v)) {
+                normalized.extend(replacement.into_iter().map(<[u8]>::to_vec));
+            }
             changed = true;
         } else {
             normalized.push(group.to_vec());
@@ -519,6 +552,9 @@ fn normalize_for_grid(seq: &[u8]) -> Option<Vec<u8>> {
     }
     if !changed {
         return None;
+    }
+    if normalized.is_empty() {
+        return Some(SGR_IGNORED.to_vec());
     }
 
     let mut out = Vec::with_capacity(seq.len());
@@ -531,6 +567,45 @@ fn normalize_for_grid(seq: &[u8]) -> Option<Vec<u8>> {
     }
     out.push(b'm');
     Some(out)
+}
+
+/// What stands in for an SGR [`normalize_for_grid`] leaves no parameter
+/// of: an intermediate, then a parameter byte, which vte takes for a
+/// malformed sequence and ignores up to the final byte, with no dispatch
+/// and so no callback, as the emulator's stand-in for `REP` is. It begins
+/// with the `ESC [` every rewritten form begins with, so its ESC still
+/// does whatever structural work the original's did.
+const SGR_IGNORED: &[u8] = b"\x1b[ 0m";
+
+/// Whether a parameter, digits only, is past what a byte holds: an index
+/// or a channel vt100 gives up on the SGR for. An empty one is 0. One with
+/// a sub-parameter is not a value at all, and is left alone.
+fn past_a_byte(value: &[u8]) -> bool {
+    value.iter().all(u8::is_ascii_digit)
+        && value.iter().fold(0u32, |acc, &d| {
+            acc.saturating_mul(10).saturating_add(u32::from(d - b'0'))
+        }) > u32::from(u8::MAX)
+}
+
+/// Whether the semicolon form of an extended colour (`38;5;i`,
+/// `48;2;r;g;b`) in `params` has an index or a channel past 255, checked
+/// without allocating.
+fn has_wide_colour(params: &[u8]) -> bool {
+    let mut groups = params.split(|&b| b == b';');
+    while let Some(group) = groups.next() {
+        if !matches!(group, b"38" | b"48") {
+            continue;
+        }
+        let arguments = match groups.next() {
+            Some(b"5") => 1,
+            Some(b"2") => 3,
+            _ => continue,
+        };
+        if groups.by_ref().take(arguments).any(past_a_byte) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Rewrite one complete `ESC [ … m` into the carrier form.
@@ -841,6 +916,33 @@ mod tests {
             b"\x1b[58;3m",
             b"\x1b[59m",
             b"\x1b[1;5m",
+        ] {
+            assert_eq!(
+                normalized(seq),
+                String::from_utf8_lossy(seq).replace('\x1b', "E")
+            );
+        }
+    }
+
+    /// vt100 gives up on the whole SGR at a value past a byte, so the
+    /// colour is dropped and the rest kept, as xterm keeps it (#823).
+    #[test]
+    fn an_extended_colour_past_a_byte_is_dropped_and_the_rest_kept() {
+        assert_eq!(normalized(b"\x1b[38;5;256;1m"), "E[1m");
+        assert_eq!(normalized(b"\x1b[1;38;2;0;300;0;4m"), "E[1;4m");
+        assert_eq!(normalized(b"\x1b[48;5;99999;38;5;9m"), "E[38;5;9m");
+        assert_eq!(normalized(b"\x1b[38:5:256;1m"), "E[1m");
+        assert_eq!(normalized(b"\x1b[38:2::0:0:256;4m"), "E[4m");
+        assert_eq!(normalized(b"\x1b[38;2;300m"), "E[ 0m");
+        // Nothing left: no parser carries the stand-in out, where an
+        // empty SGR would be a reset.
+        assert_eq!(normalized(b"\x1b[38;5;256m"), "E[ 0m");
+        // In range, at the edge, and a 5 that is no colour's argument.
+        for seq in [
+            &b"\x1b[38;5;255;1m"[..],
+            b"\x1b[48;2;255;255;255m",
+            b"\x1b[1;5;256m",
+            b"\x1b[38;3;256m",
         ] {
             assert_eq!(
                 normalized(seq),
