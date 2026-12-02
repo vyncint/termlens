@@ -316,6 +316,33 @@ fn a_recording_spans_up_to_its_last_frame() -> termlens::Result<()> {
 /// The asciicast header carries the optional keys a player shows: when the
 /// recording was taken and what was recorded (#309). Without them a file
 /// attached to a bug report answers neither question.
+/// An application stalled inside its first DEC 2026 update did emit one:
+/// `stop` names the open update rather than "never emitted" (#837).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+)]
+fn stop_names_an_update_left_open() -> termlens::Result<()> {
+    let mut t = emit(
+        Terminal::builder(),
+        &["--raw", r"\e[?2026hhalf a frame", "--wait"],
+    )?;
+    t.wait_until(|s| s.contains("half a frame"))?;
+    let rec = t.record();
+    let err = rec.stop().expect_err("no frame has completed");
+    assert!(matches!(err, termlens::Error::Input(_)), "{err}");
+    let msg = err.to_string();
+    assert!(!msg.contains("never emitted"), "it emitted one: {msg}");
+    assert!(
+        msg.contains("began a DEC 2026 synchronized update and has not ended it"),
+        "the open update is named: {msg}"
+    );
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 #[test]
 #[cfg_attr(
     windows,

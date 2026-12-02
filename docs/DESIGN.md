@@ -427,7 +427,9 @@ screen dump** — a CI log alone answers "what was the app showing?".
   repaint — and a Begin/End pair that changed nothing still counts, since
   the count is of repaints rather than of changes. An app that never
   emits a synchronized update makes the timeout error say so and point at
-  `wait_until`.
+  `wait_until`. An app that began one and has not ended it, stalled on a
+  read or on a query's reply, is named as that instead, as `wait_idle`
+  names it (#837); so is `Recorder::stop`'s refusal.
 - `wait_idle(quiet)` — resolves when **no bytes for `quiet`** AND the
   stream does not end mid-escape-sequence (or mid-UTF-8-character) AND no
   synchronized update is open (a begun-but-unfinished DEC 2026 repaint is

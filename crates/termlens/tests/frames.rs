@@ -305,6 +305,76 @@ fn an_unmatched_end_publishes_no_frame() {
     );
 }
 
+/// An application stalled inside a DEC 2026 update, on a read or on a
+/// query's reply, did emit one: the timeout names the open update, as
+/// `wait_idle`'s does, rather than "never emitted" and advice to use
+/// `wait_until` (#837).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
+fn a_wait_frame_timeout_names_an_update_left_open_before_any_frame() -> termlens::Result<()> {
+    let mut t = emit(
+        Terminal::builder().timeout(Duration::from_secs(10)),
+        &["--raw", r"\e[?2026hhalf a frame", "--wait"],
+    )?;
+    t.wait_until(|s| s.contains("half a frame"))?;
+    let err = t
+        .wait_frame_for(|s| s.contains("half"), Duration::from_millis(300))
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(!msg.contains("never emitted"), "it emitted one: {msg}");
+    assert!(
+        msg.contains("began a DEC 2026 synchronized update and has not ended it"),
+        "the open update is named: {msg}"
+    );
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// The same once a frame was returned: the next repaint is open, which is
+/// not "has not completed a repaint ... if it does not repaint in response
+/// to this input" (#837).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
+fn a_wait_frame_timeout_names_an_update_left_open_after_a_frame() -> termlens::Result<()> {
+    let mut t = emit(
+        Terminal::builder().timeout(Duration::from_secs(10)),
+        &[
+            "--raw",
+            r"\e[?2026h\e[Hone\e[?2026l",
+            "--wait",
+            "--raw",
+            r"\e[?2026h\e[Htwo",
+            "--wait",
+        ],
+    )?;
+    t.wait_frame(|s| s.contains("one"))?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("two"))?;
+    let err = t
+        .wait_frame_for(|s| s.contains("two"), Duration::from_millis(300))
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("began a DEC 2026 synchronized update and has not ended it"),
+        "the open update is named: {msg}"
+    );
+    assert!(!msg.contains("use wait_until"), "{msg}");
+    assert!(
+        !msg.contains("assert on the screen with wait_until"),
+        "{msg}"
+    );
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 #[test]
 fn a_defensive_mode_reset_keeps_the_never_emitted_diagnosis() {
     // Verbatim from a real crash handler: applications reset terminal modes

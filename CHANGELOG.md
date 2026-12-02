@@ -150,6 +150,13 @@ reads that marker.
   first 200 bytes and a hash of the whole, as the library cuts the names
   it writes to `TERMLENS_ARTIFACT_DIR` (#773). The summary shows it
   whole. (#808)
+- A `wait_frame` timeout and `Recorder::stop` name a DEC 2026 update the
+  application began and has not ended, as `wait_idle` does. An
+  application stalled inside one, on a read or on a query's reply, was
+  described as one that never emitted a synchronized update, or as one
+  that had not repainted in response to the input, with advice to use
+  `wait_until`; `wait_frame` is the right wait for it, and returns once
+  the update ends. (#837)
 
 ## [0.11.11] - 2026-11-25
 

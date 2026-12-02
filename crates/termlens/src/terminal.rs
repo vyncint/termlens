@@ -936,15 +936,16 @@ impl Recorder {
     ///
     /// # Errors
     ///
-    /// [`Error::Input`] when the application has never emitted a DEC 2026
+    /// [`Error::Input`] when the application has never completed a DEC 2026
     /// synchronized update — the diagnosis [`wait_frame`](Terminal::wait_frame)
-    /// gives. A recording is made of complete frames; sampling the grid on a
+    /// gives, which names an update begun and not yet ended apart from one
+    /// never emitted. A recording is made of complete frames; sampling the grid on a
     /// timer instead would be the torn-frame problem in a new hat.
     /// [`Error::Emulator`] once the emulation has failed, as every wait
     /// returns it: no frame after the failure was seen, so the recording
     /// would end there without saying so.
     pub fn stop(self) -> Result<Recording> {
-        let frames_seen = self.deregister();
+        let (frames_seen, open) = self.deregister();
         // Ahead of the count, as `resize` puts it ahead of its own refusal
         // (#702): frames completed after the panic were never seen, so
         // "never emitted a synchronized update" could be false, and frames
@@ -953,6 +954,17 @@ impl Recorder {
             return Err(failure);
         }
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if frames_seen == 0 && open {
+            // It emitted one and stalled inside it, which "never emitted"
+            // misdescribed (#837): the wording wait_frame gives.
+            return Err(Error::Input(
+                "nothing to record yet — the application began a DEC 2026 synchronized \
+                 update and has not ended it (Begin with no End), so no frame has completed. \
+                 A recording is made of complete frames, as wait_frame is; stop once the \
+                 application has ended the update."
+                    .to_owned(),
+            ));
+        }
         if frames_seen == 0 {
             return Err(Error::Input(
                 "nothing to record — the application never emitted a DEC 2026 synchronized \
@@ -971,17 +983,18 @@ impl Recorder {
     }
 
     /// Take this recorder out of the reader thread's delivery list, and
-    /// report how many complete frames the terminal has seen in total.
+    /// report how many complete frames the terminal has seen in total and
+    /// whether an update is open now.
     ///
     /// One definition for the two callers — `stop`, and `Drop` when a
     /// recorder is abandoned before `stop` — so the two cannot deregister
     /// by different rules.
-    fn deregister(&self) -> u64 {
+    fn deregister(&self) -> (u64, bool) {
         self.shared.mutate(|state| {
             state
                 .recorders
                 .retain(|recorder| !Arc::ptr_eq(recorder, &self.state));
-            state.frames_seen
+            (state.frames_seen, state.in_open_update())
         })
     }
 }
@@ -1719,6 +1732,14 @@ impl EmuState {
 
     /// The error every screen-based wait returns once the emulator has
     /// failed. `None` while it is healthy.
+    /// Whether the application is inside a DEC 2026 update it began and has
+    /// not ended. False once the emulator has panicked, since it is never
+    /// asked again (#211), and an emulator failure is reported ahead of
+    /// anything this decides.
+    fn in_open_update(&self) -> bool {
+        self.emu_panic.is_none() && self.emu.in_sync_update()
+    }
+
     fn emulator_failure(&self) -> Option<Error> {
         self.emu_panic.as_ref().map(|detail| {
             Error::Emulator {
@@ -4461,6 +4482,9 @@ impl Terminal {
     /// [`Error::Timeout`] at the deadline — with a pointed message when the
     /// application never emitted a single synchronized update, since
     /// `wait_frame` can then never succeed; use `wait_until` for such apps.
+    /// An application that began an update and has not ended it, stalled on
+    /// a read or on a query's reply, is named as that instead, as
+    /// [`wait_idle`](Self::wait_idle) names it.
     /// [`Error::Eof`] as soon as the PTY closes with no matching frame.
     pub fn wait_frame(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<Screen> {
         self.wait_frame_deadline(predicate, self.default_timeout)
@@ -4558,10 +4582,11 @@ impl Terminal {
                 // picture that claims to be current — and what changed
                 // between that frame and the live grid is shown as a diff,
                 // which is the question a stuck wait actually asks.
-                let (frames, screen, query) = {
+                let (frames, screen, query, open) = {
                     let mut guard = self.shared.lock();
                     let screen = guard.snapshot();
-                    (guard.frames_seen, screen, guard.query_note())
+                    let open = guard.in_open_update();
+                    (guard.frames_seen, screen, guard.query_note(), open)
                 };
                 let dropped_note = match dropped {
                     0 => String::new(),
@@ -4575,11 +4600,40 @@ impl Terminal {
                     ),
                 };
                 let note = format!("{query}{}{}", self.unread_note(), history_note(&screen));
+                let open_note = if open {
+                    "; the next one is open, begun and not yet ended"
+                } else {
+                    ""
+                };
                 // What put the cursor where it is: the resize that moved it
                 // last, or else a frame an earlier wait returned. The message
                 // names that one, since the other never happened (#705).
                 let resized = self.frame_cursor_resize;
-                let waiting_for = if frames > 0 && frames == cursor {
+                // What the application has not repainted since, for the
+                // messages that name an update left open.
+                let since = match resized {
+                    Some((cols, rows)) => format!("the resize to {cols}x{rows}"),
+                    None => "the frame this terminal last returned".to_owned(),
+                };
+                let waiting_for = if open && frames == 0 {
+                    // It did emit one, and stalled inside it: on a read, or
+                    // on a query's reply, which the note then names.
+                    // "Never emitted" and the advice to use wait_until sent
+                    // the reader away from the cause, while wait_idle on the
+                    // same terminal named it (#837).
+                    format!(
+                        "a complete frame — the application began a DEC 2026 synchronized \
+                         update and has not ended it (Begin with no End), so no frame has \
+                         completed and the screen below is a half-painted one{note}"
+                    )
+                } else if open && frames == cursor {
+                    format!(
+                        "{WHAT} — since {since}, the application began a DEC 2026 \
+                         synchronized update and has not ended it (Begin with no End), so \
+                         the screen below is a half-painted frame ({} in total){note}",
+                        frames_phrase(frames)
+                    )
+                } else if frames > 0 && frames == cursor {
                     // Every frame the application drew is behind the cursor,
                     // handed to an earlier wait or drawn before a resize, so
                     // it has not repainted since. Naming that is the
@@ -4614,19 +4668,19 @@ impl Terminal {
                     )
                 } else if cursor == 0 {
                     format!(
-                        "{WHAT} ({} observed{dropped_note}){note}",
+                        "{WHAT} ({} observed{dropped_note}{open_note}){note}",
                         frames_phrase(frames)
                     )
                 } else if let Some((cols, rows)) = resized {
                     format!(
                         "{WHAT} ({} since the resize to {cols}x{rows}, {frames} in total\
-                         {dropped_note}){note}",
+                         {dropped_note}{open_note}){note}",
                         frames_phrase(frames - cursor)
                     )
                 } else {
                     format!(
                         "{WHAT} ({} since the last one returned, {frames} in total\
-                         {dropped_note}){note}",
+                         {dropped_note}{open_note}){note}",
                         frames_phrase(frames - cursor)
                     )
                 };
