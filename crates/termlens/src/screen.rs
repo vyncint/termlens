@@ -2420,9 +2420,10 @@ impl Screen {
             cols.resize(text.len(), col);
             debug_assert!(text.len() > before || cell.is_wide_continuation());
         }
-        // One extra entry, so a match at the very end of the row maps to
-        // the last column instead of falling off the map.
-        cols.push(self.cols.saturating_sub(1));
+        // One extra entry, so an empty match at the very end of the row maps
+        // to the column a character printed next would start at, one past
+        // the last cell the text covers, instead of falling off the map.
+        cols.push(self.cols);
         (text, cols)
     }
 
