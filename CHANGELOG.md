@@ -128,6 +128,21 @@ reads that marker.
   `smcup`, which is `CSI ? 1049 h`, so a test that asserted the cursor at
   0,0 right after start-up should expect it where the program left it on
   the main screen, or have the program position it first. (#820)
+- At a pending wrap, the motions and edits xterm starts from the cursor's
+  column start from the last column and cancel the wrap, as xterm's do.
+  After a character in the last column, `CUU`, `CUD` and `VPA` leave the
+  cursor on the last column of the row they reach, `CUB` and `BS` count
+  left from it, `ICH` and `DCH` act on it, and a line feed (`LF`, `VT`,
+  `FF`, `IND`) and `RI` move from it, so on five columns `abcde`
+  `CSI D` `X` is `abcXe` and `abcde` LF `X` puts the `X` under the `e`.
+  `HT` and `CHT` there keep the wrap, and so does a resize to a screen no
+  wider, so the next character starts the next row. termlens kept the
+  cursor past the margin: the motions left the wrap pending, `CUB` and
+  `BS` landed a column right of xterm's, `ICH` and `DCH` changed nothing,
+  and the tab motions and a resize cancelled the wrap. A test that
+  expected the next character on the following row after one of the
+  motions or edits, or over the last column after a tab or a resize,
+  should expect xterm's place. (#814)
 
 ### Fixed
 

@@ -80,6 +80,12 @@ pub(crate) struct Vt100Emulator {
     /// and so only between sequences — see
     /// [`end_origin_mode`](Self::end_origin_mode).
     origin_owed: [bool; 2],
+    /// Whether vt100's cursor is known not to be pending wrap once the
+    /// read so far is fed: set by a carriage return and by a line feed or
+    /// a backspace the emulator has settled, cleared by any other byte or
+    /// feed. A line feed or a backspace is read against the grid, which
+    /// splits the feed, only when this is clear (#814).
+    wrap_settled: bool,
 }
 
 /// The images a logged kitty escape names, as its [`Placement`] carried
@@ -154,6 +160,7 @@ impl Vt100Emulator {
             cell_size: None,
             staged: Vec::new(),
             origin_owed: [false; 2],
+            wrap_settled: false,
         }
     }
 
@@ -315,6 +322,7 @@ impl Vt100Emulator {
         // U+FFFD would be dropped on the way in — see `stand_in_for_replacement`.
         let bytes = stand_in_for_replacement(bytes);
         let normalized = self.colors.feed(&bytes);
+        self.wrap_settled = false;
         self.parser.process(&normalized);
         // What the emulator told the record of a CSI this feed carried ends
         // here, taken or not.
@@ -368,7 +376,30 @@ impl Vt100Emulator {
         // at the right margin is dropped by `TabStops::set`, on purpose —
         // clamping it would set a stop the application never asked for,
         // and that stop outlives the wrap once the grid is widened.
-        let col = self.parser.screen().cursor_position().1;
+        let screen = self.parser.screen();
+        let (col, cols) = (screen.cursor_position().1, size(screen).1);
+        // At a pending wrap xterm's cursor is on the last column with the
+        // wrap kept through all three tab motions: `TabToNextStop` and
+        // `TabToPrevStop` (tabs.c) move it with `set_cur_col`, a plain
+        // store that never resets the flag. A forward motion finds the
+        // last column, where the cursor is, so nothing moves and the wrap
+        // stays; vt100's own `HT` would cancel it, so that byte is not fed.
+        // A back motion counts from the last column and lands on an
+        // earlier one, where xterm keeps the wrap pending and vt100 cannot,
+        // since its pending wrap is the column past the margin; the cursor
+        // goes to the stop with no wrap pending (#814, LIMITATIONS).
+        let pending = col >= cols;
+        if pending && matches!(op, TabOp::Forward(_)) {
+            if last != b"\t" {
+                self.feed_staged(last);
+            }
+            return;
+        }
+        let col = if matches!(op, TabOp::Back(_)) {
+            col.min(cols - 1)
+        } else {
+            col
+        };
         let target = self.tracker.tab_op(op, col);
         self.feed_staged(last);
         if let Some(target) = target {
@@ -984,31 +1015,43 @@ impl Vt100Emulator {
     /// so the shadow keeps the same shape.
     fn carry_out(&mut self, motion: Motion, last: &[u8]) {
         let screen = self.parser.screen();
-        let (_, cols) = size(screen);
+        let (rows, cols) = size(screen);
         let (row, col) = screen.cursor_position();
+        // xterm keeps a cursor pending wrap on the last column, and each of
+        // these starts from that column and resets the wrap: `CursorUp`,
+        // `CursorDown`, `CursorSet` and `CursorBack` (cursor.c), and
+        // `InsertChar` and `DeleteChar` (util.c), all end in `ResetWrap`,
+        // as does `xtermIndex`, the line feed, through `CursorDown`. vt100
+        // keeps the cursor a column past the last instead, where these
+        // left a wrap pending or counted from (#814).
+        let pending = col >= cols;
+        let at = col.min(cols - 1);
         let (top, bottom) = (self.tracker.top_margin(), self.tracker.bottom_margin());
         let origin = self.tracker.origin_mode();
-        // The column a vertical motion keeps, and the row xterm's leaves
-        // the cursor on, when vt100's would differ: from outside the
-        // region xterm stops at the near margin where vt100 goes on to
-        // the screen's edge, and under origin mode VPA counts from the top
-        // margin where vt100 counts from row 0. Inside the region and
-        // outside origin mode vt100 already does what xterm does.
-        let col_kept = col.min(cols - 1);
+        // The row xterm's vertical motion leaves the cursor on, when
+        // vt100's would differ: from outside the region xterm stops at the
+        // near margin where vt100 goes on to the screen's edge (#821),
+        // under origin mode VPA counts from the top margin where vt100
+        // counts from row 0 (#821), and at a pending wrap vt100 keeps the
+        // wrap. Inside the region, outside origin mode and with no wrap
+        // pending, vt100 already does what xterm does.
         let vertical = match motion {
-            Motion::Up(n) | Motion::PrevLine(n) if row > bottom => {
-                Some(row.saturating_sub(n).max(top))
+            Motion::Up(n) | Motion::PrevLine(n) if row > bottom || pending => {
+                let min = if row < top { 0 } else { top };
+                Some(row.saturating_sub(n).max(min))
             }
-            Motion::Down(n) | Motion::NextLine(n) if row < top => {
-                Some(row.saturating_add(n).min(bottom))
+            Motion::Down(n) | Motion::NextLine(n) if row < top || pending => {
+                let max = if row > bottom { rows - 1 } else { bottom };
+                Some(row.saturating_add(n).min(max))
             }
             Motion::Row(n) if origin => Some((n - 1).saturating_add(top).min(bottom)),
+            Motion::Row(n) if pending => Some((n - 1).min(rows - 1)),
             _ => None,
         };
         if let Some(to) = vertical {
             let col = match motion {
                 Motion::NextLine(_) | Motion::PrevLine(_) => 0,
-                _ => col_kept,
+                _ => at,
             };
             self.feed(CSI_IGNORED);
             self.move_to(to, col);
@@ -1023,28 +1066,53 @@ impl Vt100Emulator {
                 // continuation flag onto the inserted blank instead, and
                 // the character stayed whole on the far side of it (#822).
                 // So the character is erased first, by `ECH` from its first
-                // half in the attributes in force, and the `ICH` follows.
-                let splits = col > 0
+                // half in the attributes in force, and the `ICH` follows,
+                // from the last column at a pending wrap (#814).
+                let splits = at > 0
                     && screen
-                        .cell(row, col)
+                        .cell(row, at)
                         .is_some_and(::vt100::Cell::is_wide_continuation);
-                if splits {
+                if splits || pending {
                     self.feed(CSI_IGNORED);
-                    self.feed(format!("\x1b[{col}G\x1b[2X\x1b[{}G\x1b[{n}@", col + 1).as_bytes());
+                    if splits {
+                        self.feed(format!("\x1b[{at}G\x1b[2X").as_bytes());
+                    }
+                    self.feed(format!("\x1b[{}G\x1b[{n}@", at + 1).as_bytes());
                 } else {
                     self.feed(last);
                 }
+            }
+            Motion::DeleteChars(n) if pending => {
+                self.feed(CSI_IGNORED);
+                self.feed(format!("\x1b[{cols}G\x1b[{n}P").as_bytes());
+            }
+            // xterm's `CursorBack` goes left from the last column, without
+            // reverse wrap, which termlens does not model.
+            Motion::Back(n) if pending => {
+                self.feed(CSI_IGNORED);
+                self.move_to(row, at.saturating_sub(n));
             }
             // Above the region xterm's `RI` is `CursorUp`, which stops at
             // row 0; vt100 scrolled the region down from there. The escape
             // is taken from vt100 as `IND`'s is.
             Motion::ReverseIndex if row < top => {
                 self.feed(ESC_IGNORED);
-                self.move_to(row.saturating_sub(1), col_kept);
+                self.move_to(row.saturating_sub(1), at);
             }
-            // An ignored region is ignored whole, the cursor included. A
-            // region set homes the cursor to row 0 outside origin mode;
-            // vt100 homes it to the top margin, where origin mode puts it.
+            // A line feed and a backspace go on as vt100 has them, from
+            // the last column: before them, since they are no sequence a
+            // move could cut. Both leave no wrap pending.
+            Motion::LineFeed | Motion::Backspace => {
+                if pending {
+                    self.feed(format!("\x1b[{cols}G").as_bytes());
+                }
+                self.feed(last);
+                self.wrap_settled = true;
+            }
+            // An ignored region is ignored whole, the cursor and a pending
+            // wrap included. A region set homes the cursor to row 0
+            // outside origin mode; vt100 homes it to the top margin, where
+            // origin mode puts it.
             Motion::Margins { valid: false } => self.feed(CSI_IGNORED),
             Motion::Margins { valid: true } => {
                 self.feed(last);
@@ -1052,12 +1120,32 @@ impl Vt100Emulator {
                     self.feed(b"\x1b[H");
                 }
             }
+            // `RI` from the region or below it, where vt100 moves and
+            // scrolls as xterm does, but keeps a pending wrap.
+            Motion::ReverseIndex => {
+                self.feed(last);
+                if pending {
+                    self.feed(format!("\x1b[{cols}G").as_bytes());
+                }
+            }
             Motion::Up(_)
             | Motion::Down(_)
             | Motion::NextLine(_)
             | Motion::PrevLine(_)
             | Motion::Row(_)
-            | Motion::ReverseIndex => self.feed(last),
+            | Motion::DeleteChars(_)
+            | Motion::Back(_) => self.feed(last),
+        }
+    }
+
+    /// Put a cursor pending wrap back on the last column, which is how
+    /// vt100 cancels a wrap, before a line feed `IND` hands it: xterm's
+    /// `xtermIndex` resets the wrap through `CursorDown` (#814).
+    fn cancel_pending_wrap(&mut self) {
+        let screen = self.parser.screen();
+        let (_, cols) = size(screen);
+        if screen.cursor_position().1 >= cols {
+            self.feed(format!("\x1b[{cols}G").as_bytes());
         }
     }
 
@@ -1132,6 +1220,8 @@ impl Emulator for Vt100Emulator {
         // Where the bytes a reservation or a selector already accounted for
         // end, so each character is looked at once.
         let mut run_until = 0;
+        // Nothing outside a read is tracked, so a read starts unsettled.
+        self.wrap_settled = false;
         for (i, &byte) in bytes.iter().enumerate() {
             // A resize inside a sequence ended origin mode in the tracker
             // and owes it to vt100, where the sequence has ended (#826).
@@ -1340,9 +1430,13 @@ impl Emulator for Vt100Emulator {
                     self.feed_staged(&bytes[fed..i]);
                     self.feed(ESC_IGNORED);
                     fed = i + 1;
+                    self.cancel_pending_wrap();
                     self.feed(if next_line { b"\r\n" } else { b"\n" });
                     None
                 }
+                // A line feed or a backspace with no wrap pending is vt100's
+                // as it is, in the feed with the rest of the read.
+                SeqEvent::Motion(motion) if motion.is_control() && self.wrap_settled => None,
                 SeqEvent::Motion(motion) => {
                     self.feed_staged(&bytes[fed..i]);
                     fed = i + 1;
@@ -1359,6 +1453,14 @@ impl Emulator for Vt100Emulator {
                     None
                 }
             };
+            // A carriage return the grid executes leaves no wrap pending,
+            // and neither does a line feed or a backspace the arm above
+            // settled; any other byte may (#814).
+            match byte {
+                b'\r' if !self.tracker.mid_sequence() => self.wrap_settled = true,
+                0x08 | 0x0a..=0x0c if !self.tracker.mid_sequence() => {}
+                _ => self.wrap_settled = false,
+            }
             // A CSI with a parameter the application left empty reaches the
             // record with a 0 in its place, so the record is told which,
             // between the bytes before the final byte and that byte (#827).
@@ -1624,6 +1726,16 @@ impl Emulator for Vt100Emulator {
         // sequences, and inside one the resize is settled when the main
         // screen is back, as before.
         let behind = self.parser.screen().alternate_screen() && !self.tracker.mid_sequence();
+        // xterm's `ScreenResize` (screen.c 2217) keeps the wrap flag: it
+        // clamps the cursor's column with `set_cur_col`, a plain store, so
+        // the next character starts the next row whatever the new size.
+        // vt100 clamps its cursor to the last column, which cancels a wrap
+        // it keeps a column past it (#814). Read here, put back below.
+        let (wrapped, old_cols) = {
+            let screen = self.parser.screen();
+            let (_, old_cols) = size(screen);
+            (screen.cursor_position().1 >= old_cols, old_cols)
+        };
         if behind {
             self.parser.process(SHOW_MAIN_GRID);
             self.shadow.feed_verbatim(SHOW_MAIN_GRID);
@@ -1645,6 +1757,17 @@ impl Emulator for Vt100Emulator {
         if behind {
             self.parser.process(SHOW_ALTERNATE_GRID);
             self.shadow.feed_verbatim(SHOW_ALTERNATE_GRID);
+        }
+        // The wrap goes back as the last column drawn again, on a screen
+        // no wider: on a wider one xterm's cursor stays on the old last
+        // column with the wrap pending, which vt100 cannot hold, and is
+        // left where vt100 puts it (LIMITATIONS). Bytes, so not inside a
+        // sequence, which they would cut.
+        let (row, col) = self.parser.screen().cursor_position();
+        let cols = size(self.parser.screen()).1;
+        if wrapped && col < cols && cols <= old_cols && !self.tracker.mid_sequence() {
+            self.feed(format!("\x1b[{}d", row + 1).as_bytes());
+            self.redraw_last_column(row);
         }
         self.end_origin_mode();
     }
@@ -3330,12 +3453,29 @@ mod tests {
                     // Behind the alternate screen the main grid is resized
                     // on display, and its history read then (#678).
                     emu.set_size(rows, cols);
+                    let wrapped = raw.screen().cursor_position().1 >= was.1;
                     if alternate {
                         raw.process(SHOW_MAIN_GRID);
                     }
                     resize_as_xterm(&mut raw, rows, cols);
                     if alternate {
                         raw.process(SHOW_ALTERNATE_GRID);
+                    }
+                    // And keeps a pending wrap through a resize no wider,
+                    // drawing the last column again (#814).
+                    let (row, col) = raw.screen().cursor_position();
+                    if wrapped && col < cols && cols <= was.1 {
+                        let last = raw
+                            .screen()
+                            .cell(row, cols - 1)
+                            .unwrap()
+                            .contents()
+                            .to_owned();
+                        if last.is_empty() {
+                            raw.process(format!("\x1b[{}d\x1b[1G", row + 2).as_bytes());
+                        } else {
+                            raw.process(format!("\x1b[{cols}G{last}").as_bytes());
+                        }
                     }
                 } else {
                     let piece = pieces[next(pieces.len())];
@@ -3344,6 +3484,11 @@ mod tests {
                     // xterm's: at a pending wrap, from the last column
                     // (#809).
                     let pending = raw.screen().cursor_position().1 >= cols;
+                    // A line feed at a pending wrap goes down from the last
+                    // column, as xterm's does (#814).
+                    if piece == "\n" && pending {
+                        raw.process(format!("\x1b[{cols}G").as_bytes());
+                    }
                     // And sets a region as xterm does: one whose bottom is
                     // not below its top is ignored, and a region set homes
                     // the cursor to row 0 (#821).
@@ -5819,6 +5964,93 @@ mod tests {
         assert_eq!(emu.snapshot().cursor(), (2, 1, true));
     }
 
+    /// At a pending wrap the motions and edits xterm starts from the
+    /// cursor's column start from the last column and cancel the wrap
+    /// (#814): `CursorUp`, `CursorDown`, `CursorSet` and `CursorBack`
+    /// (cursor.c), `InsertChar` and `DeleteChar` (util.c), and the line
+    /// feed, `xtermIndex`, all end in `ResetWrap`. vt100 kept the cursor a
+    /// column past the last. The tab motions keep the wrap, as xterm's
+    /// `set_cur_col` never resets it (tabs.c). One case per row of the
+    /// issue's tables, on 5x3.
+    #[test]
+    fn a_pending_wrap_is_left_from_the_last_column() {
+        for (stream, text) in [
+            ("\nabcde\x1b[AX", "    X\nabcde\n"),
+            ("abcde\x1b[BX", "abcde\n    X\n"),
+            ("abcde\x1b[2dX", "abcde\n    X\n"),
+            ("abcde\x1b[DX", "abcXe\n\n"),
+            ("abcde\x1b[2DX", "abXde\n\n"),
+            ("abcde\x08X", "abcXe\n\n"),
+            ("abcde\x1b[@X", "abcdX\n\n"),
+            ("abcde\x1b[PX", "abcdX\n\n"),
+            ("abcde\x1b[3PX", "abcdX\n\n"),
+            // The line feed, by every byte xterm takes for one, and `IND`.
+            ("abcde\nX", "abcde\n    X\n"),
+            ("abcde\x0bX", "abcde\n    X\n"),
+            ("abcde\x0cX", "abcde\n    X\n"),
+            ("abcde\x1bDX", "abcde\n    X\n"),
+            ("abcde\nfghij\nX", "    f\nghij\n    X"),
+            // `RI`, and `CNL` and `CPL`, which go to the first column.
+            ("\nabcde\x1bMX", "    X\nabcde\n"),
+            ("abcde\x1b[EX", "abcde\nX\n"),
+            ("\nabcde\x1b[FX", "X\nabcde\n"),
+            // `HT` and `CHT` keep the wrap: the next character starts the
+            // next row.
+            ("abcde\tX", "abcde\nX\n"),
+            ("abcde\x1b[IX", "abcde\nX\n"),
+            ("abcde\x1b[2IX", "abcde\nX\n"),
+            // A carriage return first leaves nothing pending.
+            ("abcde\r\nX", "abcde\nX\n"),
+            ("abcde\r\x08X", "Xbcde\n\n"),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(3, 5, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert_eq!(s.text(), text, "{stream:?}: {s}");
+            assert!(
+                s.unsupported().is_empty(),
+                "{stream:?}: {:?}",
+                s.unsupported()
+            );
+        }
+        // `CBT` counts back from the last column, where xterm keeps the
+        // wrap pending on the stop it lands on, which vt100 cannot hold:
+        // the cursor lands there with no wrap (LIMITATIONS).
+        let s = emu_with_size(3, 10, b"abcdefghij\x1b[ZX").snapshot();
+        assert_eq!(s.text(), "abcdefghXj\n\n", "{s}");
+        let s = emu_with_size(3, 9, b"abcdefghi\x1b[ZX").snapshot();
+        assert_eq!(s.text(), "Xbcdefghi\n\n", "{s}");
+    }
+
+    /// A resize keeps a pending wrap, as xterm's `ScreenResize` does: it
+    /// clamps the cursor's column with `set_cur_col` and leaves the wrap
+    /// flag, so the next character starts the next row (#814). On a wider
+    /// screen xterm's cursor stays on the old last column with the wrap
+    /// pending, which vt100 cannot hold; it is left a column past the old
+    /// last, where vt100 puts it (LIMITATIONS).
+    #[test]
+    fn a_resize_keeps_a_pending_wrap() {
+        for ((rows, cols), text) in [
+            ((4, 5), "abcde\nX\n\n"),
+            ((2, 5), "abcde\nX"),
+            ((3, 4), "abcd\nX\n"),
+            ((3, 8), "abcdeX\n\n"),
+        ] {
+            let mut emu = emu_with_size(3, 5, b"\x1b[41mabcde\x1b[0m");
+            emu.set_size(rows, cols);
+            feed_all(&mut emu, b"X");
+            let s = emu.snapshot();
+            assert_eq!(s.text(), text, "{rows}x{cols}: {s}");
+            // The last column is drawn again in its own attributes.
+            let last = cols.min(5) - 1;
+            assert_eq!(
+                s.cell(0, last).unwrap().style().bg,
+                Color::Indexed(1),
+                "{s}"
+            );
+        }
+    }
+
     /// Random short streams of the motions and edits the emulator carries
     /// out itself (#814, #820, #821, #822), mixed with text, wide
     /// characters, controls and SGR, fed whole and a character at a time:
@@ -5859,6 +6091,16 @@ mod tests {
             "\x1b[?47l",
             "\x1b7",
             "\x1b8",
+            "abcdef",
+            "\x08",
+            "\t",
+            "\x0b",
+            "\x1bD",
+            "\x1b[D",
+            "\x1b[2P",
+            "\x1b[I",
+            "\x1b[Z",
+            "\x1b[K",
         ];
         let mut seed: u64 = 0x0814_0820_0821_0822;
         let mut next = move |n: usize| {

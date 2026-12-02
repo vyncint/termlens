@@ -336,6 +336,29 @@ pub(crate) enum Motion {
     /// margin (#821). `valid` is xterm's test, which the tracker has
     /// already applied to the margins it holds.
     Margins { valid: bool },
+    /// `DCH` (`CSI Ps P`): delete `n` cells at the cursor, which xterm
+    /// starts from the last column at a pending wrap (`DeleteChar`, util.c
+    /// 1987; #814).
+    DeleteChars(u16),
+    /// `CUB` (`CSI Ps D`): left `n` columns, which xterm counts from the
+    /// last column at a pending wrap (`CursorBack`, cursor.c; #814).
+    Back(u16),
+    /// `LF`, `VT` or `FF` in ground: xterm's `CASE_VMOT`, `xtermIndex`,
+    /// which resets a pending wrap through `CursorDown` (charproc.c 3738).
+    /// vt100 kept the wrap pending on the next row (#814).
+    LineFeed,
+    /// `BS` in ground: `CursorBack(1)` (charproc.c 3707), from the last
+    /// column at a pending wrap (#814).
+    Backspace,
+}
+
+impl Motion {
+    /// Whether this is a C0 control, which the emulator acts on only when
+    /// a wrap may be pending: the common line feed after a carriage
+    /// return then costs nothing.
+    pub(crate) fn is_control(self) -> bool {
+        matches!(self, Self::LineFeed | Self::Backspace)
+    }
 }
 
 /// Which glyph set a G0–G3 designation currently names.
@@ -2256,6 +2279,8 @@ impl SeqTracker {
                 b'E' => return SeqEvent::Motion(Motion::NextLine(count)),
                 b'F' => return SeqEvent::Motion(Motion::PrevLine(count)),
                 b'd' => return SeqEvent::Motion(Motion::Row(count)),
+                b'D' => return SeqEvent::Motion(Motion::Back(count)),
+                b'P' => return SeqEvent::Motion(Motion::DeleteChars(count)),
                 // ED 3, erase the saved lines. vt100 reads the first
                 // parameter alone, and so does this.
                 b'J' if ps == 3 => return SeqEvent::ScrollbackErased,
@@ -2946,6 +2971,14 @@ impl SeqTracker {
                         // application set a stop of its own — a table drawn
                         // half from each.
                         HT => event = SeqEvent::Tabs(TabOp::Forward(1)),
+                        // The controls that cancel a pending wrap from the
+                        // last column in xterm (#814).
+                        0x0a..=0x0c if self.utf8_remaining == 0 => {
+                            event = SeqEvent::Motion(Motion::LineFeed);
+                        }
+                        0x08 if self.utf8_remaining == 0 => {
+                            event = SeqEvent::Motion(Motion::Backspace);
+                        }
                         _ => {}
                     }
                     // Anything that is not a C0 control or DEL. Named once
