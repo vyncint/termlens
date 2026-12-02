@@ -1425,6 +1425,33 @@ impl SeqTracker {
         self.sync_update
     }
 
+    /// The erase the CSI that just ended on `b` is to vt100, written plain
+    /// (`CSI Ps J`, `CSI Ps K` or `CSI Ps X`), so that the emulator can
+    /// carry it out again in other attributes (#817). Read right after the
+    /// step that returned [`SeqEvent::Erased`], while the scanner still
+    /// holds the sequence; the next `CSI` resets it.
+    ///
+    /// `None` for a shape vt100 carries out as no erase: one with an
+    /// intermediate, or a private marker other than DECSED's and DECSEL's
+    /// `?`, which vt100 carries out as `ED` and `EL`. The parameter is the
+    /// first, as vt100 reads it, and saturates where vte's does.
+    pub(crate) fn erase_written_plain(&self, b: u8) -> Option<String> {
+        let plain = match self.csi_collected {
+            [0, 0] => matches!(b, b'J' | b'K' | b'X'),
+            [b'?', 0] => matches!(b, b'J' | b'K'),
+            _ => false,
+        };
+        if !plain || self.state != State::Ground {
+            return None;
+        }
+        let ps = if self.csi_param_count == 0 {
+            0
+        } else {
+            u16::try_from(self.csi_first_param).unwrap_or(u16::MAX)
+        };
+        Some(format!("\x1b[{ps}{}", char::from(b)))
+    }
+
     /// The most recent `OSC 52` clipboard write, or `None` if the
     /// application has not copied anything.
     pub(crate) fn clipboard(&self) -> Option<Arc<Clipboard>> {

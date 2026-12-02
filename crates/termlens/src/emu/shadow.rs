@@ -287,6 +287,23 @@ impl AttrShadow {
         format!("{at}{sgr}{contents}{}", screen.attributes_formatted())
     }
 
+    /// Whether any carrier is in force: whether blink, conceal or
+    /// strikethrough would reach a cell drawn or cleared now.
+    pub(super) fn has_attributes(&self) -> bool {
+        let screen = self.parser.screen();
+        screen.bold() || screen.italic() || screen.underline()
+    }
+
+    /// Carry out `erase`, a plain erase as the primary is handed it, with
+    /// no carrier in force, then put the carriers back: the shadow's half
+    /// of an erase that keeps only the colours, which the shadow does not
+    /// hold (#817).
+    pub(super) fn erase_plain(&mut self, erase: &str) {
+        let restore = self.parser.screen().attributes_formatted();
+        self.parser
+            .process(format!("\x1b[0m{erase}{restore}").as_bytes());
+    }
+
     /// Feed bytes already in the shadow's own form, carriers and all, past
     /// the rewrite: what [`redraw`](Self::redraw) builds.
     pub(super) fn feed_verbatim(&mut self, bytes: &[u8]) {

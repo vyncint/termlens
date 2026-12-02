@@ -907,6 +907,41 @@ impl Vt100Emulator {
         self.parser.process(primary.as_bytes());
         self.shadow.feed_verbatim(shadow.as_bytes());
     }
+
+    /// Carry `erase` out again, from where the erase just carried out left
+    /// the cursor, in the colours in force alone, when more than colours is
+    /// in force.
+    ///
+    /// xterm's `ClearCells` gives what it clears `TERM_COLOR_FLAGS`, the
+    /// colours and nothing else (screen.c 863), and every erase goes
+    /// through it; vt100's `Cell::clear` stores the whole rendition, and
+    /// the shadow did the same with its carriers, so `CSI 7m title CSI K`
+    /// read as a reverse bar across the row (#817). The erase is carried
+    /// out again rather than ahead of time because only its final byte
+    /// says it is one, and by then the parsers may be inside it. The
+    /// second pass clears what the first did: the cursor is where the
+    /// first left it, or, from a pending wrap, on the last column, where
+    /// the settling `ECH` cleared the one cell more. Each parser is handed
+    /// its own SGR, as in [`redraw_last_column`](Self::redraw_last_column),
+    /// then its own attributes back.
+    fn erase_in_colours(&mut self, erase: &str) {
+        let screen = self.parser.screen();
+        let more_than_colours = screen.bold()
+            || screen.dim()
+            || screen.italic()
+            || screen.underline()
+            || screen.inverse();
+        if !more_than_colours && !self.shadow.has_attributes() {
+            return;
+        }
+        let primary = format!(
+            "{}{erase}{}",
+            colours_sgr(screen.fgcolor(), screen.bgcolor()),
+            screen.attributes_formatted()
+        );
+        self.parser.process(primary.as_bytes());
+        self.shadow.erase_plain(erase);
+    }
 }
 
 /// The final byte a DECSCUSR with a sub-parameter reaches vt100 with: one
@@ -942,6 +977,21 @@ fn widens(contents: &str) -> bool {
     use unicode_width::UnicodeWidthStr as _;
     let base = if contents.is_empty() { " " } else { contents };
     contents.len() < 18 && format!("{base}{}", crate::width::VS16).width() > 1
+}
+
+/// The SGR that sets the primary parser's attributes to the colours `fg`
+/// and `bg` alone, from a reset, as vt100 reads them back.
+fn colours_sgr(fg: ::vt100::Color, bg: ::vt100::Color) -> String {
+    let mut sgr = String::from("\x1b[0");
+    for (color, base) in [(fg, 38), (bg, 48)] {
+        match color {
+            ::vt100::Color::Default => {}
+            ::vt100::Color::Idx(i) => sgr.push_str(&format!(";{base};5;{i}")),
+            ::vt100::Color::Rgb(r, g, b) => sgr.push_str(&format!(";{base};2;{r};{g};{b}")),
+        }
+    }
+    sgr.push('m');
+    sgr
 }
 
 /// The SGR that sets `cell`'s attributes on the primary parser, from a
@@ -1156,6 +1206,9 @@ impl Emulator for Vt100Emulator {
                     if pending {
                         let (_, cols) = size(self.parser.screen());
                         self.feed(format!("\x1b[{cols}G\x1b[X").as_bytes());
+                    }
+                    if let Some(erase) = self.tracker.erase_written_plain(byte) {
+                        self.erase_in_colours(&erase);
                     }
                     None
                 }
@@ -1972,6 +2025,106 @@ mod tests {
         let emu = emu_with(b"\x1b[9mstruck\x1b[?1049hALT");
         let s = emu.snapshot();
         assert!(s.cell(0, 0).unwrap().style().strikethrough, "{s}");
+    }
+
+    /// `stream` on a `rows` x `cols` screen, fed whole and a character at a
+    /// time, as the `styles:` block of the text format, which names the
+    /// grid's attributes and the shadow's (blink, conceal, strikethrough)
+    /// alike. The two feeds must agree on everything a snapshot shows.
+    fn styles_of(rows: u16, cols: u16, stream: &str) -> String {
+        let (whole, bytewise) = whole_and_bytewise(rows, cols, 0, stream.as_bytes());
+        assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+        let text = whole.snapshot().with_styles().to_string();
+        text.split("\n\nstyles:\n").nth(1).unwrap().to_owned()
+    }
+
+    /// An erase gives the cells it clears the colours in force and nothing
+    /// else, as xterm's `ClearCells` does (`TERM_COLOR_FLAGS`, screen.c
+    /// 863), in the grid and in the shadow alike: #817's table, then the
+    /// selective forms, an erase at a pending wrap, and the attributes
+    /// back in force for what is drawn after.
+    #[test]
+    fn an_erase_keeps_only_the_colours_in_force() {
+        for (rows, stream, styles) in [
+            (2, "\x1b[7m title \x1b[K", "0: 0-6 reverse"),
+            (3, "top\r\n\x1b[1;3;4;5;8m\x1b[J", "(none)"),
+            (2, "abcdef\r\x1b[9;44m\x1b[3X", "0: 0-2 bg=4"),
+            (2, "abcdef\x1b[4m\x1b[1K", "(none)"),
+            (2, "\x1b[7m title \x1b[?K", "0: 0-6 reverse"),
+            (3, "top\r\n\x1b[5;8m\x1b[?2J", "(none)"),
+            (2, "\x1b[2;41mab\x1b[2K", "0: 0-11 bg=1"),
+            (2, "\x1b[1;32mab\x1b[K", "0: 0-1 fg=2 bold; 2-11 fg=2"),
+            (
+                2,
+                "\x1b[7;9mtwelve chars\x1b[K",
+                "0: 0-10 reverse strikethrough",
+            ),
+            (2, "\x1b[7;5m ab\x1b[Kcd", "0: 0-4 blink reverse"),
+        ] {
+            let stream = format!("{stream}\x1b[0m");
+            assert_eq!(styles_of(rows, 12, &stream), styles, "{stream:?}");
+        }
+    }
+
+    /// The pieces [`random_attribute_streams_read_the_same_whole_and_bytewise`]
+    /// builds its streams from: text, controls, SGRs that set colours and
+    /// attributes of both parsers, and the sequences #817 to #819 settle.
+    const ATTRIBUTE_PIECES: &[&str] = &[
+        "ab",
+        "xyz",
+        "東",
+        "\r",
+        "\n",
+        "\r\n",
+        "\x1b[H",
+        "\x1b[3;5H",
+        "\x1b[9G",
+        "\x1b[0m",
+        "\x1b[1m",
+        "\x1b[4;5m",
+        "\x1b[7m",
+        "\x1b[8;9m",
+        "\x1b[41m",
+        "\x1b[32;44m",
+        "\x1b[38;5;200m",
+        "\x1b[K",
+        "\x1b[1K",
+        "\x1b[2K",
+        "\x1b[J",
+        "\x1b[1J",
+        "\x1b[2J",
+        "\x1b[2X",
+        "\x1b[X",
+        "\x1b[?K",
+        "\x1b[?1J",
+    ];
+
+    /// A bounded random check of the attribute fixes: a few thousand short
+    /// streams of [`ATTRIBUTE_PIECES`], each fed whole and a character at a
+    /// time, must read the same, and the snapshot's own check holds the
+    /// shadow's grid to the primary's. Ignored for its run time; run it
+    /// with `--ignored` after a change to how either parser is fed.
+    #[test]
+    #[ignore = "a bounded random search, run by hand"]
+    fn random_attribute_streams_read_the_same_whole_and_bytewise() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % below as u64).unwrap()
+        };
+        for _ in 0..4000 {
+            let len = 1 + next(14);
+            let stream: String = (0..len)
+                .map(|_| ATTRIBUTE_PIECES[next(ATTRIBUTE_PIECES.len())])
+                .collect();
+            for (rows, cols, scrollback) in [(4, 8, 0), (3, 6, 4)] {
+                let (whole, bytewise) =
+                    whole_and_bytewise(rows, cols, scrollback, stream.as_bytes());
+                assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            }
+        }
     }
 
     /// A 96-character or a `%` designation replaces the set in force, as

@@ -1327,7 +1327,11 @@ cursor. So a stream differing only by the replacement of complete plain-SGR
 sequences produces an identically-shaped grid, and shadow cell `(r, c)` is
 primary cell `(r, c)`. A debug assertion compares the two grids on every
 snapshot, so the whole test suite checks the invariant instead of taking it
-on trust.
+on trust. Where vt100's fill is not xterm's, both parsers are handed the
+same fix with bytes: an erase stores the whole rendition in what it
+clears, where xterm's `ClearCells` keeps the colours alone, so the
+emulator carries the erase out again in each parser in the colours alone
+and hands each its own attributes back (#817).
 
 Note what this deliberately is *not*: nothing here attributes styles to
 cells by hand. vt100 does the attribution, twice — so there is no second

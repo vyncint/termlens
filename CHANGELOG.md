@@ -110,6 +110,16 @@ reads that marker.
   two characters. A `FrameTiming` now spans from the first Begin to the
   End; a test that expected a nested Begin to start the measurement over
   should expect the whole update. (#838)
+- An erase (`ED`, `EL`, `ECH`, `DECSED`, `DECSEL`) gives the cells it
+  clears the colours in force and nothing else, as xterm's `ClearCells`
+  does. They took every attribute in force, so `CSI 7m` ` title `
+  `CSI K`, the usual title bar, read as reverse video across the whole
+  row, and a cleared row under `CSI 5;8m` blinked and was concealed, in
+  the grid, `styles:` and the HTML and SVG renderings. A test that
+  expected a bold, underlined, reverse, blinking, concealed or struck
+  cell where the application erased should expect the colours alone, and
+  one that held a highlight to the whole row should draw it there.
+  (#817)
 
 ### Fixed
 
