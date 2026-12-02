@@ -303,6 +303,26 @@ mod patterns {
     use regex::Regex;
 
     #[test]
+    fn an_empty_match_at_the_end_of_a_row_is_one_past_its_last_cell() -> termlens::Result<()> {
+        // Six columns: a full row, a short row, a full row ending in a wide
+        // character. An empty match at a row's end is reported by one rule,
+        // the column a character printed next would start at, and never as
+        // the second column of a wide character (#853).
+        let s = Screen::parse("size: 6x3  cursor: 0,0\nabcdef\nab\nabcd中")?;
+        let end = Regex::new("$").unwrap();
+        assert_eq!(
+            s.find_all_matches(&end),
+            [
+                (0, 6, String::new()),
+                (1, 2, String::new()),
+                (2, 6, String::new())
+            ],
+            "{s}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_pattern_matches_within_a_row_and_reports_cell_columns() -> termlens::Result<()> {
         let mut t = emit(&["--raw", r"汉 myapp v1.42.0 ready\nbuild 7\nDONE", "--wait"])?;
         t.wait_until(|s| s.contains("DONE"))?;
