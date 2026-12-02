@@ -859,6 +859,12 @@ const SPACED_STAND_IN: &[u8] = b"p";
 /// it ended, and the rewriters hold and release it as ever.
 const REP_IGNORED: &[u8] = b" 0b";
 
+/// What ends `IND` or `NEL` (`ESC D`, `ESC E`) in place of its final byte,
+/// whose ESC is fed already: a CSI vte ignores as it ignores
+/// [`REP_IGNORED`], so vt100, which would list the escape, never sees it
+/// (#816).
+const ESC_IGNORED: &[u8] = b"[ 0b";
+
 /// U+FE0F as the bytes it arrives in. Its first byte is a UTF-8 lead byte,
 /// never a continuation or an ASCII byte, so matching it at a character
 /// boundary is enough, and no character-set glyph is ever staged from it.
@@ -1094,6 +1100,18 @@ impl Emulator for Vt100Emulator {
                     if let Some(glyph) = glyph {
                         self.draw_repeated(glyph, count);
                     }
+                    None
+                }
+                SeqEvent::Index { next_line } => {
+                    // vt100 has no arm for either escape, so it is handed
+                    // one vte ignores, and the line feed xterm's
+                    // `xtermIndex` is, with a carriage return for NEL. A
+                    // line feed is what vt100 scrolls at the bottom margin
+                    // by, in both parsers (#816).
+                    self.feed_staged(&bytes[fed..i]);
+                    self.feed(ESC_IGNORED);
+                    fed = i + 1;
+                    self.feed(if next_line { b"\r\n" } else { b"\n" });
                     None
                 }
                 SeqEvent::None => None,
@@ -3208,6 +3226,40 @@ mod tests {
                 "{eraser:?}: {:?}",
                 s.row_text(0)
             );
+        }
+    }
+
+    /// IND (`ESC D`) and NEL (`ESC E`) were ignored: vt100 has no arm for
+    /// either, and the text after one went on along the row it meant to
+    /// leave (#816). xterm's `CASE_IND` is `xtermIndex`, which scrolls at
+    /// the bottom margin as a line feed does, and `CASE_NEL` is that and a
+    /// carriage return (charproc.c 5430 and 5449). Whole and split at
+    /// every byte; neither is listed.
+    #[test]
+    fn ind_and_nel_move_down_and_scroll_at_the_bottom_margin() {
+        for (stream, text, cursor) in [
+            ("abc\x1bEdef", "abc\ndef\n", (1, 3)),
+            ("abc\x1bDdef", "abc\n   def\n", (1, 6)),
+            // At the bottom row, the screen scrolls.
+            ("a\r\nb\r\nc\x1bEd", "b\nc\nd", (2, 1)),
+            ("a\r\nb\r\nc\x1bDd", "b\nc\n d", (2, 2)),
+            // At the bottom margin, the region scrolls and nothing below it.
+            ("\x1b[1;2r\x1b[3Hz\x1b[Ha\r\nb\x1bEc", "b\nc\nz", (1, 1)),
+            // A control inside the escape is carried out, and the escape
+            // goes on.
+            ("abc\x1b\rEdef", "abc\ndef\n", (1, 3)),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(3, 10, 0, stream.as_bytes());
+            for emu in [whole, bytewise] {
+                let s = emu.snapshot();
+                assert_eq!(s.text(), text, "{stream:?}");
+                assert_eq!(s.cursor(), (cursor.0, cursor.1, true), "{stream:?}");
+                assert!(
+                    s.unsupported().is_empty(),
+                    "{stream:?}: {:?}",
+                    s.unsupported()
+                );
+            }
         }
     }
 

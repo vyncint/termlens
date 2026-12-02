@@ -502,6 +502,13 @@ pub(crate) enum SeqEvent {
     /// [`printed`](SeqTracker::printed). The emulator takes the sequence
     /// from vt100 and draws `glyph` `count` times, or nothing for `None`.
     Repeat { glyph: Option<char>, count: u16 },
+    /// `IND` (`ESC D`) or, with `next_line`, `NEL` (`ESC E`) completed.
+    /// vt100 has no arm for either; xterm's `CASE_IND` is `xtermIndex`,
+    /// which is what a line feed does, scrolling at the bottom margin, and
+    /// `CASE_NEL` is that and a carriage return (charproc.c 5430 and 5449).
+    /// The emulator takes the escape from vt100 and feeds both parsers the
+    /// line feed, as it draws `REP`'s characters (#816).
+    Index { next_line: bool },
 }
 
 /// A terminal query the application issued. The tracker classifies;
@@ -2908,6 +2915,15 @@ impl SeqTracker {
                 }
                 b'O' => {
                     self.single_shift = Some(SingleShift::G3);
+                    State::Ground
+                }
+                // IND and NEL, which the emulator carries out (#816). The
+                // xterm-256color entry every child is handed advertises
+                // `nel`, so `tput nel` is entitled to work.
+                b'D' | b'E' => {
+                    event = SeqEvent::Index {
+                        next_line: b == b'E',
+                    };
                     State::Ground
                 }
                 // Final byte of a two-character sequence (ESC 7, ESC =, …).

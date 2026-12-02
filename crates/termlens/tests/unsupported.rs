@@ -29,23 +29,23 @@ fn shapes(t: &Terminal) -> Vec<String> {
 )]
 fn an_unimplemented_sequence_is_listed_once() -> termlens::Result<()> {
     let mut t = emit(&[
-        "--csi", "20h", "--csi", "20h", "--esc", "D", "text", "--wait",
+        "--csi", "20h", "--csi", "20h", "--esc", "6", "text", "--wait",
     ])?;
     t.wait_until(|s| s.contains("text"))?;
-    assert_eq!(shapes(&t), ["^[[20h", "^[D"]);
+    assert_eq!(shapes(&t), ["^[[20h", "^[6"]);
     // The view pins the whole record in one comparison (#330): the shapes
     // in order, and that nothing overflowed.
     let s = t.screen();
-    assert_eq!(s.unsupported(), ["^[[20h", "^[D"]);
+    assert_eq!(s.unsupported(), ["^[[20h", "^[6"]);
     assert_eq!(s.unsupported().overflow(), 0);
     assert_eq!(s.unsupported().len(), 2);
     assert!(!s.unsupported().is_empty());
-    assert!(s.unsupported().contains("^[D"));
+    assert!(s.unsupported().contains("^[6"));
     assert!(!s.unsupported().contains("^[[20l"));
-    assert_eq!(format!("{:?}", s.unsupported()), r#"["^[[20h", "^[D"]"#);
+    assert_eq!(format!("{:?}", s.unsupported()), r#"["^[[20h", "^[6"]"#);
     assert_eq!(
         s.unsupported().into_iter().collect::<Vec<_>>(),
-        ["^[[20h", "^[D"]
+        ["^[[20h", "^[6"]
     );
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());

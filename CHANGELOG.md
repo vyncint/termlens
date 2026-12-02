@@ -52,6 +52,11 @@ reads that marker.
 
 ### Fixed
 
+- IND (`ESC D`) and NEL (`ESC E`) are carried out, as xterm carries them
+  out: IND moves the cursor down a row and NEL to the start of the next,
+  each scrolling at the bottom margin as a line feed does. Both were
+  ignored, so the text after `tput nel` went on along the same row, and
+  `Screen::unsupported()` listed `^[D` and `^[E`. (#816)
 - An extended colour with an index or a channel past 255 (`38;5;256`,
   `48;2;300;0;0`, either form) is ignored and the rest of the SGR
   applies, as xterm applies it: `CSI 38;5;256;1 m` draws bold and keeps

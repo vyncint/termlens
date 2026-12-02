@@ -735,8 +735,8 @@ mod tests {
     #[test]
     fn a_sequence_nobody_honours_is_recorded_once_in_its_written_form() {
         assert_eq!(
-            shapes(b"\x1b[20h\x1b[20h\x1bD\x1b]9;hi\x07\x05\x1b[?69h"),
-            ["^[[20h", "^[D", "^[]9;hi", "^E", "^[[?69h"]
+            shapes(b"\x1b[20h\x1b[20h\x1b6\x1b]9;hi\x07\x05\x1b[?69h"),
+            ["^[[20h", "^[6", "^[]9;hi", "^E", "^[[?69h"]
         );
     }
 
