@@ -59,6 +59,15 @@ reads that marker.
   in two colours, painted and filled. A test that expected the colour a
   register had at the time it painted should expect its last colour.
   (#842)
+- The `regex` methods fold the pattern to NFC, as `contains`, `find` and
+  `mask_matching` fold a needle. Only the row was folded, so a pattern
+  holding decomposed text, such as `regex::escape` of a macOS file name
+  (`cafe` + U+0301), never matched the same text on screen: `matches` was
+  false, `wait_until_matches` timed out and `mask_matches` left the text in
+  the snapshot. A pattern that is not NFC is matched as a copy compiled
+  from its NFC form with the default options, so a `RegexBuilder` option
+  such as `case_insensitive` does not reach it; a test that built one
+  with a decomposed literal should give the flag inline, as `(?i)`. (#847)
 
 ### Fixed
 

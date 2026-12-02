@@ -356,7 +356,8 @@ CHANGELOG entry.
 - Exotic grapheme clusters render as the vt100 crate renders them; the
   unicode-torture fixture pins the current behaviour.
 - **Needle matching is NFC, then substring, not grapheme matching.**
-  `contains`, `find` and `mask_matching` fold both sides to NFC, which
+  `contains`, `find` and `mask_matching` fold both sides to NFC, as the
+  `regex` methods fold the row and the pattern (#847), which
   joins a base and a mark only where Unicode has a precomposed character
   (`e` + U+0301 is `é`, so `contains("e")` misses it). Any other mark —
   U+0353, Thai and Devanagari vowel signs — stays a character of its

@@ -380,6 +380,32 @@ mod patterns {
         Ok(())
     }
 
+    /// A pattern is folded to NFC, as a needle is, so `regex::escape` of
+    /// decomposed text (the form macOS keeps file names in) matches the
+    /// same text on screen (#847). Only the row was folded, so `contains`
+    /// found it while `matches` did not, a wait on it timed out, and
+    /// `mask_matches` left the text it was given to redact.
+    #[test]
+    fn a_pattern_in_nfd_matches_what_a_needle_in_nfd_finds() -> termlens::Result<()> {
+        let mut t = emit(&["cafe\u{301} ok", "--wait"])?;
+        t.wait_until(|s| s.contains("ok"))?;
+        let s = t.screen();
+        let name = "cafe\u{301}";
+        let re = Regex::new(&regex::escape(name)).unwrap();
+        assert_eq!(s.find(name), Some((0, 0)), "{s}");
+        assert!(s.matches(&re), "{s}");
+        assert_eq!(s.find_match(&re), Some((0, 0, "caf\u{e9}".to_owned())));
+        assert_eq!(
+            s.mask_matches(&re, '#').row_text(0),
+            s.mask_matching(name, '#').row_text(0)
+        );
+        assert_eq!(s.mask_matches(&re, '#').row_text(0).trim_end(), "#### ok");
+        t.wait_until_matches_for(&re, Duration::from_millis(500))?;
+        t.send(Key::Enter)?;
+        assert!(t.wait_exit()?.success());
+        Ok(())
+    }
+
     /// A volatile field — this process's id — masked by shape, then
     /// snapshotted: the snapshot is stable across runs because the mask
     /// keeps the width whatever the number was.
