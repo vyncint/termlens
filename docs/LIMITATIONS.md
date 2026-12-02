@@ -96,14 +96,32 @@ CHANGELOG entry.
   modelled: text past the right margin still wraps, and `unsupported()`
   names the sequence. `CSI ? 7 h`, which every ncurses program sends, asks
   for what the emulator already does and is not named.
-- **At a pending wrap, relative motions, `ICH` and `DCH` count from past
-  the margin.** After a character in the last column, xterm keeps the
-  cursor on that column with the wrap pending, and `CUU`, `CUD`, `VPA`,
-  `CUB`, `BS`, `ICH` and `DCH` cancel the wrap and work from that column.
-  The backend keeps the cursor one column past it, so `CUU`, `CUD` and
-  `VPA` leave the wrap pending, `CUB` and `BS` land a column right of
-  xterm's, and `ICH` and `DCH` change nothing (#814). The erases start
-  from the last column and cancel the wrap, as xterm's do.
+- **A pending wrap is xterm's, but for four corners.** After a character
+  in the last column, xterm keeps the cursor on that column with the wrap
+  pending. `CUU`, `CUD`, `VPA`, `CUB`, `BS`, `ICH`, `DCH`, `RI`, a line
+  feed and the erases cancel the wrap and work from that column, and
+  `HT`, `CHT` and a resize keep it, here as there (#809, #814). The
+  backend holds a pending wrap only as the column past the last, so four
+  cases differ from xterm. `CBT` lands on its stop with no wrap pending,
+  where xterm keeps the wrap pending there and the next character starts
+  the next row. A resize to a wider screen leaves the cursor a column past
+  the old last one, where xterm keeps it on that column with the wrap
+  pending. A `DECRC` after a resize puts back a cursor saved at a pending
+  wrap with the wrap gone: the backend clamps its saved cursor and does
+  not expose it, so termlens cannot tell such a save from another. And a
+  `BS` or a line feed inside an escape sequence, which a terminal carries
+  out in passing, leaves the wrap as the backend has it.
+- **A switch of screens keeps the cursor, the scroll region and origin
+  mode**, as xterm's does: `?1049h`, `?47h` and `?47l` leave the cursor
+  where it was, and `?1049l` restores the one `?1049h` saved. Two cases
+  differ from xterm. A pending wrap carried by `?47` onto a screen whose
+  last column is blank there reads as the start of the next row, where
+  the next character lands, rather than as the last column (on the
+  bottom row that character then overwrites the row's start instead of
+  scrolling); and a list naming origin mode with the switch
+  (`CSI ? 6 ; 1049 h`) carries the cursor from before the list, where
+  xterm homes it (#820). `?1047` is not carried out at all, and
+  `unsupported()` names it.
 - **A row a character's wrap scrolls in is not filled.** A line feed,
   `IND`, `NEL`, `RI`, `IL`, `DL`, `ICH`, `DCH`, `SU` and `SD` fill what
   they bring in with the colours in force, as xterm does for the `bce`

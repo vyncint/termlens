@@ -102,6 +102,47 @@ reads that marker.
   `xterm-256color`, and a recording with no frame takes the terminal's
   size at `record` rather than 80x24. A test that bounded `timestamp` by
   the export should bound it by the call to `record`. (#850)
+- `ICH` (`CSI @`) with the cursor on the second half of a wide character
+  erases the character before it inserts, as xterm's `InsertChar` does:
+  `漢x`, `CSI 2 G`, `CSI @` shows three blank columns and then `x`.
+  termlens kept the character whole and inserted the blank after it,
+  `漢 x`. A test that expected the character after such an insert should
+  expect blanks in its place. (#822)
+- The scroll region and origin mode move the cursor as xterm's do.
+  `DECSTBM` homes the cursor to row 0 outside origin mode, where it went
+  to the top margin, and a region whose bottom is not below its top is
+  ignored, where it removed the region. `CUD`, `CNL`, `CUU` and `CPL`
+  from outside the region stop at its near margin, where they went on to
+  the screen's edge. `RI` above the region moves the cursor up and
+  scrolls nothing, where at row 0 it scrolled the region down. And `VPA`
+  under origin mode counts from the top margin and stops at the bottom
+  one, where it counted from row 0. A test that expected the old
+  positions should expect xterm's: a program that writes a header with
+  `CSI 3;5 r` then text now draws it at the top-left. (#821)
+- A switch of screens keeps the cursor, the scroll region and origin
+  mode, as xterm's does, which keeps one of each for both screens.
+  `CSI ? 1049 h` and `CSI ? 47 h` left the cursor at the top-left of the
+  alternate screen with no region and origin mode off, and `CSI ? 47 l`
+  put it back where the main screen last had it; `CSI ? 1049 l` still
+  restores the cursor `CSI ? 1049 h` saved. Every child enters through
+  `smcup`, which is `CSI ? 1049 h`, so a test that asserted the cursor at
+  0,0 right after start-up should expect it where the program left it on
+  the main screen, or have the program position it first. (#820)
+- At a pending wrap, the motions and edits xterm starts from the cursor's
+  column start from the last column and cancel the wrap, as xterm's do.
+  After a character in the last column, `CUU`, `CUD` and `VPA` leave the
+  cursor on the last column of the row they reach, `CUB` and `BS` count
+  left from it, `ICH` and `DCH` act on it, and a line feed (`LF`, `VT`,
+  `FF`, `IND`) and `RI` move from it, so on five columns `abcde`
+  `CSI D` `X` is `abcXe` and `abcde` LF `X` puts the `X` under the `e`.
+  `HT` and `CHT` there keep the wrap, and so does a resize to a screen no
+  wider, so the next character starts the next row. termlens kept the
+  cursor past the margin: the motions left the wrap pending, `CUB` and
+  `BS` landed a column right of xterm's, `ICH` and `DCH` changed nothing,
+  and the tab motions and a resize cancelled the wrap. A test that
+  expected the next character on the following row after one of the
+  motions or edits, or over the last column after a tab or a resize,
+  should expect xterm's place. (#814)
 - A `CSI ? 2026 h` while a synchronized update is open is no new frame,
   as in kitty, which takes it for a no-op. It restarted the frame's clock
   and its printable count, so an application whose drawing helpers open
