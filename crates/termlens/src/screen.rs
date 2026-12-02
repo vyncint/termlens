@@ -2465,6 +2465,14 @@ impl Screen {
 /// (a terminal has no row boundary a user reads across), and the column
 /// reported is a cell column, mapped back through wide characters exactly
 /// as [`find`](Self::find) does.
+///
+/// The pattern is folded to NFC as well, as a needle is, so
+/// `regex::escape` of decomposed text (the form macOS keeps file names in)
+/// matches it on screen. A pattern that is not NFC already is matched as a
+/// copy compiled from its NFC form with the default options: give flags
+/// inline, as `(?i)`, rather than through `regex::RegexBuilder`, whose
+/// options a `Regex` does not carry. A class that lists a base and a mark
+/// apart, `[e\u{301}]`, folds into one character and changes meaning.
 #[cfg(feature = "regex")]
 #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
 impl Screen {
@@ -2522,6 +2530,7 @@ impl Screen {
     /// If `fill` is not one column wide, as `mask_matching` does.
     #[must_use]
     pub fn mask_matches(&self, re: &regex::Regex, fill: char) -> Screen {
+        let re = nfc_regex(re);
         self.masked_spans(
             |hay| re.find_iter(hay).map(|m| (m.start(), m.end())).collect(),
             fill,
@@ -2533,6 +2542,7 @@ impl Screen {
         re: &regex::Regex,
         mut visit: impl FnMut((u16, u16, String)) -> bool,
     ) {
+        let re = nfc_regex(re);
         for row in 0..self.rows {
             let (text, cols) = self.searchable_row(row);
             for m in re.find_iter(text.trim_end()) {
@@ -2545,6 +2555,23 @@ impl Screen {
             }
         }
     }
+}
+
+/// `re` as a pattern over NFC-folded rows: itself when its pattern is NFC
+/// already, as every ASCII pattern is, and otherwise a copy compiled from
+/// the pattern folded to NFC. The rows were folded and the pattern was not,
+/// so `regex::escape("cafe\u{301}")` never matched the `cafe\u{301}` that
+/// `contains` found on the same row (#847). Regex syntax is ASCII, so the
+/// fold changes only the pattern's literals. A pattern whose fold does not
+/// compile, which no NFC text of a valid pattern should be, is used as
+/// written rather than refused.
+#[cfg(feature = "regex")]
+fn nfc_regex(re: &regex::Regex) -> std::borrow::Cow<'_, regex::Regex> {
+    let pattern = re.as_str();
+    if pattern.is_ascii() || unicode_normalization::is_nfc(pattern) {
+        return std::borrow::Cow::Borrowed(re);
+    }
+    regex::Regex::new(&nfc(pattern)).map_or(std::borrow::Cow::Borrowed(re), std::borrow::Cow::Owned)
 }
 
 /// `s` folded to NFC, the form a needle and the screen are compared in.
@@ -2936,6 +2963,29 @@ mod tests {
         assert_eq!(on_nfd.text(), nfd);
         assert_eq!(on_nfc.text(), nfc);
         assert_ne!(on_nfd.text(), on_nfc.text());
+    }
+
+    /// A pattern is compared in NFC too, so the regex methods agree with
+    /// `contains` and `mask_matching` in both directions (#847).
+    #[cfg(feature = "regex")]
+    #[test]
+    fn patterns_match_across_normalization_forms() {
+        let nfc = "caf\u{e9}";
+        let nfd = "cafe\u{301}";
+        for on in [nfc, nfd] {
+            let s = screen(10, 1, &[&format!("{on} ok")]);
+            for written in [nfc, nfd] {
+                let re = regex::Regex::new(&regex::escape(written)).unwrap();
+                assert!(s.matches(&re), "{written:?} on {on:?}");
+                assert_eq!(s.find_match(&re), Some((0, 0, nfc.to_owned())));
+                assert_eq!(s.find_all_matches(&re).len(), 1);
+                assert_eq!(
+                    s.mask_matches(&re, '#').row_text(0),
+                    s.mask_matching(written, '#').row_text(0),
+                );
+                assert_eq!(s.mask_matches(&re, '#').row_text(0).trim_end(), "#### ok");
+            }
+        }
     }
 
     /// A mark with a precomposed form folds into its base: the screen is

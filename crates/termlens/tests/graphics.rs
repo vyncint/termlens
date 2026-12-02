@@ -265,6 +265,38 @@ mod decoded {
         Ok(())
     }
 
+    /// The colours across the top row of the sixel that `sh -c` prints.
+    #[cfg(unix)]
+    fn top_row(sixel: &str) -> termlens::Result<Vec<[u8; 4]>> {
+        let mut t = Terminal::builder()
+            .timeout(Duration::from_secs(30))
+            .args(["-c", &format!(r"printf '{sixel}X'; sleep 5")])
+            .spawn("sh")?;
+        t.wait_until(|s| s.contains("X"))?;
+        let payload = t.screen().graphics().last().cloned().expect("a sixel");
+        let bitmap = payload.decode().expect("it decodes");
+        Ok((0..bitmap.width())
+            .map(|x| bitmap.pixel(x, 0).unwrap())
+            .collect())
+    }
+
+    /// xterm draws every pixel through the colour registers as the image
+    /// leaves them, so a register redefined after painting repaints what it
+    /// painted, and the background fill from register 0 matches the pixels
+    /// painted with it (#842).
+    #[cfg(unix)]
+    #[test]
+    fn a_register_draws_in_the_colour_it_ends_with() -> termlens::Result<()> {
+        let (green, blue) = ([0, 255, 0, 255], [0, 0, 255, 255]);
+        // Register 1 paints three columns red, is redefined blue, and paints three more.
+        let redefined = top_row(r"\033P0;1q#1;2;100;0;0#1!3~#1;2;0;0;100!3~\033\\")?;
+        // Register 0 paints two columns red and is redefined green; P2 = 0 fills
+        // the other two columns of the 4x6 raster with it.
+        let background = top_row(r#"\033P0;0q"1;1;4;6#0;2;100;0;0#0!2~#0;2;0;100;0\033\\"#)?;
+        assert_eq!((redefined, background), (vec![blue; 6], vec![green; 4]));
+        Ok(())
+    }
+
     #[test]
     #[cfg_attr(
         windows,

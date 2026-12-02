@@ -16,6 +16,9 @@
 #   - ```rust,ignore is skipped, and a ```rust line inside a ````text
 #     example opens nothing
 #   - a fence left open fails rather than swallowing the rest of the file
+#   - a fence of tildes is a fence too (#860): ~~~rust is extracted,
+#     ~~~rust,no_run fails by name, and a ```rust line inside a ~~~text
+#     example opens nothing, since only the opening character closes it
 #   - a README block without #[test] is wrapped as the body of a function
 #     with `t` and `screen` in scope; one with #[test] is left whole
 #   - the repository's own SKILL.md and README.md extract cleanly
@@ -77,6 +80,8 @@ refuses "a \`\`\`rs block fails by name" '```rs is neither' \
   '```rs' 'fn f() {}' '```'
 refuses "a fence left open fails" 'never closed' \
   '```rust' '#[test] fn t() {}' '```' '' '```text' 'the rest of the file'
+refuses "a ~~~rust,no_run block fails by name" '~~~rust,no_run is neither' \
+  '~~~rust,no_run' 'fn broken() -> u8 { "not a u8" }' '~~~'
 
 # `extracts <label> <file> <expected file …>`: the last run extracted
 # exactly these files, each with the expected content.
@@ -129,6 +134,29 @@ printf '%s\n' \
 run_gate "$scratch/SKILL.md" "$good_readme"
 extracts "an indented block is extracted; ignore and text are not" "$snippets/skill/tests" \
   "$(printf '%s\n' '#[test]' 'fn indented() {' '    let broken: u8 = "not a u8";' '}')"
+
+printf '%s\n' \
+  '~~~rust' \
+  '#[test]' \
+  'fn tilde() {' \
+  '    let s = "```";' \
+  '}' \
+  '~~~' \
+  '' \
+  '~~~text' \
+  '```rust' \
+  'an example of markdown, not Rust' \
+  '```' \
+  '~~~' \
+  '' \
+  '````rust' \
+  'fn after() {}' \
+  '~~~~' \
+  '````' > "$scratch/SKILL.md"
+run_gate "$scratch/SKILL.md" "$good_readme"
+extracts "a ~~~rust block is extracted; \`\`\` inside ~~~ is content" "$snippets/skill/tests" \
+  "$(printf '%s\n' '#[test]' 'fn tilde() {' '    let s = "```";' '}')" \
+  "$(printf '%s\n' 'fn after() {}' '~~~~')"
 
 printf '%s\n' \
   '```rust' '#[test]' 'fn whole() {}' '```' \

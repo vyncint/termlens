@@ -37,7 +37,11 @@ What the project does continuously, enforced by required CI on every change:
   `-D warnings`, so a new block fails unless it carries that `#[allow]` as
   well: the attribute is what review has to see, not a count the lint
   keeps. The count above is held to the code by
-  `.github/scripts/check-unsafe-blocks.sh`. None touches memory the child
+  `.github/scripts/check-unsafe-blocks.sh`, which counts every `unsafe`
+  keyword in `crates/*/src` outside comments and string literals: each one
+  that opens a block counts once, two on a line count twice, and any other
+  (`unsafe impl`, `unsafe fn`, `unsafe trait`, `unsafe extern`) fails it,
+  since there is none (#864). None touches memory the child
   can influence. Everything on the parsing path is pure Rust: escape
   sequences from the child are parsed, never executed or evaluated.
 - **Dependency policy** (`cargo-deny` job): RUSTSEC advisories, yanked

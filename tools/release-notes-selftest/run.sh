@@ -35,6 +35,13 @@
 #     is a definition (#717). Such a line vanished from its notes and stood
 #     in for the real definition in every other section's
 #
+# The workspace version's section must exist and not be empty (#857):
+# release.yml extracts it for the GitHub Release only after publishing both
+# crates, so a release PR that bumped the version without moving
+# [Unreleased] published and then failed. Checking it here turns that PR
+# red; a fixture Cargo.toml at a version without a section, or with an
+# empty one, must fail.
+#
 # and then every section of the real CHANGELOG.md, both ways: the
 # definitions in its notes are exactly the ones its text names outside code,
 # out of those the file defines. That is computed here in Python, by
@@ -314,6 +321,39 @@ expect "a section above the foot gets a foot definition" 0.1.0 zero "$scratch/0.
 expect "an empty [Unreleased] prints nothing" Unreleased zero "$scratch/empty.md"
 expect "an empty numbered section fails" 0.0.1 nonzero
 expect "a missing section fails" 9.9.9 nonzero
+
+# `workspace_section <Cargo.toml> <CHANGELOG.md>`: extract the section for
+# the version in [workspace.package], as release.yml will for its tag.
+workspace_section() {
+  ver="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$1" | head -1)"
+  [ -n "$ver" ] || { echo "no version in $1"; return 1; }
+  "$extract" "$ver" "$2" > /dev/null
+}
+# `section_case <label> <zero|nonzero> <version> <CHANGELOG.md>`
+section_case() {
+  printf '[workspace.package]\nversion = "%s"\n' "$3" > "$scratch/Cargo.toml"
+  got=0
+  workspace_section "$scratch/Cargo.toml" "$4" > "$scratch/out.log" 2>&1 || got=$?
+  case "$2:$got" in
+    zero:0 | nonzero:[1-9]*) printf '  ok    %-58s exit %s\n' "$1" "$got" ;;
+    *)
+      printf '  FAIL  %-58s exit %s, expected %s\n' "$1" "$got" "$2" >&2
+      sed 's/^/        /' "$scratch/out.log" >&2
+      status=1 ;;
+  esac
+}
+section_case "a workspace version with no section fails (#857)" nonzero 0.11.12 "$root/CHANGELOG.md"
+section_case "a workspace version with an empty section fails" nonzero 0.0.1 "$fixture"
+section_case "a workspace version with a section passes" zero 0.6.0 "$fixture"
+got=0
+workspace_section "$root/Cargo.toml" "$root/CHANGELOG.md" > "$scratch/out.log" 2>&1 || got=$?
+if [ "$got" -eq 0 ]; then
+  printf '  ok    %-58s exit %s\n' "this workspace's version has its CHANGELOG section" "$got"
+else
+  printf '  FAIL  %-58s exit %s\n' "this workspace's version has its CHANGELOG section" "$got" >&2
+  sed 's/^/        /' "$scratch/out.log" >&2
+  status=1
+fi
 
 # The real file, both ways: the definitions a section's notes end with are
 # exactly the labels its text names outside code that the file defines.

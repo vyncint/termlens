@@ -49,6 +49,25 @@ reads that marker.
   a payload that long, since deflate output for a picture is far smaller
   than the picture. A test that decoded such a payload should expect
   `Malformed`, or the application should send it unpadded. (#810)
+- A sixel pixel decodes in the colour its register holds where the data
+  ends, as xterm draws it, not the colour it held when the pixel was
+  painted. xterm keeps each pixel's register and draws through the
+  registers as they stand, so a register redefined after painting
+  recolours everything it painted. `decode()` kept the earlier colour, so
+  `#1;2;100;0;0#1!3~#1;2;0;0;100!3~` decoded as three red columns and
+  three blue where xterm shows six blue, and one register could decode
+  in two colours, painted and filled. A test that expected the colour a
+  register had at the time it painted should expect its last colour.
+  (#842)
+- The `regex` methods fold the pattern to NFC, as `contains`, `find` and
+  `mask_matching` fold a needle. Only the row was folded, so a pattern
+  holding decomposed text, such as `regex::escape` of a macOS file name
+  (`cafe` + U+0301), never matched the same text on screen: `matches` was
+  false, `wait_until_matches` timed out and `mask_matches` left the text in
+  the snapshot. A pattern that is not NFC is matched as a copy compiled
+  from its NFC form with the default options, so a `RegexBuilder` option
+  such as `case_insensitive` does not reach it; a test that built one
+  with a decomposed literal should give the flag inline, as `(?i)`. (#847)
 
 ### Fixed
 
@@ -142,6 +161,39 @@ reads that marker.
   first 200 bytes and a hash of the whole, as the library cuts the names
   it writes to `TERMLENS_ARTIFACT_DIR` (#773). The summary shows it
   whole. (#808)
+- The snippet gate compiles a Rust block fenced with tildes. CommonMark
+  and GitHub take `~~~rust` as a fence as they take three backticks, but
+  the gate read backticks alone, so a `~~~rust` block in the skill or the
+  README was neither compiled nor refused, and a broken one passed. It is
+  compiled now, `~~~rust,no_run` fails by name as `rust,no_run` does, and
+  a fence closes only on its own character, so a backtick line inside a
+  `~~~text` example opens nothing. (#860)
+- The unsafe-count gate counts `unsafe` code rather than lines holding
+  `unsafe {`. An `unsafe impl Send` passed it at SECURITY.md's count of
+  nine blocks, and two blocks on one line counted once, so it passed only
+  when SECURITY.md was wrong. Every `unsafe` keyword outside comments and
+  literals is counted: one opening a block counts once, wherever it sits,
+  and an `unsafe impl`, `fn`, `trait` or `extern` fails the gate, since
+  SECURITY.md documents blocks alone and now says what is counted. A
+  selftest, `tools/unsafe-gate-selftest/run.sh`, holds both cases. (#864)
+- The gates-listed check holds CONTRIBUTING §1 to what CI gives each
+  gate, and to the gates CI still runs. It removed `RUSTDOCFLAGS` and a
+  `+toolchain` from §1's lines before comparing them and only looked for
+  CI's gates in §1, so §1 could drop `-D warnings` from `cargo doc`, name
+  the wrong MSRV toolchain or list a gate CI no longer ran, and
+  `tools/preflight.sh` then ran that weaker list. It now reads a step's
+  `RUSTDOCFLAGS` and `RUSTUP_TOOLCHAIN` (the msrv job's as Cargo.toml's
+  `rust-version`) into the command, and fails a §1 gate CI does not run.
+  `tools/preflight.sh` skips whichever `+toolchain` §1 names when it is
+  not installed, not only 1.85. (#858)
+- A release tag whose `CHANGELOG.md` has no section for its version, or an
+  empty one, fails in `release.yml`'s first job, before anything is
+  published. The notes were first extracted after both crates were on
+  crates.io, so such a tag published them and then failed, with no GitHub
+  Release and no check of what crates.io served. The release-notes
+  selftest in CI also extracts the workspace version's section, so a
+  release pull request that bumps the version without moving
+  `[Unreleased]` goes red. (#857)
 
 ## [0.11.11] - 2026-11-25
 
