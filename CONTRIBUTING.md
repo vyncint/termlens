@@ -78,7 +78,7 @@ tools/dco-gate-selftest/run.sh                          # …and the DCO gate, i
 tools/preflight-selftest/run.sh                         # …and the runner accounts for each gate it runs, failures included
 tools/report-action-selftest/run.sh                     # …and the report action writes its summary past a directory it cannot read, a fence, a newline or CR in a name, a relative artifact directory, screens past 1 MiB, or a pair it cannot read
 tools/gates-listed-selftest/run.sh                      # …and the gates-listed gate, named, quoted and folded gates included
-tools/snippet-gate-selftest/run.sh                      # …and the snippet gate reads indented and variant-tagged Rust blocks
+tools/snippet-gate-selftest/run.sh                      # …and the snippet gate reads indented, tilde-fenced and variant-tagged Rust blocks
 tools/release-notes-selftest/run.sh                     # …and the release notes carry the link definitions their section uses
 .github/scripts/check-semver.sh 0.11.11                 # …and the public API is compatible with the last published release
 ```

@@ -142,6 +142,13 @@ reads that marker.
   first 200 bytes and a hash of the whole, as the library cuts the names
   it writes to `TERMLENS_ARTIFACT_DIR` (#773). The summary shows it
   whole. (#808)
+- The snippet gate compiles a Rust block fenced with tildes. CommonMark
+  and GitHub take `~~~rust` as a fence as they take three backticks, but
+  the gate read backticks alone, so a `~~~rust` block in the skill or the
+  README was neither compiled nor refused, and a broken one passed. It is
+  compiled now, `~~~rust,no_run` fails by name as `rust,no_run` does, and
+  a fence closes only on its own character, so a backtick line inside a
+  `~~~text` example opens nothing. (#860)
 
 ## [0.11.11] - 2026-11-25
 
