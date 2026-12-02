@@ -30,7 +30,9 @@ use crate::keys::{mouse_legacy, mouse_sgr, mouse_urxvt, mouse_utf8};
 use crate::screen::{MouseMode, Screen};
 use crate::spawn::{spawn_child, PtyChild};
 use crate::utf8::Utf8Sanitizer;
-use crate::wait::{deadline_after, next_backoff, Expired, Monitor, INITIAL_BACKOFF, POLL_CAP};
+use crate::wait::{
+    deadline_after, next_backoff, Check, Expired, Monitor, INITIAL_BACKOFF, POLL_CAP,
+};
 
 /// How long `wait_exit` keeps draining PTY output after the child has been
 /// reaped, so the final screen is complete. Best effort: a grandchild
@@ -534,7 +536,8 @@ pub enum Graphics {
     /// Kitty graphics: the `a=q` capability probe is answered as kitty
     /// answers it — `OK` echoing its `i=`, kitty's error where kitty refuses
     /// it, and not at all when it names no image id, asks for quiet with
-    /// `q=`, or joins an upload still waiting for chunks.
+    /// `q=`, joins an upload still waiting for chunks, or is an escape
+    /// kitty 0.49's parser refuses, such as a feature query (`e=`).
     Kitty,
 }
 
@@ -1698,6 +1701,17 @@ impl EmuState {
                         )
                         .into_bytes()
                     }
+                    // kitty's `handle_add_command` refuses an image over
+                    // 10000 pixels a side before it loads anything (#841).
+                    (Some(id), KittyLoad::TooLarge) => {
+                        if *quiet >= 2 {
+                            return None;
+                        }
+                        format!(
+                            "\x1b_Gi={id};EINVAL:Image too large, width or height greater than 10000\x1b\\"
+                        )
+                        .into_bytes()
+                    }
                     // No data loaded yet and no error: kitty says nothing
                     // (`finish_command_response` returns no reply), and a
                     // load the query joined never answers it later. Named
@@ -2019,17 +2033,25 @@ impl TerminalBuilder {
     /// A snapshot holds one entry per cell and is taken afresh on every
     /// state change, so the cost is O(cells) — the same for `1000x100` as
     /// for `100x1000`. Repeat reads of an unchanged screen are served from
-    /// a cache and are free. Measured, first snapshot after a change:
+    /// a cache and are free. Measured: `screen()` after a change, and the
+    /// first [`wait_until`](Terminal::wait_until) through one paint of
+    /// every cell (about cols × rows bytes) to a mark drawn last:
     ///
-    /// | size | cells | release | debug |
-    /// |---|---|---|---|
-    /// | 80x24 | 1.9k | 47µs | 0.8ms |
-    /// | 200x60 | 12k | 0.3ms | 4.7ms |
-    /// | 500x500 | 250k | 3.7ms | 72ms |
-    /// | 1000x1000 | 1M | 10ms | 297ms |
+    /// | size | cells | snapshot, release | debug | paint waited through, release | debug |
+    /// |---|---|---|---|---|---|
+    /// | 80x24 | 1.9k | 0.15ms | 1.2ms | 6ms | 9ms |
+    /// | 200x60 | 12k | 1.0ms | 7.0ms | 17ms | 27ms |
+    /// | 500x500 | 250k | 18ms | 145ms | 0.3s | 0.8s |
+    /// | 1000x1000 | 1M | 90ms | 620ms | 1.7s | 3.3s |
+    ///
+    /// On an Intel Core i5-13500 under Linux, with other builds running.
+    /// A wait evaluates its predicate under the lock the reader needs, so
+    /// its evaluations are spaced by their own cost, and the reader keeps
+    /// at least half the lock's time (#854): the 1000x1000 paint took 8 to
+    /// 14 s to wait through before, past the default 5 s timeout.
     ///
     /// The debug column is the one most suites see, since `cargo test`
-    /// builds unoptimized by default. Ordinary terminal sizes are free in
+    /// builds unoptimized by default. Ordinary terminal sizes are cheap in
     /// either; a deliberately huge grid is a known trade-off rather than a
     /// surprise, and past 1000 per axis it stops being a trade-off — hence
     /// the limit.
@@ -2201,9 +2223,14 @@ impl TerminalBuilder {
     /// scrolled rows as cells — one `Cell` per column instead of one string
     /// per row. Measured on 20,000 lines through an 80x24 screen with the
     /// default 1,000-row history, release build: about 70 ms text-only,
-    /// about 90 ms styled, on a workload well past what a test drives. A
-    /// snapshot pays one refcount per retained row either way, so the cost
-    /// of a wait does not grow with the depth of history.
+    /// about 90 ms styled, on a workload well past what a test drives.
+    ///
+    /// A snapshot shares the retained history, styled or not, rather than
+    /// copying it (#856): one refcount while no row has scrolled since the
+    /// last snapshot, and once one has, one pointer per 256 rows and a copy
+    /// of at most 255. So the cost of a wait barely grows with the depth of
+    /// history. It used to pay one refcount per retained row, about 10 µs
+    /// for every 1,000 rows.
     ///
     /// The attributes only the shadow parser sees — blink, conceal and
     /// strikethrough — are retained too: the shadow keeps the same history
@@ -2250,6 +2277,13 @@ impl TerminalBuilder {
     /// completed, as well as its cells. Their data is bounded by
     /// [`capture_graphics`](Self::capture_graphics), not by this: the
     /// oldest frames are dropped for whichever bound is passed first.
+    ///
+    /// A frame holds the [`scrollback`](Self::scrollback) history too,
+    /// shared and not counted here (#856). Frames with no row scrolled
+    /// between them hold one copy of it; a frame after a scroll adds one
+    /// pointer per 256 rows of history and at most 255 rows of its own,
+    /// about 6 KiB at 32,000 rows. Each frame used to hold an index of the
+    /// whole history, 16 bytes a row.
     #[must_use]
     pub fn record_budget(mut self, cells: usize) -> Self {
         self.record_budget = cells;
@@ -2661,11 +2695,13 @@ fn strip_paste_markers(text: &str) -> String {
 ///
 /// Ten times a normal terminal on each side, so no real test is anywhere
 /// near it, and low enough that the worst case stays bounded: a snapshot
-/// costs O(cells), so 1000x1000 is a million cells — about 10ms per
-/// snapshot in release and 300ms in debug, which `cargo test` builds by
-/// default. Past this the numbers stop being slow and start being a wedge:
-/// 5000x5000 was accepted and turned the first wait into a 16-second
-/// timeout that blamed the predicate.
+/// costs O(cells), so 1000x1000 is a million cells — about 90 ms per
+/// snapshot in release and 620 ms in debug, which `cargo test` builds by
+/// default, and one paint of every cell takes 1.7 s and 3.3 s to wait
+/// through (`TerminalBuilder::size` has the table; #854). Past this the
+/// numbers stop being slow and start being a wedge: 5000x5000 was accepted
+/// and turned the first wait into a 16-second timeout that blamed the
+/// predicate.
 pub(crate) const MAX_DIMENSION: u16 = 1000;
 /// The smallest grid the emulator can serve. Not 1: see `check_size`.
 const MIN_DIMENSION: u16 = 2;
@@ -4430,11 +4466,13 @@ impl Terminal {
         };
         let deadline = deadline_after(timeout);
         let mut seen_generation = None;
+        // When the last evaluation ended, and what it cost (#854).
+        let mut last: Option<(Instant, Duration)> = None;
         // Once the application has drawn since the resize, every screen is
         // asked, as `wait_until` asks them, even one that has since come
         // back to what the resize left: it was drawn.
         let mut drawn = resized.is_none();
-        let outcome = self.shared.wait_until(deadline, |state| {
+        let outcome = self.shared.wait_paced(deadline, |state| {
             // Ahead of the generation check: a child that exited changes
             // nothing on the grid, and on Windows is the only EOF there is.
             self.exit_watch
@@ -4442,14 +4480,34 @@ impl Terminal {
             // Spurious wake (poll-cap tick, unrelated notify): the state is
             // unchanged, so the predicate's verdict is too.
             if seen_generation == Some(state.generation) {
-                return None;
+                return Check::Wait;
+            }
+            // An evaluation holds the lock for as long as its snapshot and
+            // the predicate take, and the reader needs the lock for every
+            // read, so a wait that evaluated after each read let the reader
+            // in for one read per evaluation. At 1000x1000, about 89 ms a
+            // snapshot and at most 8 KiB a read, waiting through one
+            // full-screen paint took 8 to 13 s (#854). So the next
+            // evaluation waits for as long again as the last one took,
+            // which keeps evaluating to at most half the lock's time, and
+            // then looks at the screen as it is by then, whether or not
+            // anything else arrives. On a screen whose snapshot takes
+            // microseconds that is microseconds. Never past the point
+            // where the deadline would pass unasked: the last screen
+            // before it is evaluated.
+            if let Some((ended, cost)) = last {
+                let now = Instant::now();
+                if now.duration_since(ended) < cost && now + cost < deadline {
+                    return Check::WaitUntil(ended + cost);
+                }
             }
             seen_generation = Some(state.generation);
+            let began = Instant::now();
 
             // Before the predicate: a frozen screen can still satisfy one,
             // and a match on a grid that stopped advancing is not an answer.
             if let Some(failure) = state.emulator_failure() {
-                return Some(Err(failure));
+                return Check::Done(Err(failure));
             }
             // A read counts once it has been processed, and the resize took
             // its counts under the lock that processes them, so no read falls
@@ -4463,18 +4521,19 @@ impl Terminal {
             if drawn {
                 let screen = state.snapshot();
                 if predicate(&screen) {
-                    return Some(Ok(screen));
+                    return Check::Done(Ok(screen));
                 }
             }
             if state.eof {
                 let screen = state.snapshot();
-                return Some(Err(Error::Eof {
+                return Check::Done(Err(Error::Eof {
                     waiting_for: format!("{what}{}{}", state.query_note(), history_note(&screen)),
                     screen,
                 }
                 .recorded()));
             }
-            None
+            last = Some((Instant::now(), began.elapsed()));
+            Check::Wait
         });
         match outcome {
             Ok(inner) => inner,
