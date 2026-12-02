@@ -1145,8 +1145,9 @@ fn a_reset_of_another_tracking_mode_turns_reporting_off() -> termlens::Result<()
         t.wait_until(|s| s.contains("OFF"))?;
         let s = t.screen();
         assert_eq!(s.mouse_mode(), MouseMode::None, "after {set} ?1000l: {s}");
-        // The set is what the application asked for and has not disabled.
-        assert_eq!(s.mouse_modes().iter().collect::<Vec<_>>(), [in_force]);
+        // The set empties with it: xterm then holds no tracking mode, and
+        // DECRQM reports none set (#832).
+        assert!(s.mouse_modes().is_empty(), "after {set} ?1000l: {s}");
         let err = t
             .click(1, 1)
             .expect_err("a terminal with reporting off sends nothing");

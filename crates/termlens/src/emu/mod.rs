@@ -164,6 +164,13 @@ pub(crate) trait Emulator: Send {
     /// Whether DEC private mode `mode` is set, for answering `DECRQM`.
     fn mode_state(&self, mode: u32) -> ModeState;
 
+    /// Whether ANSI mode `mode` is set, for answering the ANSI form of
+    /// `DECRQM` (`CSI Ps $ p`). "Not recognized" unless the emulator holds
+    /// the mode exactly, as for [`mode_state`](Self::mode_state).
+    fn ansi_mode_state(&self, _mode: u32) -> ModeState {
+        ModeState::NotRecognized
+    }
+
     /// Resize the emulated grid to `rows` × `cols`.
     fn set_size(&mut self, rows: u16, cols: u16);
 }

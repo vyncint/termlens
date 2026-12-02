@@ -75,6 +75,11 @@ pub(crate) struct Vt100Emulator {
     /// the parsers see is then no longer a sub-slice of the read. Kept
     /// between calls only for its allocation.
     staged: Vec<u8>,
+    /// vt100's grids, main then alternate, whose origin mode a resize
+    /// ended in the tracker and not yet in vt100, which is told with bytes
+    /// and so only between sequences — see
+    /// [`end_origin_mode`](Self::end_origin_mode).
+    origin_owed: [bool; 2],
 }
 
 /// The images a logged kitty escape names, as its [`Placement`] carried
@@ -148,6 +153,7 @@ impl Vt100Emulator {
             image_support: Graphics::None,
             cell_size: None,
             staged: Vec::new(),
+            origin_owed: [false; 2],
         }
     }
 
@@ -617,6 +623,64 @@ impl Vt100Emulator {
         }
     }
 
+    /// End origin mode in the vt100 grids a resize ended it on in the
+    /// tracker, as xterm's `ScreenResize` does (#826), and leave each
+    /// cursor where it was: vt100 homes the cursor when origin mode is
+    /// reset, and xterm's resize moves none. A grid behind the one on
+    /// display is put on display for it, as [`set_size`] does for the
+    /// resize itself.
+    ///
+    /// The reset is bytes, so it waits while the stream is inside a
+    /// sequence, which it would break, and is carried out where that
+    /// sequence ends: the next byte it could change the meaning of is one
+    /// after it.
+    ///
+    /// [`set_size`]: Emulator::set_size
+    fn end_origin_mode(&mut self) {
+        if self.origin_owed == [false; 2] || self.tracker.mid_sequence() {
+            return;
+        }
+        let owed = std::mem::take(&mut self.origin_owed);
+        let alternate = self.parser.screen().alternate_screen();
+        for (grid_is_alternate, owed) in [(false, owed[0]), (true, owed[1])] {
+            if !owed {
+                continue;
+            }
+            let behind = grid_is_alternate != alternate;
+            let (show, hide) = if grid_is_alternate {
+                (SHOW_ALTERNATE_GRID, SHOW_MAIN_GRID)
+            } else {
+                (SHOW_MAIN_GRID, SHOW_ALTERNATE_GRID)
+            };
+            if behind {
+                self.parser.process(show);
+                self.shadow.feed_verbatim(show);
+            }
+            let (row, col) = self.parser.screen().cursor_position();
+            self.feed(b"\x1b[?6l");
+            self.put_cursor_back(row, col);
+            if behind {
+                self.parser.process(hide);
+                self.shadow.feed_verbatim(hide);
+            }
+        }
+    }
+
+    /// Move the cursor to `row`, `col` of the grid on display, a column
+    /// past the last included, with origin mode off. `CUP` cannot address
+    /// the column past the margin, where vt100 keeps a cursor pending
+    /// wrap, so for that one the last column is drawn again, which is the
+    /// one way to put a cursor back there (#753).
+    fn put_cursor_back(&mut self, row: u16, col: u16) {
+        let (_, cols) = size(self.parser.screen());
+        if col < cols {
+            self.feed(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+        } else {
+            self.feed(format!("\x1b[{}d", row + 1).as_bytes());
+            self.redraw_last_column(row);
+        }
+    }
+
     /// The cursor as a snapshot should report it: a column pending wrap
     /// sits one past the last cell inside the backend, and no terminal
     /// reports a column its own width does not have (#401). Clamping here
@@ -859,6 +923,12 @@ const SPACED_STAND_IN: &[u8] = b"p";
 /// it ended, and the rewriters hold and release it as ever.
 const REP_IGNORED: &[u8] = b" 0b";
 
+/// What ends `IND` or `NEL` (`ESC D`, `ESC E`) in place of its final byte,
+/// whose ESC is fed already: a CSI vte ignores as it ignores
+/// [`REP_IGNORED`], so vt100, which would list the escape, never sees it
+/// (#816).
+const ESC_IGNORED: &[u8] = b"[ 0b";
+
 /// U+FE0F as the bytes it arrives in. Its first byte is a UTF-8 lead byte,
 /// never a continuation or an ASCII byte, so matching it at a character
 /// boundary is enough, and no character-set glyph is ever staged from it.
@@ -913,6 +983,13 @@ impl Emulator for Vt100Emulator {
         // end, so each character is looked at once.
         let mut run_until = 0;
         for (i, &byte) in bytes.iter().enumerate() {
+            // A resize inside a sequence ended origin mode in the tracker
+            // and owes it to vt100, where the sequence has ended (#826).
+            if self.origin_owed != [false; 2] && !self.tracker.mid_sequence() {
+                self.feed_staged(&bytes[fed..i]);
+                fed = i;
+                self.end_origin_mode();
+            }
             // A character is handled at the live cursor, with everything
             // owed to the grid fed first, wherever it falls in the read:
             // the screen must not depend on where the PTY split the output
@@ -966,6 +1043,7 @@ impl Emulator for Vt100Emulator {
             // Asked before the step, which leaves the sequence, and used
             // after it (#764).
             let spaced = self.tracker.spaced_csi(byte);
+            let omitted = self.tracker.omitted_params(byte);
             // Asked before the step, because whether this byte is a character
             // at all depends on the state the tracker is in before it — and
             // a designation's own final byte must not be drawn.
@@ -1095,6 +1173,18 @@ impl Emulator for Vt100Emulator {
                     }
                     None
                 }
+                SeqEvent::Index { next_line } => {
+                    // vt100 has no arm for either escape, so it is handed
+                    // one vte ignores, and the line feed xterm's
+                    // `xtermIndex` is, with a carriage return for NEL. A
+                    // line feed is what vt100 scrolls at the bottom margin
+                    // by, in both parsers (#816).
+                    self.feed_staged(&bytes[fed..i]);
+                    self.feed(ESC_IGNORED);
+                    fed = i + 1;
+                    self.feed(if next_line { b"\r\n" } else { b"\n" });
+                    None
+                }
                 SeqEvent::None => None,
                 SeqEvent::SyncBegin => {
                     // Stamped here, at the byte that opened the update,
@@ -1105,6 +1195,21 @@ impl Emulator for Vt100Emulator {
                     None
                 }
             };
+            // A CSI with a parameter the application left empty reaches the
+            // record with a 0 in its place, so the record is told which,
+            // between the bytes before the final byte and that byte (#827).
+            // The byte goes alone, so what the record was told ends with
+            // it whether or not vt100 reports the CSI: the spaced form and
+            // a query feed it alone below.
+            if let Some(omitted) = omitted.filter(|_| fed <= i) {
+                self.feed_staged(&bytes[fed..i]);
+                self.parser.callbacks_mut().expect_omitted(omitted);
+                fed = i;
+                if spaced.is_none() && stop.is_none() {
+                    self.feed_staged(&bytes[i..=i]);
+                    fed = i + 1;
+                }
+            }
             // A CSI whose first intermediate is `SP` reaches the record
             // without it, so the record is told what vte collected, between
             // the bytes before the final byte and that byte (#764). A query
@@ -1148,6 +1253,7 @@ impl Emulator for Vt100Emulator {
             }
         }
         self.feed_staged(&bytes[fed..]);
+        self.end_origin_mode();
         Processed {
             consumed: bytes.len(),
             stop: None,
@@ -1296,6 +1402,10 @@ impl Emulator for Vt100Emulator {
             25 => on(!screen.hide_cursor()),
             47 | 1047 | 1049 => on(screen.alternate_screen()),
             2004 => on(screen.bracketed_paste()),
+            // Origin mode, which the tracker follows per screen as vt100
+            // holds it, and the position report reads (#689). It was "not
+            // recognized" though the state was held (#830).
+            6 => on(self.tracker.origin_mode()),
             // Tracked by termlens itself, so the state is exact — which is
             // what the honesty rule requires before answering.
             1004 => on(self.tracker.focus_events()),
@@ -1323,6 +1433,21 @@ impl Emulator for Vt100Emulator {
         }
     }
 
+    fn ansi_mode_state(&self, mode: u32) -> ModeState {
+        match mode {
+            // Insert mode, which the tracker keeps and the emulator
+            // carries out (#261). No other ANSI mode is modelled (#830).
+            4 => {
+                if self.tracker.insert_mode() {
+                    ModeState::Set
+                } else {
+                    ModeState::Reset
+                }
+            }
+            _ => ModeState::NotRecognized,
+        }
+    }
+
     fn set_size(&mut self, rows: u16, cols: u16) {
         // While the alternate screen is up the main grid is resized too,
         // out of sight, and every accessor reads the grid on display: the
@@ -1346,7 +1471,10 @@ impl Emulator for Vt100Emulator {
         // are resized the same way, so their grids stay in step.
         resize_as_xterm(&mut self.parser, rows, cols);
         self.shadow.set_size(rows, cols);
-        self.tracker.set_size(rows, cols);
+        let cleared = self.tracker.set_size(rows, cols);
+        for (owed, cleared) in self.origin_owed.iter_mut().zip(cleared) {
+            *owed |= cleared;
+        }
         // A resize can push rows into history on its own, drop rows from
         // its front, or pull rows back out of it.
         self.capture_scrolled_rows();
@@ -1354,6 +1482,7 @@ impl Emulator for Vt100Emulator {
             self.parser.process(SHOW_ALTERNATE_GRID);
             self.shadow.feed_verbatim(SHOW_ALTERNATE_GRID);
         }
+        self.end_origin_mode();
     }
 }
 
@@ -1768,6 +1897,42 @@ mod tests {
         assert!(!y.conceal && !y.strikethrough);
     }
 
+    /// vt100 gives up on the whole SGR at an extended colour whose index or
+    /// channel does not fit a byte, so every parameter after it was lost,
+    /// and nothing was listed. xterm's `parse_extended_colors`
+    /// (charproc.c 2122) consumes the colour's values, leaves the colour as
+    /// it was, and goes on to the next parameter (#823). Whole and split at
+    /// every byte.
+    #[test]
+    fn an_out_of_range_colour_is_ignored_and_the_rest_of_the_sgr_applies() {
+        for (sgr, bold, underline) in [
+            ("\x1b[38;5;256;1m", true, false),
+            ("\x1b[38;2;300;0;0;1m", true, false),
+            ("\x1b[48;5;999;4m", false, true),
+            ("\x1b[38:5:256;1m", true, false),
+            ("\x1b[38:2::0:0:256;4m", false, true),
+            ("\x1b[1;48;2;0;65535;0m", true, false),
+            ("\x1b[38;5;99999;4;48;5;256;1m", true, true),
+            // Nothing but the colour: nothing changes, not even a reset.
+            ("\x1b[38;5;256m", false, false),
+        ] {
+            let stream = format!("\x1b[31;42m{sgr}X");
+            let (whole, bytewise) = whole_and_bytewise(2, 10, 0, stream.as_bytes());
+            for emu in [whole, bytewise] {
+                let s = emu.snapshot();
+                let style = *s.cell(0, 0).unwrap().style();
+                assert_eq!(
+                    (style.bold, style.underline),
+                    (bold, underline),
+                    "{sgr:?}: {style:?}"
+                );
+                assert_eq!(style.fg, Color::Indexed(1), "{sgr:?}");
+                assert_eq!(style.bg, Color::Indexed(2), "{sgr:?}");
+                assert!(s.unsupported().is_empty(), "{sgr:?}: {:?}", s.unsupported());
+            }
+        }
+    }
+
     #[test]
     fn colon_form_rgb_colours_match_semicolon_form() {
         let emu = emu_with(b"\x1b[38;2;10;20;30mA\x1b[0m\x1b[38:2::10:20:30mB");
@@ -1807,6 +1972,25 @@ mod tests {
         let emu = emu_with(b"\x1b[9mstruck\x1b[?1049hALT");
         let s = emu.snapshot();
         assert!(s.cell(0, 0).unwrap().style().strikethrough, "{s}");
+    }
+
+    /// A 96-character or a `%` designation replaces the set in force, as
+    /// xterm's does, and is not listed: both rows of #824's table draw
+    /// `─q`, whole and split at every byte.
+    #[test]
+    fn a_96_character_or_percent_designation_ends_line_drawing() {
+        for stream in ["\x1b(0q\x1b(%5q\x1b(B", "\x1b)0\x0eq\x1b-Aq\x0f"] {
+            let (whole, bytewise) = whole_and_bytewise(2, 10, 0, stream.as_bytes());
+            for emu in [whole, bytewise] {
+                let s = emu.snapshot();
+                assert_eq!(s.row_text(0).trim_end(), "\u{2500}q", "{stream:?}");
+                assert!(
+                    s.unsupported().is_empty(),
+                    "{stream:?}: {:?}",
+                    s.unsupported()
+                );
+            }
+        }
     }
 
     /// `ESC ( 0 l q q q k` is a box. Both parsers receive the translated
@@ -3159,6 +3343,40 @@ mod tests {
         }
     }
 
+    /// IND (`ESC D`) and NEL (`ESC E`) were ignored: vt100 has no arm for
+    /// either, and the text after one went on along the row it meant to
+    /// leave (#816). xterm's `CASE_IND` is `xtermIndex`, which scrolls at
+    /// the bottom margin as a line feed does, and `CASE_NEL` is that and a
+    /// carriage return (charproc.c 5430 and 5449). Whole and split at
+    /// every byte; neither is listed.
+    #[test]
+    fn ind_and_nel_move_down_and_scroll_at_the_bottom_margin() {
+        for (stream, text, cursor) in [
+            ("abc\x1bEdef", "abc\ndef\n", (1, 3)),
+            ("abc\x1bDdef", "abc\n   def\n", (1, 6)),
+            // At the bottom row, the screen scrolls.
+            ("a\r\nb\r\nc\x1bEd", "b\nc\nd", (2, 1)),
+            ("a\r\nb\r\nc\x1bDd", "b\nc\n d", (2, 2)),
+            // At the bottom margin, the region scrolls and nothing below it.
+            ("\x1b[1;2r\x1b[3Hz\x1b[Ha\r\nb\x1bEc", "b\nc\nz", (1, 1)),
+            // A control inside the escape is carried out, and the escape
+            // goes on.
+            ("abc\x1b\rEdef", "abc\ndef\n", (1, 3)),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(3, 10, 0, stream.as_bytes());
+            for emu in [whole, bytewise] {
+                let s = emu.snapshot();
+                assert_eq!(s.text(), text, "{stream:?}");
+                assert_eq!(s.cursor(), (cursor.0, cursor.1, true), "{stream:?}");
+                assert!(
+                    s.unsupported().is_empty(),
+                    "{stream:?}: {:?}",
+                    s.unsupported()
+                );
+            }
+        }
+    }
+
     #[test]
     fn rep_repeats_the_last_character_drawn() {
         // REP (`CSI n b`), which the xterm-256color terminfo advertises and
@@ -3426,6 +3644,42 @@ mod tests {
         // and stays listed.
         let s = emu_with(b"\x1b[18;0t").snapshot();
         assert_eq!(s.unsupported(), ["^[[18;0t"]);
+    }
+
+    /// vte hands an omitted parameter on as 0, and an entry listed it as a
+    /// written `0` whenever it was not the only one: `CSI 22 ; t` was
+    /// `^[[22;0t` (#827). An entry shows what the application wrote. Whole
+    /// and split at every byte, behind a sequence vt100 carries out with an
+    /// omitted parameter of its own, which must lend the next entry
+    /// nothing.
+    #[test]
+    fn an_omitted_parameter_is_listed_as_written() {
+        for (sequence, shape) in [
+            ("\x1b[22;t", "^[[22;t"),
+            ("\x1b[;5h", "^[[;5h"),
+            ("\x1b[20;h", "^[[20;h"),
+            ("\x1b[?;12h", "^[[?;12h"),
+            ("\x1b[1;;2;59m", "^[[1;;2;59m"),
+            ("\x1b[;2 @", "^[[;2 @"),
+            // Written out, a 0 is listed.
+            ("\x1b[22;0t", "^[[22;0t"),
+            ("\x1b[0;5h", "^[[0;5h"),
+        ] {
+            let stream = format!("\x1b[;3H{sequence}\x1b[1;h");
+            for cut in 0..stream.len() {
+                let mut emu = Vt100Emulator::new(4, 10, 0, crate::graphics::DEFAULT_CAPTURE, false);
+                for piece in [&stream[..cut], &stream[cut..]] {
+                    feed_all(&mut emu, piece.as_bytes());
+                }
+                let s = emu.snapshot();
+                assert_eq!(
+                    s.unsupported(),
+                    [shape, "^[[1;h"],
+                    "{sequence:?} cut at {cut}"
+                );
+                assert_eq!(s.cursor(), (0, 2, true), "{sequence:?} cut at {cut}");
+            }
+        }
     }
 
     /// vt100 reports a CSI whose first intermediate is `SP` without it, all
@@ -4161,23 +4415,30 @@ mod tests {
             ]
         );
 
-        // Releasing one member releases that member alone in the set, while
-        // reporting turns off, as in xterm, where a reset of any member
-        // ends it. Both facts are true; each is reported where it belongs.
+        // A reset of any member ends reporting, as in xterm, where it sets
+        // `MOUSE_OFF`, and with it every member of the set: DECRQM answers
+        // each "reset", as xterm's does, until one is set again (#832).
         let emu = emu_with(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1003l");
-        assert_eq!(emu.mode_state(1003), ModeState::Reset);
-        assert_eq!(emu.mode_state(1002), ModeState::Set);
+        for mode in [1000, 1002, 1003] {
+            assert_eq!(emu.mode_state(mode), ModeState::Reset, "mode {mode}");
+        }
         let screen = emu.snapshot();
         assert_eq!(screen.mouse_mode(), MouseMode::None);
-        assert!(screen.mouse_modes().contains(MouseMode::ButtonMotion));
+        assert!(screen.mouse_modes().is_empty());
 
-        // A list sets or clears every member it names, and a hard reset
-        // empties the set.
-        let emu = emu_with(b"\x1b[?1000;1002;1003h\x1b[?1000;1002l");
+        // A set after the reset is the whole set again.
+        let emu = emu_with(b"\x1b[?1003h\x1b[?1000l\x1b[?1002h");
+        assert_eq!(emu.mode_state(1003), ModeState::Reset);
+        assert_eq!(emu.mode_state(1002), ModeState::Set);
         assert_eq!(
             emu.snapshot().mouse_modes().iter().collect::<Vec<_>>(),
-            [MouseMode::AnyMotion]
+            [MouseMode::ButtonMotion]
         );
+
+        // A list sets every member it names, a reset in a list clears all
+        // four, and a hard reset empties the set.
+        let emu = emu_with(b"\x1b[?1000;1002;1003h\x1b[?1000;1002l");
+        assert!(emu.snapshot().mouse_modes().is_empty());
         assert!(emu_with(b"\x1b[?1003h\x1bc")
             .snapshot()
             .mouse_modes()
@@ -4197,27 +4458,27 @@ mod tests {
     /// of 9, 1000, 1002 or 1003 alike, and `Screen::mouse_mode` says so.
     /// vt100 clears its mode only when the reset names the one it holds, so
     /// after `?1002h ?1000l` the input path went on reporting (#693). The
-    /// set is a different fact and keeps what was asked for and not
-    /// disabled, as `DECRQM` reads it.
+    /// set empties with it, since xterm then holds no tracking mode, and
+    /// `DECRQM` reads the set: it reported the mode set while nothing
+    /// reported in it (#832).
     #[test]
     fn a_reset_of_another_tracking_mode_turns_reporting_off() {
-        for (stream, asked) in [
-            (&b"\x1b[?1002h\x1b[?1000l"[..], MouseMode::ButtonMotion),
-            (b"\x1b[?9h\x1b[?1000l", MouseMode::Press),
-            (b"\x1b[?1000h\x1b[?1003h\x1b[?1000l", MouseMode::AnyMotion),
+        for stream in [
+            &b"\x1b[?1002h\x1b[?1000l"[..],
+            b"\x1b[?9h\x1b[?1000l",
+            b"\x1b[?1000h\x1b[?1003h\x1b[?1000l",
             // In a list with a mode that is not a tracking mode.
-            (b"\x1b[?1003h\x1b[?25;1002l", MouseMode::AnyMotion),
+            b"\x1b[?1003h\x1b[?25;1002l",
         ] {
             let emu = emu_with(stream);
             let at = String::from_utf8_lossy(stream).replace('\x1b', "^[");
             assert_eq!(emu.input_modes().mouse, MouseMode::None, "{at}");
             let screen = emu.snapshot();
             assert_eq!(screen.mouse_mode(), MouseMode::None, "{at}");
-            assert_eq!(
-                screen.mouse_modes().iter().collect::<Vec<_>>(),
-                [asked],
-                "{at}: asked for, and not disabled"
-            );
+            assert!(screen.mouse_modes().is_empty(), "{at}");
+            for mode in [9, 1000, 1002, 1003] {
+                assert_eq!(emu.mode_state(mode), ModeState::Reset, "{at}: ?{mode}");
+            }
         }
         // The last mode set is the one in force, in one list as across
         // sequences, and setting one again after a reset turns it back on.
@@ -4245,6 +4506,67 @@ mod tests {
         let screen = emu.snapshot();
         assert_eq!(screen.size(), (5, 2));
         assert_eq!(screen.text(), "hello\n");
+    }
+
+    /// What [`x_after_a_resize`] saw at one cut: the position reported once
+    /// the tail was in, and where `X` was after each later piece.
+    type AfterResize = ((u16, u16), Vec<Option<(u16, u16)>>);
+
+    /// `setup`, then `tail` with a resize from 6 rows to 7 at every cut of
+    /// it, so the resize also comes while the stream is inside a sequence,
+    /// then each of `after` in turn: the position reported once `tail` is
+    /// all in, and where `X` is after each of `after`.
+    fn x_after_a_resize(setup: &str, tail: &str, after: &[&str]) -> Vec<AfterResize> {
+        (0..=tail.len())
+            .map(|cut| {
+                let mut emu = Vt100Emulator::new(6, 10, 0, crate::graphics::DEFAULT_CAPTURE, false);
+                feed_all(&mut emu, setup.as_bytes());
+                feed_all(&mut emu, &tail.as_bytes()[..cut]);
+                emu.set_size(7, 10);
+                feed_all(&mut emu, &tail.as_bytes()[cut..]);
+                let at = emu.reported_position();
+                let xs = after
+                    .iter()
+                    .map(|bytes| {
+                        feed_all(&mut emu, bytes.as_bytes());
+                        emu.snapshot().find("X")
+                    })
+                    .collect();
+                (at, xs)
+            })
+            .collect()
+    }
+
+    /// xterm's `ScreenResize` clears origin mode with the margins
+    /// (`resetMargins(xw); UIntClr(*flags, ORIGIN);`, screen.c 2458), and
+    /// termlens cleared only the margins, as vt100 does: once the program
+    /// set a region again, `CUP 1;1` counted from its top (#826). The
+    /// cursor stays where it was, though vt100 homes it when origin mode
+    /// is reset.
+    #[test]
+    fn a_resize_ends_origin_mode_on_both_screens() {
+        // Origin mode on, the cursor at row 2, column 4 of the screen; then
+        // a new region, and `CUP 1;1`.
+        let runs = x_after_a_resize(
+            "\x1b[2;5r\x1b[?6h\x1b[2;5H",
+            "\x1b[1m",
+            &["\x1b[3;5r\x1b[1;1HX"],
+        );
+        for (cut, (at, xs)) in runs.into_iter().enumerate() {
+            assert_eq!(xs, [Some((0, 0))], "cut at {cut}");
+            // Inside the SGR, the resize is settled where the SGR ends.
+            assert_eq!(at, (2, 4), "cut at {cut}");
+        }
+        // Set on the alternate screen and on the main one behind it.
+        let runs = x_after_a_resize(
+            "\x1b[2;5r\x1b[?6h\x1b[?47h\x1b[2;5r\x1b[?6h\x1b[2;5H",
+            "\x1b[1m",
+            &["\x1b[3;5r\x1b[1;1HX", "\x1b[?47l\x1b[3;5r\x1b[1;2HX"],
+        );
+        for (cut, (at, xs)) in runs.into_iter().enumerate() {
+            assert_eq!(xs, [Some((0, 0)), Some((0, 1))], "cut at {cut}");
+            assert_eq!(at, (2, 4), "cut at {cut}");
+        }
     }
 
     /// A 24-column emulator, the width the issue's reproductions use.
@@ -4690,6 +5012,22 @@ mod tests {
         assert_eq!(emu.snapshot().mouse_mode(), MouseMode::PressRelease);
         // A custom tab stop survives too.
         assert_eq!(cursor_col(b"\x1b[3g\x1b[4G\x1bH\x1b[!p\x1b[1G\t"), 3);
+    }
+
+    /// DECRQM reports origin mode from the screen on display, which keeps
+    /// its own in vt100, and the ANSI form reports insert mode; both were
+    /// "not recognized" or unanswered (#830).
+    #[test]
+    fn decrqm_reports_origin_mode_per_screen_and_insert_mode() {
+        let mut emu = emu_with(b"\x1b[?6h\x1b[4h");
+        assert_eq!(emu.mode_state(6), ModeState::Set);
+        assert_eq!(emu.ansi_mode_state(4), ModeState::Set);
+        assert_eq!(emu.ansi_mode_state(20), ModeState::NotRecognized);
+        feed_all(&mut emu, b"\x1b[?1049h");
+        assert_eq!(emu.mode_state(6), ModeState::Reset, "the alternate screen");
+        feed_all(&mut emu, b"\x1b[?1049l\x1b[4l");
+        assert_eq!(emu.mode_state(6), ModeState::Set, "the main screen again");
+        assert_eq!(emu.ansi_mode_state(4), ModeState::Reset);
     }
 
     /// `DECSTR` clears the rendition, as xterm's soft reset does: a

@@ -151,6 +151,75 @@ fn device_attribute_probes_are_unblocked() -> termlens::Result<()> {
     Ok(())
 }
 
+/// xterm answers each `?` in an `OSC 10`–`19` list, for the code it
+/// stands at (`ChangeColorsRequest`, misc.c 3662), and `ESC Z` (DECID) as
+/// DA1 (charproc.c 4096). termlens answers the foreground and background
+/// wherever they stand in such a list, and `ESC Z`; each went unanswered
+/// and unnamed, so a program blocked on one waited out the test's timeout
+/// with no diagnosis (#833). The replies come in the order asked.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn colour_lists_and_decid_are_answered() -> termlens::Result<()> {
+    // Three OSC replies of 24 bytes each, and DA1's 10: 82 bytes.
+    let mut t = common::spawn_emit(
+        Terminal::builder()
+            .size(120, 4)
+            .timeout(Duration::from_secs(10))
+            .foreground_rgb(0xcd, 0xd6, 0xf4)
+            .background_rgb(0x1e, 0x1e, 0x2e),
+        &[
+            "--raw-mode",
+            "--raw",
+            r"\e]10;?;?\a\e]10;?;rgb:ff/00/00\e\\\eZ",
+            "got:",
+            "--read",
+            "82",
+            " DONE",
+            "--wait",
+        ],
+    )?;
+    t.wait_until(|s| s.contains("DONE"))?;
+    assert_eq!(
+        t.screen().row_text(0).trim_end(),
+        "got:E]10;rgb:cdcd/d6d6/f4f4GE]11;rgb:1e1e/1e1e/2e2eG\
+         E]10;rgb:cdcd/d6d6/f4f4E\\E[?62;22c DONE"
+    );
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// The dynamic colours termlens does not hold are named in the timeout,
+/// on their own and after the ones it answers in the same list (#833);
+/// `OSC 12 ; ?` was named before and still is.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn colour_queries_termlens_cannot_answer_are_named() {
+    for (query, shape) in [
+        (r"\e]12;?\a", "^[]12;?"),
+        (r"\e]17;?\a", "^[]17;?"),
+        (r"\e]13;?;?\a", "^[]13;?;?"),
+        (r"\e]11;?;?\a", "^[]11;?;?"),
+    ] {
+        let mut t = alive_then_blocked(
+            Terminal::builder().timeout(Duration::from_millis(400)),
+            &["--raw", query, "--wait", "never"],
+        );
+        let msg = expire_until_named(&[shape], || {
+            t.wait_until(|s| s.contains("never"))
+                .unwrap_err()
+                .to_string()
+        });
+        assert!(msg.contains(shape), "{query} not named in: {msg}");
+    }
+}
+
 #[test]
 #[cfg_attr(
     windows,
@@ -581,6 +650,41 @@ fn mode_reports_are_truthful() -> termlens::Result<()> {
     Ok(())
 }
 
+/// ANSI-mode DECRQM (`CSI Ps $ p`) is answered, as xterm's `do_ansi_rqm`
+/// answers it (misc.c 5408): insert mode from the state termlens keeps,
+/// and every other ANSI mode "not recognized". It got no reply, and a
+/// program that asked waited out its own timeout. Origin mode, which
+/// termlens follows per screen, is reported from that, where it was "not
+/// recognized" (#830).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn ansi_decrqm_and_origin_mode_are_answered() -> termlens::Result<()> {
+    let mut t = probe(&[
+        "--raw-mode",
+        "--raw",
+        r"\e[4h\e[?6h\e[4$p\e[?6$p\e[20$p\e[4l\e[?6l\e[4$p\e[?6$p",
+        // ESC[4;1$y  ESC[?6;1$y  ESC[20;0$y  ESC[4;2$y  ESC[?6;2$y:
+        // 7 + 8 + 8 + 7 + 8 = 38 bytes.
+        "got:",
+        "--read",
+        "38",
+        " DONE",
+        "--wait",
+    ])?;
+    t.wait_until(|s| s.contains("DONE"))?;
+    let row = t.screen().row_text(0);
+    assert_eq!(
+        row.trim_end(),
+        "got:E[4;1$yE[?6;1$yE[20;0$yE[4;2$yE[?6;2$y DONE"
+    );
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 /// The families we recognize but cannot answer are now named in the
 /// timeout instead of hanging silently.
 #[test]
@@ -721,8 +825,20 @@ fn decrqm_answers_each_mouse_tracking_mode_on_its_own() -> termlens::Result<()> 
         (
             r"\e[?1000h\e[?1002h\e[?1003h\e[?1003l\e[?1002$p",
             "11",
-            "[?1002;1$y",
-            "and the others do stay set",
+            "[?1002;2$y",
+            "and the others with it, as xterm's one tracking mode is off (#832)",
+        ),
+        (
+            r"\e[?1003h\e[?1000l\e[?1003$p",
+            "11",
+            "[?1003;2$y",
+            "a reset of another member ends the one in force (#832)",
+        ),
+        (
+            r"\e[?1003h\e[?1000l\e[?1002h\e[?1003$p",
+            "11",
+            "[?1003;2$y",
+            "and a set after it does not bring it back (#832)",
         ),
     ] {
         let mut t = common::spawn_emit(

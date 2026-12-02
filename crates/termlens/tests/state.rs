@@ -336,8 +336,12 @@ fn mouse_modes_reports_the_set_the_application_asked_for() -> termlens::Result<(
         "?1003l",
         "minus 1003\n",
         "--wait",
-        "--raw",
-        r"\e[?1002l\e[?1000l",
+        "--csi",
+        "?1002h",
+        "1002 again\n",
+        "--wait",
+        "--csi",
+        "?1002l",
         "none\n",
         "--wait",
     ])?;
@@ -366,14 +370,20 @@ fn mouse_modes_reports_the_set_the_application_asked_for() -> termlens::Result<(
     );
     assert_eq!(s.mouse_modes().len(), 3);
 
-    // Releasing 1003 alone: the set still holds the other two, while the
-    // protocol collapses to none — as xterm does, and as `click` needs.
+    // Releasing 1003 turns reporting off, as xterm does, and as `click`
+    // needs, and empties the set with it: xterm then holds no tracking
+    // mode, and DECRQM reports none of the three set (#832).
     t.send(Key::Enter)?;
     t.wait_until(|s| {
-        s.contains("minus 1003")
-            && s.mouse_mode() == MouseMode::None
-            && s.mouse_modes().iter().collect::<Vec<_>>()
-                == set(&[MouseMode::PressRelease, MouseMode::ButtonMotion])
+        s.contains("minus 1003") && s.mouse_mode() == MouseMode::None && s.mouse_modes().is_empty()
+    })?;
+
+    // A set after it starts the set over.
+    t.send(Key::Enter)?;
+    t.wait_until(|s| {
+        s.contains("1002 again")
+            && s.mouse_mode() == MouseMode::ButtonMotion
+            && s.mouse_modes().iter().collect::<Vec<_>>() == set(&[MouseMode::ButtonMotion])
     })?;
 
     t.send(Key::Enter)?;
@@ -436,6 +446,39 @@ fn an_unreadable_clipboard_payload_is_reported_as_such() -> termlens::Result<()>
     assert_eq!(clip.text(), None);
     assert_eq!(clip.targets(), "p");
 
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// xterm's `ScreenResize` ends origin mode with the margins, so after a
+/// resize `CUP 1;1` is the screen's corner again, whatever region the
+/// program sets next. termlens kept origin mode on, and the `X` landed on
+/// the new region's top row (#826).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY applies a resize on its own thread and re-renders the screen itself, so the rows termlens holds after it are conhost's layout (#149)"
+)]
+fn a_resize_ends_origin_mode() -> termlens::Result<()> {
+    let mut t = common::spawn_emit(
+        Terminal::builder()
+            .size(10, 6)
+            .timeout(Duration::from_secs(10)),
+        &[
+            "--raw",
+            r"\e[2;5r\e[?6hready",
+            "--wait",
+            "--raw",
+            r"\e[3;5r\e[1;1HX",
+            "--wait",
+        ],
+    )?;
+    t.wait_until(|s| s.contains("ready"))?;
+    t.resize(10, 7)?;
+    t.send(Key::Enter)?;
+    let s = t.snapshot_after(|s| s.contains("X"))?;
+    assert_eq!(s.find("X"), Some((0, 0)), "\n{s}");
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())

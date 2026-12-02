@@ -502,6 +502,13 @@ pub(crate) enum SeqEvent {
     /// [`printed`](SeqTracker::printed). The emulator takes the sequence
     /// from vt100 and draws `glyph` `count` times, or nothing for `None`.
     Repeat { glyph: Option<char>, count: u16 },
+    /// `IND` (`ESC D`) or, with `next_line`, `NEL` (`ESC E`) completed.
+    /// vt100 has no arm for either; xterm's `CASE_IND` is `xtermIndex`,
+    /// which is what a line feed does, scrolling at the bottom margin, and
+    /// `CASE_NEL` is that and a carriage return (charproc.c 5430 and 5449).
+    /// The emulator takes the escape from vt100 and feeds both parsers the
+    /// line feed, as it draws `REP`'s characters (#816).
+    Index { next_line: bool },
 }
 
 /// A terminal query the application issued. The tracker classifies;
@@ -528,10 +535,32 @@ pub(crate) enum Query {
         /// True when the query used ST; the reply must mirror it.
         st_terminated: bool,
     },
+    /// A list of dynamic-colour queries in one `OSC 10`–`19` string, where
+    /// each `?` asks for the colour of the code it stands at (`OSC 10;?;?`
+    /// asks for 10 and 11), as xterm's `ChangeColorsRequest` reads it
+    /// (misc.c 3662). `codes` are the ones the responder answers, 10 and
+    /// 11, in order; `named` says the list also asked for one it does not,
+    /// which comes after them, and `shape` names the sequence for that
+    /// (#833).
+    OscColors {
+        codes: Vec<u8>,
+        named: bool,
+        shape: String,
+        /// True when the query used ST; the replies must mirror it.
+        st_terminated: bool,
+    },
+    /// DECID (`ESC Z`), which xterm answers as DA1 (`CASE_DECID` falls
+    /// through to `CASE_DA1`, charproc.c 4096); it went unanswered and
+    /// unnamed (#833).
+    Decid,
     /// DECRQM: "is private mode `n` set?" — `CSI ? n $ p`. Answering
     /// this truthfully lets an application that *probes* before using a
     /// mode (synchronized output above all) turn it on against termlens.
     RequestMode(u32),
+    /// ANSI-mode DECRQM: "is ANSI mode `n` set?" — `CSI n $ p`, with no
+    /// `?`. xterm answers every one (`do_ansi_rqm`, misc.c 5408), so a
+    /// program that asks waits for the reply; it went unanswered (#830).
+    RequestAnsiMode(u32),
     /// Window size in pixels: `CSI 14 t`.
     WindowSizePixels,
     /// Character cell size in pixels: `CSI 16 t`.
@@ -848,6 +877,11 @@ pub(crate) struct SeqTracker {
     csi_param: u32,
     csi_has_digits: bool,
     csi_first_param: u32,
+    /// The parameters of the current CSI written with nothing in them
+    /// (`CSI 22 ; t`), as bits by position, the first 32: vte hands each on
+    /// as a 0 the application did not write — see
+    /// [`omitted_params`](Self::omitted_params).
+    csi_omitted: u32,
     /// The second parameter, for `DECSTBM`'s bottom margin.
     csi_second_param: u32,
     csi_param_count: u8,
@@ -953,13 +987,17 @@ pub(crate) struct SeqTracker {
     /// Tracked here because vt100 does not model 1004 at all — the same
     /// reason the window title is tracked here.
     focus_events: bool,
-    /// The mouse tracking modes the application has enabled and not yet
-    /// disabled, as [`mouse_bit`]s. vt100 collapses the four into the one
-    /// protocol it would report in — correct for the input path, since a
-    /// terminal reports in one protocol — which cannot say which members
-    /// of the group were asked for; crossterm asks for three at once. The
-    /// set is kept here so `DECRQM` can answer each mode on its own
-    /// evidence and a snapshot can report what was requested (#151).
+    /// The mouse tracking modes the application has enabled since reporting
+    /// was last turned off, as [`mouse_bit`]s. vt100 collapses the four
+    /// into the one protocol it would report in — correct for the input
+    /// path, since a terminal reports in one protocol — which cannot say
+    /// which members of the group were asked for; crossterm asks for three
+    /// at once. The set is kept here so `DECRQM` can answer each mode on
+    /// its own evidence and a snapshot can report what was requested
+    /// (#151). A reset of any of the four empties it, as it ends reporting:
+    /// xterm then holds no tracking mode, and DECRQM there answers each one
+    /// reset. Taking out only the mode the reset named reported 1003 set
+    /// after `?1003h ?1000l`, though nothing reported in it (#832).
     mouse_tracking: u8,
     /// The one protocol mouse events are reported in, by xterm's rule: the
     /// tracking mode set last, and none once any of the four is reset,
@@ -985,10 +1023,16 @@ pub(crate) struct SeqTracker {
     /// from every value it could have asked for.
     cursor_style: Option<u8>,
     /// The intermediate byte of the current `ESC <intermediate> <final>`
-    /// sequence — `(` `)` `*` `+` for a G0–G3 designation — so the final
-    /// byte knows which set it designates. Zero once a second intermediate
-    /// makes it something else.
+    /// sequence — `(` `)` `*` `+` for a 94-character G0–G3 designation,
+    /// `-` `.` `/` for a 96-character G1–G3 one — so the final byte knows
+    /// which set it designates. Zero once a second intermediate makes it
+    /// something else, but for the `%` of a 94-character one
+    /// ([`esc_percent`](Self::esc_percent)).
     esc_intermediate: u8,
+    /// The current designation is `ESC ( % F` (or `)`, `*`, `+`): a `%`
+    /// second intermediate, which xterm takes for the DEC Supplemental,
+    /// Portuguese, Turkish and Hebrew sets (#824).
+    esc_percent: bool,
     /// What `ESC ( ) * + Ps` last designated into G0–G3.
     g0: Charset,
     g1: Charset,
@@ -1092,6 +1136,7 @@ impl SeqTracker {
             csi_param: 0,
             csi_has_digits: false,
             csi_first_param: 0,
+            csi_omitted: 0,
             csi_second_param: 0,
             csi_param_count: 0,
             csi_frame_modes: [0; 4],
@@ -1128,6 +1173,7 @@ impl SeqTracker {
             mouse_encoding: MouseEncoding::Legacy,
             cursor_style: None,
             esc_intermediate: 0,
+            esc_percent: false,
             g0: Charset::Ascii,
             g1: Charset::Ascii,
             g2: Charset::Ascii,
@@ -1160,17 +1206,28 @@ impl SeqTracker {
     /// Follow a resize of the grid. The tab-stop set grows or shrinks with
     /// it — see [`TabStops::set_cols`] for what happens to the columns on
     /// either side of the change — and a change of size clears both
-    /// screens' margins, as vt100's does (xterm's too). Origin mode stays.
-    pub(crate) fn set_size(&mut self, rows: u16, cols: u16) {
+    /// screens' margins, as vt100's does, and their origin mode, which
+    /// vt100 keeps: xterm's `ScreenResize` does both together
+    /// (`resetMargins(xw); UIntClr(*flags, ORIGIN);`, screen.c 2458), and
+    /// with origin mode kept the next region a program set moved where
+    /// `CUP` counted from (#826). The origin mode a `DECSC` saved stays, as
+    /// xterm's saved cursor keeps its own flags.
+    ///
+    /// Returns which screens, main then alternate, had origin mode on, for
+    /// the emulator to clear in vt100's grids too.
+    pub(crate) fn set_size(&mut self, rows: u16, cols: u16) -> [bool; 2] {
         // vt100 makes a zero dimension one, so both are compared that way.
         let size = (rows.max(1), cols.max(1));
+        let mut cleared = [false; 2];
         if size != (self.rows, self.cols) {
-            for screen in &mut self.screens {
+            for (screen, cleared) in self.screens.iter_mut().zip(&mut cleared) {
                 (screen.top, screen.bottom) = (0, None);
+                *cleared = std::mem::take(&mut screen.origin);
             }
         }
         (self.rows, self.cols) = size;
         self.tabs.set_cols(cols);
+        cleared
     }
 
     /// The frame of the screen on display.
@@ -1552,6 +1609,30 @@ impl SeqTracker {
             .then_some(self.csi_collected)
     }
 
+    /// The parameters of the CSI `b` ends that the application wrote
+    /// nothing in, as bits by position (the first 32), when there are any
+    /// and the sequence has more than one parameter. vte hands an omitted
+    /// parameter on as 0, so the record would list `CSI 22 ; t` as
+    /// `^[[22;0t`, with a 0 the application never wrote (#827). A sole
+    /// omitted parameter the record already reads as none (`CSI t`).
+    ///
+    /// Consulted **before** the byte is stepped, as
+    /// [`spaced_csi`](Self::spaced_csi) is.
+    pub(crate) fn omitted_params(&self, b: u8) -> Option<u32> {
+        if self.state != State::Csi || !(0x40..=0x7e).contains(&b) || self.csi_param_count == 0 {
+            return None;
+        }
+        let mut omitted = self.csi_omitted;
+        // vte keeps the parameter being written when the final byte comes,
+        // empty or not, as it keeps one ended by `;`.
+        if !self.csi_has_digits && !self.csi_in_subparam {
+            omitted |= 1u32
+                .checked_shl(u32::from(self.csi_param_count))
+                .unwrap_or(0);
+        }
+        (omitted != 0).then_some(omitted)
+    }
+
     /// The glyph `b` draws in the invoked character set, when that set
     /// redefines `b` — the 32 bytes DEC Special Graphics redraws, or `#` in
     /// the UK set — or `None` when the byte draws as itself, or is not a
@@ -1637,17 +1718,38 @@ impl SeqTracker {
     /// as ASCII: a designation acknowledged and left untranslated, which is
     /// close enough for every one of them that guessing at the odd position
     /// would be a worse answer than the plain one.
+    ///
+    /// A 96-character set (`ESC - A`, `ESC . A`, `ESC / A` into G1–G3) and
+    /// a `%` one (`ESC ( % 5`) read as ASCII too, for the finals xterm's
+    /// tables take at its default VT420 level: `A`, ISO Latin-1
+    /// Supplemental, after `-`, `.` and `/` (`scs96table`, where the
+    /// others are VT5xx sets or none), and `0`, `2`, `3`, `5`, `6` and `=`
+    /// after `%` (`scs_pct_table`), which `xtermDecodeSCS` makes DEC
+    /// Supplemental Graphics for `5`, and ASCII for the rest at that
+    /// level, since they need a VT5xx or national-replacement mode. Each
+    /// replaces the set in its slot. They kept it, so a slot holding DEC
+    /// Special Graphics went on drawing lines (#824). A final xterm does
+    /// not take leaves the slot as it was, there as here.
     fn designate(&mut self, final_byte: u8) {
-        let set = match final_byte {
-            b'0' => Charset::DecSpecialGraphics,
-            b'A' => Charset::Uk,
-            _ => Charset::Ascii,
+        let set = if self.esc_percent {
+            matches!(final_byte, b'0' | b'2' | b'3' | b'5' | b'6' | b'=').then_some(Charset::Ascii)
+        } else if matches!(self.esc_intermediate, b'-' | b'.' | b'/') {
+            (final_byte == b'A').then_some(Charset::Ascii)
+        } else {
+            Some(match final_byte {
+                b'0' => Charset::DecSpecialGraphics,
+                b'A' => Charset::Uk,
+                _ => Charset::Ascii,
+            })
+        };
+        let Some(set) = set else {
+            return;
         };
         match self.esc_intermediate {
             b'(' => self.g0 = set,
-            b')' => self.g1 = set,
-            b'*' => self.g2 = set,
-            b'+' => self.g3 = set,
+            b')' | b'-' => self.g1 = set,
+            b'*' | b'.' => self.g2 = set,
+            b'+' | b'/' => self.g3 = set,
             _ => {}
         }
     }
@@ -1676,6 +1778,7 @@ impl SeqTracker {
         self.csi_param = 0;
         self.csi_has_digits = false;
         self.csi_first_param = 0;
+        self.csi_omitted = 0;
         self.csi_second_param = 0;
         self.csi_param_count = 0;
         self.csi_frame_mode_count = 0;
@@ -1736,6 +1839,11 @@ impl SeqTracker {
                 self.csi_frame_modes[at] = mode;
                 self.csi_frame_mode_count += 1;
             }
+        }
+        if !self.csi_has_digits && !self.csi_in_subparam {
+            self.csi_omitted |= 1u32
+                .checked_shl(u32::from(self.csi_param_count))
+                .unwrap_or(0);
         }
         match self.csi_param_count {
             0 => self.csi_first_param = self.csi_param,
@@ -1855,7 +1963,13 @@ impl SeqTracker {
                 (b'?', b'p') if self.csi_param_count == 1 => {
                     SeqEvent::Query(Query::RequestMode(self.csi_first_param))
                 }
-                // ANSI-mode DECRQM and mode *reports* we cannot answer.
+                // The ANSI form, which needs the `$` alone, as xterm's
+                // table does (#830).
+                (0, b'p') if self.csi_param_count == 1 && self.csi_collected == [b'$', 0] => {
+                    SeqEvent::Query(Query::RequestAnsiMode(self.csi_first_param))
+                }
+                // Mode *reports*, and requests of another shape, which we
+                // cannot answer.
                 (_, b'p' | b'y') => SeqEvent::Query(Query::Unanswerable(self.seq_printable())),
                 _ => SeqEvent::None,
             };
@@ -1939,10 +2053,12 @@ impl SeqTracker {
 
         // The mouse tracking modes, kept as the set the application asked
         // for — see `mouse_tracking`. Every mode named in one list is set
-        // or cleared together, which is how they arrive. And the one
-        // protocol reports are made in — see `mouse_protocol`: a list is
-        // applied in order, so a set leaves the last mode it names in
-        // force, and a reset naming any of them turns reporting off.
+        // together, which is how they arrive. And the one protocol reports
+        // are made in — see `mouse_protocol`: a list is applied in order,
+        // so a set leaves the last mode it names in force, and a reset
+        // naming any of them turns reporting off, and empties the set with
+        // it, since xterm then holds no tracking mode for DECRQM to report
+        // set (#832).
         if self.csi_prefix == b'?' && self.csi_saw_mouse != 0 {
             match b {
                 b'h' => {
@@ -1950,7 +2066,7 @@ impl SeqTracker {
                     self.mouse_protocol = self.csi_last_mouse;
                 }
                 b'l' => {
-                    self.mouse_tracking &= !self.csi_saw_mouse;
+                    self.mouse_tracking = 0;
                     self.mouse_protocol = MouseMode::None;
                 }
                 _ => {}
@@ -2152,22 +2268,11 @@ impl SeqTracker {
     fn string_final(&mut self, was_osc: bool, st_terminated: bool) -> SeqEvent {
         if was_osc {
             // `osc_buf` holds exactly the content (`ESC ]` and terminator
-            // stripped). A color query is exactly `10;?` or `11;?`
-            // (12 = cursor color: unanswerable).
+            // stripped).
+            if let Some(query) = self.colour_query(st_terminated) {
+                return SeqEvent::Query(query);
+            }
             match self.osc_buf.as_slice() {
-                b"10;?" => {
-                    return SeqEvent::Query(Query::OscColor {
-                        code: 10,
-                        st_terminated,
-                    })
-                }
-                b"11;?" => {
-                    return SeqEvent::Query(Query::OscColor {
-                        code: 11,
-                        st_terminated,
-                    })
-                }
-                b"12;?" => return SeqEvent::Query(Query::Unanswerable(self.seq_printable())),
                 content
                     if content.ends_with(b"?")
                         && (content.starts_with(b"4;") || content.starts_with(b"52;")) =>
@@ -2410,6 +2515,52 @@ impl SeqTracker {
             return SeqEvent::Query(Query::Unanswerable(self.seq_printable()));
         }
         SeqEvent::None
+    }
+
+    /// The question an `OSC 10`–`19` string asks, if it asks one. xterm
+    /// walks the `;`-separated list from the code the string names, one
+    /// code a parameter, and answers each `?` with the colour of its code
+    /// (`ChangeColorsRequest`, misc.c 3662-3700); any other parameter sets
+    /// that colour, which nothing models. Only `10;?` and `11;?` alone were
+    /// taken as questions, so `OSC 10;?;?` and `OSC 17;?` got no reply and
+    /// no name (#833).
+    ///
+    /// The foreground (10) and background (11) are answered, as they were
+    /// alone, and the rest named: from 10 or 11 the answered codes come
+    /// first, so the replies are in the order asked. The codes stop at 19,
+    /// the last of xterm's dynamic colours.
+    fn colour_query(&self, st_terminated: bool) -> Option<Query> {
+        let mut parts = self.osc_buf.split(|&b| b == b';');
+        let first = match parts.next()? {
+            [b'1', digit @ b'0'..=b'9'] => 10 + (digit - b'0'),
+            _ => return None,
+        };
+        let mut codes = Vec::new();
+        let mut named = false;
+        for (code, part) in (first..=19).zip(parts) {
+            if part != b"?" {
+                continue;
+            }
+            if matches!(code, 10 | 11) {
+                codes.push(code);
+            } else {
+                named = true;
+            }
+        }
+        match (codes.as_slice(), named) {
+            ([], false) => None,
+            ([], true) => Some(Query::Unanswerable(self.seq_printable())),
+            (&[code], false) => Some(Query::OscColor {
+                code,
+                st_terminated,
+            }),
+            _ => Some(Query::OscColors {
+                codes,
+                named,
+                shape: self.seq_printable(),
+                st_terminated,
+            }),
+        }
     }
 
     /// A kitty query (`a=q`), taken through kitty's loader in the order
@@ -2774,6 +2925,7 @@ impl SeqTracker {
                 }
                 0x20..=0x2f => {
                     self.esc_intermediate = b;
+                    self.esc_percent = false;
                     State::EscIntermediate
                 }
                 ESC => State::Esc,
@@ -2874,14 +3026,38 @@ impl SeqTracker {
                     self.single_shift = Some(SingleShift::G3);
                     State::Ground
                 }
+                // IND and NEL, which the emulator carries out (#816). The
+                // xterm-256color entry every child is handed advertises
+                // `nel`, so `tput nel` is entitled to work.
+                b'D' | b'E' => {
+                    event = SeqEvent::Index {
+                        next_line: b == b'E',
+                    };
+                    State::Ground
+                }
+                // DECID, the VT100's DA1 (#833).
+                b'Z' => {
+                    event = SeqEvent::Query(Query::Decid);
+                    State::Ground
+                }
                 // Final byte of a two-character sequence (ESC 7, ESC =, …).
                 _ => State::Ground,
             },
             State::EscIntermediate => match b {
                 // A second intermediate makes this something other than a
-                // G0–G3 designation (`ESC % G` selects UTF-8, for one).
+                // G0–G3 designation (`ESC % G` selects UTF-8, for one), but
+                // for the `%` of `ESC ( % 5`, which xterm reads as one
+                // (`scs_pct_table`, #824). The `"` and `&` sets are VT5xx
+                // sets, which xterm at its default VT420 level ignores.
                 0x20..=0x2f => {
-                    self.esc_intermediate = 0;
+                    if b == b'%'
+                        && !self.esc_percent
+                        && matches!(self.esc_intermediate, b'(' | b')' | b'*' | b'+')
+                    {
+                        self.esc_percent = true;
+                    } else {
+                        self.esc_intermediate = 0;
+                    }
                     State::EscIntermediate
                 }
                 ESC => State::Esc,
@@ -4560,6 +4736,38 @@ mod tests {
         assert_eq!(drawn(b"\x1b+A\x1bOq"), "q");
     }
 
+    /// A 96-character designation (`ESC - A` into G1, `ESC .` G2, `ESC /`
+    /// G3) and a `%` one (`ESC ( % 5`) replace the set in their slot, as
+    /// xterm's `xtermDecodeSCS` does for each final its tables take at its
+    /// default VT420 level: `A` after `-`, `.` and `/` (`scs96table`), and
+    /// `0`, `2`, `3`, `5`, `6` and `=` after `%` (`scs_pct_table`), each
+    /// read as ASCII here. They kept the previous set, and a slot holding
+    /// DEC Special Graphics went on drawing lines (#824). The finals
+    /// xterm's tables do not take, and the VT5xx `"` and `&` sets, change
+    /// nothing, there as here.
+    #[test]
+    fn a_96_character_or_percent_designation_replaces_the_set() {
+        for (seq, expected) in [
+            (&b"\x1b(0\x1b(%5q"[..], "q"),
+            (b"\x1b(0\x1b(%=q", "q"),
+            (b"\x1b)0\x0e\x1b-Aq", "q"),
+            (b"\x1b*0\x1b.A\x1bNq", "q"),
+            (b"\x1b+0\x1b/A\x1bOq", "q"),
+            (b"\x1b+0\x1b+%6\x1bOq", "q"),
+            // Not taken: the slot keeps its set.
+            (b"\x1b)0\x0e\x1b-Bq", "\u{2500}"),
+            (b"\x1b)0\x0e\x1b-0q", "\u{2500}"),
+            (b"\x1b(0\x1b(%8q", "\u{2500}"),
+            (b"\x1b(0\x1b(\"4q", "\u{2500}"),
+            (b"\x1b(0\x1b(&5q", "\u{2500}"),
+            (b"\x1b(0\x1b(%%5q", "\u{2500}"),
+            // A 96-character set names no G0, and `-` is G1's alone.
+            (b"\x1b(0\x1b-Aq", "\u{2500}"),
+        ] {
+            assert_eq!(drawn(seq), expected, "{seq:?}");
+        }
+    }
+
     #[test]
     fn a_designation_split_across_feeds_still_applies() {
         let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
@@ -4751,13 +4959,16 @@ mod tests {
             MouseMode::ButtonMotion
         );
 
-        // The set the application asked for is a different fact: a reset
-        // takes out the modes it names and no others.
+        // A reset empties the set the application asked for too, as
+        // xterm's `MOUSE_OFF` leaves no mode for DECRQM to report set
+        // (#832); a set after it starts the set over.
         let tracker = fed(b"\x1b[?1002h\x1b[?1003h\x1b[?1000l");
         assert_eq!(tracker.mouse_protocol(), MouseMode::None);
+        assert!(tracker.mouse_tracking().is_empty());
+        let tracker = fed(b"\x1b[?1002h\x1b[?1003h\x1b[?1000l\x1b[?9h");
         assert_eq!(
             tracker.mouse_tracking().iter().collect::<Vec<_>>(),
-            [MouseMode::ButtonMotion, MouseMode::AnyMotion]
+            [MouseMode::Press]
         );
     }
 
@@ -5270,15 +5481,67 @@ mod tests {
         }
     }
 
+    /// Each `?` in an `OSC 10`–`19` list asks for the colour of the code it
+    /// stands at, as xterm reads it; the responder answers 10 and 11 and
+    /// names the rest. `ESC Z` is DA1 (#833).
+    #[test]
+    fn colour_query_lists_and_decid_are_classified() {
+        let colours = |codes: &[u8], named: bool, shape: &str| {
+            vec![Query::OscColors {
+                codes: codes.to_vec(),
+                named,
+                shape: shape.into(),
+                st_terminated: false,
+            }]
+        };
+        let one = |code| {
+            vec![Query::OscColor {
+                code,
+                st_terminated: false,
+            }]
+        };
+        assert_eq!(queries_of(b"\x1b]10;?\x07"), one(10));
+        assert_eq!(queries_of(b"\x1b]11;?\x07"), one(11));
+        assert_eq!(
+            queries_of(b"\x1b]10;?;?\x07"),
+            colours(&[10, 11], false, "^[]10;?;?^G")
+        );
+        assert_eq!(
+            queries_of(b"\x1b]11;?;?\x07"),
+            colours(&[11], true, "^[]11;?;?^G")
+        );
+        // A set beside a query: the set is nobody's, the query answered.
+        assert_eq!(queries_of(b"\x1b]10;?;rgb:ff/00/00\x07"), one(10));
+        assert_eq!(queries_of(b"\x1b]10;#ff0000;?\x07"), one(11));
+        // The colours termlens does not hold are named.
+        for (wire, shape) in [
+            (&b"\x1b]12;?\x07"[..], "^[]12;?^G"),
+            (b"\x1b]17;?\x07", "^[]17;?^G"),
+            (b"\x1b]13;?;?\x07", "^[]13;?;?^G"),
+        ] {
+            assert_eq!(queries_of(wire), vec![Query::Unanswerable(shape.into())]);
+        }
+        // Sets alone, a code past 19, and a list past 19 ask nothing more.
+        assert_eq!(queries_of(b"\x1b]10;#ff0000\x07"), vec![]);
+        assert_eq!(queries_of(b"\x1b]20;?\x07"), vec![]);
+        assert_eq!(queries_of(b"\x1b]19;x;?\x07"), vec![]);
+        assert_eq!(queries_of(b"\x1bZ"), vec![Query::Decid]);
+        // With an intermediate it is no DECID.
+        assert_eq!(queries_of(b"\x1b#Z"), vec![]);
+    }
+
     #[test]
     fn recognizes_decrqm_mode_requests() {
         assert_eq!(queries_of(b"\x1b[?2026$p"), vec![Query::RequestMode(2026)]);
         assert_eq!(queries_of(b"\x1b[?2004$p"), vec![Query::RequestMode(2004)]);
         assert_eq!(queries_of(b"\x1b[?1$p"), vec![Query::RequestMode(1)]);
-        // ANSI-mode DECRQM (no `?`) is recognized but not answerable.
+        // ANSI-mode DECRQM (no `?`) is answered too (#830), with one
+        // parameter; a request with none is still named.
+        assert_eq!(queries_of(b"\x1b[4$p"), vec![Query::RequestAnsiMode(4)]);
+        assert_eq!(queries_of(b"\x1b[20$p"), vec![Query::RequestAnsiMode(20)]);
         assert_eq!(
-            queries_of(b"\x1b[4$p"),
-            vec![Query::Unanswerable("^[[4$p".into())]
+            queries_of(b"\x1b[$p"),
+            vec![Query::Unanswerable("^[[$p".into())]
         );
         // The mode written after the `$` is no request: vte ignores the
         // sequence, and so does xterm (`csi_dollar_table` and

@@ -19,8 +19,9 @@
 //! also filtered on the tracker's word, which the emulator passes on just
 //! before vt100 dispatches it, since vte can read a query in a shape the
 //! tracker does not (#763); and the same way the tracker supplies the
-//! intermediates of a CSI vt100 reports without them (#764), and says which
-//! `OSC` set an icon name (#760).
+//! intermediates of a CSI vt100 reports without them (#764) and which of
+//! its parameters were left empty, which vte reports as 0 (#827), and says
+//! which `OSC` set an icon name (#760).
 //!
 //! The same callback set counts the rows vt100 drops off the front of the
 //! main screen's history, which is the one thing its history cannot tell
@@ -81,6 +82,10 @@ pub(super) struct Unhandled {
     /// which it reports without the intermediates, or with another final —
     /// see [`expect_spaced`](Self::expect_spaced).
     spaced: Option<([u8; 2], u8)>,
+    /// The parameters of the CSI vt100 reports next that the application
+    /// wrote nothing in, as bits by position — see
+    /// [`expect_omitted`](Self::expect_omitted).
+    omitted: u32,
     /// The content length of the last OSC recorded, before its entry was
     /// cut: how much of a body reached vt100, which the capture-bound
     /// tests read now that the entry no longer shows it (#694, #695).
@@ -101,6 +106,7 @@ impl Default for Unhandled {
             cut_osc: None,
             query: false,
             spaced: None,
+            omitted: 0,
             #[cfg(test)]
             last_osc_len: 0,
         }
@@ -146,6 +152,7 @@ impl Unhandled {
     pub(super) fn settle(&mut self) {
         self.query = false;
         self.spaced = None;
+        self.omitted = 0;
     }
 
     /// Tell the record that the sequence vt100 reports next is a query the
@@ -174,6 +181,15 @@ impl Unhandled {
     /// reports instead (#804).
     pub(super) fn expect_spaced(&mut self, intermediates: [u8; 2], fin: u8) {
         self.spaced = Some((intermediates, fin));
+    }
+
+    /// Tell the record which parameters of the CSI vt100 reports next the
+    /// application wrote nothing in, as bits by position. vte hands each
+    /// on as 0, and the entry listed `CSI 22 ; t` as `^[[22;0t`, with a 0
+    /// nobody wrote (#827). The emulator says so just before it feeds the
+    /// final byte, alone, as for [`expect_spaced`](Self::expect_spaced).
+    pub(super) fn expect_omitted(&mut self, omitted: u32) {
+        self.omitted = omitted;
     }
 
     /// Tell the record what the tracker saw of the next `OSC` vte
@@ -230,8 +246,9 @@ impl Unhandled {
 }
 
 /// `params` as they were written: `;` between parameters, `:` between the
-/// sub-parameters of one.
-fn params_text(params: &[&[u16]]) -> String {
+/// sub-parameters of one, and nothing for a parameter in `omitted` (bits
+/// by position), which the application left empty and vte reads as 0.
+fn params_text(params: &[&[u16]], omitted: u32) -> String {
     // vte exposes an omitted parameter as one zeroed accumulator. Omitted
     // and explicit zero have the same default meaning, so keep the recorded
     // shape parameterless instead of inventing a `0` the application did
@@ -242,7 +259,18 @@ fn params_text(params: &[&[u16]]) -> String {
 
     params
         .iter()
-        .map(|p| p.iter().map(u16::to_string).collect::<Vec<_>>().join(":"))
+        .enumerate()
+        .map(|(i, p)| {
+            let empty = u32::try_from(i)
+                .ok()
+                .and_then(|i| omitted.checked_shr(i))
+                .is_some_and(|bits| bits & 1 == 1);
+            if empty && **p == [0] {
+                String::new()
+            } else {
+                p.iter().map(u16::to_string).collect::<Vec<_>>().join(":")
+            }
+        })
         .collect::<Vec<_>>()
         .join(";")
 }
@@ -362,8 +390,9 @@ pub(super) const SHADOW_SGR_PARAMS: &[u16] = &[5, 6, 8, 9, 25, 28, 29];
 /// the extended colours vt100 reads in that form: the shadow carries none
 /// (#688), so `^[[5:6m` is a gap too. The extended colours are read as
 /// vt100 reads them, a form and its arguments together, and one vt100
-/// cannot read — no colour form, an index or a channel past 255, an
-/// argument missing — is a gap.
+/// cannot read — no colour form, an argument missing — is a gap. One with
+/// an index or a channel past 255 does not get here: the emulator drops
+/// it before vt100 reads the SGR, as xterm ignores it (#823).
 fn sgr_honoured(params: &[&[u16]]) -> bool {
     let byte = |value: u16| value <= u16::from(u8::MAX);
     let mut rest = params;
@@ -437,8 +466,18 @@ impl Callbacks for Unhandled {
         // (`ESC \`), which is not a sequence of its own but the terminator
         // of the OSC, DCS or APC string that came before it — the string
         // parser hands the ESC back and the backslash arrives here.
-        let designation = matches!(i1, Some(b'(' | b')' | b'*' | b'+')) && i2.is_none();
-        if designation || (i1.is_none() && matches!(b, b'H' | b'N' | b'O' | b'\\')) {
+        // DECID (`ESC Z`) is a query the responder answers (#833). The
+        // 96-character and `%` designations the tracker takes are the
+        // tracker's too, in the shapes it takes them in (#824).
+        let designation = match (i1, i2) {
+            (Some(b'(' | b')' | b'*' | b'+'), None) => true,
+            (Some(b'(' | b')' | b'*' | b'+'), Some(b'%')) => {
+                matches!(b, b'0' | b'2' | b'3' | b'5' | b'6' | b'=')
+            }
+            (Some(b'-' | b'.' | b'/'), None) => b == b'A',
+            _ => false,
+        };
+        if designation || (i1.is_none() && matches!(b, b'H' | b'N' | b'O' | b'Z' | b'\\')) {
             return;
         }
         let mut shape = String::from("^[");
@@ -457,6 +496,9 @@ impl Callbacks for Unhandled {
         c: char,
     ) {
         let spaced = self.spaced.take();
+        // Read, not taken: vt100 reports a mode list once for each mode
+        // it declines, all from one dispatch, and `settle` ends it.
+        let omitted = self.omitted;
         if std::mem::take(&mut self.query) {
             return;
         }
@@ -464,7 +506,7 @@ impl Callbacks for Unhandled {
         // DECSCUSR and not with a sub-parameter, so each is on record, as
         // vte collected it and with the final the application wrote.
         if let Some((intermediates, fin)) = spaced {
-            let mut shape = format!("^[[{}", params_text(params));
+            let mut shape = format!("^[[{}", params_text(params, omitted));
             shape.extend(
                 intermediates
                     .into_iter()
@@ -556,7 +598,7 @@ impl Callbacks for Unhandled {
         }
         let mut shape = String::from("^[[");
         shape.extend(prefix.map(char::from));
-        shape.push_str(&params_text(params));
+        shape.push_str(&params_text(params, omitted));
         shape.extend(intermediate.map(char::from));
         shape.push(c);
         self.record(shape);
@@ -572,20 +614,25 @@ impl Callbacks for Unhandled {
         // repainting its palette got the wrong colours with nothing saying
         // why (#392).
         // Exempt exactly what `seq.rs` claims, and in the same shapes it
-        // claims them in. `10;?` and `11;?` are answered, so only that
-        // two-operand form is the responder's: xterm also reads
-        // `10;#ff0000;?` as set-then-query, and since the responder does
-        // not answer *that*, it belongs here. A palette query is any
-        // `4;…?`, which is the rule `seq.rs` applies to it.
+        // claims them in. A dynamic-colour string is the responder's only
+        // when it asks and sets nothing: xterm reads `10;#ff0000;?` as a
+        // set of 10 and a question about 11, and the set belongs here. A
+        // palette query is any `4;…?`, which is the rule `seq.rs` applies
+        // to it.
         let cut = self.cut_osc.take();
         // An `OSC 1` with other than one operand comes here, not to
         // `set_window_icon_name`, and the tracker's word for it ends with
         // it: left over, it would list the icon half of the next `OSC 0`.
         self.icon_name = false;
         let colour_query = match params.first() {
-            // `12;?`, the cursor colour, is named rather than answered, and
-            // in the same one shape (#691).
-            Some(&b"10" | &b"11" | &b"12") => params.len() == 2 && params[1] == b"?",
+            // The dynamic colours, 10 to 19, when every parameter after the
+            // code asks for one: the responder answers 10 and 11 and names
+            // the rest, as `seq.rs` reads the list (#691, #833). A
+            // parameter that sets a colour is honoured by nobody, and keeps
+            // the string here.
+            Some(&[b'1', b'0'..=b'9']) => {
+                params.len() >= 2 && params[1..].iter().all(|p| *p == b"?")
+            }
             Some(&b"4") => cut.map_or_else(
                 || matches!(params.last(), Some(&b"?")),
                 |cut| cut.palette_query,
@@ -703,9 +750,15 @@ mod tests {
     #[test]
     fn a_sequence_nobody_honours_is_recorded_once_in_its_written_form() {
         assert_eq!(
-            shapes(b"\x1b[20h\x1b[20h\x1bD\x1b]9;hi\x07\x05\x1b[?69h"),
-            ["^[[20h", "^[D", "^[]9;hi", "^E", "^[[?69h"]
+            shapes(b"\x1b[20h\x1b[20h\x1b6\x1b]9;hi\x07\x05\x1b[?69h"),
+            ["^[[20h", "^[6", "^[]9;hi", "^E", "^[[?69h"]
         );
+    }
+
+    /// DECID (`ESC Z`) is a query the responder answers as DA1 (#833).
+    #[test]
+    fn decid_is_not_recorded() {
+        assert_eq!(shapes(b"\x1bZ\x1b#Z"), ["^[#Z"]);
     }
 
     /// The `CSI … t` family splits three ways, and only one of them belongs
@@ -903,10 +956,21 @@ mod tests {
             (&b"\x1b]4;1;?\x07"[..], Vec::<&str>::new()),
             // A palette query is any `4;…?`, which is what `seq.rs` names.
             (&b"\x1b]4;1;rgb:ff/00/00;2;?\x07"[..], Vec::<&str>::new()),
-            // But `10`/`11` are answered only in their two-operand form.
-            // xterm reads this one as set-then-query, and the responder
-            // does not answer it, so it belongs in the record.
+            // A list of dynamic-colour queries, from any of 10 to 19, is
+            // the responder's, answered or named (#833).
+            (&b"\x1b]10;?;?\x07"[..], Vec::<&str>::new()),
+            (&b"\x1b]17;?\x07"[..], Vec::<&str>::new()),
+            (&b"\x1b]13;?;?;?\x07"[..], Vec::<&str>::new()),
+            // xterm reads these as a set and a query, one colour each. The
+            // responder answers the query, and the set, honoured by
+            // nobody, keeps the string in the record.
             (&b"\x1b]10;#ff0000;?\x07"[..], vec!["^[]10;#ff0000;?"]),
+            (
+                &b"\x1b]10;?;rgb:ff/00/00\x07"[..],
+                vec!["^[]10;?;rgb:ff/00/00"],
+            ),
+            // A code past xterm's dynamic colours is no colour query.
+            (&b"\x1b]20;?\x07"[..], vec!["^[]20;?"]),
             (&b"\x1b]777;x\x07"[..], vec!["^[]777;x"]),
         ] {
             assert_eq!(

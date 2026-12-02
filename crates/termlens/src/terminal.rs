@@ -1587,7 +1587,8 @@ impl EmuState {
             // emulator cannot render; `4` (sixel) appears only when a test
             // declared it, which is the author stating which terminal is
             // being simulated rather than the harness inventing a claim.
-            Query::PrimaryDa => match self.graphics {
+            // DECID (`ESC Z`) is DA1 to xterm (#833).
+            Query::PrimaryDa | Query::Decid => match self.graphics {
                 Graphics::Sixel => b"\x1b[?62;4;22c".to_vec(),
                 _ => b"\x1b[?62;22c".to_vec(),
             },
@@ -1717,12 +1718,40 @@ impl EmuState {
                 code,
                 st_terminated,
             } => osc_color(*code, self.foreground, *st_terminated),
+            // A list: one reply per colour held, in the order asked, and
+            // the colours not held named (#833).
+            Query::OscColors {
+                codes,
+                named,
+                shape,
+                st_terminated,
+            } => {
+                if *named {
+                    self.note_unanswered(shape.clone());
+                }
+                let replies: Vec<u8> = codes
+                    .iter()
+                    .flat_map(|&code| {
+                        let rgb = if code == 11 {
+                            self.background
+                        } else {
+                            self.foreground
+                        };
+                        osc_color(code, rgb, *st_terminated)
+                    })
+                    .collect();
+                replies
+            }
             Query::RequestMode(mode) => {
                 // DECRPM. Reporting 0 ("not recognized") for anything we
                 // do not track exactly is deliberate — see
                 // `Emulator::mode_state`.
                 let value = self.emu.mode_state(*mode).report_value();
                 format!("\x1b[?{mode};{value}$y").into_bytes()
+            }
+            Query::RequestAnsiMode(mode) => {
+                let value = self.emu.ansi_mode_state(*mode).report_value();
+                format!("\x1b[{mode};{value}$y").into_bytes()
             }
             Query::RequestTermcap { names, shape } => {
                 // The mode as of this query: processing stops at each query,
@@ -2886,6 +2915,7 @@ fn query_shape(query: &Query) -> String {
         Query::CursorPosition { private: true } => "^[[?6n".into(),
         Query::OperatingStatus => "^[[5n".into(),
         Query::PrimaryDa => "^[[c".into(),
+        Query::Decid => "^[Z".into(),
         Query::SecondaryDa => "^[[>c".into(),
         Query::TextAreaSize => "^[[18t".into(),
         Query::WindowSizePixels => "^[[14t".into(),
@@ -2893,7 +2923,9 @@ fn query_shape(query: &Query) -> String {
         Query::KittyGraphics { shape, .. } => shape.clone(),
         Query::RequestTermcap { shape, .. } => shape.clone(),
         Query::OscColor { code, .. } => format!("^[]{code};?"),
+        Query::OscColors { shape, .. } => shape.clone(),
         Query::RequestMode(mode) => format!("^[[?{mode}$p"),
+        Query::RequestAnsiMode(mode) => format!("^[[{mode}$p"),
         Query::Unanswerable(shape) => shape.clone(),
     }
 }

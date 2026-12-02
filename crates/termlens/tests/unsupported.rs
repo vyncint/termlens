@@ -29,23 +29,23 @@ fn shapes(t: &Terminal) -> Vec<String> {
 )]
 fn an_unimplemented_sequence_is_listed_once() -> termlens::Result<()> {
     let mut t = emit(&[
-        "--csi", "20h", "--csi", "20h", "--esc", "D", "text", "--wait",
+        "--csi", "20h", "--csi", "20h", "--esc", "6", "text", "--wait",
     ])?;
     t.wait_until(|s| s.contains("text"))?;
-    assert_eq!(shapes(&t), ["^[[20h", "^[D"]);
+    assert_eq!(shapes(&t), ["^[[20h", "^[6"]);
     // The view pins the whole record in one comparison (#330): the shapes
     // in order, and that nothing overflowed.
     let s = t.screen();
-    assert_eq!(s.unsupported(), ["^[[20h", "^[D"]);
+    assert_eq!(s.unsupported(), ["^[[20h", "^[6"]);
     assert_eq!(s.unsupported().overflow(), 0);
     assert_eq!(s.unsupported().len(), 2);
     assert!(!s.unsupported().is_empty());
-    assert!(s.unsupported().contains("^[D"));
+    assert!(s.unsupported().contains("^[6"));
     assert!(!s.unsupported().contains("^[[20l"));
-    assert_eq!(format!("{:?}", s.unsupported()), r#"["^[[20h", "^[D"]"#);
+    assert_eq!(format!("{:?}", s.unsupported()), r#"["^[[20h", "^[6"]"#);
     assert_eq!(
         s.unsupported().into_iter().collect::<Vec<_>>(),
-        ["^[[20h", "^[D"]
+        ["^[[20h", "^[6"]
     );
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
@@ -350,6 +350,25 @@ fn a_mixed_sgr_is_named_by_the_parameter_nobody_models() -> termlens::Result<()>
         [] as [String; 0],
         "each parameter is honoured by one parser or the other: {s}"
     );
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// An entry shows what the application wrote: a parameter it left empty
+/// is listed empty, not as the 0 vte reads it as (#827), and a 0 it wrote
+/// is listed as one.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+)]
+fn an_empty_parameter_is_listed_as_written() -> termlens::Result<()> {
+    let mut t = emit(&[
+        "--csi", "22;t", "--csi", ";5h", "--csi", "20;h", "--csi", "22;0t", "done", "--wait",
+    ])?;
+    t.wait_until(|s| s.contains("done"))?;
+    assert_eq!(shapes(&t), ["^[[22;t", "^[[;5h", "^[[20;h", "^[[22;0t"]);
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())

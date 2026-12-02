@@ -44,10 +44,12 @@ never joined: a grandchild holding the PTY open must not hang `Drop`.
 
 Applications ask their terminal questions — DSR `CSI 6 n` (cursor
 position), DA1/DA2 (device attributes), `CSI 18 t` (text-area size),
-`OSC 10/11 ; ?` (colors) — and block on the reply. A mute harness turns
+`OSC 10/11 ; ?` (colors, also as a list: `OSC 10 ; ? ; ?` asks for
+both) — and block on the reply. A mute harness turns
 every capability probe into a hang. termlens therefore answers, by
 default, exactly what a real terminal answers and nothing more: the DA1
-identity is VT220-with-color (`?62;22c`), claiming no feature the
+identity, which `ESC Z` (DECID) gets too, is VT220-with-color
+(`?62;22c`), claiming no feature the
 emulator cannot render, and kitty's `CSI ? u` probe is deliberately left
 unanswered because its protocol resolves via the DA1 reply, exactly as
 on a real non-kitty terminal.
@@ -57,7 +59,10 @@ is what lets an application that *probes* before using synchronized
 output turn it on against termlens — so `wait_frame` can work against a
 program nobody modified for us. Every reply is truthful or absent:
 modes whose state the emulator holds exactly report set/reset, and
-anything else reports "not recognized" rather than a guess.
+anything else reports "not recognized" rather than a guess. The ANSI
+form (`CSI Ps $ p`) follows the same rule: insert mode, which termlens
+carries out, reports set/reset, and every other ANSI mode "not
+recognized" (#830).
 
 The mouse tracking modes used to show where that line falls. The
 backend collapses `9`/`1000`/`1002`/`1003` into one mutually exclusive
@@ -77,7 +82,10 @@ Both are facts; each is reported where it belongs. The one protocol is
 the tracker's as well (#693): the backend turns its value off only on a
 reset of the mode it holds, so after `?1002h ?1000l` it went on
 reporting, where xterm — for which a reset of any of the four ends
-reporting — sends nothing.
+reporting — sends nothing. The same reset empties the requested set
+(#832): xterm then holds no tracking mode, and `DECRQM` there answers
+each one reset, so a set that kept the modes the reset did not name
+had `DECRQM` report a mode on that nothing reported in.
 With no tracking mode active — the state every application probes from
 at startup — every tracking mode reports reset, which is what lets
 capability detection succeed: answering "not recognized" there would
