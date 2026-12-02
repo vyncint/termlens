@@ -68,6 +68,14 @@ reads that marker.
   from its NFC form with the default options, so a `RegexBuilder` option
   such as `case_insensitive` does not reach it; a test that built one
   with a decomposed literal should give the flag inline, as `(?i)`. (#847)
+- The asciicast header describes the recording it heads. `timestamp` is
+  the second `Terminal::record` was called in, the "beginning of the
+  recording session" the asciicast v2 spec defines, rather than the time
+  of the export, so two exports of one recording are the same document.
+  `env.TERM` is the `TERM` the child was given, where it was always
+  `xterm-256color`, and a recording with no frame takes the terminal's
+  size at `record` rather than 80x24. A test that bounded `timestamp` by
+  the export should bound it by the call to `record`. (#850)
 
 ### Fixed
 
@@ -194,6 +202,42 @@ reads that marker.
   selftest in CI also extracts the workspace version's section, so a
   release pull request that bumps the version without moving
   `[Unreleased]` goes red. (#857)
+- A `wait_frame` timeout and `Recorder::stop` name a DEC 2026 update the
+  application began and has not ended, as `wait_idle` does. An
+  application stalled inside one, on a read or on a query's reply, was
+  described as one that never emitted a synchronized update, or as one
+  that had not repainted in response to the input, with advice to use
+  `wait_until`; `wait_frame` is the right wait for it, and returns once
+  the update ends. (#837)
+- XTGETTCAP answers a key capability with what `send` writes for the key
+  in the cursor-key mode the application has set, as xterm does: after
+  `CSI ? 1 h`, which ncurses sends for `keypad()`, `kcuu1` is `\eOA`
+  where it was `\e[A`, and `khome` and `kend` likewise. Each key is
+  answered by its termcap name too (`kb`, `ku`, `kd`, `kr`, `kl`, `kh`,
+  `@7`, `kD`, `kP`, `kN`), the names Vim asks by, which were declined.
+  (#831)
+- `wait_frame` after a `resize` no longer offers the frame of a DEC 2026
+  update that was open when the resize landed. The application finishes
+  that frame before it handles `SIGWINCH`, so it was drawn at the old
+  size, and it was the first frame offered: a predicate the old layout
+  satisfied passed on it. A timeout while that update is still open
+  names it. An update a hard reset closes without a frame leaves the
+  next frame offered. (#836)
+- A running `Recorder` no longer keeps every image the application sent.
+  Each recorded frame holds the graphics log as it stood, so a recording
+  of 400 repaints each carrying a 1 MiB image held 400 MiB while the
+  terminal kept 4. A recording now keeps no more image data than
+  `capture_graphics` across its frames, each image counted once, and
+  drops its oldest frames, counted in `Recording::dropped()`, to stay
+  within it. (#855)
+- On Linux, `Drop` stops the jobs a shell with job control started, each
+  in a process group of its own in the child's session. The kernel's
+  hang-up as the session leader exits reaches the foreground group only,
+  so a background job that ignored `SIGHUP`, typed at an interactive
+  `bash` or started by `sh` after `set -m`, ran on after the drop, on a
+  PTY nobody held. The session's other groups are now hung up and killed
+  with the child's. macOS and the other Unixes still stop the child's
+  group only, as `docs/LIMITATIONS.md` says. (#835)
 
 ## [0.11.11] - 2026-11-25
 

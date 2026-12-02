@@ -241,8 +241,12 @@ and ConPTY keeps typed input on its own side of the pipe.
 `XTGETTCAP` is answered from a table of capabilities the crate actually
 implements, and every entry was checked against the code that implements it
 rather than copied from a terminfo file — the key capabilities are literally
-the bytes `Key::encode` produces, so an application that reads them and then
-matches incoming input against them matches what we send. Anything else gets
+the bytes `send` writes for the key in the cursor-key mode the application
+has set at the query, SS3 forms under DECCKM as xterm answers them, so an
+application that reads them and then matches incoming input against them
+matches what we send (#831). Each key is known by its terminfo and its
+termcap name (`kcuu1` and `ku`, `kend` and `@7`), as `colors`/`Co` and
+`name`/`TN` are. Anything else gets
 the explicit "unsupported" reply, which is the half that matters: a
 capability we guessed at would be believed, while a refusal lets the
 application decide instead of wait.
@@ -418,6 +422,14 @@ screen dump** — a CI log alone answers "what was the app showing?".
   `send(key); wait_frame(old_state)` fail instead of passing on stale
   content. A `resize` that changes a dimension advances the cursor too: a
   frame drawn at the old size is not the repaint that answers the new one.
+  Nor is the frame of an update open when the resize lands: the
+  application finishes it before it handles `SIGWINCH`, so it was begun
+  at the old size however late it ends. The reader marks the frame that
+  ends it, and a `wait_frame` steps past that one; an update a hard reset
+  closes without a frame leaves the next frame offered (#836). An
+  application that repaints for the new size inside the update it had
+  already begun needs one more frame, since termlens cannot tell that
+  repaint from one drawn at the old size.
   A resize to the size the grid already has is a no-op — no `SIGWINCH`, no
   repaint — and leaves the cursor where it was.
 
@@ -427,7 +439,9 @@ screen dump** — a CI log alone answers "what was the app showing?".
   repaint — and a Begin/End pair that changed nothing still counts, since
   the count is of repaints rather than of changes. An app that never
   emits a synchronized update makes the timeout error say so and point at
-  `wait_until`.
+  `wait_until`. An app that began one and has not ended it, stalled on a
+  read or on a query's reply, is named as that instead, as `wait_idle`
+  names it (#837); so is `Recorder::stop`'s refusal.
 - `wait_idle(quiet)` — resolves when **no bytes for `quiet`** AND the
   stream does not end mid-escape-sequence (or mid-UTF-8-character) AND no
   synchronized update is open (a begun-but-unfinished DEC 2026 repaint is
@@ -484,6 +498,21 @@ child, is the exception: the group is killed all the same, since POSIX
 reuses no process group id while a member of the group exists, and a
 member that ignored the hang-up is what the kill is for (#774). `signal`
 still reaches the child alone.
+
+On Linux the other process groups of the child's session are hung up and
+killed with it (#835). A shell with job control, every interactive one
+and `sh` after `set -m`, starts each job in a group of its own, and the
+kernel's hang-up as the session leader exits reaches the foreground group
+only, so a job that ignores SIGHUP was never a member the group kill
+reached. The session's groups are read from `/proc/<pid>/stat` before the
+hang-up and again before the kill, the session's id being the child's
+pid, which no other process takes while the child is unreaped or a member
+lives. The scan reads every process's `stat`, about 2 ms with 500
+processes, so the second is skipped when the first found no other group:
+a first job started during the hang-up grace then outlives the drop.
+macOS would list the session through `sysctl` with `KERN_PROC_SESSION`;
+that is not done, and elsewhere such a job outlives the drop
+(LIMITATIONS).
 
 ### `screen()` is the live grid, frames or no frames
 
@@ -589,7 +618,7 @@ post-SIGWINCH frame can show — content that needs the new width, a
 complete status bar on the new bottom row — or use `wait_frame` where
 the app emits synchronized updates, which is safe here when the size
 actually changes: `resize` advances the frame cursor, so only a frame
-completed *after* the resize can satisfy the wait. A resize to the size
+begun and completed *after* the resize can satisfy the wait. A resize to the size
 the grid already has is a no-op, and the frame the application last drew
 is still the current truth.
 
@@ -942,7 +971,9 @@ Rules:
    composited onto the grid, so nothing termlens reports about the screen
    changes because an image was decoded. Retention is bounded like scrollback
    (4 MiB and 512 payloads by default, `TerminalBuilder::capture_graphics`),
-   and a payload past the bound reports `None` data and refuses to decode
+   and a recording keeps no more image data than that across its frames,
+   each of which holds the log as it stood: it drops its oldest frames,
+   reported, to stay within it (#855). A payload past the bound reports `None` data and refuses to decode
    with `DecodeError::NotCaptured` rather than handing back a prefix that
    would decode into a plausible-looking wrong picture. `f=100` (PNG) is
    refused for the same reason a guessed query reply is: termlens carries no
