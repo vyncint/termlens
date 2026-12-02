@@ -130,6 +130,16 @@ reads that marker.
   default cells there should expect the colours in force. A row a
   character's own wrap scrolls in is still default past the character
   (see LIMITATIONS). (#818)
+- A cursor save (`ESC 7`, `CSI ? 1049 h`, and the one `DECSTR` makes)
+  keeps the attributes and colours per screen, as xterm keeps a save per
+  screen, and the alternate screen's saved position outlives the next
+  `CSI ? 1049 h`. Both screens shared one slot for them, so a full-screen
+  program that saved the cursor while it drew handed its colours and
+  attributes to whatever the shell printed after it exited, a `DECRC` on
+  the main screen restored what the alternate screen saved last, and a
+  restore after a second `CSI ? 1049 h` went to the top-left. A test that
+  expected text after a full-screen program exits in the colours that
+  program saved should expect the main screen's own. (#819)
 
 ### Fixed
 

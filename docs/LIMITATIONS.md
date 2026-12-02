@@ -55,7 +55,10 @@ CHANGELOG entry.
   sets, leaves the set in force.
   `DECSC`/`DECRC` save and restore this state with the cursor, in one
   slot per screen as xterm keeps it, and `?1049h`/`l` save and restore it
-  around the alternate screen. xterm's other cursor saves, `CSI s`/`CSI u`
+  around the alternate screen. So do the attributes and colours a save
+  keeps, and the alternate screen's saved position survives `?1049h`
+  (#819); a save that `DECSTR` made at a pending wrap comes back from
+  there as the top-left. xterm's other cursor saves, `CSI s`/`CSI u`
   without parameters and `?1048h`/`l`, save and restore the sets too, but
   the backend moves no cursor for them, and `unsupported()` names them.
   Locking shifts remain G0/G1 only (`LS2`/`LS3` are not modelled).

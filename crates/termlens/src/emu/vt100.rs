@@ -80,6 +80,25 @@ pub(crate) struct Vt100Emulator {
     /// and so only between sequences — see
     /// [`end_origin_mode`](Self::end_origin_mode).
     origin_owed: [bool; 2],
+    /// The cursor save of each screen, main then alternate, as xterm keeps
+    /// one per screen (`screen->sc[screen->whichBuf]`, cursor.c 419):
+    /// vt100 keeps the position per grid but the rendition in one slot for
+    /// both, and clears the alternate grid's position on `CSI ? 1049 h`
+    /// (#819). `None` with nothing saved, which restores the defaults.
+    saved: [Option<SavedCursor>; 2],
+}
+
+/// What a cursor save keeps that vt100 does not keep per screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedCursor {
+    /// The primary parser's rendition, as `attributes_formatted` writes it.
+    primary: String,
+    /// The shadow's, its carriers (`emu/shadow.rs`).
+    shadow: String,
+    /// Where vt100 saved the cursor: row and raw column, one past the last
+    /// for a pending wrap. Read back only for the alternate screen, whose
+    /// save vt100 forgets on the way in.
+    at: (u16, u16),
 }
 
 /// The images a logged kitty escape names, as its [`Placement`] carried
@@ -154,6 +173,7 @@ impl Vt100Emulator {
             cell_size: None,
             staged: Vec::new(),
             origin_owed: [false; 2],
+            saved: [None, None],
         }
     }
 
@@ -951,6 +971,81 @@ impl Vt100Emulator {
         self.shadow.run_plain(ops);
     }
 
+    /// What a cursor save now keeps that vt100 does not keep per screen:
+    /// both parsers' renditions, and where the cursor is.
+    fn cursor_save(&self) -> SavedCursor {
+        let screen = self.parser.screen();
+        SavedCursor {
+            primary: screen.attributes_formatted(),
+            shadow: self.shadow.attributes(),
+            at: screen.cursor_position(),
+        }
+    }
+
+    /// Hand each parser the rendition the screen on display saved, or the
+    /// defaults with nothing saved, as xterm restores from a zeroed save,
+    /// over what vt100 restored from the slot it shares between screens
+    /// (#819). Called after the restore, which moved the cursor already.
+    fn restore_rendition(&mut self) {
+        let screen = usize::from(self.parser.screen().alternate_screen());
+        let (primary, shadow) = self.saved[screen]
+            .as_ref()
+            .map_or(("\x1b[0m", "\x1b[0m"), |saved| {
+                (saved.primary.as_str(), saved.shadow.as_str())
+            });
+        self.parser.process(primary.as_bytes());
+        self.shadow.feed_verbatim(shadow.as_bytes());
+    }
+
+    /// Settle a `CSI ? 1049 h` just carried out, given the screen it was
+    /// written on and what a save held just before it. vt100 saved the
+    /// cursor before it switched, into the slot it shares, so `save` goes
+    /// into the slot of the screen it was written on, as xterm's
+    /// `CursorSave` does. And vt100 cleared the alternate grid, saved
+    /// position with it, where xterm's `ToAlternate` leaves the alternate
+    /// screen's save alone, so the position that screen saved last is
+    /// saved there again: the cursor is put on it, saved, and put back. A
+    /// position a resize has since cut is brought inside the grid.
+    ///
+    /// The save is made with origin mode off, as the cleared grid saved
+    /// it and as the tracker holds it, even where the same mode list set
+    /// origin mode after the switch (`CSI ? 1049 ; 6 h`): vt100 saves the
+    /// mode with the position.
+    fn enter_1049(&mut self, from: usize, save: SavedCursor) {
+        self.saved[from] = Some(save);
+        let Some((row, col)) = self.saved[1].as_ref().map(|saved| saved.at) else {
+            return;
+        };
+        let screen = self.parser.screen();
+        let (rows, cols) = size(screen);
+        let (here_row, here_col) = screen.cursor_position();
+        let origin = self.tracker.origin_mode();
+        if origin {
+            self.feed(b"\x1b[?6l");
+        }
+        self.move_to(row.min(rows - 1), col.min(cols));
+        self.feed(b"\x1b7");
+        if origin {
+            self.feed(b"\x1b[?6h");
+        }
+        self.move_to(here_row, here_col);
+    }
+
+    /// Move the cursor to `row`, `col` of the grid on display, a column
+    /// past the last included, whatever origin mode says: vt100 reads `VPA`
+    /// and `CHA` as absolute, where `CUP` counts from the top margin under
+    /// origin mode. The column past the last is reached as
+    /// [`put_cursor_back`](Self::put_cursor_back) reaches it.
+    fn move_to(&mut self, row: u16, col: u16) {
+        let (_, cols) = size(self.parser.screen());
+        if col < cols {
+            self.feed(format!("\x1b[{}d\x1b[{}G", row + 1, col + 1).as_bytes());
+        } else {
+            self.feed(format!("\x1b[{}d", row + 1).as_bytes());
+            self.redraw_last_column(row);
+        }
+    }
+
     /// Whether a colour is in force on the grid: what xterm fills a row or
     /// cell a scroll or an insert brings in with (`TERM_COLOR_FLAGS` and
     /// the colour pair, screen.c 1096 and 863), and vt100 does not (#818).
@@ -1253,6 +1348,16 @@ impl Emulator for Vt100Emulator {
                     self.feed_staged(&bytes[fed..=i]);
                     fed = i + 1;
                     self.soft_reset();
+                    // The replay ends in a save, into the slot of the screen
+                    // on display, as xterm's soft reset saves (charproc.c
+                    // 14559): the defaults, at the top-left (#819). A save
+                    // the replay made pending wrap there is kept as the
+                    // top-left, where xterm's keeps the wrap flag too.
+                    let screen = usize::from(self.parser.screen().alternate_screen());
+                    self.saved[screen] = Some(SavedCursor {
+                        at: (0, 0),
+                        ..self.cursor_save()
+                    });
                     None
                 }
                 SeqEvent::HardReset => {
@@ -1261,6 +1366,7 @@ impl Emulator for Vt100Emulator {
                     self.frame_started = None;
                     self.feed_history_reset(&bytes[fed..i], &bytes[i..=i], true);
                     fed = i + 1;
+                    self.saved = [None, None];
                     None
                 }
                 SeqEvent::ScrollbackErased => {
@@ -1285,6 +1391,34 @@ impl Emulator for Vt100Emulator {
                     let end = if leaving { i + 1 } else { i };
                     self.feed_staged(&bytes[fed..end]);
                     fed = end;
+                    // `1049` saves the cursor on the way in, into the slot
+                    // of the screen it leaves, and restores the main
+                    // screen's on the way out (charproc.c 7732-7741), in
+                    // the slots kept here (#819).
+                    if self.tracker.names_1049() {
+                        if leaving {
+                            self.restore_rendition();
+                        } else {
+                            let from = usize::from(self.parser.screen().alternate_screen());
+                            let save = self.cursor_save();
+                            self.feed_staged(&bytes[i..=i]);
+                            fed = i + 1;
+                            self.enter_1049(from, save);
+                        }
+                    }
+                    None
+                }
+                SeqEvent::CursorSaved => {
+                    self.feed_staged(&bytes[fed..=i]);
+                    fed = i + 1;
+                    let screen = usize::from(self.parser.screen().alternate_screen());
+                    self.saved[screen] = Some(self.cursor_save());
+                    None
+                }
+                SeqEvent::CursorRestored => {
+                    self.feed_staged(&bytes[fed..=i]);
+                    fed = i + 1;
+                    self.restore_rendition();
                     None
                 }
                 SeqEvent::Tabs(op) => {
@@ -2268,6 +2402,59 @@ mod tests {
         assert!(text.ends_with("styles:\n2: 0-9 bg=4"), "{text}");
     }
 
+    /// A cursor save keeps the rendition per screen, as xterm keeps a save
+    /// per screen (`screen->sc[screen->whichBuf]`): #819's table, in the
+    /// grid and in the shadow (blink, strikethrough), whole and bytewise,
+    /// then a reset that forgets both saves and a `1049` in a mode list.
+    #[test]
+    fn a_cursor_save_keeps_its_rendition_per_screen() {
+        for (stream, styles) in [
+            ("A\x1b[?1049h\x1b[31;5mB\x1b7\x1b[0m\x1b[?1049lC", "(none)"),
+            (
+                "\x1b[1m\x1b7\x1b[0mA\x1b[?47h\x1b[4;9m\x1b7\x1b[0m\x1b[?47l\x1b8C",
+                "0: 0 bold",
+            ),
+            (
+                "\x1b[1m\x1b7\x1b[0mA\x1b[?47h\x1b[!p\x1b[?47l\x1b8C",
+                "0: 0 bold",
+            ),
+            // The alternate screen's own save comes back on it.
+            (
+                "\x1b[?47h\x1b[5;31m\x1b7\x1b[0m\x1b[?47l\x1b[1m\x1b7\x1b[?47h\x1b8C",
+                "0: 0 fg=1 blink",
+            ),
+            // A reset forgets both screens' saves.
+            ("\x1b[1;9m\x1b7\x1bc\x1b8C", "(none)"),
+            ("\x1b[?47h\x1b[1m\x1b7\x1bc\x1b[?47h\x1b8C", "(none)"),
+            // 1049 named beside other modes.
+            (
+                "\x1b[4m\x1b[?25;1049h\x1b[0;7m\x1b7\x1b[?1049;25lC",
+                "0: 0 underline",
+            ),
+        ] {
+            let stream = format!("{stream}\x1b[0m");
+            assert_eq!(styles_of(3, 12, &stream), styles, "{stream:?}");
+        }
+        // The alternate screen's saved position survives a `1049` round
+        // trip, which vt100 clears it in (#819's last row), and a `1049 h`
+        // written on the alternate screen saves there, as xterm's does.
+        for (stream, at) in [
+            (
+                "\x1b[?1049h\x1b[3;3H\x1b7\x1b[?1049l\x1b[?1049h\x1b8X",
+                (2, 2),
+            ),
+            (
+                "\x1b[?1049h\x1b[2;3H\x1b7\x1b[4;2H\x1b[?1049h\x1b8X",
+                (3, 1),
+            ),
+            ("\x1b[?1049h\x1b[?1049l\x1b[?1049h\x1b8X", (0, 0)),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(4, 12, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            assert_eq!(whole.snapshot().find("X"), Some(at), "{stream:?}");
+        }
+    }
+
     /// The pieces [`random_attribute_streams_read_the_same_whole_and_bytewise`]
     /// builds its streams from: text, controls, SGRs that set colours and
     /// attributes of both parsers, and the sequences #817 to #819 settle.
@@ -2315,6 +2502,15 @@ mod tests {
         "\x1b[?6h",
         "\x1b[?6l",
         "\n\n\n",
+        "\x1b7",
+        "\x1b8",
+        "\x1b[?1049h",
+        "\x1b[?1049l",
+        "\x1b[?47h",
+        "\x1b[?47l",
+        "\x1b[!p",
+        "\x1bc",
+        "\x1b[?1049;6h",
     ];
 
     /// A bounded random check of the attribute fixes: a few thousand short

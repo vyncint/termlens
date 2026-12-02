@@ -521,6 +521,16 @@ pub(crate) enum SeqEvent {
     /// colours in force and vt100 leaves default; whether it scrolled is
     /// the cursor's, so the emulator settles it (#818).
     ReverseIndex,
+    /// `DECSC` (`ESC 7`) completed. vt100 saves the rendition in one slot
+    /// for both screens, where xterm keeps a cursor save per screen
+    /// (`screen->sc[screen->whichBuf]`, cursor.c 419), so the emulator
+    /// keeps the rendition half per screen itself (#819), as this tracker
+    /// keeps the charset half (#685).
+    CursorSaved,
+    /// `DECRC` (`ESC 8`) completed: the emulator hands each parser the
+    /// rendition the screen on display saved, over vt100's shared slot
+    /// (#819).
+    CursorRestored,
 }
 
 /// A terminal query the application issued. The tracker classifies;
@@ -1485,6 +1495,14 @@ impl SeqTracker {
             u16::try_from(self.csi_first_param).unwrap_or(u16::MAX)
         };
         Some(ps.max(1))
+    }
+
+    /// Whether the mode list of the `CSI ? … h` or `l` that just ended
+    /// names 1049, the screen switch that saves the cursor on the way in
+    /// and restores it on the way out. Read right after the step that
+    /// returned [`SeqEvent::AlternateScreen`] (#819).
+    pub(crate) fn names_1049(&self) -> bool {
+        self.csi_frame_modes[..usize::from(self.csi_frame_mode_count)].contains(&1049)
     }
 
     /// The scroll region of the screen on display, top and bottom margins,
@@ -3080,10 +3098,12 @@ impl SeqTracker {
                 // screen (#685), and so is the origin mode vt100 saves.
                 b'7' => {
                     self.save_cursor();
+                    event = SeqEvent::CursorSaved;
                     State::Ground
                 }
                 b'8' => {
                     self.restore_cursor();
+                    event = SeqEvent::CursorRestored;
                     State::Ground
                 }
                 // HTS (`ESC H`): a tab stop at the cursor column, which the

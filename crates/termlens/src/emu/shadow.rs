@@ -287,6 +287,12 @@ impl AttrShadow {
         format!("{at}{sgr}{contents}{}", screen.attributes_formatted())
     }
 
+    /// The carriers in force, as `attributes_formatted` writes them, to
+    /// set them again later.
+    pub(super) fn attributes(&self) -> String {
+        self.parser.screen().attributes_formatted()
+    }
+
     /// Whether any carrier is in force: whether blink, conceal or
     /// strikethrough would reach a cell drawn or cleared now.
     pub(super) fn has_attributes(&self) -> bool {

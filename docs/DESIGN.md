@@ -1269,7 +1269,9 @@ But it is an implementation detail:
   Special Graphics and the UK set — and everything else read as ASCII.
   `DECSC`/`DECRC` save and restore the charset state with the cursor, in
   one slot per screen as xterm keeps it (#685); `LS2`/`LS3` are not
-  modelled.
+  modelled. vt100 keeps the rendition half of a save in one slot for both
+  grids, so the emulator keeps it per screen too, and hands each parser
+  the slot's rendition after vt100 restores (#819).
 - vt100's tab stops are a hardcoded eight with no way to be told otherwise,
   so **the stop set is termlens's too**, and for the same reason: `HTS`,
   `TBC`, `CHT` and `CBT` reached `unhandled_escape`/`unhandled_csi` and were
