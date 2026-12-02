@@ -1608,6 +1608,10 @@ impl EmuState {
                 let value = self.emu.mode_state(*mode).report_value();
                 format!("\x1b[?{mode};{value}$y").into_bytes()
             }
+            Query::RequestAnsiMode(mode) => {
+                let value = self.emu.ansi_mode_state(*mode).report_value();
+                format!("\x1b[{mode};{value}$y").into_bytes()
+            }
             Query::RequestTermcap { names, shape } => {
                 match termcap_reply(names, &self.term_name) {
                     Some(reply) => reply,
@@ -2737,6 +2741,7 @@ fn query_shape(query: &Query) -> String {
         Query::RequestTermcap { shape, .. } => shape.clone(),
         Query::OscColor { code, .. } => format!("^[]{code};?"),
         Query::RequestMode(mode) => format!("^[[?{mode}$p"),
+        Query::RequestAnsiMode(mode) => format!("^[[{mode}$p"),
         Query::Unanswerable(shape) => shape.clone(),
     }
 }

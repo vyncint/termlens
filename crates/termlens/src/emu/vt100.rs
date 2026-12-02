@@ -1402,6 +1402,10 @@ impl Emulator for Vt100Emulator {
             25 => on(!screen.hide_cursor()),
             47 | 1047 | 1049 => on(screen.alternate_screen()),
             2004 => on(screen.bracketed_paste()),
+            // Origin mode, which the tracker follows per screen as vt100
+            // holds it, and the position report reads (#689). It was "not
+            // recognized" though the state was held (#830).
+            6 => on(self.tracker.origin_mode()),
             // Tracked by termlens itself, so the state is exact — which is
             // what the honesty rule requires before answering.
             1004 => on(self.tracker.focus_events()),
@@ -1425,6 +1429,21 @@ impl Emulator for Vt100Emulator {
                 .mouse_tracking()
                 .contains(MouseMode::ButtonMotion)),
             1003 => on(self.tracker.mouse_tracking().contains(MouseMode::AnyMotion)),
+            _ => ModeState::NotRecognized,
+        }
+    }
+
+    fn ansi_mode_state(&self, mode: u32) -> ModeState {
+        match mode {
+            // Insert mode, which the tracker keeps and the emulator
+            // carries out (#261). No other ANSI mode is modelled (#830).
+            4 => {
+                if self.tracker.insert_mode() {
+                    ModeState::Set
+                } else {
+                    ModeState::Reset
+                }
+            }
             _ => ModeState::NotRecognized,
         }
     }
@@ -4967,6 +4986,22 @@ mod tests {
         assert_eq!(emu.snapshot().mouse_mode(), MouseMode::PressRelease);
         // A custom tab stop survives too.
         assert_eq!(cursor_col(b"\x1b[3g\x1b[4G\x1bH\x1b[!p\x1b[1G\t"), 3);
+    }
+
+    /// DECRQM reports origin mode from the screen on display, which keeps
+    /// its own in vt100, and the ANSI form reports insert mode; both were
+    /// "not recognized" or unanswered (#830).
+    #[test]
+    fn decrqm_reports_origin_mode_per_screen_and_insert_mode() {
+        let mut emu = emu_with(b"\x1b[?6h\x1b[4h");
+        assert_eq!(emu.mode_state(6), ModeState::Set);
+        assert_eq!(emu.ansi_mode_state(4), ModeState::Set);
+        assert_eq!(emu.ansi_mode_state(20), ModeState::NotRecognized);
+        feed_all(&mut emu, b"\x1b[?1049h");
+        assert_eq!(emu.mode_state(6), ModeState::Reset, "the alternate screen");
+        feed_all(&mut emu, b"\x1b[?1049l\x1b[4l");
+        assert_eq!(emu.mode_state(6), ModeState::Set, "the main screen again");
+        assert_eq!(emu.ansi_mode_state(4), ModeState::Reset);
     }
 
     /// `DECSTR` clears the rendition, as xterm's soft reset does: a

@@ -539,6 +539,10 @@ pub(crate) enum Query {
     /// this truthfully lets an application that *probes* before using a
     /// mode (synchronized output above all) turn it on against termlens.
     RequestMode(u32),
+    /// ANSI-mode DECRQM: "is ANSI mode `n` set?" — `CSI n $ p`, with no
+    /// `?`. xterm answers every one (`do_ansi_rqm`, misc.c 5408), so a
+    /// program that asks waits for the reply; it went unanswered (#830).
+    RequestAnsiMode(u32),
     /// Window size in pixels: `CSI 14 t`.
     WindowSizePixels,
     /// Character cell size in pixels: `CSI 16 t`.
@@ -1909,7 +1913,13 @@ impl SeqTracker {
                 (b'?', b'p') if self.csi_param_count == 1 => {
                     SeqEvent::Query(Query::RequestMode(self.csi_first_param))
                 }
-                // ANSI-mode DECRQM and mode *reports* we cannot answer.
+                // The ANSI form, which needs the `$` alone, as xterm's
+                // table does (#830).
+                (0, b'p') if self.csi_param_count == 1 && self.csi_collected == [b'$', 0] => {
+                    SeqEvent::Query(Query::RequestAnsiMode(self.csi_first_param))
+                }
+                // Mode *reports*, and requests of another shape, which we
+                // cannot answer.
                 (_, b'p' | b'y') => SeqEvent::Query(Query::Unanswerable(self.seq_printable())),
                 _ => SeqEvent::None,
             };
@@ -5338,10 +5348,13 @@ mod tests {
         assert_eq!(queries_of(b"\x1b[?2026$p"), vec![Query::RequestMode(2026)]);
         assert_eq!(queries_of(b"\x1b[?2004$p"), vec![Query::RequestMode(2004)]);
         assert_eq!(queries_of(b"\x1b[?1$p"), vec![Query::RequestMode(1)]);
-        // ANSI-mode DECRQM (no `?`) is recognized but not answerable.
+        // ANSI-mode DECRQM (no `?`) is answered too (#830), with one
+        // parameter; a request with none is still named.
+        assert_eq!(queries_of(b"\x1b[4$p"), vec![Query::RequestAnsiMode(4)]);
+        assert_eq!(queries_of(b"\x1b[20$p"), vec![Query::RequestAnsiMode(20)]);
         assert_eq!(
-            queries_of(b"\x1b[4$p"),
-            vec![Query::Unanswerable("^[[4$p".into())]
+            queries_of(b"\x1b[$p"),
+            vec![Query::Unanswerable("^[[$p".into())]
         );
         // The mode written after the `$` is no request: vte ignores the
         // sequence, and so does xterm (`csi_dollar_table` and

@@ -19,6 +19,13 @@ reads that marker.
 
 ### Changed
 
+- ANSI-mode DECRQM (`CSI Ps $ p`) is answered, as xterm answers it:
+  insert mode (`CSI 4 $ p`) reports set or reset, and every other ANSI
+  mode `0`, not recognized. It got no reply, so a program that asked
+  waited out its own timeout, which named the request. And `CSI ? 6 $ p`
+  reports origin mode set or reset, where it reported `0` though the
+  mode is followed per screen. A test that expected `^[[4$p` in a
+  timeout's note should expect the reply. (#830)
 - DA1 and DA2 are answered whatever follows a first parameter of 0
   (`CSI 0;1 c`, `CSI > 0;1 c`), as xterm answers them by that parameter
   alone. They got no reply, so a program that asked that way waited out

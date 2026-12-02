@@ -57,7 +57,10 @@ is what lets an application that *probes* before using synchronized
 output turn it on against termlens — so `wait_frame` can work against a
 program nobody modified for us. Every reply is truthful or absent:
 modes whose state the emulator holds exactly report set/reset, and
-anything else reports "not recognized" rather than a guess.
+anything else reports "not recognized" rather than a guess. The ANSI
+form (`CSI Ps $ p`) follows the same rule: insert mode, which termlens
+carries out, reports set/reset, and every other ANSI mode "not
+recognized" (#830).
 
 The mouse tracking modes used to show where that line falls. The
 backend collapses `9`/`1000`/`1002`/`1003` into one mutually exclusive
