@@ -509,6 +509,18 @@ pub(crate) enum SeqEvent {
     /// The emulator takes the escape from vt100 and feeds both parsers the
     /// line feed, as it draws `REP`'s characters (#816).
     Index { next_line: bool },
+    /// `ICH`, `DCH`, `SU` or `SD` (`CSI @`, `CSI P`, `CSI S`, `CSI T`)
+    /// completed, in a form vt100 carries out. vt100 fills what each brings
+    /// in with default cells; xterm fills it with the colours in force
+    /// (`ClearCells` and `ScrnClearLines`), so the emulator, which holds the
+    /// cursor and the colours, fills it again (#818) — see
+    /// [`shift_written`](SeqTracker::shift_written).
+    Shifted,
+    /// `RI` (`ESC M`) completed. At the top margin it scrolls the region
+    /// down and brings in a row, which xterm's `RevScroll` fills with the
+    /// colours in force and vt100 leaves default; whether it scrolled is
+    /// the cursor's, so the emulator settles it (#818).
+    ReverseIndex,
 }
 
 /// A terminal query the application issued. The tracker classifies;
@@ -1452,6 +1464,35 @@ impl SeqTracker {
         Some(format!("\x1b[{ps}{}", char::from(b)))
     }
 
+    /// The count of the `ICH`, `DCH`, `IL`, `DL`, `SU` or `SD` that just
+    /// ended on `b`, as vt100 reads it (its first parameter, 0 for 1,
+    /// saturating where vte's does), for the emulator to fill what it
+    /// brought in (#818). Read right after the step that returned
+    /// [`SeqEvent::Shifted`] or [`SeqEvent::LinesMoved`], as
+    /// [`erase_written_plain`](Self::erase_written_plain) is. `None` for a
+    /// shape vt100 carries out as no edit: one with an intermediate or a
+    /// private marker.
+    pub(crate) fn shift_written(&self, b: u8) -> Option<u16> {
+        if self.csi_collected != [0, 0]
+            || self.state != State::Ground
+            || !matches!(b, b'@' | b'P' | b'L' | b'M' | b'S' | b'T')
+        {
+            return None;
+        }
+        let ps = if self.csi_param_count == 0 {
+            0
+        } else {
+            u16::try_from(self.csi_first_param).unwrap_or(u16::MAX)
+        };
+        Some(ps.max(1))
+    }
+
+    /// The scroll region of the screen on display, top and bottom margins,
+    /// 0-based and inclusive: the rows a scroll moves.
+    pub(crate) fn scroll_region(&self) -> (u16, u16) {
+        (self.frame().top, self.bottom_margin())
+    }
+
     /// The most recent `OSC 52` clipboard write, or `None` if the
     /// application has not copied anything.
     pub(crate) fn clipboard(&self) -> Option<Arc<Clipboard>> {
@@ -2214,6 +2255,12 @@ impl SeqTracker {
                 // IL and DL, whatever their parameters: vt100 dispatches
                 // every plain one.
                 b'L' | b'M' => return SeqEvent::LinesMoved,
+                // ICH, DCH, SU and SD bring in blank cells or rows, which
+                // the emulator fills with the colours in force (#818). Not
+                // with an intermediate, which vt100 carries out as no edit.
+                b'@' | b'P' | b'S' | b'T' if self.csi_collected == [0, 0] => {
+                    return SeqEvent::Shifted;
+                }
                 _ => {}
             }
         }
@@ -3066,6 +3113,12 @@ impl SeqTracker {
                     event = SeqEvent::Index {
                         next_line: b == b'E',
                     };
+                    State::Ground
+                }
+                // RI, which vt100 carries out; the emulator fills a row it
+                // brings in (#818).
+                b'M' => {
+                    event = SeqEvent::ReverseIndex;
                     State::Ground
                 }
                 // DECID, the VT100's DA1 (#833).

@@ -101,6 +101,16 @@ CHANGELOG entry.
   `VPA` leave the wrap pending, `CUB` and `BS` land a column right of
   xterm's, and `ICH` and `DCH` change nothing (#814). The erases start
   from the last column and cancel the wrap, as xterm's do.
+- **A row a character's wrap scrolls in is not filled.** A line feed,
+  `IND`, `NEL`, `RI`, `IL`, `DL`, `ICH`, `DCH`, `SU` and `SD` fill what
+  they bring in with the colours in force, as xterm does for the `bce`
+  that `xterm-256color` declares (#818). A character drawn past the right
+  margin on the bottom margin scrolls a row in too, and there the backend
+  leaves the rest of the row past the character in the default
+  background, where xterm fills it; so does a line feed written inside an
+  escape sequence, which both parsers are still reading. Telling the wrap
+  that scrolls would mean reading the cursor after every character drawn
+  while a colour is in force.
 - **Tab stops are the application's to set.** `HTS` (`ESC H`), `TBC`
   (`CSI g`, `CSI 3 g`), `CHT` (`CSI I`) and `CBT` (`CSI Z`) all work, and a
   plain `\t` honours whatever stops are set rather than a fixed eight.

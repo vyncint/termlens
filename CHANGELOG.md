@@ -120,6 +120,16 @@ reads that marker.
   cell where the application erased should expect the colours alone, and
   one that held a highlight to the whole row should draw it there.
   (#817)
+- What a scroll brings in takes the colours in force, as xterm fills it
+  for the `bce` that `xterm-256color` declares: the row a line feed,
+  `IND` or `NEL` scrolls in at the bottom margin, or `RI` at the top, the
+  rows `IL`, `DL`, `SU` and `SD` bring in, and the cells `ICH` and `DCH`
+  do. They were default, so a program drawing on a coloured background
+  that scrolled its region or inserted a line showed a default-coloured
+  stripe in the grid, `styles:` and the renderings. A test that expected
+  default cells there should expect the colours in force. A row a
+  character's own wrap scrolls in is still default past the character
+  (see LIMITATIONS). (#818)
 
 ### Fixed
 

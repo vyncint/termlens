@@ -294,14 +294,14 @@ impl AttrShadow {
         screen.bold() || screen.italic() || screen.underline()
     }
 
-    /// Carry out `erase`, a plain erase as the primary is handed it, with
-    /// no carrier in force, then put the carriers back: the shadow's half
-    /// of an erase that keeps only the colours, which the shadow does not
-    /// hold (#817).
-    pub(super) fn erase_plain(&mut self, erase: &str) {
+    /// Carry out `ops`, sequences as the primary is handed them, with no
+    /// carrier in force, then put the carriers back: the shadow's half of
+    /// an erase or a fill that keeps only the colours, which the shadow
+    /// does not hold (#817, #818).
+    pub(super) fn run_plain(&mut self, ops: &str) {
         let restore = self.parser.screen().attributes_formatted();
         self.parser
-            .process(format!("\x1b[0m{erase}{restore}").as_bytes());
+            .process(format!("\x1b[0m{ops}{restore}").as_bytes());
     }
 
     /// Feed bytes already in the shadow's own form, carriers and all, past
