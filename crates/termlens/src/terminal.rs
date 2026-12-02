@@ -1656,7 +1656,11 @@ impl EmuState {
                 format!("\x1b[?{mode};{value}$y").into_bytes()
             }
             Query::RequestTermcap { names, shape } => {
-                match termcap_reply(names, &self.term_name) {
+                // The mode as of this query: processing stops at each query,
+                // so a DECCKM ahead of it in the same read is applied and
+                // one after it is not, as for DECRPM above.
+                let application_cursor = self.emu.input_modes().application_cursor;
+                match termcap_reply(names, &self.term_name, application_cursor) {
                     Some(reply) => reply,
                     None => {
                         // Nothing in the request was even readable as a hex
@@ -2561,31 +2565,48 @@ const MIN_DIMENSION: u16 = 2;
 ///
 /// Every entry is something the crate genuinely implements, checked against
 /// the code that implements it rather than copied from a terminfo file. The
-/// key capabilities are the exact bytes [`Key::encode`](crate::Key::encode)
-/// produces in default mode, so an application that reads them and then
-/// matches incoming input against them will match what we actually send.
+/// key capabilities are the exact bytes [`Terminal::send`] writes for the key
+/// in the cursor-key mode the application has set now, so an application
+/// that reads them and then matches incoming input against them will match
+/// what we actually send. Each is known by its terminfo and its termcap
+/// name, as `colors`/`Co` and `name`/`TN` are.
 ///
 /// Declining is the default for everything else, and it is not a shrug: a
 /// guessed capability is worse than an absent one, because the application
 /// will believe it.
-fn termcap_value(name: &str, term_name: &str) -> Option<String> {
+fn termcap_value(name: &str, term_name: &str, application_cursor: bool) -> Option<String> {
+    // Key capabilities: what `send` writes for the key now. xterm answers
+    // with "the corresponding string that xterm would send" (ctlseqs.txt):
+    // it runs the capability's keysym through its own key input
+    // (`misc.c` XTGETTCAP, `input.c` `Input()`), which picks SS3 for the
+    // cursor keys under DECCKM. Answering the normal-mode bytes taught an
+    // application that set DECCKM, as ncurses does through `smkx` for
+    // `keypad()`, `\e[A` for Up while Up sent `\eOA` (#831). The termcap
+    // names are the ones Vim asks by (`key_names[]` in its `term.c`).
+    use crate::Key;
+    let key = match name {
+        "kbs" | "kb" => Some(Key::Backspace),
+        "kcuu1" | "ku" => Some(Key::Up),
+        "kcud1" | "kd" => Some(Key::Down),
+        "kcuf1" | "kr" => Some(Key::Right),
+        "kcub1" | "kl" => Some(Key::Left),
+        "khome" | "kh" => Some(Key::Home),
+        "kend" | "@7" => Some(Key::End),
+        "kdch1" | "kD" => Some(Key::Delete),
+        "kpp" | "kP" => Some(Key::PageUp),
+        "knp" | "kN" => Some(Key::PageDown),
+        _ => None,
+    };
+    if let Some(key) = key {
+        // Every key above encodes to ASCII, so the bytes are a string.
+        return String::from_utf8(key.encode_modal(application_cursor)).ok();
+    }
     Some(match name {
         // The terminal name we told the child, so `TN` and `$TERM` agree.
         "TN" | "name" => term_name.to_owned(),
         // 256 indexed colours, which is what `xterm-256color` promises and
         // what the emulator renders.
         "Co" | "colors" => "256".to_owned(),
-        // Key capabilities: exactly what `Key::encode` emits.
-        "kbs" => "\u{7f}".to_owned(),
-        "kcuu1" => "\u{1b}[A".to_owned(),
-        "kcud1" => "\u{1b}[B".to_owned(),
-        "kcuf1" => "\u{1b}[C".to_owned(),
-        "kcub1" => "\u{1b}[D".to_owned(),
-        "khome" => "\u{1b}[H".to_owned(),
-        "kend" => "\u{1b}[F".to_owned(),
-        "kdch1" => "\u{1b}[3~".to_owned(),
-        "kpp" => "\u{1b}[5~".to_owned(),
-        "knp" => "\u{1b}[6~".to_owned(),
         _ => return None,
     })
 }
@@ -2596,7 +2617,7 @@ fn termcap_value(name: &str, term_name: &str) -> Option<String> {
 /// known, `0` = unsupported), so a mixed request cannot be answered in a
 /// single frame without lying about one half of it. `None` when nothing in
 /// the request decoded as a name at all.
-fn termcap_reply(names: &str, term_name: &str) -> Option<Vec<u8>> {
+fn termcap_reply(names: &str, term_name: &str, application_cursor: bool) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut decoded_any = false;
     for hex_name in names.split(';').filter(|s| !s.is_empty()) {
@@ -2604,7 +2625,7 @@ fn termcap_reply(names: &str, term_name: &str) -> Option<Vec<u8>> {
             continue;
         };
         decoded_any = true;
-        match termcap_value(&name, term_name) {
+        match termcap_value(&name, term_name, application_cursor) {
             Some(value) => out.extend_from_slice(
                 format!("\x1bP1+r{hex_name}={}\x1b\\", encode_hex(value.as_bytes())).as_bytes(),
             ),

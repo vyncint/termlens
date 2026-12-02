@@ -241,8 +241,12 @@ and ConPTY keeps typed input on its own side of the pipe.
 `XTGETTCAP` is answered from a table of capabilities the crate actually
 implements, and every entry was checked against the code that implements it
 rather than copied from a terminfo file — the key capabilities are literally
-the bytes `Key::encode` produces, so an application that reads them and then
-matches incoming input against them matches what we send. Anything else gets
+the bytes `send` writes for the key in the cursor-key mode the application
+has set at the query, SS3 forms under DECCKM as xterm answers them, so an
+application that reads them and then matches incoming input against them
+matches what we send (#831). Each key is known by its terminfo and its
+termcap name (`kcuu1` and `ku`, `kend` and `@7`), as `colors`/`Co` and
+`name`/`TN` are. Anything else gets
 the explicit "unsupported" reply, which is the half that matters: a
 capability we guessed at would be believed, while a refusal lets the
 application decide instead of wait.

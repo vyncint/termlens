@@ -157,6 +157,13 @@ reads that marker.
   that had not repainted in response to the input, with advice to use
   `wait_until`; `wait_frame` is the right wait for it, and returns once
   the update ends. (#837)
+- XTGETTCAP answers a key capability with what `send` writes for the key
+  in the cursor-key mode the application has set, as xterm does: after
+  `CSI ? 1 h`, which ncurses sends for `keypad()`, `kcuu1` is `\eOA`
+  where it was `\e[A`, and `khome` and `kend` likewise. Each key is
+  answered by its termcap name too (`kb`, `ku`, `kd`, `kr`, `kl`, `kh`,
+  `@7`, `kD`, `kP`, `kN`), the names Vim asks by, which were declined.
+  (#831)
 
 ## [0.11.11] - 2026-11-25
 
