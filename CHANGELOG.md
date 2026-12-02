@@ -167,6 +167,14 @@ reads that marker.
   `rust-version`) into the command, and fails a §1 gate CI does not run.
   `tools/preflight.sh` skips whichever `+toolchain` §1 names when it is
   not installed, not only 1.85. (#858)
+- A release tag whose `CHANGELOG.md` has no section for its version, or an
+  empty one, fails in `release.yml`'s first job, before anything is
+  published. The notes were first extracted after both crates were on
+  crates.io, so such a tag published them and then failed, with no GitHub
+  Release and no check of what crates.io served. The release-notes
+  selftest in CI also extracts the workspace version's section, so a
+  release pull request that bumps the version without moving
+  `[Unreleased]` goes red. (#857)
 
 ## [0.11.11] - 2026-11-25
 

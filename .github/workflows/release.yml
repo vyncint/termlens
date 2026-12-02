@@ -35,6 +35,14 @@ jobs:
             echo "::error::Tag v${tag} does not match crates/termlens version ${version}. Bump the version (docs/RELEASING.md) before tagging."
             exit 1
           fi
+      # The GitHub Release's notes are this tag's CHANGELOG section, and
+      # github-release extracts it only after publish. A release PR that
+      # bumped the version without moving [Unreleased] published both
+      # crates, then failed there, with no Release and no install check of
+      # what crates.io now served (#857). A missing or empty section fails
+      # here instead, before anything is published.
+      - name: Check CHANGELOG.md has this tag's section
+        run: .github/scripts/extract-changelog.sh "$GITHUB_REF_NAME" > /dev/null
 
   # Re-run the exact CI gates (fmt, clippy, test matrix, msrv, docs, deny),
   # the semver gate included: ci.yml's `semver` job checks the tree against
