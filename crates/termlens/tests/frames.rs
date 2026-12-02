@@ -1097,3 +1097,43 @@ fn a_burst_in_one_read_is_timed_per_frame() -> termlens::Result<()> {
     assert!(t.wait_exit()?.success());
     Ok(())
 }
+
+/// A Begin inside an open update is no new frame (#838): the span runs from
+/// the first Begin to the End and counts everything drawn between, as kitty
+/// takes the second Begin for a no-op. Before, the second Begin restarted
+/// both, and this measured microseconds and two characters.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
+fn a_second_begin_inside_an_open_update_does_not_restart_the_frame() -> termlens::Result<()> {
+    let mut t = emit(
+        Terminal::builder()
+            .size(40, 6)
+            .timeout(Duration::from_secs(10)),
+        &[
+            "--raw",
+            r"\e[?2026hAAAAAAAAAA",
+            "--sleep",
+            "300ms",
+            "--raw",
+            r"\e[?2026hBB\e[?2026l",
+            "--wait",
+        ],
+    )?;
+    t.wait_frame(|s| s.contains("AAAAAAAAAABB"))?;
+    let timings = t.frame_timings();
+    assert_eq!(timings.len(), 1, "one update, one frame: {timings:?}");
+    // A tolerance under the sleep, as in the slow-repaint test above: both
+    // ends are stamped where the reader consumed them.
+    assert!(
+        timings[0].duration() >= Duration::from_millis(280),
+        "the sleep is inside the span: {:?}",
+        timings[0]
+    );
+    assert_eq!(timings[0].printable_chars(), 12, "{:?}", timings[0]);
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}

@@ -102,6 +102,14 @@ reads that marker.
   `xterm-256color`, and a recording with no frame takes the terminal's
   size at `record` rather than 80x24. A test that bounded `timestamp` by
   the export should bound it by the call to `record`. (#850)
+- A `CSI ? 2026 h` while a synchronized update is open is no new frame,
+  as in kitty, which takes it for a no-op. It restarted the frame's clock
+  and its printable count, so an application whose drawing helpers open
+  an update inside one it opened itself reported, for Begin, ten
+  characters, 300 ms, Begin, two characters, End, a repaint of 4µs and
+  two characters. A `FrameTiming` now spans from the first Begin to the
+  End; a test that expected a nested Begin to start the measurement over
+  should expect the whole update. (#838)
 
 ### Fixed
 

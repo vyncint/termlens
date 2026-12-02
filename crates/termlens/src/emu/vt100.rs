@@ -2104,6 +2104,43 @@ mod tests {
         assert!(emu.snapshot().contains("frame1next"));
     }
 
+    /// A Begin inside an open update neither restarts the frame's clock nor
+    /// its count: the span is the application's from its first Begin to
+    /// the End, as kitty takes the second for a no-op (#838). Fed whole and
+    /// a byte at a time, so the stamp cannot depend on where a read split.
+    #[test]
+    fn a_second_begin_inside_an_open_update_keeps_the_frame_s_span() {
+        let gap = Duration::from_millis(40);
+        for bytewise in [false, true] {
+            let mut emu = Vt100Emulator::new(4, 20, 0, crate::graphics::DEFAULT_CAPTURE, false);
+            let mut span = None;
+            let mut run = |emu: &mut Vt100Emulator, bytes: &[u8]| {
+                let pieces: Vec<&[u8]> = if bytewise {
+                    bytes.chunks(1).collect()
+                } else {
+                    vec![bytes]
+                };
+                for piece in pieces {
+                    let mut off = 0;
+                    while off < piece.len() {
+                        let done = emu.process(&piece[off..]);
+                        off += done.consumed;
+                        if let Some(Stop::FrameComplete(frame)) = done.stop {
+                            span = Some(frame);
+                        }
+                    }
+                }
+            };
+            run(&mut emu, b"\x1b[?2026hAAAAAAAAAA");
+            std::thread::sleep(gap);
+            run(&mut emu, b"\x1b[?2026hBB\x1b[?2026l");
+            let span = span.expect("the End closes the frame");
+            assert!(span.duration >= gap, "bytewise {bytewise}: {span:?}");
+            assert_eq!(span.printable, 12, "bytewise {bytewise}");
+            assert!(emu.snapshot().contains("AAAAAAAAAABB"));
+        }
+    }
+
     #[test]
     fn in_sync_update_is_true_between_bsu_and_esu() {
         let mut emu = Vt100Emulator::new(4, 10, 0, crate::graphics::DEFAULT_CAPTURE, false);

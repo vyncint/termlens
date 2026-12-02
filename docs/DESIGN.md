@@ -444,8 +444,10 @@ screen dump** — a CI log alone answers "what was the app showing?".
   Honest caveat: a burst longer than the retention bound drops its
   oldest frames. A frame is one *completed* update — an End that closes a
   Begin we saw, so the `?2026l` in a defensive mode-reset string is not a
-  repaint — and a Begin/End pair that changed nothing still counts, since
-  the count is of repaints rather than of changes. An app that never
+  repaint, and a Begin inside an open update is no new one, as kitty
+  takes it for a no-op, so a frame's span and count run from its first
+  Begin (#838) — and a Begin/End pair that changed nothing still counts,
+  since the count is of repaints rather than of changes. An app that never
   emits a synchronized update makes the timeout error say so and point at
   `wait_until`. An app that began one and has not ended it, stalled on a
   read or on a query's reply, is named as that instead, as `wait_idle`

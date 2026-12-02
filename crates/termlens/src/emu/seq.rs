@@ -2091,7 +2091,13 @@ impl SeqTracker {
         // DEC private mode 2026 (synchronized output).
         if self.csi_prefix == b'?' && self.csi_saw_2026 {
             match b {
-                b'h' => {
+                // A Begin while an update is open is no new frame: kitty's
+                // `screen_pause_rendering` returns at once when rendering
+                // is already paused (kitty/screen.c 3798), so the frame
+                // keeps the clock and the count of its first Begin, and its
+                // End is still the first End (#838). It falls through, so
+                // a list naming a screen switch too still reaches it below.
+                b'h' if !self.sync_update => {
                     self.sync_update = true;
                     self.frame_printable = 0;
                     return SeqEvent::SyncBegin;
@@ -4853,6 +4859,31 @@ mod tests {
         assert!(t.in_sync_update());
         let events: Vec<SeqEvent> = b"\x1b[?2026l".iter().map(|&b| t.step(b)).collect();
         assert_eq!(*events.last().unwrap(), SeqEvent::SyncEnd);
+        assert!(!t.in_sync_update());
+    }
+
+    /// A Begin inside an open update is no new frame: kitty's
+    /// `screen_pause_rendering` returns at once when rendering is already
+    /// paused, so the frame keeps its first Begin and everything drawn
+    /// since it (#838). A mode list naming another switch still reaches it.
+    #[test]
+    fn a_second_begin_inside_an_open_update_starts_nothing() {
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let events: Vec<SeqEvent> = b"\x1b[?2026hAAAAAAAAAA\x1b[?2026hBB"
+            .iter()
+            .map(|&b| t.step(b))
+            .collect();
+        let begins = events.iter().filter(|e| **e == SeqEvent::SyncBegin).count();
+        assert_eq!(begins, 1, "{events:?}");
+        assert!(t.in_sync_update());
+        let events: Vec<SeqEvent> = b"\x1b[?2026;1049h".iter().map(|&b| t.step(b)).collect();
+        assert_eq!(
+            *events.last().unwrap(),
+            SeqEvent::AlternateScreen { leaving: false }
+        );
+        let events: Vec<SeqEvent> = b"\x1b[?2026l".iter().map(|&b| t.step(b)).collect();
+        assert_eq!(*events.last().unwrap(), SeqEvent::SyncEnd);
+        assert_eq!(t.take_frame_printable(), 12);
         assert!(!t.in_sync_update());
     }
 
