@@ -311,6 +311,16 @@ reads that marker.
   PTY nobody held. The session's other groups are now hung up and killed
   with the child's. macOS and the other Unixes still stop the child's
   group only, as `docs/LIMITATIONS.md` says. (#835)
+- A snapshot shares the retained history with the emulator and with the
+  snapshots before it, rather than collecting an index of every row, so a
+  wait evaluation and a recorded frame no longer cost O(history). The
+  history is kept in sealed chunks of 256 rows: a snapshot with no row
+  scrolled since the last is one refcount, and one after a scroll a
+  pointer per chunk. On an 80x24 terminal with 32,000 rows of history,
+  one snapshot took 606 µs and now takes 128 µs, as at 1,000 rows, and a
+  recording of 1,000 frames grew the process by 591 MiB and now by
+  102 MiB. The `scrollback_styles` and `record_budget` docs say what a
+  snapshot and a frame now hold. (#856)
 
 ## [0.11.11] - 2026-11-25
 

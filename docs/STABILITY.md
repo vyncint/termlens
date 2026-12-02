@@ -85,8 +85,9 @@ silently degraded to text the moment the screen filled.
 **The measurement.** With history retained as cells, 20,000 lines
 through an 80x24 screen cost about 90 ms against 40 ms text-only (release
 build, `tests/styled_history.rs`'s ignored probe). The cost lands where a
-suite feels it: every read that scrolls captures cells, and a snapshot
-pays one refcount per retained row.
+suite feels it: every read that scrolls captures cells. A snapshot paid
+one refcount per retained row too, until #856 shared the history between
+snapshots in chunks of 256 rows.
 
 **The decision.** History is text by default and cells on request:
 `TerminalBuilder::scrollback_styles(true)` retains the styled rows, the

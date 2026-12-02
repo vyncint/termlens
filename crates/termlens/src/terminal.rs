@@ -2213,9 +2213,14 @@ impl TerminalBuilder {
     /// scrolled rows as cells — one `Cell` per column instead of one string
     /// per row. Measured on 20,000 lines through an 80x24 screen with the
     /// default 1,000-row history, release build: about 70 ms text-only,
-    /// about 90 ms styled, on a workload well past what a test drives. A
-    /// snapshot pays one refcount per retained row either way, so the cost
-    /// of a wait does not grow with the depth of history.
+    /// about 90 ms styled, on a workload well past what a test drives.
+    ///
+    /// A snapshot shares the retained history, styled or not, rather than
+    /// copying it (#856): one refcount while no row has scrolled since the
+    /// last snapshot, and once one has, one pointer per 256 rows and a copy
+    /// of at most 255. So the cost of a wait barely grows with the depth of
+    /// history. It used to pay one refcount per retained row, about 10 µs
+    /// for every 1,000 rows.
     ///
     /// The attributes only the shadow parser sees — blink, conceal and
     /// strikethrough — are retained too: the shadow keeps the same history
@@ -2262,6 +2267,13 @@ impl TerminalBuilder {
     /// completed, as well as its cells. Their data is bounded by
     /// [`capture_graphics`](Self::capture_graphics), not by this: the
     /// oldest frames are dropped for whichever bound is passed first.
+    ///
+    /// A frame holds the [`scrollback`](Self::scrollback) history too,
+    /// shared and not counted here (#856). Frames with no row scrolled
+    /// between them hold one copy of it; a frame after a scroll adds one
+    /// pointer per 256 rows of history and at most 255 rows of its own,
+    /// about 6 KiB at 32,000 rows. Each frame used to hold an index of the
+    /// whole history, 16 bytes a row.
     #[must_use]
     pub fn record_budget(mut self, cells: usize) -> Self {
         self.record_budget = cells;

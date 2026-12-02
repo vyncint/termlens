@@ -15,7 +15,7 @@ use crate::graphics::{
     kitty_cells, GraphicsAction, GraphicsPayload, GraphicsProtocol, GraphicsSeen, Placement,
     HISTORY,
 };
-use crate::screen::{Cell, Color, MouseMode, Screen, Style, TermState};
+use crate::screen::{Cell, Color, MouseMode, RowLog, Screen, Style, TermState};
 use crate::Graphics;
 
 pub(crate) struct Vt100Emulator {
@@ -37,13 +37,14 @@ pub(crate) struct Vt100Emulator {
     ///
     /// Materialized here — once per read that scrolled — rather than in
     /// `snapshot`, which runs far more often (every wait evaluation on a
-    /// chatty stream). A snapshot then costs one `Arc` clone per row
-    /// instead of rebuilding the whole history.
-    history: VecDeque<Arc<str>>,
+    /// chatty stream). Kept in sealed chunks, so a snapshot shares it
+    /// rather than copying an index of it: one refcount until the history
+    /// next changes, one per chunk once it has (#856).
+    history: RowLog<Arc<str>>,
     /// The same rows as cells, when the terminal was built to retain
     /// styles in history (#146); `None` otherwise, so a suite that never
     /// asks pays nothing. Kept in lockstep with `history`, one entry each.
-    history_cells: Option<VecDeque<Arc<[Cell]>>>,
+    history_cells: Option<RowLog<Arc<[Cell]>>>,
     /// Rows of vt100's own scrollback already copied into `history`, so a
     /// read that scrolled nothing costs one length check.
     captured: usize,
@@ -139,11 +140,11 @@ impl Vt100Emulator {
             // of history onto the grid, and the shadow's grid has to get the
             // same rows back to stay in lockstep.
             shadow: AttrShadow::new(rows, cols, scrollback_len),
-            history_cells: styled_history.then(VecDeque::new),
+            history_cells: styled_history.then(RowLog::default),
             colors: ColorNormalizer::new(),
             scrollback_len,
             frame_started: None,
-            history: VecDeque::new(),
+            history: RowLog::default(),
             captured: 0,
             history_reset: false,
             graphics: Arc::new(Vec::new()),
@@ -1313,11 +1314,8 @@ impl Emulator for Vt100Emulator {
             graphics: GraphicsSeen::new(self.tracker.graphics(), Arc::clone(&self.graphics)),
             // Filled in by the terminal, which owns the frame count.
             repaints: 0,
-            scrollback: self.history.iter().cloned().collect(),
-            scrollback_cells: self
-                .history_cells
-                .as_ref()
-                .map(|cells| cells.iter().cloned().collect()),
+            scrollback: self.history.shared(),
+            scrollback_cells: self.history_cells.as_ref().map(RowLog::shared),
             // The backend's own record of a soft wrap, per row (#265).
             wrapped: (0..rows).map(|row| screen.row_wrapped(row)).collect(),
             insert_mode: self.tracker.insert_mode(),
@@ -4498,6 +4496,45 @@ mod tests {
             let emu = graphics_emu(Graphics::Kitty, 6, 10, wire.as_bytes());
             assert_eq!(x_at(&emu), Some(at), "{keys}");
         }
+    }
+
+    /// A snapshot shares the retained history rather than copying an index
+    /// of it (#856): two snapshots with no row scrolled between them hold
+    /// it in one place, so the thousand frames of a recording over 32,000
+    /// rows of history hold one copy, not a thousand. Every snapshot
+    /// collected its own, so each wait and each frame cost O(history).
+    #[test]
+    fn snapshots_share_the_history_rather_than_copy_it() {
+        use std::fmt::Write as _;
+        let mut emu = Vt100Emulator::new(24, 80, 32_000, crate::graphics::DEFAULT_CAPTURE, false);
+        let mut text = String::new();
+        for row in 0..32_030 {
+            write!(text, "history row {row:08}\r\n").unwrap();
+        }
+        feed_all(&mut emu, text.as_bytes());
+        let first = emu.snapshot();
+        assert_eq!(first.scrollback_rows(), 32_000);
+        for frame in 0..1000 {
+            let wire = format!("\x1b[?2026h\x1b[1;1Hframe {frame:08}\x1b[?2026l");
+            feed_all(&mut emu, wire.as_bytes());
+            let screen = emu.snapshot();
+            assert!(screen.contains(&format!("frame {frame:08}")));
+            for row in [0, 31_999] {
+                assert!(
+                    std::ptr::eq(first.history_slot(row), screen.history_slot(row)),
+                    "frame {frame}, history row {row}"
+                );
+            }
+        }
+        // A row scrolled in between: a history of its own, sharing every
+        // row it has in common with the last.
+        feed_all(&mut emu, b"\x1b[24;1H\r\nscrolled");
+        let after = emu.snapshot();
+        assert_eq!(after.scrollback_rows(), 32_000);
+        assert!(std::ptr::eq(
+            first.history_slot(1000),
+            after.history_slot(999)
+        ));
     }
 
     #[test]
