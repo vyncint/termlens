@@ -466,8 +466,9 @@ impl Callbacks for Unhandled {
         // (`ESC \`), which is not a sequence of its own but the terminator
         // of the OSC, DCS or APC string that came before it — the string
         // parser hands the ESC back and the backslash arrives here.
+        // DECID (`ESC Z`) is a query the responder answers (#833).
         let designation = matches!(i1, Some(b'(' | b')' | b'*' | b'+')) && i2.is_none();
-        if designation || (i1.is_none() && matches!(b, b'H' | b'N' | b'O' | b'\\')) {
+        if designation || (i1.is_none() && matches!(b, b'H' | b'N' | b'O' | b'Z' | b'\\')) {
             return;
         }
         let mut shape = String::from("^[");
@@ -604,20 +605,25 @@ impl Callbacks for Unhandled {
         // repainting its palette got the wrong colours with nothing saying
         // why (#392).
         // Exempt exactly what `seq.rs` claims, and in the same shapes it
-        // claims them in. `10;?` and `11;?` are answered, so only that
-        // two-operand form is the responder's: xterm also reads
-        // `10;#ff0000;?` as set-then-query, and since the responder does
-        // not answer *that*, it belongs here. A palette query is any
-        // `4;…?`, which is the rule `seq.rs` applies to it.
+        // claims them in. A dynamic-colour string is the responder's only
+        // when it asks and sets nothing: xterm reads `10;#ff0000;?` as a
+        // set of 10 and a question about 11, and the set belongs here. A
+        // palette query is any `4;…?`, which is the rule `seq.rs` applies
+        // to it.
         let cut = self.cut_osc.take();
         // An `OSC 1` with other than one operand comes here, not to
         // `set_window_icon_name`, and the tracker's word for it ends with
         // it: left over, it would list the icon half of the next `OSC 0`.
         self.icon_name = false;
         let colour_query = match params.first() {
-            // `12;?`, the cursor colour, is named rather than answered, and
-            // in the same one shape (#691).
-            Some(&b"10" | &b"11" | &b"12") => params.len() == 2 && params[1] == b"?",
+            // The dynamic colours, 10 to 19, when every parameter after the
+            // code asks for one: the responder answers 10 and 11 and names
+            // the rest, as `seq.rs` reads the list (#691, #833). A
+            // parameter that sets a colour is honoured by nobody, and keeps
+            // the string here.
+            Some(&[b'1', b'0'..=b'9']) => {
+                params.len() >= 2 && params[1..].iter().all(|p| *p == b"?")
+            }
             Some(&b"4") => cut.map_or_else(
                 || matches!(params.last(), Some(&b"?")),
                 |cut| cut.palette_query,
@@ -738,6 +744,12 @@ mod tests {
             shapes(b"\x1b[20h\x1b[20h\x1b6\x1b]9;hi\x07\x05\x1b[?69h"),
             ["^[[20h", "^[6", "^[]9;hi", "^E", "^[[?69h"]
         );
+    }
+
+    /// DECID (`ESC Z`) is a query the responder answers as DA1 (#833).
+    #[test]
+    fn decid_is_not_recorded() {
+        assert_eq!(shapes(b"\x1bZ\x1b#Z"), ["^[#Z"]);
     }
 
     /// The `CSI … t` family splits three ways, and only one of them belongs
@@ -935,10 +947,21 @@ mod tests {
             (&b"\x1b]4;1;?\x07"[..], Vec::<&str>::new()),
             // A palette query is any `4;…?`, which is what `seq.rs` names.
             (&b"\x1b]4;1;rgb:ff/00/00;2;?\x07"[..], Vec::<&str>::new()),
-            // But `10`/`11` are answered only in their two-operand form.
-            // xterm reads this one as set-then-query, and the responder
-            // does not answer it, so it belongs in the record.
+            // A list of dynamic-colour queries, from any of 10 to 19, is
+            // the responder's, answered or named (#833).
+            (&b"\x1b]10;?;?\x07"[..], Vec::<&str>::new()),
+            (&b"\x1b]17;?\x07"[..], Vec::<&str>::new()),
+            (&b"\x1b]13;?;?;?\x07"[..], Vec::<&str>::new()),
+            // xterm reads these as a set and a query, one colour each. The
+            // responder answers the query, and the set, honoured by
+            // nobody, keeps the string in the record.
             (&b"\x1b]10;#ff0000;?\x07"[..], vec!["^[]10;#ff0000;?"]),
+            (
+                &b"\x1b]10;?;rgb:ff/00/00\x07"[..],
+                vec!["^[]10;?;rgb:ff/00/00"],
+            ),
+            // A code past xterm's dynamic colours is no colour query.
+            (&b"\x1b]20;?\x07"[..], vec!["^[]20;?"]),
             (&b"\x1b]777;x\x07"[..], vec!["^[]777;x"]),
         ] {
             assert_eq!(

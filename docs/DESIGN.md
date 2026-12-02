@@ -44,10 +44,12 @@ never joined: a grandchild holding the PTY open must not hang `Drop`.
 
 Applications ask their terminal questions — DSR `CSI 6 n` (cursor
 position), DA1/DA2 (device attributes), `CSI 18 t` (text-area size),
-`OSC 10/11 ; ?` (colors) — and block on the reply. A mute harness turns
+`OSC 10/11 ; ?` (colors, also as a list: `OSC 10 ; ? ; ?` asks for
+both) — and block on the reply. A mute harness turns
 every capability probe into a hang. termlens therefore answers, by
 default, exactly what a real terminal answers and nothing more: the DA1
-identity is VT220-with-color (`?62;22c`), claiming no feature the
+identity, which `ESC Z` (DECID) gets too, is VT220-with-color
+(`?62;22c`), claiming no feature the
 emulator cannot render, and kitty's `CSI ? u` probe is deliberately left
 unanswered because its protocol resolves via the DA1 reply, exactly as
 on a real non-kitty terminal.

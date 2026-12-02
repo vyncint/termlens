@@ -114,7 +114,9 @@ CHANGELOG entry.
   [DESIGN.md](DESIGN.md) §2.
 - Some questions stay deliberately unanswered — kitty's `CSI ? u`, DECRQSS,
   DA3, XTVERSION, XTSMGRAPHICS (`CSI ? Pi ; Pa ; Pv S`, which sixel programs
-  ask once DA1 claims sixel), the `OSC 4` palette query, `OSC 12`,
+  ask once DA1 claims sixel), the `OSC 4` palette query, `OSC 12` to
+  `OSC 19` (the dynamic colours other than the foreground and background,
+  alone or after them in one list, as in `OSC 11 ; ? ; ?`),
   `OSC 52` *reads*, and
   the other `CSI … t` reports, such as `11 t` and `19 t` (`18 t`, the
   text-area size, is answered, and the pixel sizes `14 t` and `16 t` are

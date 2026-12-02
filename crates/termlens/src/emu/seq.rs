@@ -535,6 +535,24 @@ pub(crate) enum Query {
         /// True when the query used ST; the reply must mirror it.
         st_terminated: bool,
     },
+    /// A list of dynamic-colour queries in one `OSC 10`–`19` string, where
+    /// each `?` asks for the colour of the code it stands at (`OSC 10;?;?`
+    /// asks for 10 and 11), as xterm's `ChangeColorsRequest` reads it
+    /// (misc.c 3662). `codes` are the ones the responder answers, 10 and
+    /// 11, in order; `named` says the list also asked for one it does not,
+    /// which comes after them, and `shape` names the sequence for that
+    /// (#833).
+    OscColors {
+        codes: Vec<u8>,
+        named: bool,
+        shape: String,
+        /// True when the query used ST; the replies must mirror it.
+        st_terminated: bool,
+    },
+    /// DECID (`ESC Z`), which xterm answers as DA1 (`CASE_DECID` falls
+    /// through to `CASE_DA1`, charproc.c 4096); it went unanswered and
+    /// unnamed (#833).
+    Decid,
     /// DECRQM: "is private mode `n` set?" — `CSI ? n $ p`. Answering
     /// this truthfully lets an application that *probes* before using a
     /// mode (synchronized output above all) turn it on against termlens.
@@ -2222,22 +2240,11 @@ impl SeqTracker {
     fn string_final(&mut self, was_osc: bool, st_terminated: bool) -> SeqEvent {
         if was_osc {
             // `osc_buf` holds exactly the content (`ESC ]` and terminator
-            // stripped). A color query is exactly `10;?` or `11;?`
-            // (12 = cursor color: unanswerable).
+            // stripped).
+            if let Some(query) = self.colour_query(st_terminated) {
+                return SeqEvent::Query(query);
+            }
             match self.osc_buf.as_slice() {
-                b"10;?" => {
-                    return SeqEvent::Query(Query::OscColor {
-                        code: 10,
-                        st_terminated,
-                    })
-                }
-                b"11;?" => {
-                    return SeqEvent::Query(Query::OscColor {
-                        code: 11,
-                        st_terminated,
-                    })
-                }
-                b"12;?" => return SeqEvent::Query(Query::Unanswerable(self.seq_printable())),
                 content
                     if content.ends_with(b"?")
                         && (content.starts_with(b"4;") || content.starts_with(b"52;")) =>
@@ -2480,6 +2487,52 @@ impl SeqTracker {
             return SeqEvent::Query(Query::Unanswerable(self.seq_printable()));
         }
         SeqEvent::None
+    }
+
+    /// The question an `OSC 10`–`19` string asks, if it asks one. xterm
+    /// walks the `;`-separated list from the code the string names, one
+    /// code a parameter, and answers each `?` with the colour of its code
+    /// (`ChangeColorsRequest`, misc.c 3662-3700); any other parameter sets
+    /// that colour, which nothing models. Only `10;?` and `11;?` alone were
+    /// taken as questions, so `OSC 10;?;?` and `OSC 17;?` got no reply and
+    /// no name (#833).
+    ///
+    /// The foreground (10) and background (11) are answered, as they were
+    /// alone, and the rest named: from 10 or 11 the answered codes come
+    /// first, so the replies are in the order asked. The codes stop at 19,
+    /// the last of xterm's dynamic colours.
+    fn colour_query(&self, st_terminated: bool) -> Option<Query> {
+        let mut parts = self.osc_buf.split(|&b| b == b';');
+        let first = match parts.next()? {
+            [b'1', digit @ b'0'..=b'9'] => 10 + (digit - b'0'),
+            _ => return None,
+        };
+        let mut codes = Vec::new();
+        let mut named = false;
+        for (code, part) in (first..=19).zip(parts) {
+            if part != b"?" {
+                continue;
+            }
+            if matches!(code, 10 | 11) {
+                codes.push(code);
+            } else {
+                named = true;
+            }
+        }
+        match (codes.as_slice(), named) {
+            ([], false) => None,
+            ([], true) => Some(Query::Unanswerable(self.seq_printable())),
+            (&[code], false) => Some(Query::OscColor {
+                code,
+                st_terminated,
+            }),
+            _ => Some(Query::OscColors {
+                codes,
+                named,
+                shape: self.seq_printable(),
+                st_terminated,
+            }),
+        }
     }
 
     /// A kitty query (`a=q`), taken through kitty's loader in the order
@@ -2951,6 +3004,11 @@ impl SeqTracker {
                     event = SeqEvent::Index {
                         next_line: b == b'E',
                     };
+                    State::Ground
+                }
+                // DECID, the VT100's DA1 (#833).
+                b'Z' => {
+                    event = SeqEvent::Query(Query::Decid);
                     State::Ground
                 }
                 // Final byte of a two-character sequence (ESC 7, ESC =, …).
@@ -5350,6 +5408,55 @@ mod tests {
         for wire in [&b"\x1b[8;24;80t"[..], b"\x1b[22;0t", b"\x1b[11;2t"] {
             assert_eq!(queries_of(wire), Vec::<Query>::new(), "{}", printable(wire));
         }
+    }
+
+    /// Each `?` in an `OSC 10`–`19` list asks for the colour of the code it
+    /// stands at, as xterm reads it; the responder answers 10 and 11 and
+    /// names the rest. `ESC Z` is DA1 (#833).
+    #[test]
+    fn colour_query_lists_and_decid_are_classified() {
+        let colours = |codes: &[u8], named: bool, shape: &str| {
+            vec![Query::OscColors {
+                codes: codes.to_vec(),
+                named,
+                shape: shape.into(),
+                st_terminated: false,
+            }]
+        };
+        let one = |code| {
+            vec![Query::OscColor {
+                code,
+                st_terminated: false,
+            }]
+        };
+        assert_eq!(queries_of(b"\x1b]10;?\x07"), one(10));
+        assert_eq!(queries_of(b"\x1b]11;?\x07"), one(11));
+        assert_eq!(
+            queries_of(b"\x1b]10;?;?\x07"),
+            colours(&[10, 11], false, "^[]10;?;?^G")
+        );
+        assert_eq!(
+            queries_of(b"\x1b]11;?;?\x07"),
+            colours(&[11], true, "^[]11;?;?^G")
+        );
+        // A set beside a query: the set is nobody's, the query answered.
+        assert_eq!(queries_of(b"\x1b]10;?;rgb:ff/00/00\x07"), one(10));
+        assert_eq!(queries_of(b"\x1b]10;#ff0000;?\x07"), one(11));
+        // The colours termlens does not hold are named.
+        for (wire, shape) in [
+            (&b"\x1b]12;?\x07"[..], "^[]12;?^G"),
+            (b"\x1b]17;?\x07", "^[]17;?^G"),
+            (b"\x1b]13;?;?\x07", "^[]13;?;?^G"),
+        ] {
+            assert_eq!(queries_of(wire), vec![Query::Unanswerable(shape.into())]);
+        }
+        // Sets alone, a code past 19, and a list past 19 ask nothing more.
+        assert_eq!(queries_of(b"\x1b]10;#ff0000\x07"), vec![]);
+        assert_eq!(queries_of(b"\x1b]20;?\x07"), vec![]);
+        assert_eq!(queries_of(b"\x1b]19;x;?\x07"), vec![]);
+        assert_eq!(queries_of(b"\x1bZ"), vec![Query::Decid]);
+        // With an intermediate it is no DECID.
+        assert_eq!(queries_of(b"\x1b#Z"), vec![]);
     }
 
     #[test]

@@ -19,6 +19,17 @@ reads that marker.
 
 ### Changed
 
+- An `OSC 10` to `OSC 19` string is read as xterm reads it, each `?`
+  asking for the colour of the code it stands at: `OSC 10 ; ? ; ?` gets
+  the foreground and the background replies, in that order, and
+  `OSC 10 ; ? ; rgb:…` the foreground's. The colours termlens does not
+  hold (12 to 19) are named in the next timeout, alone (`OSC 17 ; ?`) or
+  after the ones answered (`OSC 11 ; ? ; ?`). And `ESC Z` (DECID) gets
+  the DA1 reply, as in xterm. Each got no reply and no name, so a
+  program blocked on one waited out the test's timeout undiagnosed. A
+  test that expected one of these strings in `Screen::unsupported()`
+  should expect the reply or the timeout's note; a string that also sets
+  a colour is still listed. (#833)
 - A reset of any mouse tracking mode (`CSI ? 9 l`, `? 1000 l`,
   `? 1002 l`, `? 1003 l`) empties the set `Screen::mouse_modes()`
   reports, and DECRQM answers every tracking mode reset until one is set
