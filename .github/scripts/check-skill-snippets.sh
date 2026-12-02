@@ -20,7 +20,8 @@
 # Any other Rust tag fails rather than being skipped, and so does a fence the
 # extraction cannot place: this matched only an unindented, bare ```rust, so a
 # broken ```rust,no_run block or one indented under a list item passed (#657).
-# A tag is skipped only by saying ,ignore.
+# A tag is skipped only by saying ,ignore. All of this holds for a fence of
+# tildes too: ~~~rust is compiled and ~~~rust,no_run fails (#860).
 #
 # Compiles, does not run: the stub `myapp` here is `fn main() {}`, and the
 # recipes' runtime claims are exercised against a real application when the
@@ -73,21 +74,26 @@ EOF
 # written. Fails, naming the line, on a Rust tag that is neither `rust` nor
 # `rust,ignore`, and on a fence left open at the end.
 #
-# A fence is any run of three or more backticks at any indentation, closed
-# by a run at least as long with nothing after it, as CommonMark has it. The
-# content of a non-Rust fence is passed over, so a ```rust line inside a
-# ```text example opens nothing. A block indented under a list item has
-# that indentation removed. No regex intervals: BSD awk lacks them.
+# A fence is any run of three or more backticks or three or more tildes at
+# any indentation, closed by a run of the same character at least as long
+# with nothing after it, as CommonMark has it. GitHub renders ~~~rust as
+# Rust, and reading backticks alone left such a block neither compiled nor
+# refused (#860). The content of a non-Rust fence is passed over, so a
+# ```rust line inside a ```text or ~~~text example opens nothing, and a
+# fence of the other character inside a block is content. A block indented
+# under a list item has that indentation removed. No regex intervals: BSD
+# awk lacks them.
 extract() {
   awk -v dir="$2" -v short="${2#"$tmp"/}" -v index_file="$tmp/index" '
-    function fence_len(s,   n) { n = 0; while (substr(s, n + 1, 1) == "`") n++; return n }
+    function run_len(s, c,   n) { n = 0; while (substr(s, n + 1, 1) == c) n++; return n }
     {
       match($0, /^[ \t]*/)
       lead = RLENGTH
       rest = substr($0, lead + 1)
-      ticks = fence_len(rest)
+      ch = substr(rest, 1, 1)
+      ticks = (ch == "`" || ch == "~") ? run_len(rest, ch) : 0
     }
-    infence && ticks >= flen && rest ~ /^`+[ \t]*$/ {
+    infence && ch == fch && ticks >= flen && substr(rest, ticks + 1) ~ /^[ \t]*$/ {
       if (out != "") close(out)
       infence = 0; out = ""; next
     }
@@ -102,14 +108,17 @@ extract() {
     ticks >= 3 {
       info = substr(rest, ticks + 1)
       sub(/^[ \t]+/, "", info); sub(/[ \t]+$/, "", info)
-      if (index(info, "`") > 0) next   # an inline code span, not a fence
-      infence = 1; flen = ticks; findent = lead; out = ""; opened = NR
+      # A backtick in a backtick fence'"'"'s info string makes it an inline
+      # code span; a tilde fence'"'"'s info string may hold anything.
+      if (ch == "`" && index(info, "`") > 0) next
+      infence = 1; fch = ch; flen = ticks; findent = lead; out = ""; opened = NR
       lang = tolower(info); sub(/[ ,{].*$/, "", lang)
       if (lang != "rust" && lang != "rs") next
       tag = tolower(info); gsub(/[ \t]/, "", tag)
       if (tag == "rust,ignore") next
       if (tag != "rust") {
-        printf "::error file=%s,line=%d::```%s is neither ```rust (compiled) nor ```rust,ignore (skipped)\n", FILENAME, NR, info > "/dev/stderr"
+        f = ch ch ch
+        printf "::error file=%s,line=%d::%s%s is neither %srust (compiled) nor %srust,ignore (skipped)\n", FILENAME, NR, f, info, f, f > "/dev/stderr"
         bad = 1
         next
       }

@@ -155,7 +155,12 @@ commit it lands on, as above.
 
 Pushing the tag runs `release.yml`, which:
 
-1. fails unless tag == `crates/termlens` version,
+1. fails unless tag == `crates/termlens` version, and unless
+   `CHANGELOG.md` has a non-empty section for it
+   (`.github/scripts/extract-changelog.sh`), so release notes that cannot
+   be built stop the release before anything is published (#857); the
+   release-notes selftest in CI already fails a pull request whose
+   workspace version has no section,
 2. re-runs the full CI gates (`workflow_call` into ci.yml) — the semver
    gate among them, against the last published release with the release
    type forced (`.github/scripts/check-semver.sh`); a tag push has no

@@ -61,7 +61,7 @@ RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 .github/scripts/check-candidate-statement.sh              # README, CHANGELOG and STABILITY state the candidate in the same words
 .github/scripts/check-report-pin.sh                       # the three report@v refs agree with the workspace version
 .github/scripts/check-package-contents.sh                 # neither published crate ships its tests/, which cannot pass outside the workspace, and both ship LICENSE-MIT and LICENSE-APACHE
-.github/scripts/check-unsafe-blocks.sh                    # SECURITY.md's audited unsafe block count matches the codebase
+.github/scripts/check-unsafe-blocks.sh                    # SECURITY.md's audited unsafe block count matches the codebase, and there is no other unsafe code
 .github/scripts/check-skill-snippets.sh                   # every Rust block in SKILL.md and README.md still compiles
 cargo deny check                          # cargo install cargo-deny
 pipx run zizmor==1.29.0 --persona=pedantic .github/   # workflow and action audit; needs GH_TOKEN for the online checks
@@ -78,8 +78,9 @@ tools/dco-gate-selftest/run.sh                          # …and the DCO gate, i
 tools/preflight-selftest/run.sh                         # …and the runner accounts for each gate it runs, failures included
 tools/report-action-selftest/run.sh                     # …and the report action writes its summary past a directory it cannot read, a fence, a newline or CR in a name, a relative artifact directory, screens past 1 MiB, or a pair it cannot read
 tools/gates-listed-selftest/run.sh                      # …and the gates-listed gate, named, quoted and folded gates included
-tools/snippet-gate-selftest/run.sh                      # …and the snippet gate reads indented and variant-tagged Rust blocks
+tools/snippet-gate-selftest/run.sh                      # …and the snippet gate reads indented, tilde-fenced and variant-tagged Rust blocks
 tools/release-notes-selftest/run.sh                     # …and the release notes carry the link definitions their section uses
+tools/unsafe-gate-selftest/run.sh                       # …and the unsafe gate counts two blocks on one line, and fails an `unsafe impl`
 .github/scripts/check-semver.sh 0.11.11                 # …and the public API is compatible with the last published release
 ```
 
@@ -89,7 +90,10 @@ avoidable bad first experience. If it ever disagrees with
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml), the workflow is the
 source of truth and this list is the bug — and the `gates-listed` CI job
 (`.github/scripts/check-ci-gates-listed.sh`) fails when the two disagree,
-so the bug cannot sit here unnoticed again. The same job holds §7's list
+so the bug cannot sit here unnoticed again. It compares each line whole,
+with the toolchain and `RUSTDOCFLAGS` CI gives the step, and both ways: a
+gate CI runs that is missing here fails it, and so does a gate listed here
+that CI no longer runs. The same job holds §7's list
 of required checks to the jobs `required-green` needs.
 
 The integration tests spawn real PTYs and small fixture apps from
