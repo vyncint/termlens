@@ -254,7 +254,8 @@ jobs:
       - run: tools/report-action-selftest/run.sh
       # …and the gates-listed gate itself (#657): a gate under a `name:`,
       # in quotes or in a folded block was invisible to it, so each is
-      # asserted to fail unlisted.
+      # asserted to fail unlisted; and so is §1 drift it passed (#858), a
+      # dropped `-D warnings`, a wrong `+toolchain`, a gate CI stopped running.
       - run: tools/gates-listed-selftest/run.sh
       # …and the snippet gate's extraction (#657): a ```rust,no_run block
       # or one indented under a list item was never compiled. Extraction

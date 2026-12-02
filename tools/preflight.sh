@@ -15,7 +15,7 @@
 # for the reader, not gates, and are skipped below.
 #
 # A gate whose optional tooling is not installed is skipped by name, never
-# failed: cargo-deny, cargo-semver-checks, pipx, the 1.85 toolchain, the
+# failed: cargo-deny, cargo-semver-checks, pipx, the MSRV toolchain, the
 # Windows and illumos targets. `--fast` runs only the fmt, clippy and test gates, by
 # matching the documented command, so a fmt/clippy/test line added to §1 is
 # picked up without touching this script.
@@ -76,9 +76,14 @@ skip_reason() {
         return 0
       }
       ;;
-    "cargo +1.85 "*)
-      rustup_toolchain_has 1.85 || {
-        echo "toolchain 1.85 is not installed (rustup toolchain install 1.85)"
+    # Whatever toolchain §1 names, which gates-listed holds to Cargo.toml's
+    # rust-version (#858): a literal 1.85 here would have run the checks
+    # unguarded once an MSRV bump moved §1 on.
+    "cargo +"*)
+      tc="${1#cargo +}"
+      tc="${tc%% *}"
+      rustup_toolchain_has "$tc" || {
+        echo "toolchain $tc is not installed (rustup toolchain install $tc)"
         return 0
       }
       ;;

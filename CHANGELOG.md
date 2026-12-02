@@ -157,6 +157,16 @@ reads that marker.
   and an `unsafe impl`, `fn`, `trait` or `extern` fails the gate, since
   SECURITY.md documents blocks alone and now says what is counted. A
   selftest, `tools/unsafe-gate-selftest/run.sh`, holds both cases. (#864)
+- The gates-listed check holds CONTRIBUTING §1 to what CI gives each
+  gate, and to the gates CI still runs. It removed `RUSTDOCFLAGS` and a
+  `+toolchain` from §1's lines before comparing them and only looked for
+  CI's gates in §1, so §1 could drop `-D warnings` from `cargo doc`, name
+  the wrong MSRV toolchain or list a gate CI no longer ran, and
+  `tools/preflight.sh` then ran that weaker list. It now reads a step's
+  `RUSTDOCFLAGS` and `RUSTUP_TOOLCHAIN` (the msrv job's as Cargo.toml's
+  `rust-version`) into the command, and fails a §1 gate CI does not run.
+  `tools/preflight.sh` skips whichever `+toolchain` §1 names when it is
+  not installed, not only 1.85. (#858)
 
 ## [0.11.11] - 2026-11-25
 

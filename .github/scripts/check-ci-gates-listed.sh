@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Every gate CI runs must appear in CONTRIBUTING.md §1's "run these before
-# pushing" block. The paragraph under that block promises the workflow is
-# the source of truth when the two disagree; this is what makes the promise
-# hold. It also holds §7's "Required checks" list to the jobs
+# pushing" block, with the toolchain and flags CI gives it, and every gate
+# §1 lists must be one CI runs (#858). The paragraph under that block
+# promises the workflow is the source of truth when the two disagree; this
+# is what makes the promise hold. It also holds §7's "Required checks" list to the jobs
 # `required-green` needs, which drifted twice with nothing comparing them
 # (#509, #861). Usage: check-ci-gates-listed.sh [ci.yml] [CONTRIBUTING.md]
 set -euo pipefail
@@ -28,16 +29,32 @@ plumbing=(
 
 # One record per `run:` key, separated by \037 (a tab is IFS whitespace, so
 # an empty name between two would vanish): kind (line or block), the step's
-# name (empty when it has none), the line number, and for a single-line
-# value the command with YAML's quoting and folding undone. A step's keys
-# can come in any order, so a step is printed once it ends, when its name is
+# name (empty when it has none), the line number, for a single-line value
+# the command with YAML's quoting and folding undone, and then the step's
+# RUSTUP_TOOLCHAIN, RUSTFLAGS and RUSTDOCFLAGS, from its own `env:` or the
+# nearest enclosing one (the job's, the workflow's). A step's keys can come
+# in any order, so a step is printed once it ends, when its name and env are
 # known. This is a reader for the YAML this repository writes, not a YAML
 # parser: flow mappings and anchors are not steps here.
 records="$(awk '
   function indent(s) { match(s, /^ */); return RLENGTH }
+  # The value of env var `v` the step keyed at `k` sees: its own, or the
+  # nearest enclosing mapping'"'"'s.
+  function envof(k, v,   j) {
+    for (j = k; j >= 0; j--) if ((j, v) in env) return env[j, v]
+    return ""
+  }
   function flush(k) {
-    if (has_run[k]) printf "%s\037%s\037%d\037%s\n", kind[k], name[k], line[k], value[k]
+    if (has_run[k]) printf "%s\037%s\037%d\037%s\037%s\037%s\037%s\n", kind[k], name[k], line[k], value[k],
+      envof(k, "RUSTUP_TOOLCHAIN"), envof(k, "RUSTFLAGS"), envof(k, "RUSTDOCFLAGS")
     has_run[k] = 0; name[k] = ""
+  }
+  # A mapping that ended takes its env with it.
+  function drop_env(deeper_than,   key, parts) {
+    for (key in env) {
+      split(key, parts, SUBSEP)
+      if (parts[1] + 0 > deeper_than) delete env[key]
+    }
   }
   function unquote(v,   q) {
     q = substr(v, 1, 1)
@@ -74,13 +91,30 @@ records="$(awk '
   {
     # A line less indented than a pending step ends it.
     for (j in has_run) if (has_run[j] && ind < j + 0) flush(j)
+    drop_env(ind)
   }
+  # An entry of an `env:` mapping: NAME: value.
+  env_k >= 0 && ind > env_k {
+    v = substr(raw, ind + 1)
+    if (match(v, /^[A-Za-z_][A-Za-z0-9_]*:/)) {
+      key = substr(v, 1, RLENGTH - 1)
+      v = substr(v, RLENGTH + 1); sub(/^[ \t]+/, "", v)
+      env[env_k, key] = unquote(decomment(v))
+    }
+    next
+  }
+  { env_k = -1 }
   match(raw, /^ *- /) {
     k = RLENGTH
     flush(k)
+    drop_env(k - 1)
     rest = substr(raw, k + 1)
   }
   !match(raw, /^ *- /) { k = ind; rest = substr(raw, ind + 1) }
+  rest ~ /^env:[ \t]*(#.*)?$/ {
+    env_k = k
+    next
+  }
   rest ~ /^name:/ {
     v = rest; sub(/^name:[ \t]*/, "", v)
     name[k] = unquote(decomment(v))
@@ -101,7 +135,7 @@ records="$(awk '
     if (cont_k >= 0 && kind[cont_k] == "line") value[cont_k] = unquote(decomment(value[cont_k]))
     for (j in has_run) flush(j)
   }
-' cont_k=-1 "$ci")"
+' cont_k=-1 env_k=-1 "$ci")"
 
 is_plumbing() {
   local p
@@ -111,9 +145,14 @@ is_plumbing() {
   return 1
 }
 
+# CI's msrv job sets RUSTUP_TOOLCHAIN from Cargo.toml's rust-version; §1
+# writes that toolchain out, as `cargo +1.85 …`.
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+msrv="$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)"
+
 status=0
 ci_cmds=""
-while IFS=$'\037' read -r kind name lineno cmd; do
+while IFS=$'\037' read -r kind name lineno cmd toolchain rustflags rustdocflags; do
   [ -z "$kind" ] && continue
   if [ -n "$name" ] && is_plumbing "$name"; then
     continue
@@ -125,8 +164,37 @@ while IFS=$'\037' read -r kind name lineno cmd; do
     continue
   fi
   cmd="$(sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' <<<"$cmd")"
+  # What CI gives a cargo step is part of its gate, so §1 must say it too
+  # (#858): `RUSTDOCFLAGS='-D warnings'` is what makes the docs job fail on
+  # a broken intra-doc link, and the toolchain is what makes the msrv job a
+  # check of the MSRV. Both used to be stripped from §1 before comparing,
+  # so §1 could drop either and tools/preflight.sh then ran a weaker gate.
+  # RUSTDOCFLAGS is written only where rustdoc runs (`cargo doc`,
+  # `cargo rustdoc`, `cargo test`'s doctests), since the docs job's env
+  # reaches its script steps too, where it changes nothing.
   case "$cmd" in
-    "cargo "* | .github/scripts/* | tools/*)
+    "cargo "*)
+      case "$toolchain" in
+        "") ;;
+        '${{ steps.msrv.outputs.msrv }}')
+          cmd="cargo +$msrv ${cmd#cargo }" ;;
+        *'${{'*)
+          echo "::error::$where runs under RUSTUP_TOOLCHAIN=$toolchain, which $(basename "$0") cannot resolve to the toolchain CONTRIBUTING.md §1 must name"
+          status=1 ;;
+        *)
+          cmd="cargo +$toolchain ${cmd#cargo }" ;;
+      esac
+      sub="${cmd#cargo }"
+      case "$sub" in +*) sub="${sub#* }" ;; esac
+      case "$sub" in
+        doc | "doc "* | rustdoc | "rustdoc "* | test | "test "*)
+          [ -n "$rustdocflags" ] && cmd="RUSTDOCFLAGS='$rustdocflags' $cmd" ;;
+      esac
+      [ -n "$rustflags" ] && cmd="RUSTFLAGS='$rustflags' $cmd"
+      ;;
+  esac
+  case "$cmd" in
+    "cargo "* | "RUSTFLAGS="* | "RUSTDOCFLAGS="* | .github/scripts/* | tools/*)
       ci_cmds="$ci_cmds$cmd"$'\n' ;;
     *)
       echo "::error::$where runs \`$cmd\`, which is neither a gate (cargo …, .github/scripts/…, tools/…) nor a step in the plumbing list in $(basename "$0")"
@@ -134,16 +202,13 @@ while IFS=$'\037' read -r kind name lineno cmd; do
   esac
 done <<<"$records"
 
-cargo_count="$(grep -c '^cargo ' <<<"$ci_cmds" || true)"
+cargo_count="$(grep -Ec "^(RUST[A-Z]*FLAGS='[^']*' )*cargo " <<<"$ci_cmds" || true)"
 script_count="$(grep -Ec '^(\.github/scripts/|tools/)' <<<"$ci_cmds" || true)"
 
-# CONTRIBUTING §1: the shared extraction in extract-gates.sh (#368), plus
-# the normalisations this comparison alone needs — the RUSTDOCFLAGS prefix
-# and a `+toolchain` selector removed, because `cargo +1.85 check` in the
-# doc is `cargo check` under RUSTUP_TOOLCHAIN in the workflow.
-doc_cmds="$("$(dirname "${BASH_SOURCE[0]}")/extract-gates.sh" "$doc" \
-  | sed -E -e "s/^RUSTDOCFLAGS='-D warnings' //" \
-           -e 's/^cargo \+[^ ]+ /cargo /')"
+# CONTRIBUTING §1: the shared extraction in extract-gates.sh (#368), as
+# written. The CI side above carries the step's toolchain and flags, so the
+# two compare whole (#858).
+doc_cmds="$("$(dirname "${BASH_SOURCE[0]}")/extract-gates.sh" "$doc")"
 
 while IFS= read -r cmd; do
   [ -z "$cmd" ] && continue
@@ -152,6 +217,29 @@ while IFS= read -r cmd; do
     status=1
   fi
 done <<<"$ci_cmds"
+
+# …and the other way: a gate §1 lists must be one CI runs, or §1 and
+# tools/preflight.sh keep a gate CI dropped (#858). §1's setup lines are
+# not gates; tools/preflight.sh skips the same ones. Two gates run in CI
+# other than as a step of their own, and each is held to what runs it: the
+# deny job uses cargo-deny's action, and the zizmor job runs zizmor inside
+# its retry function, so that line must appear in ci.yml as written.
+ci_code="$(grep -v '^[[:space:]]*#' "$ci")"
+while IFS= read -r cmd; do
+  [ -z "$cmd" ] && continue
+  case "$cmd" in
+    "git clone "* | "cd "* | "cargo install "* | "cargo insta "*) continue ;;
+  esac
+  grep -Fxq -- "$cmd" <<<"$ci_cmds" && continue
+  case "$cmd" in
+    "cargo deny check")
+      grep -Fq 'uses: EmbarkStudios/cargo-deny-action@' <<<"$ci_code" && continue ;;
+    "pipx run zizmor"*)
+      grep -Fq -- "$cmd" <<<"$ci_code" && continue ;;
+  esac
+  echo "::error::CONTRIBUTING.md §1 lists \`$cmd\` but CI does not run it, or runs it with another toolchain or flags"
+  status=1
+done <<<"$doc_cmds"
 
 # zizmor is pinned in the workflow; the doc must name the same pin.
 pin="$(grep -o 'zizmor==[0-9.]*' "$ci" | head -1 || true)"

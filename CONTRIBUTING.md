@@ -90,7 +90,10 @@ avoidable bad first experience. If it ever disagrees with
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml), the workflow is the
 source of truth and this list is the bug — and the `gates-listed` CI job
 (`.github/scripts/check-ci-gates-listed.sh`) fails when the two disagree,
-so the bug cannot sit here unnoticed again. The same job holds §7's list
+so the bug cannot sit here unnoticed again. It compares each line whole,
+with the toolchain and `RUSTDOCFLAGS` CI gives the step, and both ways: a
+gate CI runs that is missing here fails it, and so does a gate listed here
+that CI no longer runs. The same job holds §7's list
 of required checks to the jobs `required-green` needs.
 
 The integration tests spawn real PTYs and small fixture apps from
