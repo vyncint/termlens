@@ -499,6 +499,21 @@ reuses no process group id while a member of the group exists, and a
 member that ignored the hang-up is what the kill is for (#774). `signal`
 still reaches the child alone.
 
+On Linux the other process groups of the child's session are hung up and
+killed with it (#835). A shell with job control, every interactive one
+and `sh` after `set -m`, starts each job in a group of its own, and the
+kernel's hang-up as the session leader exits reaches the foreground group
+only, so a job that ignores SIGHUP was never a member the group kill
+reached. The session's groups are read from `/proc/<pid>/stat` before the
+hang-up and again before the kill, the session's id being the child's
+pid, which no other process takes while the child is unreaped or a member
+lives. The scan reads every process's `stat`, about 2 ms with 500
+processes, so the second is skipped when the first found no other group:
+a first job started during the hang-up grace then outlives the drop.
+macOS would list the session through `sysctl` with `KERN_PROC_SESSION`;
+that is not done, and elsewhere such a job outlives the drop
+(LIMITATIONS).
+
 ### `screen()` is the live grid, frames or no frames
 
 `wait_frame` is the only frame-gated observation in the crate. `screen()`

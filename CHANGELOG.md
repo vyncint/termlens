@@ -178,6 +178,14 @@ reads that marker.
   `capture_graphics` across its frames, each image counted once, and
   drops its oldest frames, counted in `Recording::dropped()`, to stay
   within it. (#855)
+- On Linux, `Drop` stops the jobs a shell with job control started, each
+  in a process group of its own in the child's session. The kernel's
+  hang-up as the session leader exits reaches the foreground group only,
+  so a background job that ignored `SIGHUP`, typed at an interactive
+  `bash` or started by `sh` after `set -m`, ran on after the drop, on a
+  PTY nobody held. The session's other groups are now hung up and killed
+  with the child's. macOS and the other Unixes still stop the child's
+  group only, as `docs/LIMITATIONS.md` says. (#835)
 
 ## [0.11.11] - 2026-11-25
 

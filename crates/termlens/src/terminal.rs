@@ -5855,8 +5855,19 @@ fn stop_group(child: &mut PtyChild, id: u32, pid: libc::pid_t, deadline: Instant
     let group = -pid;
     // `Drop` has not reaped the child, and only this thread reaps it.
     let mut state = child_state(id);
+    // The other groups of the child's session, found while the child holds
+    // the session's id; a child reaped elsewhere before the stop returns
+    // below without signalling anything, as it did (#630).
+    let others = if state == ChildState::Gone {
+        Vec::new()
+    } else {
+        session_groups(pid)
+    };
     if state == ChildState::Running {
         let _ = send_signal(group, libc::SIGHUP);
+        for &other in &others {
+            let _ = send_signal(-other, libc::SIGHUP);
+        }
         state = settled_by(id, (Instant::now() + HANGUP_GRACE).min(deadline));
         if state == ChildState::Gone {
             // The hang-up ended the child and the kernel reaped it (SIGCHLD
@@ -5867,6 +5878,7 @@ fn stop_group(child: &mut PtyChild, id: u32, pid: libc::pid_t, deadline: Instant
             // the window `send_signal` accepts. Stopping here left that
             // member running where the default disposition killed it (#774).
             let _ = send_signal(group, libc::SIGKILL);
+            kill_session_groups(pid, &others);
             return;
         }
     }
@@ -5877,7 +5889,89 @@ fn stop_group(child: &mut PtyChild, id: u32, pid: libc::pid_t, deadline: Instant
     // group id is still the child's. Whatever in the group ignored the
     // hangup, the child's or the kernel's, is killed, and the child reaped.
     let _ = send_signal(group, libc::SIGKILL);
+    kill_session_groups(pid, &others);
     reaped_by(child, deadline);
+}
+
+/// Kill the process groups of the child's session other than its own.
+///
+/// A shell with job control, every interactive one and `sh` after `set -m`,
+/// starts each job in a process group of its own, in the child's session.
+/// The kernel's hang-up as the session leader exits reaches the foreground
+/// group only, and a job that ignores `SIGHUP` ran on, on a PTY nobody
+/// held: #714's group kill never reached it (#835).
+///
+/// The session is scanned again first, so a group that emptied during the
+/// hang-up grace is not signalled by a stale id, and a job started during
+/// it is not missed. When `first`, the scan before the hang-up, found none,
+/// the second is skipped: a scan reads every process's `stat`, about 2 ms
+/// with 500 processes, and most drops have no job to find. What that skips
+/// is a first job started by the child's own group during the grace, while
+/// it is being hung up, which then outlives the drop.
+#[cfg(unix)]
+fn kill_session_groups(sid: libc::pid_t, first: &[libc::pid_t]) {
+    if first.is_empty() {
+        return;
+    }
+    for group in session_groups(sid) {
+        // A group id read from the session a moment ago: it names a group
+        // while a member lives, and POSIX reuses no group id until then. One
+        // that emptied between the scan and this call frees its id in a
+        // window no portable call closes, the window `send_signal` accepts.
+        let _ = send_signal(-group, libc::SIGKILL);
+    }
+}
+
+/// The process groups in session `sid` other than the one its leader leads,
+/// read from `/proc/<pid>/stat`, whose fields after the command name are
+/// state, ppid, pgrp and session (proc(5)). The session's id is the child's
+/// pid, which no other process can take while the child is unreaped or a
+/// member of the session lives: Linux frees a pid only once nothing uses it
+/// as a process, group or session id.
+///
+/// Elsewhere it is empty: macOS lists a session's processes through
+/// `sysctl` with `KERN_PROC_SESSION`, which is not done yet, and a job in a
+/// group of its own outlives the drop there (docs/LIMITATIONS.md).
+#[cfg(target_os = "linux")]
+fn session_groups(sid: libc::pid_t) -> Vec<libc::pid_t> {
+    let mut groups = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return groups;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<libc::pid_t>().ok()) else {
+            continue;
+        };
+        // Gone since the listing, or another user's under hidepid: neither
+        // is a member this process could signal.
+        let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // The command name is parenthesised and may itself hold `)`, so
+        // the fields start after the last one.
+        let Some(close) = stat.iter().rposition(|&b| b == b')') else {
+            continue;
+        };
+        let tail = String::from_utf8_lossy(&stat[close + 1..]);
+        let mut fields = tail.split_ascii_whitespace().skip(2);
+        let (Some(pgrp), Some(session)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let (Ok(pgrp), Ok(session)) = (pgrp.parse::<libc::pid_t>(), session.parse::<libc::pid_t>())
+        else {
+            continue;
+        };
+        if session == sid && pgrp > 0 && pgrp != sid && !groups.contains(&pgrp) {
+            groups.push(pgrp);
+        }
+    }
+    groups
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn session_groups(_sid: libc::pid_t) -> Vec<libc::pid_t> {
+    Vec::new()
 }
 
 /// Poll `id`, our own unreaped child, until it is no longer running or

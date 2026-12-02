@@ -438,6 +438,89 @@ fn drop_stops_a_hangup_ignoring_helper_in_the_child_s_group() -> termlens::Resul
     Ok(())
 }
 
+/// [`HUP_PROOF_HELPER`]'s body as a script, for a shell with job control
+/// to start as a job: `sh job.sh &` puts it in a process group of its own,
+/// in the child's session, and `$$` in it is its own pid.
+#[cfg(unix)]
+const HUP_PROOF_JOB: &str = "trap '' HUP; echo \"helper:$$;\"; \
+     while [ ! -e go ]; do sleep 0.02; done; : > seen; exec sleep 120\n";
+
+/// A job a shell with job control started is in a process group of its
+/// own, which the kernel's hang-up as the session leader exits never
+/// reaches: only the foreground group is hung up. One that ignores
+/// `SIGHUP` ran on after the drop, on a PTY nobody held (#835). Here the
+/// shell is `sh` after `set -m`.
+#[cfg(unix)]
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a job in a group of its own outlives the drop off Linux (docs/LIMITATIONS.md, #835)"
+)]
+fn drop_stops_a_hangup_ignoring_job_of_a_job_control_shell() -> termlens::Result<()> {
+    let dir = helper_dir("session-set-m")?;
+    std::fs::write(dir.join("job.sh"), HUP_PROOF_JOB)?;
+    let mut t = sh_in(&dir, "set -m; sh job.sh & read _")?;
+    // Dropped, and so killed, whatever the assertion below decides.
+    let helper = Helper::armed(&mut t, &dir)?;
+    assert_ne!(
+        process_group(&helper.pid),
+        process_group(&t.pid().expect("a pid").to_string()),
+        "the job has a process group of its own, or this proves nothing"
+    );
+    drop(t);
+    assert!(
+        helper.gone(),
+        "job {} outlived the drop of a `set -m` shell",
+        helper.pid
+    );
+    Ok(())
+}
+
+/// The same with an interactive `bash`, the shell a suite most often
+/// drives with job control: the job is typed at its prompt (#835).
+#[cfg(unix)]
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a job in a group of its own outlives the drop off Linux (docs/LIMITATIONS.md, #835)"
+)]
+fn drop_stops_a_hangup_ignoring_job_an_interactive_shell_started() -> termlens::Result<()> {
+    let dir = helper_dir("session-bash-i")?;
+    std::fs::write(dir.join("job.sh"), HUP_PROOF_JOB)?;
+    let mut t = Terminal::builder()
+        .timeout(Duration::from_secs(10))
+        .current_dir(&dir)
+        .env("PS1", "ready> ")
+        .args(["--norc", "--noprofile", "-i"])
+        .spawn("bash")?;
+    t.wait_until(|s| s.contains("ready>"))?;
+    t.send_str("sh job.sh &")?;
+    t.send(Key::Enter)?;
+    let helper = Helper::armed(&mut t, &dir)?;
+    assert_ne!(
+        process_group(&helper.pid),
+        process_group(&t.pid().expect("a pid").to_string()),
+        "the job has a process group of its own, or this proves nothing"
+    );
+    drop(t);
+    assert!(
+        helper.gone(),
+        "job {} outlived the drop of an interactive bash",
+        helper.pid
+    );
+    Ok(())
+}
+
+/// The process group of `pid`, as `ps` reports it.
+#[cfg(unix)]
+fn process_group(pid: &str) -> String {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "pgid=", "-p", pid])
+        .output()
+        .expect("ps runs");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
 /// The same once the child has exited, and no wait has reaped it: it is a
 /// zombie, which holds the group's id, so the group is killed and the
 /// child reaped. Teardown used to reap such a child first and then signal

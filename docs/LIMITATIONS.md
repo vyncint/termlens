@@ -350,6 +350,15 @@ CHANGELOG entry.
   drop's hang-up ends it and the kernel reaps it at once, and the group is
   killed all the same, since a member still running keeps the group's id
   from being reused (#774).
+- **Off Linux, a job in a process group of its own outlives the drop.** A
+  shell with job control (an interactive one, or `sh` after `set -m`)
+  starts each job in a group of its own in the program's session. On
+  Linux `Drop` finds the session's groups in `/proc` and kills them too;
+  on macOS and the other Unixes it stops the program's own group only, so
+  such a job that ignores SIGHUP runs on, on a PTY nobody holds. End the
+  jobs before the drop (`kill %1`, or `exit` twice at a bash prompt), or
+  start the shell without job control. On Linux, a first job started
+  while the drop is hanging the program up is missed too (#835).
 - Exotic grapheme clusters render as the vt100 crate renders them; the
   unicode-torture fixture pins the current behaviour.
 - **Needle matching is NFC, then substring, not grapheme matching.**
