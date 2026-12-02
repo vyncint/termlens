@@ -49,6 +49,16 @@ reads that marker.
   a payload that long, since deflate output for a picture is far smaller
   than the picture. A test that decoded such a payload should expect
   `Malformed`, or the application should send it unpadded. (#810)
+- A sixel pixel decodes in the colour its register holds where the data
+  ends, as xterm draws it, not the colour it held when the pixel was
+  painted. xterm keeps each pixel's register and draws through the
+  registers as they stand, so a register redefined after painting
+  recolours everything it painted. `decode()` kept the earlier colour, so
+  `#1;2;100;0;0#1!3~#1;2;0;0;100!3~` decoded as three red columns and
+  three blue where xterm shows six blue, and one register could decode
+  in two colours, painted and filled. A test that expected the colour a
+  register had at the time it painted should expect its last colour.
+  (#842)
 
 ### Fixed
 
