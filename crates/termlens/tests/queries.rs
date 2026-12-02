@@ -756,8 +756,20 @@ fn decrqm_answers_each_mouse_tracking_mode_on_its_own() -> termlens::Result<()> 
         (
             r"\e[?1000h\e[?1002h\e[?1003h\e[?1003l\e[?1002$p",
             "11",
-            "[?1002;1$y",
-            "and the others do stay set",
+            "[?1002;2$y",
+            "and the others with it, as xterm's one tracking mode is off (#832)",
+        ),
+        (
+            r"\e[?1003h\e[?1000l\e[?1003$p",
+            "11",
+            "[?1003;2$y",
+            "a reset of another member ends the one in force (#832)",
+        ),
+        (
+            r"\e[?1003h\e[?1000l\e[?1002h\e[?1003$p",
+            "11",
+            "[?1003;2$y",
+            "and a set after it does not bring it back (#832)",
         ),
     ] {
         let mut t = common::spawn_emit(

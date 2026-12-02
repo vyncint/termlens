@@ -969,13 +969,17 @@ pub(crate) struct SeqTracker {
     /// Tracked here because vt100 does not model 1004 at all — the same
     /// reason the window title is tracked here.
     focus_events: bool,
-    /// The mouse tracking modes the application has enabled and not yet
-    /// disabled, as [`mouse_bit`]s. vt100 collapses the four into the one
-    /// protocol it would report in — correct for the input path, since a
-    /// terminal reports in one protocol — which cannot say which members
-    /// of the group were asked for; crossterm asks for three at once. The
-    /// set is kept here so `DECRQM` can answer each mode on its own
-    /// evidence and a snapshot can report what was requested (#151).
+    /// The mouse tracking modes the application has enabled since reporting
+    /// was last turned off, as [`mouse_bit`]s. vt100 collapses the four
+    /// into the one protocol it would report in — correct for the input
+    /// path, since a terminal reports in one protocol — which cannot say
+    /// which members of the group were asked for; crossterm asks for three
+    /// at once. The set is kept here so `DECRQM` can answer each mode on
+    /// its own evidence and a snapshot can report what was requested
+    /// (#151). A reset of any of the four empties it, as it ends reporting:
+    /// xterm then holds no tracking mode, and DECRQM there answers each one
+    /// reset. Taking out only the mode the reset named reported 1003 set
+    /// after `?1003h ?1000l`, though nothing reported in it (#832).
     mouse_tracking: u8,
     /// The one protocol mouse events are reported in, by xterm's rule: the
     /// tracking mode set last, and none once any of the four is reset,
@@ -2003,10 +2007,12 @@ impl SeqTracker {
 
         // The mouse tracking modes, kept as the set the application asked
         // for — see `mouse_tracking`. Every mode named in one list is set
-        // or cleared together, which is how they arrive. And the one
-        // protocol reports are made in — see `mouse_protocol`: a list is
-        // applied in order, so a set leaves the last mode it names in
-        // force, and a reset naming any of them turns reporting off.
+        // together, which is how they arrive. And the one protocol reports
+        // are made in — see `mouse_protocol`: a list is applied in order,
+        // so a set leaves the last mode it names in force, and a reset
+        // naming any of them turns reporting off, and empties the set with
+        // it, since xterm then holds no tracking mode for DECRQM to report
+        // set (#832).
         if self.csi_prefix == b'?' && self.csi_saw_mouse != 0 {
             match b {
                 b'h' => {
@@ -2014,7 +2020,7 @@ impl SeqTracker {
                     self.mouse_protocol = self.csi_last_mouse;
                 }
                 b'l' => {
-                    self.mouse_tracking &= !self.csi_saw_mouse;
+                    self.mouse_tracking = 0;
                     self.mouse_protocol = MouseMode::None;
                 }
                 _ => {}
@@ -4824,13 +4830,16 @@ mod tests {
             MouseMode::ButtonMotion
         );
 
-        // The set the application asked for is a different fact: a reset
-        // takes out the modes it names and no others.
+        // A reset empties the set the application asked for too, as
+        // xterm's `MOUSE_OFF` leaves no mode for DECRQM to report set
+        // (#832); a set after it starts the set over.
         let tracker = fed(b"\x1b[?1002h\x1b[?1003h\x1b[?1000l");
         assert_eq!(tracker.mouse_protocol(), MouseMode::None);
+        assert!(tracker.mouse_tracking().is_empty());
+        let tracker = fed(b"\x1b[?1002h\x1b[?1003h\x1b[?1000l\x1b[?9h");
         assert_eq!(
             tracker.mouse_tracking().iter().collect::<Vec<_>>(),
-            [MouseMode::ButtonMotion, MouseMode::AnyMotion]
+            [MouseMode::Press]
         );
     }
 

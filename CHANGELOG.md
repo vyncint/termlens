@@ -19,6 +19,14 @@ reads that marker.
 
 ### Changed
 
+- A reset of any mouse tracking mode (`CSI ? 9 l`, `? 1000 l`,
+  `? 1002 l`, `? 1003 l`) empties the set `Screen::mouse_modes()`
+  reports, and DECRQM answers every tracking mode reset until one is set
+  again, as xterm's one tracking mode is then off. The reset took out
+  only the mode it named, so after `CSI ? 1003 h CSI ? 1000 l` DECRQM
+  reported 1003 set while termlens itself sent no mouse report. A test
+  that expected the modes a reset did not name in `mouse_modes()` should
+  expect an empty set. (#832)
 - ANSI-mode DECRQM (`CSI Ps $ p`) is answered, as xterm answers it:
   insert mode (`CSI 4 $ p`) reports set or reset, and every other ANSI
   mode `0`, not recognized. It got no reply, so a program that asked

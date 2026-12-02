@@ -4396,23 +4396,30 @@ mod tests {
             ]
         );
 
-        // Releasing one member releases that member alone in the set, while
-        // reporting turns off, as in xterm, where a reset of any member
-        // ends it. Both facts are true; each is reported where it belongs.
+        // A reset of any member ends reporting, as in xterm, where it sets
+        // `MOUSE_OFF`, and with it every member of the set: DECRQM answers
+        // each "reset", as xterm's does, until one is set again (#832).
         let emu = emu_with(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1003l");
-        assert_eq!(emu.mode_state(1003), ModeState::Reset);
-        assert_eq!(emu.mode_state(1002), ModeState::Set);
+        for mode in [1000, 1002, 1003] {
+            assert_eq!(emu.mode_state(mode), ModeState::Reset, "mode {mode}");
+        }
         let screen = emu.snapshot();
         assert_eq!(screen.mouse_mode(), MouseMode::None);
-        assert!(screen.mouse_modes().contains(MouseMode::ButtonMotion));
+        assert!(screen.mouse_modes().is_empty());
 
-        // A list sets or clears every member it names, and a hard reset
-        // empties the set.
-        let emu = emu_with(b"\x1b[?1000;1002;1003h\x1b[?1000;1002l");
+        // A set after the reset is the whole set again.
+        let emu = emu_with(b"\x1b[?1003h\x1b[?1000l\x1b[?1002h");
+        assert_eq!(emu.mode_state(1003), ModeState::Reset);
+        assert_eq!(emu.mode_state(1002), ModeState::Set);
         assert_eq!(
             emu.snapshot().mouse_modes().iter().collect::<Vec<_>>(),
-            [MouseMode::AnyMotion]
+            [MouseMode::ButtonMotion]
         );
+
+        // A list sets every member it names, a reset in a list clears all
+        // four, and a hard reset empties the set.
+        let emu = emu_with(b"\x1b[?1000;1002;1003h\x1b[?1000;1002l");
+        assert!(emu.snapshot().mouse_modes().is_empty());
         assert!(emu_with(b"\x1b[?1003h\x1bc")
             .snapshot()
             .mouse_modes()
@@ -4432,27 +4439,27 @@ mod tests {
     /// of 9, 1000, 1002 or 1003 alike, and `Screen::mouse_mode` says so.
     /// vt100 clears its mode only when the reset names the one it holds, so
     /// after `?1002h ?1000l` the input path went on reporting (#693). The
-    /// set is a different fact and keeps what was asked for and not
-    /// disabled, as `DECRQM` reads it.
+    /// set empties with it, since xterm then holds no tracking mode, and
+    /// `DECRQM` reads the set: it reported the mode set while nothing
+    /// reported in it (#832).
     #[test]
     fn a_reset_of_another_tracking_mode_turns_reporting_off() {
-        for (stream, asked) in [
-            (&b"\x1b[?1002h\x1b[?1000l"[..], MouseMode::ButtonMotion),
-            (b"\x1b[?9h\x1b[?1000l", MouseMode::Press),
-            (b"\x1b[?1000h\x1b[?1003h\x1b[?1000l", MouseMode::AnyMotion),
+        for stream in [
+            &b"\x1b[?1002h\x1b[?1000l"[..],
+            b"\x1b[?9h\x1b[?1000l",
+            b"\x1b[?1000h\x1b[?1003h\x1b[?1000l",
             // In a list with a mode that is not a tracking mode.
-            (b"\x1b[?1003h\x1b[?25;1002l", MouseMode::AnyMotion),
+            b"\x1b[?1003h\x1b[?25;1002l",
         ] {
             let emu = emu_with(stream);
             let at = String::from_utf8_lossy(stream).replace('\x1b', "^[");
             assert_eq!(emu.input_modes().mouse, MouseMode::None, "{at}");
             let screen = emu.snapshot();
             assert_eq!(screen.mouse_mode(), MouseMode::None, "{at}");
-            assert_eq!(
-                screen.mouse_modes().iter().collect::<Vec<_>>(),
-                [asked],
-                "{at}: asked for, and not disabled"
-            );
+            assert!(screen.mouse_modes().is_empty(), "{at}");
+            for mode in [9, 1000, 1002, 1003] {
+                assert_eq!(emu.mode_state(mode), ModeState::Reset, "{at}: ?{mode}");
+            }
         }
         // The last mode set is the one in force, in one list as across
         // sequences, and setting one again after a reset turns it back on.

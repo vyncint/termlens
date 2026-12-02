@@ -336,8 +336,12 @@ fn mouse_modes_reports_the_set_the_application_asked_for() -> termlens::Result<(
         "?1003l",
         "minus 1003\n",
         "--wait",
-        "--raw",
-        r"\e[?1002l\e[?1000l",
+        "--csi",
+        "?1002h",
+        "1002 again\n",
+        "--wait",
+        "--csi",
+        "?1002l",
         "none\n",
         "--wait",
     ])?;
@@ -366,14 +370,20 @@ fn mouse_modes_reports_the_set_the_application_asked_for() -> termlens::Result<(
     );
     assert_eq!(s.mouse_modes().len(), 3);
 
-    // Releasing 1003 alone: the set still holds the other two, while the
-    // protocol collapses to none — as xterm does, and as `click` needs.
+    // Releasing 1003 turns reporting off, as xterm does, and as `click`
+    // needs, and empties the set with it: xterm then holds no tracking
+    // mode, and DECRQM reports none of the three set (#832).
     t.send(Key::Enter)?;
     t.wait_until(|s| {
-        s.contains("minus 1003")
-            && s.mouse_mode() == MouseMode::None
-            && s.mouse_modes().iter().collect::<Vec<_>>()
-                == set(&[MouseMode::PressRelease, MouseMode::ButtonMotion])
+        s.contains("minus 1003") && s.mouse_mode() == MouseMode::None && s.mouse_modes().is_empty()
+    })?;
+
+    // A set after it starts the set over.
+    t.send(Key::Enter)?;
+    t.wait_until(|s| {
+        s.contains("1002 again")
+            && s.mouse_mode() == MouseMode::ButtonMotion
+            && s.mouse_modes().iter().collect::<Vec<_>>() == set(&[MouseMode::ButtonMotion])
     })?;
 
     t.send(Key::Enter)?;

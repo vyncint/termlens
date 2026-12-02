@@ -80,7 +80,10 @@ Both are facts; each is reported where it belongs. The one protocol is
 the tracker's as well (#693): the backend turns its value off only on a
 reset of the mode it holds, so after `?1002h ?1000l` it went on
 reporting, where xterm — for which a reset of any of the four ends
-reporting — sends nothing.
+reporting — sends nothing. The same reset empties the requested set
+(#832): xterm then holds no tracking mode, and `DECRQM` there answers
+each one reset, so a set that kept the modes the reset did not name
+had `DECRQM` report a mode on that nothing reported in.
 With no tracking mode active — the state every application probes from
 at startup — every tracking mode reports reset, which is what lets
 capability detection succeed: answering "not recognized" there would
