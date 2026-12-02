@@ -368,12 +368,13 @@ struct SavedCharsets {
 /// The margins and origin mode are kept for the cursor position report,
 /// which counts rows from the top margin under origin mode (#689), and for
 /// `IL` and `DL`, which move the cursor to the left margin only inside the
-/// region (#686). They follow vt100's rules rather than xterm's wherever
-/// the two differ, since a report is read back as a `CUP` that vt100
-/// carries out, and vt100 decides whether a line moves: a region per grid,
-/// `1049` clearing the alternate grid's, a resize clearing both. The one
-/// exception is `DECSTBM` itself, which follows xterm's rule: the emulator
-/// keeps a region xterm ignores from vt100, so the two agree (#821).
+/// region (#686). They must be the ones vt100 holds, since a report is
+/// read back as a `CUP` that vt100 carries out, and vt100 decides whether
+/// a line moves. Where vt100's rules differ from xterm's, the emulator
+/// holds vt100 to xterm's, and these follow them: `DECSTBM` ignores a
+/// region whose bottom is not below its top (#821), a switch of screens
+/// carries the margins and origin mode across, as xterm keeps one set of
+/// each (#820), and a resize clears both screens'.
 /// The charset slot is xterm's `screen->sc[screen->whichBuf]`, one per
 /// screen, so a restore on the main screen never reads what the alternate
 /// screen saved (#685).
@@ -1396,8 +1397,15 @@ impl SeqTracker {
     }
 
     /// Set or reset one of the modes that move a [`ScreenFrame`], in vt100's
-    /// way.
+    /// way, but for the margins and origin mode, which go with a switch of
+    /// screens: xterm keeps one set of each, beside the cursor, for both
+    /// (`SwitchBufs`, charproc.c 9564, moves neither), and the emulator
+    /// carries vt100's across to match (#820).
     fn set_frame_mode(&mut self, mode: u16, set: bool) {
+        let carried = {
+            let frame = self.frame();
+            (frame.top, frame.bottom, frame.origin)
+        };
         match (mode, set) {
             (6, _) => self.frame_mut().origin = set,
             (47, _) => self.alternate = set,
@@ -1420,10 +1428,25 @@ impl SeqTracker {
             }
             (1049, false) => {
                 self.alternate = false;
+                let frame = self.frame_mut();
+                (frame.top, frame.bottom, frame.origin) = carried;
                 self.restore_cursor();
+                return;
             }
             _ => {}
         }
+        if matches!(mode, 47 | 1049) {
+            let frame = self.frame_mut();
+            (frame.top, frame.bottom, frame.origin) = carried;
+        }
+    }
+
+    /// Whether the CSI just completed named `1049`, whose reset restores
+    /// the cursor saved on the main screen and whose set clears a pending
+    /// wrap with the screen, where `47` moves the cursor in neither
+    /// direction (charproc.c 7732 and 7759).
+    pub(crate) fn named_1049(&self) -> bool {
+        self.csi_frame_modes[..usize::from(self.csi_frame_mode_count)].contains(&1049)
     }
 
     /// Carry out a [`TabOp`] at cursor column `col`, returning the column the

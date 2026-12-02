@@ -1067,6 +1067,58 @@ impl Vt100Emulator {
     fn move_to(&mut self, row: u16, col: u16) {
         self.feed(format!("\x1b[{}d\x1b[{}G", row + 1, col + 1).as_bytes());
     }
+
+    /// [`move_to`](Self::move_to), or for the column past the last, where
+    /// vt100 keeps a cursor pending wrap, the last column drawn again,
+    /// which is the one way to put a cursor back there (#753).
+    fn place_cursor(&mut self, row: u16, col: u16) {
+        let (_, cols) = size(self.parser.screen());
+        if col < cols {
+            self.move_to(row, col);
+        } else {
+            self.feed(format!("\x1b[{}d", row + 1).as_bytes());
+            self.redraw_last_column(row);
+        }
+    }
+
+    /// Carry the cursor, the margins and origin mode across a switch of
+    /// screens, which vt100 keeps per grid and xterm per terminal:
+    /// `SwitchBufs` (charproc.c 9564) swaps the line buffers and moves
+    /// neither the cursor nor `top_marg` and `bot_marg`, and origin mode is
+    /// one of the terminal's flags (#820). vt100 put the cursor where the
+    /// other grid last had it, and `?1049h` cleared the alternate grid's
+    /// cursor, region and mode, so `ab` CR LF `abc` `CSI ? 1049 h` `X` drew
+    /// the `X` at the top-left.
+    ///
+    /// `before` is the cursor and the screen on display before the switch's
+    /// final byte. The margins and the mode are the tracker's, which has
+    /// carried them already. The cursor is the one before the switch, but
+    /// for `1049`: its set clears the screen, which resets a pending wrap
+    /// (`ClearScreen`, util.c 2356), and its reset restores the cursor
+    /// saved on the main screen, as vt100 has done (charproc.c 7732). A
+    /// list that also names `6` homes the cursor on one side of the switch
+    /// or the other; it is carried from before the list, as if it named the
+    /// switch alone.
+    fn carry_across_switch(&mut self, before: ((u16, u16), bool), leaving: bool) {
+        let ((row, col), was_alternate) = before;
+        let screen = self.parser.screen();
+        let switched = screen.alternate_screen() != was_alternate;
+        let named_1049 = self.tracker.named_1049();
+        if !switched && !named_1049 {
+            return;
+        }
+        let (_, cols) = size(screen);
+        let (row, col) = match (named_1049, leaving) {
+            (true, true) => screen.cursor_position(),
+            (true, false) => (row, col.min(cols - 1)),
+            (false, _) => (row, col),
+        };
+        let (top, bottom) = (self.tracker.top_margin(), self.tracker.bottom_margin());
+        let origin = if self.tracker.origin_mode() { 'h' } else { 'l' };
+        // Both home the cursor in vt100, which is put back after them.
+        self.feed(format!("\x1b[{};{}r\x1b[?6{origin}", top + 1, bottom + 1).as_bytes());
+        self.place_cursor(row, col);
+    }
 }
 
 impl Emulator for Vt100Emulator {
@@ -1195,19 +1247,27 @@ impl Emulator for Vt100Emulator {
                     // On the way in, everything before the final byte goes
                     // first, so the capture that feed runs reads the main
                     // screen's history while it is still the one on display
-                    // (#622); the final byte goes with the rest of the read.
+                    // (#622).
                     //
-                    // On the way out the final byte goes too, so that
-                    // capture reads the main screen back before the rest of
-                    // the read scrolls it. A taller resize while it was
+                    // On the way out the final byte's own feed is the
+                    // capture that reads the main screen back, before the
+                    // rest of the read scrolls it. A taller resize while it was
                     // hidden pulled rows back out of its history; settled in
                     // one feed with new rows scrolling off, the rows pulled
                     // back and the rows pushed cancelled in the length, and
                     // the copy kept a row the grid had taken back and lost
                     // the row that scrolled, by where the read split (#682).
-                    let end = if leaving { i + 1 } else { i };
-                    self.feed_staged(&bytes[fed..end]);
-                    fed = end;
+                    //
+                    // The final byte is fed alone both ways, so the cursor
+                    // and the margins can be carried across the switch as
+                    // xterm keeps them (#820): read before it, and set on
+                    // the new screen after it.
+                    self.feed_staged(&bytes[fed..i]);
+                    let screen = self.parser.screen();
+                    let before = (screen.cursor_position(), screen.alternate_screen());
+                    self.feed_staged(&bytes[i..=i]);
+                    fed = i + 1;
+                    self.carry_across_switch(before, leaving);
                     None
                 }
                 SeqEvent::Tabs(op) => {
@@ -2075,7 +2135,7 @@ mod tests {
 
         let emu = emu_with(b"\x1b[9mstruck\x1b[?1049hALT");
         let s = emu.snapshot();
-        assert!(s.cell(0, 0).unwrap().style().strikethrough, "{s}");
+        assert!(s.cell(0, 6).unwrap().style().strikethrough, "{s}");
     }
 
     /// A 96-character or a `%` designation replaces the set in force, as
@@ -2892,13 +2952,15 @@ mod tests {
         // The alternate screen keeps no history, so it grows at the
         // bottom; the main screen behind it moves down only by the rows
         // its history holds, as when it is on display (#684). After the
-        // exit the cursor is back after the `e`.
-        for (scrollback, text) in [
-            (0, "c\nd\neX\n\n\n"),
-            (1, "b\nc\nd\neX\n\n"),
-            (1000, "a\nb\nc\nd\neX\n"),
+        // exit of `1049` the cursor is back after the `e`; `47` saves
+        // nothing and keeps the cursor where the alternate screen left it,
+        // as xterm does (#820).
+        for (scrollback, saved, kept) in [
+            (0, "c\nd\neX\n\n\n", "c  X\nd\ne\n\n\n"),
+            (1, "b\nc\nd\neX\n\n", "b  X\nc\nd\ne\n\n"),
+            (1000, "a\nb\nc\nd\neX\n", "a  X\nb\nc\nd\ne\n"),
         ] {
-            for enter in ["\x1b[?1049h", "\x1b[?47h"] {
+            for (enter, text) in [("\x1b[?1049h", saved), ("\x1b[?47h", kept)] {
                 let mut emu =
                     Vt100Emulator::new(3, 10, scrollback, crate::graphics::DEFAULT_CAPTURE, false);
                 feed_all(&mut emu, b"a\r\nb\r\nc\r\nd\r\ne");
@@ -2907,8 +2969,6 @@ mod tests {
                 let s = emu.snapshot();
                 assert_eq!(s.text(), "TUI\n\n\n\n\n", "{enter:?}");
                 assert_eq!((s.cursor().0, s.cursor().1), (0, 3), "{enter:?}");
-                // `47` saves nothing, and the main grid's own cursor moved
-                // with its text.
                 feed_all(&mut emu, format!("{}X", enter.replace('h', "l")).as_bytes());
                 let s = emu.snapshot();
                 assert_eq!(s.text(), text, "scrollback({scrollback}), {enter:?}");
@@ -2931,7 +2991,7 @@ mod tests {
             let mut emu = Vt100Emulator::new(3, 10, 0, crate::graphics::DEFAULT_CAPTURE, false);
             feed_all(
                 &mut emu,
-                format!("a\r\nb\r\nc\r\nd\x1b[?1049h{open}").as_bytes(),
+                format!("a\r\nb\r\nc\r\nd\x1b[?1049h\x1b[H{open}").as_bytes(),
             );
             emu.set_size(6, 10);
             feed_all(&mut emu, close.as_bytes());
@@ -3253,11 +3313,17 @@ mod tests {
             let mut raw = ::vt100::Parser::new(nz(rows), nz(cols), 5);
             // Whether the copy is vt100's history, or only ends with it.
             let mut exact = true;
+            // The region set, one-based, as termlens carries it.
+            let mut margins: Option<(u16, u16)> = None;
             for step in 0..40 {
                 let alternate = raw.screen().alternate_screen();
                 if next(5) == 0 {
+                    let was = (rows, cols);
                     rows = 2 + u16::try_from(next(5)).unwrap();
                     cols = 3 + u16::try_from(next(10)).unwrap();
+                    if (rows, cols) != was {
+                        margins = None;
+                    }
                     // The reference resizes as termlens does, which is
                     // vt100's but for where a taller screen's new rows go
                     // (#684): the rows each history holds are the same.
@@ -3282,10 +3348,32 @@ mod tests {
                     // not below its top is ignored, and a region set homes
                     // the cursor to row 0 (#821).
                     let region = piece.ends_with('r');
+                    let before = raw.screen().cursor_position();
                     if !region || piece == "\x1b[r" || rows > 2 {
                         raw.process(piece.as_bytes());
                         if region {
                             raw.process(b"\x1b[H");
+                            margins = (piece != "\x1b[r").then_some((2, 3));
+                        }
+                    }
+                    if piece == "\x1bc" {
+                        margins = None;
+                    }
+                    // And carries the cursor and the region across a
+                    // switch of screens (#820): the cursor from before
+                    // `1049h`, with no wrap pending, and the one `1049l`
+                    // restored, which a save and a restore keep across the
+                    // region's homing here.
+                    if piece.starts_with("\x1b[?1049") {
+                        let set = margins.map_or_else(
+                            || "\x1b[r".to_owned(),
+                            |(top, bottom)| format!("\x1b[{top};{bottom}r"),
+                        );
+                        if piece.ends_with('h') {
+                            let (row, col) = (before.0 + 1, before.1.min(cols - 1) + 1);
+                            raw.process(format!("{set}\x1b[{row};{col}H").as_bytes());
+                        } else {
+                            raw.process(format!("\x1b7{set}\x1b8").as_bytes());
                         }
                     }
                     if piece == "\x1b[K" && pending {
@@ -5131,16 +5219,20 @@ mod tests {
     /// its own in vt100, and the ANSI form reports insert mode; both were
     /// "not recognized" or unanswered (#830).
     #[test]
-    fn decrqm_reports_origin_mode_per_screen_and_insert_mode() {
+    fn decrqm_reports_origin_mode_across_screens_and_insert_mode() {
         let mut emu = emu_with(b"\x1b[?6h\x1b[4h");
         assert_eq!(emu.mode_state(6), ModeState::Set);
         assert_eq!(emu.ansi_mode_state(4), ModeState::Set);
         assert_eq!(emu.ansi_mode_state(20), ModeState::NotRecognized);
+        // Origin mode is one of xterm's flags, not a screen's: it goes
+        // with a switch (#820), and `1049` restores the one it saved.
         feed_all(&mut emu, b"\x1b[?1049h");
-        assert_eq!(emu.mode_state(6), ModeState::Reset, "the alternate screen");
-        feed_all(&mut emu, b"\x1b[?1049l\x1b[4l");
+        assert_eq!(emu.mode_state(6), ModeState::Set, "the alternate screen");
+        feed_all(&mut emu, b"\x1b[?6l\x1b[?1049l\x1b[4l");
         assert_eq!(emu.mode_state(6), ModeState::Set, "the main screen again");
         assert_eq!(emu.ansi_mode_state(4), ModeState::Reset);
+        feed_all(&mut emu, b"\x1b[?47h\x1b[?6l\x1b[?47l");
+        assert_eq!(emu.mode_state(6), ModeState::Reset, "back from `47`");
     }
 
     /// `DECSTR` clears the rendition, as xterm's soft reset does: a
@@ -5420,15 +5512,17 @@ mod tests {
     #[test]
     fn insert_and_delete_line_outside_the_region_leave_the_cursor() {
         // Outside the scroll region xterm ignores both, and so does vt100:
-        // the cursor keeps its column. On the margins it is inside. Each
-        // screen has its own region: `47` keeps the alternate grid's, and
-        // `1049` clears it (#686).
+        // the cursor keeps its column. On the margins it is inside (#686).
+        // The region goes with a switch of screens, as xterm keeps one for
+        // both (#820).
         for (stream, at) in [
             ("\x1b[2;3r\x1b[4;5H\x1b[LX", (3, 4)),
             ("\x1b[2;3r\x1b[1;5H\x1b[MX", (0, 4)),
             ("\x1b[2;3r\x1b[3;5H\x1b[LX", (2, 0)),
             ("\x1b[2;3r\x1b[2;5H\x1b[MX", (1, 0)),
-            ("\x1b[2;3r\x1b[?47h\x1b[4;5H\x1b[LX", (3, 0)),
+            ("\x1b[2;3r\x1b[?47h\x1b[4;5H\x1b[LX", (3, 4)),
+            ("\x1b[2;3r\x1b[?1049h\x1b[4;5H\x1b[LX", (3, 4)),
+            ("\x1b[2;3r\x1b[?47h\x1b[r\x1b[?47l\x1b[4;5H\x1b[LX", (3, 0)),
             ("\x1b[2;3r\x1b[?47h\x1b[?47l\x1b[4;5H\x1b[LX", (3, 4)),
             (
                 "\x1b[?47h\x1b[1;2r\x1b[?47l\x1b[?47h\x1b[4;5H\x1b[LX",
@@ -5436,7 +5530,7 @@ mod tests {
             ),
             (
                 "\x1b[?47h\x1b[1;2r\x1b[?47l\x1b[?1049h\x1b[4;5H\x1b[LX",
-                (3, 0),
+                (3, 4),
             ),
             // A resize clears the region, and a region that is no region
             // is ignored, as xterm ignores it (#821): the one before stays.
@@ -5675,6 +5769,56 @@ mod tests {
         assert_eq!(emu.snapshot().cursor(), (2, 2, true));
     }
 
+    /// A switch of screens keeps the cursor, the scroll region and origin
+    /// mode, as xterm's does: `SwitchBufs` (charproc.c 9564) swaps the
+    /// line buffers and moves neither the cursor nor the margins, and
+    /// origin mode is one of the terminal's flags. vt100 keeps all three
+    /// per grid, and `?1049h` cleared the alternate grid's (#820). One case
+    /// per row of the issue's table, on 10x4.
+    #[test]
+    fn a_switch_of_screens_keeps_the_cursor_and_the_region() {
+        for (stream, text, cursor) in [
+            ("ab\r\nabc\x1b[?1049hX", "\n   X\n\n", (1, 4)),
+            ("ab\r\nabc\x1b[?47hX", "\n   X\n\n", (1, 4)),
+            ("abc\x1b[?47h\x1b[4;6H\x1b[?47lX", "abc\n\n\n     X", (3, 6)),
+            (
+                "\x1b[2;3r\x1b[?1049h\x1b[2;1Ha\r\nb\r\nc",
+                "\nb\nc\n",
+                (2, 1),
+            ),
+            // Origin mode goes across too, and `CUP` counts from the
+            // region's top on the alternate screen.
+            ("\x1b[2;3r\x1b[?6h\x1b[?1049h\x1b[1;1HX", "\nX\n\n", (1, 1)),
+            // The region set on the alternate screen comes back with
+            // `47`, and `1049` restores the cursor it saved.
+            (
+                "\x1b[3;4H\x1b[?1049h\x1b[2;3r\x1b[?1049lX\x1b[3;1H\nY",
+                "\n   X\nY\n",
+                (2, 1),
+            ),
+            ("\x1b[?47h\x1b[2;3r\x1b[?47l\x1b[3;1H\nX", "\n\nX\n", (2, 1)),
+            // `1049` clears the screen, and with it a pending wrap; `47`
+            // keeps one, and the next character starts the next row.
+            ("abcdefghij\x1b[?1049hX", "         X\n\n\n", (0, 9)),
+            ("abcdefghij\x1b[?47hX", "\nX\n\n", (1, 1)),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(4, 10, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert_eq!(s.text(), text, "{stream:?}: {s}");
+            assert_eq!((s.cursor().0, s.cursor().1), cursor, "{stream:?}: {s}");
+            assert!(
+                s.unsupported().is_empty(),
+                "{stream:?}: {:?}",
+                s.unsupported()
+            );
+        }
+        // The report counts from the carried margin under the carried mode.
+        let emu = emu_with(b"\x1b[2;3r\x1b[?6h\x1b[?1049h\x1b[2;2H");
+        assert_eq!(emu.reported_position(), (1, 1));
+        assert_eq!(emu.snapshot().cursor(), (2, 1, true));
+    }
+
     /// Random short streams of the motions and edits the emulator carries
     /// out itself (#814, #820, #821, #822), mixed with text, wide
     /// characters, controls and SGR, fed whole and a character at a time:
@@ -5709,6 +5853,12 @@ mod tests {
             "\x1b[2d",
             "\x1b[9d",
             "\x1bM",
+            "\x1b[?1049h",
+            "\x1b[?1049l",
+            "\x1b[?47h",
+            "\x1b[?47l",
+            "\x1b7",
+            "\x1b8",
         ];
         let mut seed: u64 = 0x0814_0820_0821_0822;
         let mut next = move |n: usize| {

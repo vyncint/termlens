@@ -101,6 +101,17 @@ CHANGELOG entry.
   `VPA` leave the wrap pending, `CUB` and `BS` land a column right of
   xterm's, and `ICH` and `DCH` change nothing (#814). The erases start
   from the last column and cancel the wrap, as xterm's do.
+- **A switch of screens keeps the cursor, the scroll region and origin
+  mode**, as xterm's does: `?1049h`, `?47h` and `?47l` leave the cursor
+  where it was, and `?1049l` restores the one `?1049h` saved. Two cases
+  differ from xterm. A pending wrap carried by `?47` onto a screen whose
+  last column is blank there reads as the start of the next row, where
+  the next character lands, rather than as the last column (on the
+  bottom row that character then overwrites the row's start instead of
+  scrolling); and a list naming origin mode with the switch
+  (`CSI ? 6 ; 1049 h`) carries the cursor from before the list, where
+  xterm homes it (#820). `?1047` is not carried out at all, and
+  `unsupported()` names it.
 - **Tab stops are the application's to set.** `HTS` (`ESC H`), `TBC`
   (`CSI g`, `CSI 3 g`), `CHT` (`CSI I`) and `CBT` (`CSI Z`) all work, and a
   plain `\t` honours whatever stops are set rather than a fixed eight.

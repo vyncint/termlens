@@ -119,6 +119,15 @@ reads that marker.
   one, where it counted from row 0. A test that expected the old
   positions should expect xterm's: a program that writes a header with
   `CSI 3;5 r` then text now draws it at the top-left. (#821)
+- A switch of screens keeps the cursor, the scroll region and origin
+  mode, as xterm's does, which keeps one of each for both screens.
+  `CSI ? 1049 h` and `CSI ? 47 h` left the cursor at the top-left of the
+  alternate screen with no region and origin mode off, and `CSI ? 47 l`
+  put it back where the main screen last had it; `CSI ? 1049 l` still
+  restores the cursor `CSI ? 1049 h` saved. Every child enters through
+  `smcup`, which is `CSI ? 1049 h`, so a test that asserted the cursor at
+  0,0 right after start-up should expect it where the program left it on
+  the main screen, or have the program position it first. (#820)
 
 ### Fixed
 
