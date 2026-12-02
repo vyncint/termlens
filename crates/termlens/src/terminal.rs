@@ -1338,6 +1338,14 @@ struct EmuState {
     snapshot_cache: Option<(u64, Screen)>,
     /// Completed synchronized updates (DEC 2026) observed so far.
     frames_seen: u64,
+    /// A DEC 2026 update was open when the last resize landed and has
+    /// neither completed nor been abandoned since. It was begun at the old
+    /// size, so its frame is not the repaint that answers the resize (#836).
+    open_at_resize: bool,
+    /// The index of the frame that completed the update open at the last
+    /// resize, once it has: `wait_frame` steps past it while no frame has
+    /// been returned since that resize. Cleared by every resize.
+    stale_frame: Option<u64>,
     /// The most recent completed frames, oldest first, capped at
     /// [`FRAME_HISTORY`]. Several frames can complete inside one read, so
     /// keeping only the newest made rapid intermediate states — a
@@ -1441,6 +1449,8 @@ impl EmuState {
             // spawned with is exactly that.
             snapshot_cache: Some((0, emu_snapshot)),
             frames_seen: 0,
+            open_at_resize: false,
+            stale_frame: None,
             frames: VecDeque::with_capacity(FRAME_HISTORY),
             timings: VecDeque::new(),
             recorders: Vec::new(),
@@ -2958,6 +2968,12 @@ fn reader_loop(
                         match processed.stop {
                             Some(Stop::FrameComplete(span)) => {
                                 state.frames_seen += 1;
+                                // The update open at the resize ended here,
+                                // and every later one began after it (#836).
+                                if state.open_at_resize {
+                                    state.open_at_resize = false;
+                                    state.stale_frame = Some(state.frames_seen);
+                                }
                                 // Through `build_snapshot`, so a retained
                                 // frame carries the repaint count like every
                                 // other snapshot. Taking it straight from the
@@ -2993,6 +3009,16 @@ fn reader_loop(
                                 }
                             }
                             None => {}
+                        }
+                        // Closed without a frame, by a hard reset: the next
+                        // frame was begun after the resize and is offered
+                        // (#836). Processing stops at each frame's End, so
+                        // an update that ended above was handled there, and
+                        // one closed and another begun inside this call is
+                        // the one case read as still open: it costs that
+                        // frame, never offers a stale one.
+                        if state.open_at_resize && !state.emu.in_sync_update() {
+                            state.open_at_resize = false;
                         }
                     }
                 }));
@@ -3159,7 +3185,9 @@ pub struct Terminal {
     /// already returned from this terminal. Each call looks only past it,
     /// so N successive calls observe N distinct frames and a frame cannot
     /// satisfy two waits. Advanced by a resize too: a frame drawn at the
-    /// old size is not the repaint that answers the new one.
+    /// old size is not the repaint that answers the new one. A `wait_frame`
+    /// after the resize steps it past the frame of an update open at the
+    /// resize, once that has ended (#836).
     frame_cursor: u64,
     /// The size (cols, rows) of the resize that last moved `frame_cursor`,
     /// while no frame has been returned since. A `wait_frame` timeout says
@@ -4436,7 +4464,8 @@ impl Terminal {
     ///
     /// A [`resize`](Self::resize) that changes a dimension also advances the
     /// cursor: a frame drawn at the old size is not the repaint that answers
-    /// the new one. A resize to the size the grid already has is a true
+    /// the new one, and neither is the frame of an update open when the
+    /// resize landed, begun at the old size and ended after it (#836). A resize to the size the grid already has is a true
     /// no-op — no `SIGWINCH`, no repaint — so it leaves the cursor where it
     /// was, and the frame the application last drew is still offered.
     ///
@@ -4533,7 +4562,11 @@ impl Terminal {
     ) -> Result<Screen> {
         const WHAT: &str = "a complete frame matching the predicate";
         let deadline = deadline_after(timeout);
-        let cursor = self.frame_cursor;
+        // Advanced past the frame of an update that was open at the resize
+        // which last moved the cursor, once the reader has marked it, and
+        // only while no frame has been returned since that resize (#836).
+        let mut cursor = self.frame_cursor;
+        let after_resize = self.frame_cursor_resize.is_some();
         let mut seen_frame = None;
         // Frames past the cursor that left the ring before this wait could
         // offer them: a burst longer than FRAME_HISTORY drops its oldest
@@ -4546,6 +4579,10 @@ impl Terminal {
                 .tick(&mut self.child, &mut self.exit_status, state);
             if let Some(failure) = state.emulator_failure() {
                 return Some(Err(failure));
+            }
+            if after_resize && state.stale_frame == Some(cursor + 1) {
+                cursor += 1;
+                next_unoffered = next_unoffered.max(cursor + 1);
             }
             if state.frames_seen > cursor && seen_frame != Some(state.frames_seen) {
                 seen_frame = Some(state.frames_seen);
@@ -4586,6 +4623,8 @@ impl Terminal {
             }
             None
         });
+        // Kept across calls: the stale frame stays behind the cursor.
+        self.frame_cursor = cursor;
         match outcome {
             Ok(Ok((index, frame))) => {
                 self.frame_cursor = index;
@@ -4603,11 +4642,18 @@ impl Terminal {
                 // picture that claims to be current — and what changed
                 // between that frame and the live grid is shown as a diff,
                 // which is the question a stuck wait actually asks.
-                let (frames, screen, query, open) = {
+                let (frames, screen, query, open, open_at_resize) = {
                     let mut guard = self.shared.lock();
                     let screen = guard.snapshot();
                     let open = guard.in_open_update();
-                    (guard.frames_seen, screen, guard.query_note(), open)
+                    let open_at_resize = after_resize && guard.open_at_resize;
+                    (
+                        guard.frames_seen,
+                        screen,
+                        guard.query_note(),
+                        open,
+                        open_at_resize,
+                    )
                 };
                 let dropped_note = match dropped {
                     0 => String::new(),
@@ -4636,7 +4682,18 @@ impl Terminal {
                     Some((cols, rows)) => format!("the resize to {cols}x{rows}"),
                     None => "the frame this terminal last returned".to_owned(),
                 };
-                let waiting_for = if open && frames == 0 {
+                let waiting_for = if let (true, Some((cols, rows))) = (open_at_resize, resized) {
+                    // Begun at the old size, so not "since the resize": its
+                    // frame will not be offered, and the repaint for the new
+                    // size is a later one (#836).
+                    format!(
+                        "{WHAT} — the DEC 2026 synchronized update the application began \
+                         before the resize to {cols}x{rows} has not ended (Begin with no \
+                         End), and its frame, begun at the old size, will not be offered; \
+                         the screen below is a half-painted frame ({} in total){note}",
+                        frames_phrase(frames)
+                    )
+                } else if open && frames == 0 {
                     // It did emit one, and stalled inside it: on a read, or
                     // on a query's reply, which the note then names.
                     // "Never emitted" and the advice to use wait_until sent
@@ -4663,7 +4720,7 @@ impl Terminal {
                     match resized {
                         Some((cols, rows)) => format!(
                             "{WHAT} — the application has not completed a repaint since the \
-                             resize to {cols}x{rows} ({} in total), and a frame drawn at \
+                             resize to {cols}x{rows} ({} in total), and a frame begun at \
                              the old size is not offered. If it does not repaint when \
                              resized, assert on the screen with wait_until instead{note}",
                             frames_phrase(frames)
@@ -5240,8 +5297,13 @@ impl Terminal {
     /// that needs the new width, a complete status bar on the new bottom
     /// row — or use [`wait_frame`](Self::wait_frame) where the app emits
     /// synchronized updates, which is safe here when the size actually
-    /// changes: the frame cursor advances, so only a frame completed
-    /// *after* it can satisfy the wait. For any application,
+    /// changes: the frame cursor advances, so only a frame begun and
+    /// completed *after* it can satisfy the wait — an update open when the
+    /// resize lands was begun at the old size, and its frame is not offered
+    /// however late it ends (#836). An application that repaints for the
+    /// new size inside the update it had already begun therefore needs one
+    /// more frame: its repaint cannot be told from one drawn at the old
+    /// size. For any application,
     /// [`resize_and_wait`](Self::resize_and_wait) resizes and asks its
     /// predicate only once the application has drawn something after the
     /// resize. A resize to the size the grid
@@ -5384,6 +5446,14 @@ impl Terminal {
                 return Err(Error::Pty(format!("resize failed: {e}")));
             }
             state.touch();
+            // An update open now was begun at the old size; the frame it
+            // completes is drawn there, however late it ends, so it is not
+            // offered either. The application finishes such a frame before
+            // it handles SIGWINCH (#836). Its index is unknown until it
+            // ends, and it may never end (RIS closes it with no frame), so
+            // the reader marks it rather than the cursor counting it here.
+            state.open_at_resize = state.in_open_update();
+            state.stale_frame = None;
             // Built, not stored: the screen an emulator panic freezes is the
             // last one a test took (#775), and no test has taken this one.
             let left = keep_left.then(|| state.build_snapshot());

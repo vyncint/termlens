@@ -164,6 +164,13 @@ reads that marker.
   answered by its termcap name too (`kb`, `ku`, `kd`, `kr`, `kl`, `kh`,
   `@7`, `kD`, `kP`, `kN`), the names Vim asks by, which were declined.
   (#831)
+- `wait_frame` after a `resize` no longer offers the frame of a DEC 2026
+  update that was open when the resize landed. The application finishes
+  that frame before it handles `SIGWINCH`, so it was drawn at the old
+  size, and it was the first frame offered: a predicate the old layout
+  satisfied passed on it. A timeout while that update is still open
+  names it. An update a hard reset closes without a frame leaves the
+  next frame offered. (#836)
 
 ## [0.11.11] - 2026-11-25
 

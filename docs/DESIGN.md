@@ -422,6 +422,14 @@ screen dump** — a CI log alone answers "what was the app showing?".
   `send(key); wait_frame(old_state)` fail instead of passing on stale
   content. A `resize` that changes a dimension advances the cursor too: a
   frame drawn at the old size is not the repaint that answers the new one.
+  Nor is the frame of an update open when the resize lands: the
+  application finishes it before it handles `SIGWINCH`, so it was begun
+  at the old size however late it ends. The reader marks the frame that
+  ends it, and a `wait_frame` steps past that one; an update a hard reset
+  closes without a frame leaves the next frame offered (#836). An
+  application that repaints for the new size inside the update it had
+  already begun needs one more frame, since termlens cannot tell that
+  repaint from one drawn at the old size.
   A resize to the size the grid already has is a no-op — no `SIGWINCH`, no
   repaint — and leaves the cursor where it was.
 
@@ -595,7 +603,7 @@ post-SIGWINCH frame can show — content that needs the new width, a
 complete status bar on the new bottom row — or use `wait_frame` where
 the app emits synchronized updates, which is safe here when the size
 actually changes: `resize` advances the frame cursor, so only a frame
-completed *after* the resize can satisfy the wait. A resize to the size
+begun and completed *after* the resize can satisfy the wait. A resize to the size
 the grid already has is a no-op, and the frame the application last drew
 is still the current truth.
 
