@@ -448,8 +448,10 @@ screen dump** — a CI log alone answers "what was the app showing?".
   Honest caveat: a burst longer than the retention bound drops its
   oldest frames. A frame is one *completed* update — an End that closes a
   Begin we saw, so the `?2026l` in a defensive mode-reset string is not a
-  repaint — and a Begin/End pair that changed nothing still counts, since
-  the count is of repaints rather than of changes. An app that never
+  repaint, and a Begin inside an open update is no new one, as kitty
+  takes it for a no-op, so a frame's span and count run from its first
+  Begin (#838) — and a Begin/End pair that changed nothing still counts,
+  since the count is of repaints rather than of changes. An app that never
   emits a synchronized update makes the timeout error say so and point at
   `wait_until`. An app that began one and has not ended it, stalled on a
   read or on a query's reply, is named as that instead, as `wait_idle`
@@ -1271,7 +1273,9 @@ But it is an implementation detail:
   Special Graphics and the UK set — and everything else read as ASCII.
   `DECSC`/`DECRC` save and restore the charset state with the cursor, in
   one slot per screen as xterm keeps it (#685); `LS2`/`LS3` are not
-  modelled.
+  modelled. vt100 keeps the rendition half of a save in one slot for both
+  grids, so the emulator keeps it per screen too, and hands each parser
+  the slot's rendition after vt100 restores (#819).
 - vt100's tab stops are a hardcoded eight with no way to be told otherwise,
   so **the stop set is termlens's too**, and for the same reason: `HTS`,
   `TBC`, `CHT` and `CBT` reached `unhandled_escape`/`unhandled_csi` and were
@@ -1329,7 +1333,16 @@ cursor. So a stream differing only by the replacement of complete plain-SGR
 sequences produces an identically-shaped grid, and shadow cell `(r, c)` is
 primary cell `(r, c)`. A debug assertion compares the two grids on every
 snapshot, so the whole test suite checks the invariant instead of taking it
-on trust.
+on trust. Where vt100's fill is not xterm's, both parsers are handed the
+same fix with bytes: an erase stores the whole rendition in what it
+clears, where xterm's `ClearCells` keeps the colours alone, so the
+emulator carries the erase out again in each parser in the colours alone
+and hands each its own attributes back (#817); and what a scroll, `IL`,
+`DL`, `ICH`, `DCH`, `SU` or `SD` brings in is default in vt100, where
+xterm fills it with the colours in force (`bce`), so the emulator clears
+it again in those colours (#818). A line feed is the one of these that
+is not a sequence, so the feed splits at one only after an escape or
+while a colour is in force, which costs a stream of plain text nothing.
 
 Note what this deliberately is *not*: nothing here attributes styles to
 cells by hand. vt100 does the attribution, twice — so there is no second

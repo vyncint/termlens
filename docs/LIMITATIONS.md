@@ -55,7 +55,10 @@ CHANGELOG entry.
   sets, leaves the set in force.
   `DECSC`/`DECRC` save and restore this state with the cursor, in one
   slot per screen as xterm keeps it, and `?1049h`/`l` save and restore it
-  around the alternate screen. xterm's other cursor saves, `CSI s`/`CSI u`
+  around the alternate screen. So do the attributes and colours a save
+  keeps, and the alternate screen's saved position survives `?1049h`
+  (#819); a save that `DECSTR` made at a pending wrap comes back from
+  there as the top-left. xterm's other cursor saves, `CSI s`/`CSI u`
   without parameters and `?1048h`/`l`, save and restore the sets too, but
   the backend moves no cursor for them, and `unsupported()` names them.
   Locking shifts remain G0/G1 only (`LS2`/`LS3` are not modelled).
@@ -119,6 +122,16 @@ CHANGELOG entry.
   (`CSI ? 6 ; 1049 h`) carries the cursor from before the list, where
   xterm homes it (#820). `?1047` is not carried out at all, and
   `unsupported()` names it.
+- **A row a character's wrap scrolls in is not filled.** A line feed,
+  `IND`, `NEL`, `RI`, `IL`, `DL`, `ICH`, `DCH`, `SU` and `SD` fill what
+  they bring in with the colours in force, as xterm does for the `bce`
+  that `xterm-256color` declares (#818). A character drawn past the right
+  margin on the bottom margin scrolls a row in too, and there the backend
+  leaves the rest of the row past the character in the default
+  background, where xterm fills it; so does a line feed written inside an
+  escape sequence, which both parsers are still reading. Telling the wrap
+  that scrolls would mean reading the cursor after every character drawn
+  while a colour is in force.
 - **Tab stops are the application's to set.** `HTS` (`ESC H`), `TBC`
   (`CSI g`, `CSI 3 g`), `CHT` (`CSI I`) and `CBT` (`CSI Z`) all work, and a
   plain `\t` honours whatever stops are set rather than a fixed eight.
