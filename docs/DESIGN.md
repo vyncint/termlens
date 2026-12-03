@@ -131,7 +131,11 @@ it. Under origin mode (`DECOM`) the report counts rows from the top
 margin, as xterm's does, so an application that restores the position
 with `CUP` lands where it was; the backend keeps neither the margins nor
 the mode where termlens can read them, so the sequence tracker follows
-both, by the backend's rules (#689). Replies are built under the state
+both (#689). A region is set by xterm's rule, which the emulator holds
+the backend to, and so are the motions the margins and origin mode stop
+or count from (#821); a switch of screens carries the margins, the mode
+and the cursor across, as xterm keeps one of each for both screens where
+the backend keeps one per screen (#820). Replies are built under the state
 lock but written after it is released — the state lock and the writer
 lock are never held together.
 
