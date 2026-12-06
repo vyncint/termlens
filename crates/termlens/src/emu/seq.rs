@@ -574,6 +574,23 @@ pub(crate) enum SeqEvent {
     /// The emulator takes the escape from vt100 and feeds both parsers the
     /// line feed, as it draws `REP`'s characters (#816).
     Index { next_line: bool },
+    /// `SU` or `SD` (`CSI S`, `CSI T`) completed, in a form vt100 carries
+    /// out. vt100 fills the rows each brings in with default cells; xterm
+    /// fills them with the colours in force (`ScrnClearLines`), so the
+    /// emulator, which holds the colours, fills them again (#818) — see
+    /// [`shift_written`](SeqTracker::shift_written). `ICH` and `DCH` are
+    /// [`Motion`]s, filled where the emulator carries them out.
+    Shifted,
+    /// `DECSC` (`ESC 7`) completed. vt100 saves the rendition in one slot
+    /// for both screens, where xterm keeps a cursor save per screen
+    /// (`screen->sc[screen->whichBuf]`, cursor.c 419), so the emulator
+    /// keeps the rendition half per screen itself (#819), as this tracker
+    /// keeps the charset half (#685).
+    CursorSaved,
+    /// `DECRC` (`ESC 8`) completed: the emulator hands each parser the
+    /// rendition the screen on display saved, over vt100's shared slot
+    /// (#819).
+    CursorRestored,
     /// A [`Motion`] completed, which the emulator carries out from the
     /// cursor xterm would start it from: the bytes before the final byte
     /// are fed, the cursor read, and the final byte either fed as it is or
@@ -1525,6 +1542,56 @@ impl SeqTracker {
         self.sync_update
     }
 
+    /// The erase the CSI that just ended on `b` is to vt100, written plain
+    /// (`CSI Ps J`, `CSI Ps K` or `CSI Ps X`), so that the emulator can
+    /// carry it out again in other attributes (#817). Read right after the
+    /// step that returned [`SeqEvent::Erased`], while the scanner still
+    /// holds the sequence; the next `CSI` resets it.
+    ///
+    /// `None` for a shape vt100 carries out as no erase: one with an
+    /// intermediate, or a private marker other than DECSED's and DECSEL's
+    /// `?`, which vt100 carries out as `ED` and `EL`. The parameter is the
+    /// first, as vt100 reads it, and saturates where vte's does.
+    pub(crate) fn erase_written_plain(&self, b: u8) -> Option<String> {
+        let plain = match self.csi_collected {
+            [0, 0] => matches!(b, b'J' | b'K' | b'X'),
+            [b'?', 0] => matches!(b, b'J' | b'K'),
+            _ => false,
+        };
+        if !plain || self.state != State::Ground {
+            return None;
+        }
+        let ps = if self.csi_param_count == 0 {
+            0
+        } else {
+            u16::try_from(self.csi_first_param).unwrap_or(u16::MAX)
+        };
+        Some(format!("\x1b[{ps}{}", char::from(b)))
+    }
+
+    /// The count of the `IL`, `DL`, `SU` or `SD` that just
+    /// ended on `b`, as vt100 reads it (its first parameter, 0 for 1,
+    /// saturating where vte's does), for the emulator to fill what it
+    /// brought in (#818). Read right after the step that returned
+    /// [`SeqEvent::Shifted`] or [`SeqEvent::LinesMoved`], as
+    /// [`erase_written_plain`](Self::erase_written_plain) is. `None` for a
+    /// shape vt100 carries out as no edit: one with an intermediate or a
+    /// private marker.
+    pub(crate) fn shift_written(&self, b: u8) -> Option<u16> {
+        if self.csi_collected != [0, 0]
+            || self.state != State::Ground
+            || !matches!(b, b'L' | b'M' | b'S' | b'T')
+        {
+            return None;
+        }
+        let ps = if self.csi_param_count == 0 {
+            0
+        } else {
+            u16::try_from(self.csi_first_param).unwrap_or(u16::MAX)
+        };
+        Some(ps.max(1))
+    }
+
     /// The most recent `OSC 52` clipboard write, or `None` if the
     /// application has not copied anything.
     pub(crate) fn clipboard(&self) -> Option<Arc<Clipboard>> {
@@ -2194,7 +2261,13 @@ impl SeqTracker {
         // DEC private mode 2026 (synchronized output).
         if self.csi_prefix == b'?' && self.csi_saw_2026 {
             match b {
-                b'h' => {
+                // A Begin while an update is open is no new frame: kitty's
+                // `screen_pause_rendering` returns at once when rendering
+                // is already paused (kitty/screen.c 3798), so the frame
+                // keeps the clock and the count of its first Begin, and its
+                // End is still the first End (#838). It falls through, so
+                // a list naming a screen switch too still reaches it below.
+                b'h' if !self.sync_update => {
                     self.sync_update = true;
                     self.frame_printable = 0;
                     return SeqEvent::SyncBegin;
@@ -2294,6 +2367,12 @@ impl SeqTracker {
                 // IL and DL, whatever their parameters: vt100 dispatches
                 // every plain one.
                 b'L' | b'M' => return SeqEvent::LinesMoved,
+                // SU and SD bring in blank rows, which the emulator fills
+                // with the colours in force (#818). Not with an
+                // intermediate, which vt100 carries out as no edit.
+                b'S' | b'T' if self.csi_collected == [0, 0] => {
+                    return SeqEvent::Shifted;
+                }
                 _ => {}
             }
         }
@@ -3121,10 +3200,12 @@ impl SeqTracker {
                 // screen (#685), and so is the origin mode vt100 saves.
                 b'7' => {
                     self.save_cursor();
+                    event = SeqEvent::CursorSaved;
                     State::Ground
                 }
                 b'8' => {
                     self.restore_cursor();
+                    event = SeqEvent::CursorRestored;
                     State::Ground
                 }
                 // HTS (`ESC H`): a tab stop at the cursor column, which the
@@ -4980,6 +5061,31 @@ mod tests {
         assert!(t.in_sync_update());
         let events: Vec<SeqEvent> = b"\x1b[?2026l".iter().map(|&b| t.step(b)).collect();
         assert_eq!(*events.last().unwrap(), SeqEvent::SyncEnd);
+        assert!(!t.in_sync_update());
+    }
+
+    /// A Begin inside an open update is no new frame: kitty's
+    /// `screen_pause_rendering` returns at once when rendering is already
+    /// paused, so the frame keeps its first Begin and everything drawn
+    /// since it (#838). A mode list naming another switch still reaches it.
+    #[test]
+    fn a_second_begin_inside_an_open_update_starts_nothing() {
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let events: Vec<SeqEvent> = b"\x1b[?2026hAAAAAAAAAA\x1b[?2026hBB"
+            .iter()
+            .map(|&b| t.step(b))
+            .collect();
+        let begins = events.iter().filter(|e| **e == SeqEvent::SyncBegin).count();
+        assert_eq!(begins, 1, "{events:?}");
+        assert!(t.in_sync_update());
+        let events: Vec<SeqEvent> = b"\x1b[?2026;1049h".iter().map(|&b| t.step(b)).collect();
+        assert_eq!(
+            *events.last().unwrap(),
+            SeqEvent::AlternateScreen { leaving: false }
+        );
+        let events: Vec<SeqEvent> = b"\x1b[?2026l".iter().map(|&b| t.step(b)).collect();
+        assert_eq!(*events.last().unwrap(), SeqEvent::SyncEnd);
+        assert_eq!(t.take_frame_printable(), 12);
         assert!(!t.in_sync_update());
     }
 
