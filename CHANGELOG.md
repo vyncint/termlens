@@ -17,6 +17,8 @@ reads that marker.
 
 ## [Unreleased]
 
+## [0.11.12] - 2026-12-06
+
 ### Changed
 
 - An `OSC 10` to `OSC 19` string is read as xterm reads it, each `?`
@@ -239,30 +241,36 @@ reads that marker.
   while the reader holds any. A test that settled on such a grid should
   expect the finished screen, or a timeout from an application that never
   stops painting. (#893)
-
-### Fixed
-
 - A 96-character designation (`ESC - A`, `ESC . A`, `ESC / A`) and a
   `%` one (`ESC ( % 5` and the other finals xterm takes at its default
   level) replace the set in their slot and read as ASCII, as
   `docs/LIMITATIONS.md` says of every designation but `0` and `A`. They
   kept the previous set, so a program that left line drawing that way
   went on drawing box characters, and `Screen::unsupported()` listed
-  them. (#824)
+  them. A test that expected box characters after such a designation, or
+  the designation in `Screen::unsupported()`, should expect ASCII and no
+  entry. (#824)
 - A change of size ends origin mode (`DECOM`) with the scroll margins, as
   xterm's resize does, and leaves the cursor where it was. Origin mode
   stayed on, so once the program set a new region, `CUP 1;1` drew at
-  that region's top row rather than the screen's corner. (#826)
+  that region's top row rather than the screen's corner. A test that
+  resized and then expected `CUP` to count from a new region's top should
+  expect it to count from the screen's corner until the program sets
+  origin mode again. (#826)
 - IND (`ESC D`) and NEL (`ESC E`) are carried out, as xterm carries them
   out: IND moves the cursor down a row and NEL to the start of the next,
   each scrolling at the bottom margin as a line feed does. Both were
   ignored, so the text after `tput nel` went on along the same row, and
-  `Screen::unsupported()` listed `^[D` and `^[E`. (#816)
+  `Screen::unsupported()` listed `^[D` and `^[E`. A test that expected the
+  text after IND or NEL on the same row, or `^[D` and `^[E` in
+  `Screen::unsupported()`, should expect it on the next row and neither
+  listed. (#816)
 - An extended colour with an index or a channel past 255 (`38;5;256`,
   `48;2;300;0;0`, either form) is ignored and the rest of the SGR
   applies, as xterm applies it: `CSI 38;5;256;1 m` draws bold and keeps
   the colour in force. Every parameter after such a colour was lost, and
-  `Screen::unsupported()` named nothing. (#823)
+  `Screen::unsupported()` named nothing. A test that expected the
+  parameters after such a colour lost should expect them applied. (#823)
 - `Screen::unsupported()` lists a parameter the application left empty
   as empty: `CSI 22 ; t` is `^[[22;t`, `CSI ; 5 h` is `^[[;5h`. Every
   empty parameter but a sole one was listed as a `0` the application
@@ -299,39 +307,111 @@ reads that marker.
 - The HTML rendering stops a blinking run under `prefers-reduced-motion`.
   The run's `animation` is in its own `style` attribute, which outranks
   every normal declaration from a style sheet, so the `animation:none`
-  rule matched the run and changed nothing; it is now `!important`. (#848)
+  rule matched the run and changed nothing; it is now `!important`. A test
+  that compared `to_html` output with a blinking run should expect the
+  rule's `!important`. (#848)
 - A sixel colour definition in a colour space other than HLS (`1`) or
   RGB (`2`), such as `#1;3;10;20;30`, is ignored and the register keeps
   its colour, as xterm does. Decoding failed with `termlens does not
   decode sixel HLS colours`, naming a colour space the image did not
-  use. HLS is still refused. (#846)
+  use. HLS is still refused. A test that expected the decode error for
+  such an image should expect it decoded, with the register's colour
+  unchanged. (#846)
 - A sixel colour definition with an RGB component over 100, as an encoder
   that writes 0-255 values gives, is ignored and the register keeps its
   colour, as xterm does. Each component was clamped to 100 and applied,
-  so the image decoded in colours xterm never shows. (#845)
+  so the image decoded in colours xterm never shows. A test that checked
+  such an image's colours should expect the register's earlier colour.
+  (#845)
 - A kitty placement decides whether it moves the cursor by the values of
   `U=` and `P=`, as kitty does. `P=0` names no parent, so it moves the
   cursor, and any nonzero `U=` makes the placement virtual, so it does
   not; termlens took `P=` by its presence and `U=` only at 1, so the text
-  a client wrote after `P=0` landed on the image. (#844)
+  a client wrote after `P=0` landed on the image. A test of a placement
+  with `P=0` should expect the cursor moved past the image, and one with a
+  `U=` above 1 should expect it where it was. (#844)
 - A `drag` whose two ends are the same cell sends a press and a release,
   with no motion report between them. It sent one at that cell, but xterm
   reports motion only when the pointer enters another cell, so an
   application that tells a click from a drag by a motion report saw a drag
-  where a terminal delivers a click. (#834)
+  where a terminal delivers a click. A test that expected a motion report
+  from a `drag` within one cell should expect a press and a release alone.
+  (#834)
 - `unsupported()` no longer lists a DEC private mode list that pairs a
   mode vt100 carries out with one termlens tracks, such as
   `CSI ? 2004 ; 1004 h` or `CSI ? 25 ; 2026 h`. Every mode in it took
   effect, but the list was judged by the tracked modes alone, so a
   program that set its modes in one sequence could never have an empty
   record. A list with a mode nobody honours, such as `CSI ? 25 ; 12 h`,
-  is still listed. (#829)
+  is still listed. A test that expected such a list in
+  `Screen::unsupported()` should expect none. (#829)
 - `Unsupported::overflow` counts distinct shapes, as its rustdoc says. Past
   the 32 retained it added one for every report, so a shape sent once a
   frame drove it into the thousands, and an SGR or DEC mode list vt100
   declines parameter by parameter counted once per parameter. It now
   remembers up to 256 shapes past the 32 by hash and counts each once;
-  past those, a shape counts each time it is sent. (#828)
+  past those, a shape counts each time it is sent. A test that asserted an
+  `Unsupported::overflow` count should expect each shape counted once.
+  (#828)
+- Two timeouts say what was awaited. `wait_until_matches` names its
+  pattern ("a row matching `version \d+`") instead of "the screen
+  predicate to hold", and a `wait_frame` timeout after a burst longer than
+  the 8 frames kept says how many of its frames left the ring before a
+  wait could see them: "20 complete frames observed" read as twenty frames
+  the predicate rejected, when only the newest eight were offered. A test
+  that matched either whole message, not a part of it, should expect the
+  new wording. (#840)
+- A program named with a directory part that is a directory
+  (`build/App.app`, `tdir/sub`) fails to spawn with `cannot execute …: it
+  is a directory`. execve(2) refuses a directory with `EACCES`, so the
+  reason read "Permission denied", which sends the reader to a mode
+  `chmod +x` cannot fix; `./tdir` and `/usr` already said it was a
+  directory. A test that matched the whole message should expect `it is a
+  directory`. (#839)
+- The characters REP (`CSI b`) repeats inside an `OSC 8` span are part of
+  the link's label. The emulator draws them, so they never reached the
+  label: `ab` `CSI 3 b` drew `abbbb` and `Link::label` was `Some("ab")`.
+  A run of one character that ncurses writes with REP, such as `===`,
+  lost its run. Repeats that take the label past its bound make it
+  unknown, as a long label does. A test that asserted the label of a link
+  drawn with REP should expect the repeated characters in it. (#825)
+- A `wait_frame` timeout and `Recorder::stop` name a DEC 2026 update the
+  application began and has not ended, as `wait_idle` does. An
+  application stalled inside one, on a read or on a query's reply, was
+  described as one that never emitted a synchronized update, or as one
+  that had not repainted in response to the input, with advice to use
+  `wait_until`; `wait_frame` is the right wait for it, and returns once
+  the update ends. A test that matched either whole message should expect
+  the update named. (#837)
+- XTGETTCAP answers a key capability with what `send` writes for the key
+  in the cursor-key mode the application has set, as xterm does: after
+  `CSI ? 1 h`, which ncurses sends for `keypad()`, `kcuu1` is `\eOA`
+  where it was `\e[A`, and `khome` and `kend` likewise. Each key is
+  answered by its termcap name too (`kb`, `ku`, `kd`, `kr`, `kl`, `kh`,
+  `@7`, `kD`, `kP`, `kN`), the names Vim asks by, which were declined.
+  A test that expected `\e[A` for `kcuu1` after `CSI ? 1 h`, or a decline
+  for a termcap name, should expect the application-mode sequence and an
+  answer. (#831)
+- `wait_frame` after a `resize` no longer offers the frame of a DEC 2026
+  update that was open when the resize landed. The application finishes
+  that frame before it handles `SIGWINCH`, so it was drawn at the old
+  size, and it was the first frame offered: a predicate the old layout
+  satisfied passed on it. A timeout while that update is still open
+  names it. An update a hard reset closes without a frame leaves the
+  next frame offered. A test that passed on that frame should name
+  something only the new layout has. (#836)
+- A running `Recorder` no longer keeps every image the application sent.
+  Each recorded frame holds the graphics log as it stood, so a recording
+  of 400 repaints each carrying a 1 MiB image held 400 MiB while the
+  terminal kept 4. A recording now keeps no more image data than
+  `capture_graphics` across its frames, each image counted once, and
+  drops its oldest frames, counted in `Recording::dropped()`, to stay
+  within it. A test that counted a recording's frames should expect its
+  oldest dropped, and counted in `Recording::dropped()`, once its images
+  would pass `capture_graphics`. (#855)
+
+### Fixed
+
 - A snapshot taken with `assert_screen_snapshot!` records the caller's
   expression, `t` or `t.screen()`, as its `expression`. It recorded the
   macro's own binding, `__screen.with_styles()` or `__screen`, so every
@@ -343,30 +423,12 @@ reads that marker.
   shapes they never write, such as `size: +4x+1` or a row's spans split
   over two lines, each into the screen its canonical form gives; the docs
   now list them, and a test pins each one. (#849)
-- Two timeouts say what was awaited. `wait_until_matches` names its
-  pattern ("a row matching `version \d+`") instead of "the screen
-  predicate to hold", and a `wait_frame` timeout after a burst longer than
-  the 8 frames kept says how many of its frames left the ring before a
-  wait could see them: "20 complete frames observed" read as twenty frames
-  the predicate rejected, when only the newest eight were offered. (#840)
 - Both published crates, `termlens` and `termlens-cli`, ship `LICENSE-MIT`
   and `LICENSE-APACHE`. They are `MIT OR Apache-2.0`, and both licences ask
   for their text in every copy, but the texts sat only at the repository
   root, so no crates.io tarball since 0.4.2 carried them. Each crate links
   them to the root's, and the package contents check fails a crate that
   does not ship them. (#863)
-- A program named with a directory part that is a directory
-  (`build/App.app`, `tdir/sub`) fails to spawn with `cannot execute …: it
-  is a directory`. execve(2) refuses a directory with `EACCES`, so the
-  reason read "Permission denied", which sends the reader to a mode
-  `chmod +x` cannot fix; `./tdir` and `/usr` already said it was a
-  directory. (#839)
-- The characters REP (`CSI b`) repeats inside an `OSC 8` span are part of
-  the link's label. The emulator draws them, so they never reached the
-  label: `ab` `CSI 3 b` drew `abbbb` and `Link::label` was `Some("ab")`.
-  A run of one character that ncurses writes with REP, such as `===`,
-  lost its run. Repeats that take the label past its bound make it
-  unknown, as a long label does. (#825)
 - `assert_screen_snapshot!(t, after = ready)` accepts a predicate that
   only reads in a non-`mut` binding, as `snapshot_after` does; it was
   refused with E0596. A predicate named this way is borrowed for the
@@ -417,34 +479,6 @@ reads that marker.
   selftest in CI also extracts the workspace version's section, so a
   release pull request that bumps the version without moving
   `[Unreleased]` goes red. (#857)
-- A `wait_frame` timeout and `Recorder::stop` name a DEC 2026 update the
-  application began and has not ended, as `wait_idle` does. An
-  application stalled inside one, on a read or on a query's reply, was
-  described as one that never emitted a synchronized update, or as one
-  that had not repainted in response to the input, with advice to use
-  `wait_until`; `wait_frame` is the right wait for it, and returns once
-  the update ends. (#837)
-- XTGETTCAP answers a key capability with what `send` writes for the key
-  in the cursor-key mode the application has set, as xterm does: after
-  `CSI ? 1 h`, which ncurses sends for `keypad()`, `kcuu1` is `\eOA`
-  where it was `\e[A`, and `khome` and `kend` likewise. Each key is
-  answered by its termcap name too (`kb`, `ku`, `kd`, `kr`, `kl`, `kh`,
-  `@7`, `kD`, `kP`, `kN`), the names Vim asks by, which were declined.
-  (#831)
-- `wait_frame` after a `resize` no longer offers the frame of a DEC 2026
-  update that was open when the resize landed. The application finishes
-  that frame before it handles `SIGWINCH`, so it was drawn at the old
-  size, and it was the first frame offered: a predicate the old layout
-  satisfied passed on it. A timeout while that update is still open
-  names it. An update a hard reset closes without a frame leaves the
-  next frame offered. (#836)
-- A running `Recorder` no longer keeps every image the application sent.
-  Each recorded frame holds the graphics log as it stood, so a recording
-  of 400 repaints each carrying a 1 MiB image held 400 MiB while the
-  terminal kept 4. A recording now keeps no more image data than
-  `capture_graphics` across its frames, each image counted once, and
-  drops its oldest frames, counted in `Recording::dropped()`, to stay
-  within it. (#855)
 - On Linux, `Drop` stops the jobs a shell with job control started, each
   in a process group of its own in the child's session. The kernel's
   hang-up as the session leader exits reaches the foreground group only,
@@ -463,6 +497,15 @@ reads that marker.
   recording of 1,000 frames grew the process by 591 MiB and now by
   102 MiB. The `scrollback_styles` and `record_budget` docs say what a
   snapshot and a frame now hold. (#856)
+- The link gate reads single-quoted `href='…'` and `src='…'`, so a missing
+  target written that way fails it. Its pattern spelled the quote as
+  `\047`, which grep's extended regular expressions do not read, so such
+  links were never checked. (#859)
+- CONTRIBUTING §7's list of required checks names `illumos-check`, and the
+  gates-listed job fails when that list and `required-green`'s `needs:`
+  differ. (#861)
+- SECURITY.md says four of the nine `unsafe` blocks are single lines, as
+  the code has them; it said three. (#862)
 
 ## [0.11.11] - 2026-11-25
 
@@ -4095,7 +4138,8 @@ in the worst of them — hung itself.
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 [`Unsupported`]: https://docs.rs/termlens/0.11.0/termlens/struct.Unsupported.html
 
-[Unreleased]: https://github.com/vyncint/termlens/compare/v0.11.11...HEAD
+[Unreleased]: https://github.com/vyncint/termlens/compare/v0.11.12...HEAD
+[0.11.12]: https://github.com/vyncint/termlens/compare/v0.11.11...v0.11.12
 [0.11.11]: https://github.com/vyncint/termlens/compare/v0.11.10...v0.11.11
 [0.11.10]: https://github.com/vyncint/termlens/compare/v0.11.9...v0.11.10
 [0.11.9]: https://github.com/vyncint/termlens/compare/v0.11.8...v0.11.9
