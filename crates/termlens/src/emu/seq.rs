@@ -301,6 +301,17 @@ pub(crate) enum TabOp {
     Back(u16),
 }
 
+/// The edge of a synchronized update (DEC private mode 2026) a mode list
+/// that also switches screens crossed — see
+/// [`SeqEvent::AlternateScreen`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncEdge {
+    /// The list began an update, as [`SeqEvent::SyncBegin`] does.
+    Begin,
+    /// The list ended one, as [`SeqEvent::SyncEnd`] does.
+    End,
+}
+
 /// A cursor motion or a character edit the emulator carries out in place
 /// of vt100, which starts it from somewhere xterm does not. Whether it
 /// differs depends on the cursor, which lives in the grid, so the tracker
@@ -535,7 +546,15 @@ pub(crate) enum SeqEvent {
     /// (#622). On the way out (`l`, `leaving`) the main screen has to be
     /// read back as soon as it is on display, before anything after this
     /// byte scrolls it (#682).
-    AlternateScreen { leaving: bool },
+    ///
+    /// `sync` is the edge of a synchronized update the same mode list
+    /// crossed by naming 2026, which the emulator acts on as it does on
+    /// [`SyncBegin`](Self::SyncBegin) and [`SyncEnd`](Self::SyncEnd) once
+    /// the switch is carried out: the list does both.
+    AlternateScreen {
+        leaving: bool,
+        sync: Option<SyncEdge>,
+    },
     /// The application asked the terminal a question.
     Query(Query),
     /// An inline graphics payload completed. Carried out of the tracker
@@ -1368,6 +1387,52 @@ impl SeqTracker {
         self.frame().origin
     }
 
+    /// The origin mode the cursor save of the screen on display holds,
+    /// which `DECRC` restores — the half of xterm's `sc->flags` vt100
+    /// saves with the position.
+    pub(crate) fn saved_origin(&self) -> bool {
+        self.frame().saved_origin
+    }
+
+    /// The origin mode the cursor save of `screen`, 0 for the main screen
+    /// and 1 for the alternate one, holds, on display or not.
+    pub(crate) fn saved_origin_of(&self, screen: usize) -> bool {
+        self.screens[screen].saved_origin
+    }
+
+    /// Whether the CSI just completed, a `?` mode list naming `1049`,
+    /// names `47` before it: vt100 then switches screens first, and the
+    /// save `1049` makes goes to the alternate screen's slot.
+    pub(crate) fn names_47_before_1049(&self) -> bool {
+        let modes = &self.csi_frame_modes[..usize::from(self.csi_frame_mode_count)];
+        modes
+            .iter()
+            .position(|&mode| mode == 1049)
+            .is_some_and(|at| modes[..at].contains(&47))
+    }
+
+    /// Whether the CSI just completed, a `?` mode list naming `1049`,
+    /// names `6` before it: vt100 then homes the cursor that `1049`'s set
+    /// saves.
+    pub(crate) fn names_6_before_1049(&self) -> bool {
+        let modes = &self.csi_frame_modes[..usize::from(self.csi_frame_mode_count)];
+        modes
+            .iter()
+            .position(|&mode| mode == 1049)
+            .is_some_and(|at| modes[..at].contains(&6))
+    }
+
+    /// Whether the CSI just completed, a `?` mode list naming `1049`,
+    /// names `6` after the last `1049`: vt100 then homes the cursor that
+    /// `1049`'s reset restored.
+    pub(crate) fn names_6_after_1049(&self) -> bool {
+        let modes = &self.csi_frame_modes[..usize::from(self.csi_frame_mode_count)];
+        modes
+            .iter()
+            .rposition(|&mode| mode == 1049)
+            .is_some_and(|at| modes[at..].contains(&6))
+    }
+
     /// Save the character sets into the slot of the screen on display.
     fn save_charsets(&mut self) {
         let saved = SavedCharsets {
@@ -1461,11 +1526,14 @@ impl SeqTracker {
             // vt100 saves the cursor, clears the alternate grid — margins,
             // origin mode and saved cursor with it — and switches; and on
             // the way back switches, then restores. The alternate screen's
-            // charset slot is xterm's and survives, as it does there.
+            // save is xterm's `sc[1]`, which `ToAlternate` leaves alone, so
+            // it survives: the charsets, and the origin mode, which the
+            // emulator saves there again with the position (#819).
             (1049, true) => {
                 self.save_cursor();
                 let alternate = &mut self.screens[1];
                 *alternate = ScreenFrame {
+                    saved_origin: alternate.saved_origin,
                     saved_charsets: alternate.saved_charsets,
                     ..ScreenFrame::default()
                 };
@@ -2196,7 +2264,7 @@ impl SeqTracker {
 
         // The screen frames — see `ScreenFrame`: the margins, origin mode,
         // the screen switches vt100 carries out and the cursor saves. Ahead
-        // of 2026, whose Begin returns from a list that names one of these
+        // of 2026, whose edge returns from a list that names one of these
         // too.
         match (self.csi_prefix, b) {
             (0, b'r') => {
@@ -2265,18 +2333,18 @@ impl SeqTracker {
         }
 
         // DEC private mode 2026 (synchronized output).
+        let mut sync = None;
         if self.csi_prefix == b'?' && self.csi_saw_2026 {
             match b {
                 // A Begin while an update is open is no new frame: kitty's
                 // `screen_pause_rendering` returns at once when rendering
                 // is already paused (kitty/screen.c 3798), so the frame
                 // keeps the clock and the count of its first Begin, and its
-                // End is still the first End (#838). It falls through, so
-                // a list naming a screen switch too still reaches it below.
+                // End is still the first End (#838).
                 b'h' if !self.sync_update => {
                     self.sync_update = true;
                     self.frame_printable = 0;
-                    return SeqEvent::SyncBegin;
+                    sync = Some(SyncEdge::Begin);
                 }
                 // Only an End that closes a Begin we saw ends a frame.
                 // An unmatched End is ordinary application behaviour, not a
@@ -2290,7 +2358,7 @@ impl SeqTracker {
                 // correct response.
                 b'l' if self.sync_update => {
                     self.sync_update = false;
-                    return SeqEvent::SyncEnd;
+                    sync = Some(SyncEdge::End);
                 }
                 _ => {}
             }
@@ -2298,13 +2366,22 @@ impl SeqTracker {
 
         // The alternate screen, announced rather than tracked: vt100 holds
         // the state, and the emulator only needs to know where the switch
-        // falls in the stream. After 2026, whose Begin returns first from a
-        // list naming both: a frame boundary missed is worse than rows
-        // copied only once the main screen is back, as they were before.
-        // An End that closes a frame stops the feed at this byte anyway,
-        // which is all a way out needs.
+        // falls in the stream. A list naming 2026 too carries its edge on
+        // the same event, so the switch is carried out as any other is: the
+        // cursor, the margins and the saves go across with it (#820,
+        // #819), where a frame event returned first had left vt100's grid
+        // with a region of its own, which the fill of a line feed then
+        // read from the tracker (#818).
         if self.csi_prefix == b'?' && self.csi_saw_alternate && matches!(b, b'h' | b'l') {
-            return SeqEvent::AlternateScreen { leaving: b == b'l' };
+            return SeqEvent::AlternateScreen {
+                leaving: b == b'l',
+                sync,
+            };
+        }
+        match sync {
+            Some(SyncEdge::Begin) => return SeqEvent::SyncBegin,
+            Some(SyncEdge::End) => return SeqEvent::SyncEnd,
+            None => {}
         }
 
         // Insert mode (`IRM`, ANSI mode 4): `smir`/`rmir` in the terminfo
@@ -5216,12 +5293,71 @@ mod tests {
         let events: Vec<SeqEvent> = b"\x1b[?2026;1049h".iter().map(|&b| t.step(b)).collect();
         assert_eq!(
             *events.last().unwrap(),
-            SeqEvent::AlternateScreen { leaving: false }
+            SeqEvent::AlternateScreen {
+                leaving: false,
+                sync: None
+            }
         );
         let events: Vec<SeqEvent> = b"\x1b[?2026l".iter().map(|&b| t.step(b)).collect();
         assert_eq!(*events.last().unwrap(), SeqEvent::SyncEnd);
         assert_eq!(t.take_frame_printable(), 12);
         assert!(!t.in_sync_update());
+    }
+
+    /// A mode list naming 2026 and a screen switch is both: the switch
+    /// event carries the edge of the update, so the emulator carries the
+    /// switch out as any other (#820, #819) and opens or closes the frame
+    /// as well. A frame event returned first left the switch half done.
+    #[test]
+    fn a_list_naming_2026_and_a_switch_does_both() {
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        for (list, event) in [
+            (
+                &b"\x1b[?1049;2026h"[..],
+                SeqEvent::AlternateScreen {
+                    leaving: false,
+                    sync: Some(SyncEdge::Begin),
+                },
+            ),
+            (
+                b"\x1b[?2026;1049l",
+                SeqEvent::AlternateScreen {
+                    leaving: true,
+                    sync: Some(SyncEdge::End),
+                },
+            ),
+            (
+                b"\x1b[?2026;47h",
+                SeqEvent::AlternateScreen {
+                    leaving: false,
+                    sync: Some(SyncEdge::Begin),
+                },
+            ),
+            (
+                b"\x1b[?47;2026l",
+                SeqEvent::AlternateScreen {
+                    leaving: true,
+                    sync: Some(SyncEdge::End),
+                },
+            ),
+            // An End that closes no update is no edge.
+            (
+                b"\x1b[?47;2026l",
+                SeqEvent::AlternateScreen {
+                    leaving: true,
+                    sync: None,
+                },
+            ),
+        ] {
+            let events: Vec<SeqEvent> = list.iter().map(|&b| t.step(b)).collect();
+            assert_eq!(*events.last().unwrap(), event, "{list:?}");
+        }
+        assert!(!t.in_sync_update());
+        // With no switch named, the list is the frame event, its other
+        // modes applied as ever.
+        let events: Vec<SeqEvent> = b"\x1b[?2026;6h".iter().map(|&b| t.step(b)).collect();
+        assert_eq!(*events.last().unwrap(), SeqEvent::SyncBegin);
+        assert!(t.origin_mode());
     }
 
     /// The hard reset is the one sequence that empties the backend's
@@ -5494,7 +5630,10 @@ mod tests {
         ] {
             assert_eq!(
                 last(switch),
-                SeqEvent::AlternateScreen { leaving },
+                SeqEvent::AlternateScreen {
+                    leaving,
+                    sync: None
+                },
                 "{switch:?}"
             );
         }

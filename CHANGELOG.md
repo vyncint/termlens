@@ -111,21 +111,22 @@ reads that marker.
 - The scroll region and origin mode move the cursor as xterm's do.
   `DECSTBM` homes the cursor to row 0 outside origin mode, where it went
   to the top margin, and a region whose bottom is not below its top is
-  ignored, where it removed the region. `CUD`, `CNL`, `CUU` and `CPL`
-  from outside the region stop at its near margin, where they went on to
-  the screen's edge. `RI` above the region moves the cursor up and
-  scrolls nothing, where at row 0 it scrolled the region down. And `VPA`
-  under origin mode counts from the top margin and stops at the bottom
-  one, where it counted from row 0. A test that expected the old
-  positions should expect xterm's: a program that writes a header with
-  `CSI 3;5 r` then text now draws it at the top-left. (#821)
+  ignored, where it removed the region. `CUU` and `CPL` from below the
+  region stop at its top margin, and `CUD` and `CNL` from above it at its
+  bottom margin, where they went on to the screen's edge. `RI` above the
+  region moves the cursor up and scrolls nothing, where at row 0 it
+  scrolled the region down. And `VPA` under origin mode counts from the
+  top margin and stops at the bottom one, where it counted from row 0. A
+  test that expected the old positions should expect xterm's: a program
+  that writes a header with `CSI 3;5 r` then text now draws it at the
+  top-left. (#821)
 - A switch of screens keeps the cursor, the scroll region and origin
   mode, as xterm's does, which keeps one of each for both screens.
   `CSI ? 1049 h` and `CSI ? 47 h` left the cursor at the top-left of the
   alternate screen with no region and origin mode off, and `CSI ? 47 l`
   put it back where the main screen last had it; `CSI ? 1049 l` still
-  restores the cursor `CSI ? 1049 h` saved. Every child enters through
-  `smcup`, which is `CSI ? 1049 h`, so a test that asserted the cursor at
+  restores the cursor `CSI ? 1049 h` saved. A full-screen program enters
+  through `smcup` (`CSI ? 1049 h`), so a test that asserted the cursor at
   0,0 right after start-up should expect it where the program left it on
   the main screen, or have the program position it first. (#820)
 - At a pending wrap, the motions and edits xterm starts from the cursor's
@@ -136,13 +137,18 @@ reads that marker.
   `FF`, `IND`) and `RI` move from it, so on five columns `abcde`
   `CSI D` `X` is `abcXe` and `abcde` LF `X` puts the `X` under the `e`.
   `HT` and `CHT` there keep the wrap, and so does a resize to a screen no
-  wider, so the next character starts the next row. termlens kept the
-  cursor past the margin: the motions left the wrap pending, `CUB` and
-  `BS` landed a column right of xterm's, `ICH` and `DCH` changed nothing,
-  and the tab motions and a resize cancelled the wrap. A test that
-  expected the next character on the following row after one of the
-  motions or edits, or over the last column after a tab or a resize,
-  should expect xterm's place. (#814)
+  wider, unless it arrives inside an escape sequence (see LIMITATIONS), so
+  the next character starts the next row. A cursor saved at a
+  pending wrap keeps the wrap across any resize, as xterm's save keeps
+  it, so after `DECRC` or `CSI ? 1049 l` the next character starts the
+  row after the save's. termlens kept the cursor past the margin: the
+  motions left the wrap pending, `CUB` and `BS` landed a column right of
+  xterm's, `ICH` and `DCH` changed nothing, and the tab motions and a
+  resize cancelled the wrap, a saved cursor's too. A test that expected
+  the next character on the following row after one of the motions or
+  edits, over the last column after a tab or a resize, or on the save's
+  row after a restore that followed a resize, should expect xterm's
+  place. (#814)
 - A `CSI ? 2026 h` while a synchronized update is open is no new frame,
   as in kitty, which takes it for a no-op. It restarted the frame's clock
   and its printable count, so an application whose drawing helpers open
@@ -262,6 +268,27 @@ reads that marker.
   empty parameter but a sole one was listed as a `0` the application
   never wrote. A `0` it wrote is still listed. A test that expected
   `^[[22;0t` for `CSI 22 ; t` should expect `^[[22;t`. (#827)
+- `DCH` (`CSI P`) with the cursor on the second half of a wide character
+  blanks the first half in the colours in force, as xterm's `DeleteChar`
+  does, and a `DCH` that ends on a first half blanks the second half the
+  same way: `CSI 7 m` `ab漢` `CSI 0 m`, `CSI 4 G`, `CSI P` leaves `ab` in
+  reverse video and a default blank after it. termlens kept the
+  attributes the character was drawn in on that blank, so it read as
+  reverse video, in the grid, `styles:` and the HTML and SVG renderings,
+  and gave the second half's blank the default colours. A test that
+  expected the character's attributes where its first half stood, or the
+  default colours where its second half stood, should expect the colours
+  in force. (#891)
+- `DECRC` (`ESC 8`) under origin mode puts a cursor saved below the
+  scroll region back on the region's bottom margin, as xterm's
+  `CursorRestore` does, and so does the restore of `CSI ? 1049 l`: on
+  five rows, `CSI ? 6 h` `CSI 9 d` `ESC 7` `CSI 2;4 r` `ESC 8` `Z` draws
+  the `Z` on row 3, the region's last. termlens put the cursor back on
+  the saved row, row 4, below the region, though origin mode keeps the
+  cursor inside it. A cursor saved above the region comes back where it
+  was, and one saved at a pending wrap keeps the wrap, as in xterm. A test
+  that expected the cursor below the region after such a restore should
+  expect it on the bottom margin. (#892)
 - An empty regex match at the end of a row is reported one past the
   last cell the text covers, by one rule for every row, as `find` reports
   a match after a wide character: on six columns `find_all_matches($)`
