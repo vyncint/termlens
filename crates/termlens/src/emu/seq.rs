@@ -1394,6 +1394,12 @@ impl SeqTracker {
         self.frame().saved_origin
     }
 
+    /// The origin mode the cursor save of `screen`, 0 for the main screen
+    /// and 1 for the alternate one, holds, on display or not.
+    pub(crate) fn saved_origin_of(&self, screen: usize) -> bool {
+        self.screens[screen].saved_origin
+    }
+
     /// Whether the CSI just completed, a `?` mode list naming `1049`,
     /// names `47` before it: vt100 then switches screens first, and the
     /// save `1049` makes goes to the alternate screen's slot.
@@ -1403,6 +1409,17 @@ impl SeqTracker {
             .iter()
             .position(|&mode| mode == 1049)
             .is_some_and(|at| modes[..at].contains(&47))
+    }
+
+    /// Whether the CSI just completed, a `?` mode list naming `1049`,
+    /// names `6` before it: vt100 then homes the cursor that `1049`'s set
+    /// saves.
+    pub(crate) fn names_6_before_1049(&self) -> bool {
+        let modes = &self.csi_frame_modes[..usize::from(self.csi_frame_mode_count)];
+        modes
+            .iter()
+            .position(|&mode| mode == 1049)
+            .is_some_and(|at| modes[..at].contains(&6))
     }
 
     /// Whether the CSI just completed, a `?` mode list naming `1049`,

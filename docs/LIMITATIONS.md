@@ -36,9 +36,12 @@ CHANGELOG entry.
   as vt100 applies it, and settled when the main screen is back: a taller
   screen there gains blank rows above the text, a row the resize pushed is
   read at the width the screen has by then, and a row it pulled back and
-  pushed again keeps the text it was first copied with (#678, #684). Any
-  other resize is settled as it is made. The main screen is brought on
-  display for it with bytes, and bytes would cut the open sequence.
+  pushed again keeps the text it was first copied with (#678, #684). A
+  cursor the main screen saved at a pending wrap keeps its row through
+  such a resize, where xterm moves it down by the rows a taller screen
+  pulls back out of history. Any other resize is settled as it is made.
+  The main screen is brought on display for it with bytes, and bytes
+  would cut the open sequence.
 
 ## Character sets, modes and tab stops
 
@@ -106,11 +109,13 @@ CHANGELOG entry.
   where xterm keeps the wrap pending there and the next character starts
   the next row. A resize to a wider screen leaves the cursor a column past
   the old last one, where xterm keeps it on that column with the wrap
-  pending. A `DECRC` after a resize puts back a cursor saved at a pending
-  wrap with the wrap gone: the backend clamps its saved cursor and does
-  not expose it, so termlens cannot tell such a save from another. And a
-  `BS` or a line feed inside an escape sequence, which a terminal carries
-  out in passing, leaves the wrap as the backend has it.
+  pending. A cursor saved at a pending wrap keeps the wrap across any
+  resize, as xterm's save does, but after a wider one it comes back past
+  the new last column, where xterm puts it on the old last one: the next
+  character starts the next row in both, and a motion or a position
+  report before it starts from another column. And a `BS` or a line feed
+  inside an escape sequence, which a terminal carries out in passing,
+  leaves the wrap as the backend has it.
 - **A switch of screens keeps the cursor, the scroll region and origin
   mode**, as xterm's does: `?1049h`, `?47h` and `?47l` leave the cursor
   where it was, and `?1049l` restores the one `?1049h` saved. Two cases
@@ -284,10 +289,11 @@ CHANGELOG entry.
   paste, mouse tracking and its encoding, focus reporting, the tab stops
   and the alternate screen, which xterm resets only on `RIS`. The keypad
   mode is not modelled. A reset taken at a pending wrap keeps the wrap,
-  and so does the cursor it saves, as in xterm: after a `DECRC` the next
-  character starts the second row. The backend holds that save at the
-  end of the top row rather than its start, so a cursor motion or a
-  position report made before that character starts from there.
+  and so does the cursor it saves, as in xterm, a resize since included:
+  after a `DECRC` the next character starts the second row. The backend
+  holds that save at the end of the top row rather than its start, so a
+  cursor motion or a position report made before that character starts
+  from there.
 - **Two SGR style attributes are not modelled.** Overline (`SGR 53`) and
   double underline (`SGR 21`) do not reach [`Style`](https://docs.rs/termlens/latest/termlens/struct.Style.html),
   so `with_styles()` cannot distinguish those attributes from a plain cell.

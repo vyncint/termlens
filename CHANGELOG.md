@@ -137,13 +137,17 @@ reads that marker.
   `FF`, `IND`) and `RI` move from it, so on five columns `abcde`
   `CSI D` `X` is `abcXe` and `abcde` LF `X` puts the `X` under the `e`.
   `HT` and `CHT` there keep the wrap, and so does a resize to a screen no
-  wider, so the next character starts the next row. termlens kept the
-  cursor past the margin: the motions left the wrap pending, `CUB` and
-  `BS` landed a column right of xterm's, `ICH` and `DCH` changed nothing,
-  and the tab motions and a resize cancelled the wrap. A test that
-  expected the next character on the following row after one of the
-  motions or edits, or over the last column after a tab or a resize,
-  should expect xterm's place. (#814)
+  wider, so the next character starts the next row. A cursor saved at a
+  pending wrap keeps the wrap across any resize, as xterm's save keeps
+  it, so after `DECRC` or `CSI ? 1049 l` the next character starts the
+  row after the save's. termlens kept the cursor past the margin: the
+  motions left the wrap pending, `CUB` and `BS` landed a column right of
+  xterm's, `ICH` and `DCH` changed nothing, and the tab motions and a
+  resize cancelled the wrap, a saved cursor's too. A test that expected
+  the next character on the following row after one of the motions or
+  edits, over the last column after a tab or a resize, or on the save's
+  row after a restore that followed a resize, should expect xterm's
+  place. (#814)
 - A `CSI ? 2026 h` while a synchronized update is open is no new frame,
   as in kitty, which takes it for a no-op. It restarted the frame's clock
   and its printable count, so an application whose drawing helpers open
