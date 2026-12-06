@@ -31,7 +31,7 @@ use crate::screen::{MouseMode, Screen};
 use crate::spawn::{spawn_child, PtyChild};
 use crate::utf8::Utf8Sanitizer;
 use crate::wait::{
-    deadline_after, next_backoff, Check, Expired, Monitor, INITIAL_BACKOFF, POLL_CAP,
+    deadline_after, next_backoff, Check, Expired, Monitor, Owed, INITIAL_BACKOFF, POLL_CAP,
 };
 
 /// How long `wait_exit` keeps draining PTY output after the child has been
@@ -5210,8 +5210,9 @@ impl Terminal {
     /// predicate followed by a whole-screen snapshot.
     ///
     /// A snapshot holds the lock the reader needs for every read, so output
-    /// can wait unread while one is taken, and nothing counts as still
-    /// while the reader holds bytes it has not applied (#893). On a grid
+    /// can wait unread while one is taken: the bytes the reader holds when
+    /// the picture is found still are waited for, and the picture counts as
+    /// still only if they leave it as it was (#893). On a grid
     /// large enough that one snapshot costs 5 ms or more (the table under
     /// [`TerminalBuilder::size`]), the next is put off until as long again
     /// has passed, as [`wait_until`](Self::wait_until) puts off its
@@ -5256,6 +5257,9 @@ impl Terminal {
         // one puts the next off as `wait_until` puts off its evaluations
         // (#854).
         let mut taken = Some((Instant::now(), began.elapsed()));
+        // The bytes the reader held when the picture was found still (#893),
+        // owed until applied: see `Owed`.
+        let mut owed = Owed::default();
         loop {
             self.exit_watch
                 .tick(&mut self.child, &mut self.exit_status, &mut guard);
@@ -5280,6 +5284,7 @@ impl Terminal {
                 taken = Some((Instant::now(), began.elapsed()));
                 if !now.same_picture(&last) {
                     since = guard.last_activity;
+                    owed.clear();
                 }
                 // Always the newest observation, so the screen handed back
                 // carries current counters even when the picture is old.
@@ -5289,17 +5294,22 @@ impl Terminal {
                 return Ok(last);
             }
             let held = since.elapsed();
-            // While this wait holds the lock nothing can be read, so time
-            // can pass with the picture unchanged and bytes waiting: a
+            // While this wait holds the lock nothing can be applied, so
+            // time can pass with the picture unchanged and bytes waiting: a
             // snapshot of a large grid outlasted `quiet`, and that alone
-            // read as stillness (#893). Bytes the reader holds and has not
-            // applied are output, not stillness.
+            // read as stillness (#893). Bytes the reader held when the
+            // picture was found still are output that may change it, so it
+            // has settled only once they are applied and leave it as it
+            // was. Bytes taken in since came after the stillness found, and
+            // are not waited for: output that never pauses always has some
+            // held, and output that changes no cell, a bell rung in a loop,
+            // must still settle.
             if put_off.is_none()
                 && held >= quiet
-                && !self.shared.input_held()
                 && !guard.emu.mid_sequence()
                 && !guard.utf8_pending
                 && !guard.emu.in_sync_update()
+                && self.shared.input_settled(&mut owed)
             {
                 return Ok(last);
             }
