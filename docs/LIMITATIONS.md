@@ -31,6 +31,14 @@ CHANGELOG entry.
   own: RIS and ED 3 (`CSI 3 J`, which `clear` sends, and its `CSI ? 3 J`
   and `CSI 3:1 J` spellings) empty a terminal's scrollback, and termlens
   keeps the rows it had already retained.
+- With the main screen on display, a resize that pushes rows into history
+  or pulls them back moves a saved cursor with the text, so `ESC 8`
+  returns to a different row than in xterm, which moves only the cursor
+  and leaves the save where it was (it moves the main screen's save only
+  while the alternate screen is up): after a cursor saved above the bottom
+  row, at a pending wrap or not, and a screen a row shorter with the
+  cursor on the bottom row, termlens restores it a row higher, on the row
+  its text moved to.
 - A `resize` that arrives while the alternate screen is up **and** a read
   has left an escape sequence open is applied to the main screen behind it
   as vt100 applies it, and settled when the main screen is back: a taller
