@@ -143,6 +143,44 @@ reads that marker.
   expected the next character on the following row after one of the
   motions or edits, or over the last column after a tab or a resize,
   should expect xterm's place. (#814)
+- A `CSI ? 2026 h` while a synchronized update is open is no new frame,
+  as in kitty, which takes it for a no-op. It restarted the frame's clock
+  and its printable count, so an application whose drawing helpers open
+  an update inside one it opened itself reported, for Begin, ten
+  characters, 300 ms, Begin, two characters, End, a repaint of 4µs and
+  two characters. A `FrameTiming` now spans from the first Begin to the
+  End; a test that expected a nested Begin to start the measurement over
+  should expect the whole update. (#838)
+- An erase (`ED`, `EL`, `ECH`, `DECSED`, `DECSEL`) gives the cells it
+  clears the colours in force and nothing else, as xterm's `ClearCells`
+  does. They took every attribute in force, so `CSI 7m` ` title `
+  `CSI K`, the usual title bar, read as reverse video across the whole
+  row, and a cleared row under `CSI 5;8m` blinked and was concealed, in
+  the grid, `styles:` and the HTML and SVG renderings. A test that
+  expected a bold, underlined, reverse, blinking, concealed or struck
+  cell where the application erased should expect the colours alone, and
+  one that held a highlight to the whole row should draw it there.
+  (#817)
+- What a scroll brings in takes the colours in force, as xterm fills it
+  for the `bce` that `xterm-256color` declares: the row a line feed,
+  `IND` or `NEL` scrolls in at the bottom margin, or `RI` at the top, the
+  rows `IL`, `DL`, `SU` and `SD` bring in, and the cells `ICH` and `DCH`
+  do. They were default, so a program drawing on a coloured background
+  that scrolled its region or inserted a line showed a default-coloured
+  stripe in the grid, `styles:` and the renderings. A test that expected
+  default cells there should expect the colours in force. A row a
+  character's own wrap scrolls in is still default past the character
+  (see LIMITATIONS). (#818)
+- A cursor save (`ESC 7`, `CSI ? 1049 h`, and the one `DECSTR` makes)
+  keeps the attributes and colours per screen, as xterm keeps a save per
+  screen, and the alternate screen's saved position outlives the next
+  `CSI ? 1049 h`. Both screens shared one slot for them, so a full-screen
+  program that saved the cursor while it drew handed its colours and
+  attributes to whatever the shell printed after it exited, a `DECRC` on
+  the main screen restored what the alternate screen saved last, and a
+  restore after a second `CSI ? 1049 h` went to the top-left. A test that
+  expected text after a full-screen program exits in the colours that
+  program saved should expect the main screen's own. (#819)
 - A kitty control block that repeats a key is read with the key's last
   value, as kitty reads it: `a=t,…,a=T` transmits and places,
   `a=T,c=3,…,c=5` covers five columns, `a=q,…,a=T` is a transmission and

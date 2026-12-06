@@ -87,6 +87,25 @@ pub(crate) struct Vt100Emulator {
     /// feed. A line feed or a backspace is read against the grid, which
     /// splits the feed, only when this is clear (#814).
     wrap_settled: bool,
+    /// The cursor save of each screen, main then alternate, as xterm keeps
+    /// one per screen (`screen->sc[screen->whichBuf]`, cursor.c 419):
+    /// vt100 keeps the position per grid but the rendition in one slot for
+    /// both, and clears the alternate grid's position on `CSI ? 1049 h`
+    /// (#819). `None` with nothing saved, which restores the defaults.
+    saved: [Option<SavedCursor>; 2],
+}
+
+/// What a cursor save keeps that vt100 does not keep per screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedCursor {
+    /// The primary parser's rendition, as `attributes_formatted` writes it.
+    primary: String,
+    /// The shadow's, its carriers (`emu/shadow.rs`).
+    shadow: String,
+    /// Where vt100 saved the cursor: row and raw column, one past the last
+    /// for a pending wrap. Read back only for the alternate screen, whose
+    /// save vt100 forgets on the way in.
+    at: (u16, u16),
 }
 
 /// The images a logged kitty escape names, as its [`Placement`] carried
@@ -161,6 +180,7 @@ impl Vt100Emulator {
             cell_size: None,
             staged: Vec::new(),
             origin_owed: [false; 2],
+            saved: [None, None],
             wrap_settled: false,
         }
     }
@@ -939,6 +959,220 @@ impl Vt100Emulator {
         self.parser.process(primary.as_bytes());
         self.shadow.feed_verbatim(shadow.as_bytes());
     }
+
+    /// Carry `erase` out again, from where the erase just carried out left
+    /// the cursor, in the colours in force alone, when more than colours is
+    /// in force.
+    ///
+    /// xterm's `ClearCells` gives what it clears `TERM_COLOR_FLAGS`, the
+    /// colours and nothing else (screen.c 863), and every erase goes
+    /// through it; vt100's `Cell::clear` stores the whole rendition, and
+    /// the shadow did the same with its carriers, so `CSI 7m title CSI K`
+    /// read as a reverse bar across the row (#817). The erase is carried
+    /// out again rather than ahead of time because only its final byte
+    /// says it is one, and by then the parsers may be inside it. The
+    /// second pass clears what the first did: the cursor is where the
+    /// first left it, or, from a pending wrap, on the last column, where
+    /// the settling `ECH` cleared the one cell more. Each parser is handed
+    /// its own SGR, as in [`redraw_last_column`](Self::redraw_last_column),
+    /// then its own attributes back.
+    fn erase_in_colours(&mut self, erase: &str) {
+        let screen = self.parser.screen();
+        let more_than_colours = screen.bold()
+            || screen.dim()
+            || screen.italic()
+            || screen.underline()
+            || screen.inverse();
+        if more_than_colours || self.shadow.has_attributes() {
+            self.in_colours(erase);
+        }
+    }
+
+    /// Carry out `ops` in each parser, the primary in the colours in force
+    /// alone and the shadow with no carrier, then hand each its own
+    /// attributes back. `ops` must be complete sequences that draw no
+    /// character, so they shape both grids alike.
+    fn in_colours(&mut self, ops: &str) {
+        let screen = self.parser.screen();
+        let primary = format!(
+            "{}{ops}{}",
+            colours_sgr(screen.fgcolor(), screen.bgcolor()),
+            screen.attributes_formatted()
+        );
+        self.parser.process(primary.as_bytes());
+        self.shadow.run_plain(ops);
+    }
+
+    /// What a cursor save now keeps that vt100 does not keep per screen:
+    /// both parsers' renditions, and where the cursor is.
+    fn cursor_save(&self) -> SavedCursor {
+        let screen = self.parser.screen();
+        SavedCursor {
+            primary: screen.attributes_formatted(),
+            shadow: self.shadow.attributes(),
+            at: screen.cursor_position(),
+        }
+    }
+
+    /// Hand each parser the rendition the screen on display saved, or the
+    /// defaults with nothing saved, as xterm restores from a zeroed save,
+    /// over what vt100 restored from the slot it shares between screens
+    /// (#819). Called after the restore, which moved the cursor already.
+    fn restore_rendition(&mut self) {
+        let screen = usize::from(self.parser.screen().alternate_screen());
+        let (primary, shadow) = self.saved[screen]
+            .as_ref()
+            .map_or(("\x1b[0m", "\x1b[0m"), |saved| {
+                (saved.primary.as_str(), saved.shadow.as_str())
+            });
+        self.parser.process(primary.as_bytes());
+        self.shadow.feed_verbatim(shadow.as_bytes());
+    }
+
+    /// Settle a `CSI ? 1049 h` just carried out, given the screen it was
+    /// written on and what a save held just before it. vt100 saved the
+    /// cursor before it switched, into the slot it shares, so `save` goes
+    /// into the slot of the screen it was written on, as xterm's
+    /// `CursorSave` does. And vt100 cleared the alternate grid, saved
+    /// position with it, where xterm's `ToAlternate` leaves the alternate
+    /// screen's save alone, so the position that screen saved last is
+    /// saved there again: the cursor is put on it, saved, and put back. A
+    /// position a resize has since cut is brought inside the grid.
+    ///
+    /// The save is made with origin mode off, as the cleared grid saved
+    /// it and as the tracker holds it, even where the same mode list set
+    /// origin mode after the switch (`CSI ? 1049 ; 6 h`): vt100 saves the
+    /// mode with the position.
+    fn enter_1049(&mut self, from: usize, save: SavedCursor) {
+        self.saved[from] = Some(save);
+        let Some((row, col)) = self.saved[1].as_ref().map(|saved| saved.at) else {
+            return;
+        };
+        let screen = self.parser.screen();
+        let (rows, cols) = size(screen);
+        let (here_row, here_col) = screen.cursor_position();
+        let origin = self.tracker.origin_mode();
+        if origin {
+            self.feed(b"\x1b[?6l");
+        }
+        self.place_cursor(row.min(rows - 1), col.min(cols));
+        self.feed(b"\x1b7");
+        if origin {
+            self.feed(b"\x1b[?6h");
+        }
+        self.place_cursor(here_row, here_col);
+    }
+
+    /// Whether a colour is in force on the grid: what xterm fills a row or
+    /// cell a scroll or an insert brings in with (`TERM_COLOR_FLAGS` and
+    /// the colour pair, screen.c 1096 and 863), and vt100 does not (#818).
+    fn colours_in_force(&self) -> bool {
+        let screen = self.parser.screen();
+        screen.fgcolor() != ::vt100::Color::Default || screen.bgcolor() != ::vt100::Color::Default
+    }
+
+    /// Whether a line feed now scrolls a row in that must be filled: the
+    /// cursor is on the bottom margin, inside the region, where vt100's
+    /// `row_inc_scroll` scrolls, and a colour is in force.
+    fn scrolls_at_line_feed(&self) -> bool {
+        let row = self.parser.screen().cursor_position().0;
+        self.colours_in_force()
+            && row == self.tracker.bottom_margin()
+            && self.tracker.in_scroll_region(row)
+    }
+
+    /// Fill rows `first` to `last` of the grid on display, inclusive, with
+    /// the colours in force, as xterm's `ScrnClearLines` fills the rows a
+    /// scroll, `IL` or `DL` brings in (#818). `VPA` moves the cursor to
+    /// each and back, since vt100 reads it as an absolute row whatever
+    /// origin mode says, and keeps the column, a pending wrap included.
+    fn fill_rows(&mut self, first: u16, last: u16) {
+        if !self.colours_in_force() || first > last {
+            return;
+        }
+        let row = self.parser.screen().cursor_position().0;
+        if (first, last) == (row, row) {
+            // A line feed's row, the common case, needs no move.
+            self.in_colours("\x1b[2K");
+            return;
+        }
+        let mut ops = String::new();
+        for fill in first..=last {
+            ops.push_str(&format!("\x1b[{}d\x1b[2K", fill + 1));
+        }
+        ops.push_str(&format!("\x1b[{}d", row + 1));
+        self.in_colours(&ops);
+    }
+
+    /// Fill what the `IL`, `DL`, `SU` or `SD` that just ended on `b`
+    /// brought in, with the colours in force, as xterm does (#818): vt100
+    /// brings in default rows. Computed as vt100 carried it out, from the
+    /// cursor after it, which none of them moves but `IL` and `DL`'s
+    /// carriage return.
+    fn fill_shifted(&mut self, b: u8) {
+        let Some(count) = self.tracker.shift_written(b) else {
+            return;
+        };
+        if !self.colours_in_force() {
+            return;
+        }
+        let row = self.parser.screen().cursor_position().0;
+        let (top, bottom) = (self.tracker.top_margin(), self.tracker.bottom_margin());
+        let region = bottom - top + 1;
+        match b {
+            b'L' | b'M' if self.tracker.in_scroll_region(row) => {
+                let moved = count.min(bottom - row + 1);
+                if b == b'L' {
+                    self.fill_rows(row, row + moved - 1);
+                } else {
+                    self.fill_rows(bottom + 1 - moved, bottom);
+                }
+            }
+            b'S' => self.fill_rows(bottom + 1 - count.min(region), bottom),
+            b'T' => self.fill_rows(top, top + count.min(region) - 1),
+            _ => {}
+        }
+    }
+
+    /// Fill what a [`Motion`] just carried out brought in, with the colours
+    /// in force, as xterm does (#818): the cells `ICH` and `DCH` shift in,
+    /// which [`carry_out`](Self::carry_out) leaves the cursor on the
+    /// column of, and the row a line feed or `RI` scrolls in. `row` is the
+    /// cursor's row before the motion, and `scrolls` whether a line feed
+    /// scrolled from there.
+    fn fill_motion(&mut self, motion: Motion, row: u16, scrolls: bool) {
+        if !self.colours_in_force() {
+            return;
+        }
+        let (_, col) = self.parser.screen().cursor_position();
+        let (_, cols) = size(self.parser.screen());
+        match motion {
+            // `Row::insert` and `Row::remove` move the cells from the
+            // cursor's column on, which `carry_out` has put on the grid.
+            Motion::InsertChars(n) if col < cols => {
+                self.in_colours(&format!("\x1b[{}X", n.min(cols - col)));
+            }
+            Motion::DeleteChars(n) if col < cols => {
+                let width = n.min(cols - col);
+                self.in_colours(&format!(
+                    "\x1b[{}G\x1b[{width}X\x1b[{}G",
+                    cols - width + 1,
+                    col + 1
+                ));
+            }
+            Motion::LineFeed if scrolls => {
+                let bottom = self.tracker.bottom_margin();
+                self.fill_rows(bottom, bottom);
+            }
+            // At the top margin `RI` scrolls the region down; above it
+            // `carry_out` moves the cursor alone, and below it nothing
+            // scrolls.
+            Motion::ReverseIndex if row == self.tracker.top_margin() => {
+                self.fill_rows(row, row);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The final byte a DECSCUSR with a sub-parameter reaches vt100 with: one
@@ -974,6 +1208,21 @@ fn widens(contents: &str) -> bool {
     use unicode_width::UnicodeWidthStr as _;
     let base = if contents.is_empty() { " " } else { contents };
     contents.len() < 18 && format!("{base}{}", crate::width::VS16).width() > 1
+}
+
+/// The SGR that sets the primary parser's attributes to the colours `fg`
+/// and `bg` alone, from a reset, as vt100 reads them back.
+fn colours_sgr(fg: ::vt100::Color, bg: ::vt100::Color) -> String {
+    let mut sgr = String::from("\x1b[0");
+    for (color, base) in [(fg, 38), (bg, 48)] {
+        match color {
+            ::vt100::Color::Default => {}
+            ::vt100::Color::Idx(i) => sgr.push_str(&format!(";{base};5;{i}")),
+            ::vt100::Color::Rgb(r, g, b) => sgr.push_str(&format!(";{base};2;{r};{g};{b}")),
+        }
+    }
+    sgr.push('m');
+    sgr
 }
 
 /// The SGR that sets `cell`'s attributes on the primary parser, from a
@@ -1067,7 +1316,7 @@ impl Vt100Emulator {
                 // continuation flag onto the inserted blank instead, and
                 // the character stayed whole on the far side of it (#822).
                 // So the character is erased first, by `ECH` from its first
-                // half in the attributes in force, and the `ICH` follows,
+                // half in the colours in force, and the `ICH` follows,
                 // from the last column at a pending wrap (#814).
                 let splits = at > 0
                     && screen
@@ -1077,6 +1326,9 @@ impl Vt100Emulator {
                     self.feed(CSI_IGNORED);
                     if splits {
                         self.feed(format!("\x1b[{at}G\x1b[2X").as_bytes());
+                        // In the colours alone, as `ClearInLine2` clears
+                        // through `ClearCells` (#817).
+                        self.erase_in_colours("\x1b[2X");
                     }
                     self.feed(format!("\x1b[{}G\x1b[{n}@", at + 1).as_bytes());
                 } else {
@@ -1221,15 +1473,55 @@ impl Emulator for Vt100Emulator {
         // Where the bytes a reservation or a selector already accounted for
         // end, so each character is looked at once.
         let mut run_until = 0;
+        // Whether a sequence may have changed the colours since the grid
+        // was last read for a line feed: what decides whether the next line
+        // feed must split the feed to read them (#818). A stream with no
+        // colour in force and no escape since never splits; one the last
+        // read left inside a sequence may end it with no ESC in this one.
+        let mut unsettled = self.tracker.mid_sequence();
         // Nothing outside a read is tracked, so a read starts unsettled.
         self.wrap_settled = false;
         for (i, &byte) in bytes.iter().enumerate() {
+            if byte == 0x1b {
+                unsettled = true;
+            }
             // A resize inside a sequence ended origin mode in the tracker
             // and owes it to vt100, where the sequence has ended (#826).
             if self.origin_owed != [false; 2] && !self.tracker.mid_sequence() {
                 self.feed_staged(&bytes[fed..i]);
                 fed = i;
                 self.end_origin_mode();
+            }
+            // A line feed at the bottom margin scrolls a row in, which xterm
+            // fills with the colours in force and vt100 leaves default
+            // (#818). Whether it scrolls is the cursor's, so what came
+            // before it is fed first; when it does, it is fed too and the
+            // row filled. VT and FF are line feeds to both. One inside an
+            // escape is left alone: the parsers are in the sequence there.
+            // The grid's colours are as of the last feed, so with no escape
+            // since and none in force, there is nothing to read.
+            //
+            // A line feed with a wrap possibly pending is the `Motion` arm's,
+            // which carries it out and fills from there; this one handles
+            // the line feed that arm leaves to the bulk feed (#814). The
+            // feed here leaves the wrap as it was, since what it fed was
+            // read for it already.
+            if matches!(byte, b'\n' | 0x0b | 0x0c)
+                && !self.tracker.mid_sequence()
+                && (unsettled || self.colours_in_force())
+            {
+                let settled = self.wrap_settled;
+                self.feed_staged(&bytes[fed..i]);
+                self.wrap_settled = settled;
+                fed = i;
+                unsettled = false;
+                if settled && self.scrolls_at_line_feed() {
+                    self.feed(&bytes[i..=i]);
+                    self.wrap_settled = true;
+                    fed = i + 1;
+                    let bottom = self.tracker.bottom_margin();
+                    self.fill_rows(bottom, bottom);
+                }
             }
             // A character is handled at the live cursor, with everything
             // owed to the grid fed first, wherever it falls in the read:
@@ -1319,6 +1611,16 @@ impl Emulator for Vt100Emulator {
                     self.feed_staged(&bytes[fed..=i]);
                     fed = i + 1;
                     self.soft_reset();
+                    // The replay ends in a save, into the slot of the screen
+                    // on display, as xterm's soft reset saves (charproc.c
+                    // 14559): the defaults, at the top-left (#819). A save
+                    // the replay made pending wrap there is kept as the
+                    // top-left, where xterm's keeps the wrap flag too.
+                    let screen = usize::from(self.parser.screen().alternate_screen());
+                    self.saved[screen] = Some(SavedCursor {
+                        at: (0, 0),
+                        ..self.cursor_save()
+                    });
                     None
                 }
                 SeqEvent::HardReset => {
@@ -1327,6 +1629,7 @@ impl Emulator for Vt100Emulator {
                     self.frame_started = None;
                     self.feed_history_reset(&bytes[fed..i], &bytes[i..=i], true);
                     fed = i + 1;
+                    self.saved = [None, None];
                     None
                 }
                 SeqEvent::ScrollbackErased => {
@@ -1356,9 +1659,34 @@ impl Emulator for Vt100Emulator {
                     self.feed_staged(&bytes[fed..i]);
                     let screen = self.parser.screen();
                     let before = (screen.cursor_position(), screen.alternate_screen());
+                    let save = self.cursor_save();
                     self.feed_staged(&bytes[i..=i]);
                     fed = i + 1;
                     self.carry_across_switch(before, leaving);
+                    // `1049` saves the cursor on the way in, into the slot
+                    // of the screen it leaves, and restores the main
+                    // screen's on the way out (charproc.c 7732-7741), in
+                    // the slots kept here (#819).
+                    if self.tracker.named_1049() {
+                        if leaving {
+                            self.restore_rendition();
+                        } else {
+                            self.enter_1049(usize::from(before.1), save);
+                        }
+                    }
+                    None
+                }
+                SeqEvent::CursorSaved => {
+                    self.feed_staged(&bytes[fed..=i]);
+                    fed = i + 1;
+                    let screen = usize::from(self.parser.screen().alternate_screen());
+                    self.saved[screen] = Some(self.cursor_save());
+                    None
+                }
+                SeqEvent::CursorRestored => {
+                    self.feed_staged(&bytes[fed..=i]);
+                    fed = i + 1;
+                    self.restore_rendition();
                     None
                 }
                 SeqEvent::Tabs(op) => {
@@ -1379,6 +1707,13 @@ impl Emulator for Vt100Emulator {
                     if self.tracker.in_scroll_region(row) {
                         self.feed(b"\r");
                     }
+                    self.fill_shifted(byte);
+                    None
+                }
+                SeqEvent::Shifted => {
+                    self.feed_staged(&bytes[fed..=i]);
+                    fed = i + 1;
+                    self.fill_shifted(byte);
                     None
                 }
                 SeqEvent::Erased => {
@@ -1406,6 +1741,9 @@ impl Emulator for Vt100Emulator {
                         let (_, cols) = size(self.parser.screen());
                         self.feed(format!("\x1b[{cols}G\x1b[X").as_bytes());
                     }
+                    if let Some(erase) = self.tracker.erase_written_plain(byte) {
+                        self.erase_in_colours(&erase);
+                    }
                     None
                 }
                 SeqEvent::Repeat { glyph, count } => {
@@ -1431,8 +1769,13 @@ impl Emulator for Vt100Emulator {
                     self.feed_staged(&bytes[fed..i]);
                     self.feed(ESC_IGNORED);
                     fed = i + 1;
+                    let scrolls = self.scrolls_at_line_feed();
                     self.cancel_pending_wrap();
                     self.feed(if next_line { b"\r\n" } else { b"\n" });
+                    if scrolls {
+                        let bottom = self.tracker.bottom_margin();
+                        self.fill_rows(bottom, bottom);
+                    }
                     None
                 }
                 // A line feed or a backspace with no wrap pending is vt100's
@@ -1441,7 +1784,10 @@ impl Emulator for Vt100Emulator {
                 SeqEvent::Motion(motion) => {
                     self.feed_staged(&bytes[fed..i]);
                     fed = i + 1;
+                    let row = self.parser.screen().cursor_position().0;
+                    let scrolls = motion == Motion::LineFeed && self.scrolls_at_line_feed();
                     self.carry_out(motion, &bytes[i..=i]);
+                    self.fill_motion(motion, row, scrolls);
                     None
                 }
                 SeqEvent::None => None,
@@ -2259,6 +2605,248 @@ mod tests {
         assert!(s.cell(0, 6).unwrap().style().strikethrough, "{s}");
     }
 
+    /// `stream` on a `rows` x `cols` screen, fed whole and a character at a
+    /// time, as the `styles:` block of the text format, which names the
+    /// grid's attributes and the shadow's (blink, conceal, strikethrough)
+    /// alike. The two feeds must agree on everything a snapshot shows.
+    fn styles_of(rows: u16, cols: u16, stream: &str) -> String {
+        let (whole, bytewise) = whole_and_bytewise(rows, cols, 0, stream.as_bytes());
+        assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+        let text = whole.snapshot().with_styles().to_string();
+        text.split("\n\nstyles:\n").nth(1).unwrap().to_owned()
+    }
+
+    /// An erase gives the cells it clears the colours in force and nothing
+    /// else, as xterm's `ClearCells` does (`TERM_COLOR_FLAGS`, screen.c
+    /// 863), in the grid and in the shadow alike: #817's table, then the
+    /// selective forms, an erase at a pending wrap, and the attributes
+    /// back in force for what is drawn after.
+    #[test]
+    fn an_erase_keeps_only_the_colours_in_force() {
+        for (rows, stream, styles) in [
+            (2, "\x1b[7m title \x1b[K", "0: 0-6 reverse"),
+            (3, "top\r\n\x1b[1;3;4;5;8m\x1b[J", "(none)"),
+            (2, "abcdef\r\x1b[9;44m\x1b[3X", "0: 0-2 bg=4"),
+            (2, "abcdef\x1b[4m\x1b[1K", "(none)"),
+            (2, "\x1b[7m title \x1b[?K", "0: 0-6 reverse"),
+            (3, "top\r\n\x1b[5;8m\x1b[?2J", "(none)"),
+            (2, "\x1b[2;41mab\x1b[2K", "0: 0-11 bg=1"),
+            (2, "\x1b[1;32mab\x1b[K", "0: 0-1 fg=2 bold; 2-11 fg=2"),
+            (
+                2,
+                "\x1b[7;9mtwelve chars\x1b[K",
+                "0: 0-10 reverse strikethrough",
+            ),
+            (2, "\x1b[7;5m ab\x1b[Kcd", "0: 0-4 blink reverse"),
+        ] {
+            let stream = format!("{stream}\x1b[0m");
+            assert_eq!(styles_of(rows, 12, &stream), styles, "{stream:?}");
+        }
+    }
+
+    /// What a scroll, `IL`, `DL`, `ICH`, `DCH`, `SU` or `SD` brings in is
+    /// filled with the colours in force, as xterm fills it (BCE, the `bce`
+    /// that `xterm-256color` declares): #818's table on an 8x3 screen,
+    /// then the same inside a region and under origin mode, `IND`, `NEL`,
+    /// a scroll from a pending wrap, a foreground colour alone, and the
+    /// attributes left in force for what is drawn after, in both parsers.
+    #[test]
+    fn what_a_scroll_or_an_insert_brings_in_takes_the_colours_in_force() {
+        for (stream, styles) in [
+            ("a\r\nb\r\nc\x1b[44m\r\nd", "2: 0-7 bg=4"),
+            ("a\r\nb\x1b[H\x1b[44m\x1bM", "0: 0-7 bg=4"),
+            ("a\r\nb\x1b[44m\x1b[S", "2: 0-7 bg=4"),
+            ("a\r\nb\x1b[H\x1b[44m\x1b[L", "0: 0-7 bg=4"),
+            ("a\r\nb\x1b[H\x1b[44m\x1b[M", "2: 0-7 bg=4"),
+            ("abcdef\r\x1b[44m\x1b[2@", "0: 0-1 bg=4"),
+            ("abcdef\r\x1b[44m\x1b[2P", "0: 6-7 bg=4"),
+            // From a pending wrap and on a wide character's second half,
+            // where the edit is carried out from the last column and the
+            // character erased first (#814, #822), in the colours alone.
+            ("abcdefgh\x1b[44m\x1b[2@", "0: 7 bg=4"),
+            ("abcdefgh\x1b[44m\x1b[2P", "0: 7 bg=4"),
+            ("\u{6f22}x\x1b[2G\x1b[7;44m\x1b[@", "0: 0-2 bg=4"),
+            // Above the region `RI` moves the cursor and scrolls nothing.
+            ("\x1b[2;3r\x1b[H\x1b[44m\x1bM", "(none)"),
+            // The rest of #818's sequences, and the counts.
+            ("a\x1b[44m\x1b[2T", "0: 0-7 bg=4\n1: 0-7 bg=4"),
+            ("a\x1b[44m\x1b[9S", "0: 0-7 bg=4\n1: 0-7 bg=4\n2: 0-7 bg=4"),
+            (
+                "\x1b[2;3r\x1b[2H\x1b[44m\x1b[5L",
+                "1: 0-7 bg=4\n2: 0-7 bg=4",
+            ),
+            ("\x1b[1;2r\x1b[3H\x1b[44m\x1b[L", "(none)"),
+            ("\x1b[2;3r\x1b[?6h\x1b[2H\x1b[44m\n", "2: 0-7 bg=4"),
+            ("\x1b[2;3r\x1b[?6h\x1b[44m\x1bM", "1: 0-7 bg=4"),
+            ("a\r\nb\r\nc\x1b[44m\x1bD", "2: 0-7 bg=4"),
+            ("a\r\nb\r\nc\x1b[44m\x1bEd", "2: 0-7 bg=4"),
+            ("a\r\nb\r\nc\x1b[32m\x0b", "2: 0-7 fg=2"),
+            ("a\r\nb\r\nc\x1b[32m\x0cd", "2: 0-7 fg=2"),
+            ("\x1b[3Habcdefgh\x1b[44m\n", "2: 0-7 bg=4"),
+            (
+                "a\r\nb\r\nc\x1b[1;5;44m\r\nd",
+                "2: 0 bg=4 bold blink; 1-7 bg=4",
+            ),
+        ] {
+            let stream = format!("{stream}\x1b[0m");
+            assert_eq!(styles_of(3, 8, &stream), styles, "{stream:?}");
+        }
+        // A line feed reads the grid's colours only after an escape or with
+        // a colour in force; a read that ends inside the SGR leaves the
+        // next one to end it with no ESC of its own. Cut in two everywhere.
+        let stream = b"a\r\nb\r\nc\r\nd\x1b[44m\r\ne\x1b[0m\r\nf";
+        let whole = emu_fed_in_pieces(stream, &[]);
+        for cut in 1..stream.len() {
+            let cut_emu = emu_fed_in_pieces(stream, &[cut]);
+            assert_eq!(observed(&cut_emu), observed(&whole), "cut at {cut}");
+        }
+        let text = whole.snapshot().with_styles().to_string();
+        assert!(text.ends_with("styles:\n2: 0-9 bg=4"), "{text}");
+    }
+
+    /// A cursor save keeps the rendition per screen, as xterm keeps a save
+    /// per screen (`screen->sc[screen->whichBuf]`): #819's table, in the
+    /// grid and in the shadow (blink, strikethrough), whole and bytewise,
+    /// then a reset that forgets both saves and a `1049` in a mode list.
+    #[test]
+    fn a_cursor_save_keeps_its_rendition_per_screen() {
+        for (stream, styles) in [
+            ("A\x1b[?1049h\x1b[31;5mB\x1b7\x1b[0m\x1b[?1049lC", "(none)"),
+            (
+                "\x1b[1m\x1b7\x1b[0mA\x1b[?47h\x1b[4;9m\x1b7\x1b[0m\x1b[?47l\x1b8C",
+                "0: 0 bold",
+            ),
+            (
+                "\x1b[1m\x1b7\x1b[0mA\x1b[?47h\x1b[!p\x1b[?47l\x1b8C",
+                "0: 0 bold",
+            ),
+            // The alternate screen's own save comes back on it.
+            (
+                "\x1b[?47h\x1b[5;31m\x1b7\x1b[0m\x1b[?47l\x1b[1m\x1b7\x1b[?47h\x1b8C",
+                "0: 0 fg=1 blink",
+            ),
+            // A reset forgets both screens' saves.
+            ("\x1b[1;9m\x1b7\x1bc\x1b8C", "(none)"),
+            ("\x1b[?47h\x1b[1m\x1b7\x1bc\x1b[?47h\x1b8C", "(none)"),
+            // 1049 named beside other modes.
+            (
+                "\x1b[4m\x1b[?25;1049h\x1b[0;7m\x1b7\x1b[?1049;25lC",
+                "0: 0 underline",
+            ),
+        ] {
+            let stream = format!("{stream}\x1b[0m");
+            assert_eq!(styles_of(3, 12, &stream), styles, "{stream:?}");
+        }
+        // The alternate screen's saved position survives a `1049` round
+        // trip, which vt100 clears it in (#819's last row), and a `1049 h`
+        // written on the alternate screen saves there, as xterm's does.
+        for (stream, at) in [
+            (
+                "\x1b[?1049h\x1b[3;3H\x1b7\x1b[?1049l\x1b[?1049h\x1b8X",
+                (2, 2),
+            ),
+            (
+                "\x1b[?1049h\x1b[2;3H\x1b7\x1b[4;2H\x1b[?1049h\x1b8X",
+                (3, 1),
+            ),
+            ("\x1b[?1049h\x1b[?1049l\x1b[?1049h\x1b8X", (0, 0)),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(4, 12, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            assert_eq!(whole.snapshot().find("X"), Some(at), "{stream:?}");
+        }
+    }
+
+    /// The pieces [`random_attribute_streams_read_the_same_whole_and_bytewise`]
+    /// builds its streams from: text, controls, SGRs that set colours and
+    /// attributes of both parsers, and the sequences #817 to #819 settle.
+    const ATTRIBUTE_PIECES: &[&str] = &[
+        "ab",
+        "xyz",
+        "東",
+        "\r",
+        "\n",
+        "\r\n",
+        "\x1b[H",
+        "\x1b[3;5H",
+        "\x1b[9G",
+        "\x1b[0m",
+        "\x1b[1m",
+        "\x1b[4;5m",
+        "\x1b[7m",
+        "\x1b[8;9m",
+        "\x1b[41m",
+        "\x1b[32;44m",
+        "\x1b[38;5;200m",
+        "\x1b[K",
+        "\x1b[1K",
+        "\x1b[2K",
+        "\x1b[J",
+        "\x1b[1J",
+        "\x1b[2J",
+        "\x1b[2X",
+        "\x1b[X",
+        "\x1b[?K",
+        "\x1b[?1J",
+        "\x1b[L",
+        "\x1b[2M",
+        "\x1b[3@",
+        "\x1b[P",
+        "\x1b[S",
+        "\x1b[2T",
+        "\x1bM",
+        "\x1bD",
+        "\x1bE",
+        "\x0b",
+        "\x0c",
+        "\x1b[2;3r",
+        "\x1b[r",
+        "\x1b[?6h",
+        "\x1b[?6l",
+        "\n\n\n",
+        "\x1b7",
+        "\x1b8",
+        "\x1b[?1049h",
+        "\x1b[?1049l",
+        "\x1b[?47h",
+        "\x1b[?47l",
+        "\x1b[!p",
+        "\x1bc",
+        "\x1b[?1049;6h",
+        "\x08",
+        "\x1b[2A",
+        "\x1b[3d",
+        "abcdefgh",
+    ];
+
+    /// A bounded random check of the attribute fixes: a few thousand short
+    /// streams of [`ATTRIBUTE_PIECES`], each fed whole and a character at a
+    /// time, must read the same, and the snapshot's own check holds the
+    /// shadow's grid to the primary's. Ignored for its run time; run it
+    /// with `--ignored` after a change to how either parser is fed.
+    #[test]
+    #[ignore = "a bounded random search, run by hand"]
+    fn random_attribute_streams_read_the_same_whole_and_bytewise() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % below as u64).unwrap()
+        };
+        for _ in 0..4000 {
+            let len = 1 + next(14);
+            let stream: String = (0..len)
+                .map(|_| ATTRIBUTE_PIECES[next(ATTRIBUTE_PIECES.len())])
+                .collect();
+            for (rows, cols, scrollback) in [(4, 8, 0), (3, 6, 4)] {
+                let (whole, bytewise) =
+                    whole_and_bytewise(rows, cols, scrollback, stream.as_bytes());
+                assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            }
+        }
+    }
+
     /// A 96-character or a `%` designation replaces the set in force, as
     /// xterm's does, and is not listed: both rows of #824's table draw
     /// `─q`, whole and split at every byte.
@@ -2387,6 +2975,43 @@ mod tests {
         let rest = emu.process(&stream[first.consumed..]);
         assert!(rest.stop.is_none());
         assert!(emu.snapshot().contains("frame1next"));
+    }
+
+    /// A Begin inside an open update neither restarts the frame's clock nor
+    /// its count: the span is the application's from its first Begin to
+    /// the End, as kitty takes the second for a no-op (#838). Fed whole and
+    /// a byte at a time, so the stamp cannot depend on where a read split.
+    #[test]
+    fn a_second_begin_inside_an_open_update_keeps_the_frame_s_span() {
+        let gap = Duration::from_millis(40);
+        for bytewise in [false, true] {
+            let mut emu = Vt100Emulator::new(4, 20, 0, crate::graphics::DEFAULT_CAPTURE, false);
+            let mut span = None;
+            let mut run = |emu: &mut Vt100Emulator, bytes: &[u8]| {
+                let pieces: Vec<&[u8]> = if bytewise {
+                    bytes.chunks(1).collect()
+                } else {
+                    vec![bytes]
+                };
+                for piece in pieces {
+                    let mut off = 0;
+                    while off < piece.len() {
+                        let done = emu.process(&piece[off..]);
+                        off += done.consumed;
+                        if let Some(Stop::FrameComplete(frame)) = done.stop {
+                            span = Some(frame);
+                        }
+                    }
+                }
+            };
+            run(&mut emu, b"\x1b[?2026hAAAAAAAAAA");
+            std::thread::sleep(gap);
+            run(&mut emu, b"\x1b[?2026hBB\x1b[?2026l");
+            let span = span.expect("the End closes the frame");
+            assert!(span.duration >= gap, "bytewise {bytewise}: {span:?}");
+            assert_eq!(span.printable, 12, "bytewise {bytewise}");
+            assert!(emu.snapshot().contains("AAAAAAAAAABB"));
+        }
     }
 
     #[test]
