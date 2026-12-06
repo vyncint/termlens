@@ -1554,25 +1554,39 @@ impl Vt100Emulator {
                 }
             }
             Motion::DeleteChars(n) => {
-                // xterm's `DeleteChar` (util.c 1987) clears a wide
-                // character the cursor splits before it shifts the row:
-                // `DamagedCurCells` finds it and `ClearInLine` blanks the
-                // first half (util.c 2036-2042), in the colours in force,
-                // as every erase is. vt100's `Row::remove` blanks it with
-                // `clear_wide`, which kept the character's attributes on
-                // the blank (#891). So the character is erased first, as
-                // for `ICH` (#822), and the `DCH` follows, which deletes
-                // the second half, from the last column at a pending wrap
+                // xterm's `DeleteChar` (util.c 1987) clears what the delete
+                // leaves of a wide character before it shifts the row:
+                // `DamagedCurCells` finds the first half of one the cursor
+                // is on the second half of, and the second half of one the
+                // range ends on the first half of (util.c 190-211), and
+                // `ClearInLine` blanks them (util.c 2036-2042), in the
+                // colours in force, as every erase is. vt100's
+                // `Row::remove` blanks them with `clear_wide`, which keeps
+                // each half's own attributes, the character's on the first
+                // and the default on the second (#891). So they are erased
+                // first, as for `ICH` (#822), and the `DCH` follows, which
+                // deletes the rest, from the last column at a pending wrap
                 // (#814).
-                let splits = at > 0
-                    && screen
-                        .cell(row, at)
-                        .is_some_and(::vt100::Cell::is_wide_continuation);
-                if splits || pending {
+                let wide_continuation = |col| {
+                    screen
+                        .cell(row, col)
+                        .is_some_and(::vt100::Cell::is_wide_continuation)
+                };
+                let splits = at > 0 && wide_continuation(at);
+                // The column after the range, where the second half of a
+                // character the range ends on the first half of stands. A
+                // range that runs to the last column has none.
+                let end = at + n.min(cols - at);
+                let leaves = wide_continuation(end);
+                if splits || leaves || pending {
                     self.feed(CSI_IGNORED);
                     if splits {
                         self.feed(format!("\x1b[{at}G\x1b[2X").as_bytes());
                         self.erase_in_colours("\x1b[2X");
+                    }
+                    if leaves {
+                        self.feed(format!("\x1b[{}G\x1b[X", end + 1).as_bytes());
+                        self.erase_in_colours("\x1b[X");
                     }
                     self.feed(format!("\x1b[{}G\x1b[{n}P", at + 1).as_bytes());
                 } else {
@@ -7015,6 +7029,68 @@ mod tests {
             ("ab\u{6771}x\x1b[4G\x1b[P", "ab x", (0, 3)),
             ("ab\u{6771}xy\x1b[4G\x1b[2P", "ab y", (0, 3)),
             ("abcdef\u{6771}\x1b[PX", "abcdef X", (0, 7)),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(2, 8, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
+            assert_eq!((s.cursor().0, s.cursor().1), cursor, "{stream:?}: {s}");
+            assert!(
+                s.unsupported().is_empty(),
+                "{stream:?}: {:?}",
+                s.unsupported()
+            );
+        }
+    }
+
+    /// `DCH` whose range ends on the first half of a wide character blanks
+    /// the second half it leaves in the colours in force before it shifts
+    /// the row, as xterm's `DeleteChar` does: `DamagedCurCells` runs the
+    /// range on to the character's last column (util.c 200-211), and
+    /// `ClearInLine` clears it (util.c 2036-2042). vt100 left the blank in
+    /// the default, whatever colour was in force (#891). A range that
+    /// splits two characters blanks what it leaves of both, one that runs
+    /// to the last column leaves nothing, and the blank takes the colours
+    /// alone, as every erase does (#817). On 8x2.
+    #[test]
+    fn dch_ending_on_the_first_half_of_a_wide_character_blanks_the_second_in_colours() {
+        for (stream, styles) in [
+            (
+                "\x1b[7ma\u{6771}b\x1b[0m\x1b[44m\x1b[1G\x1b[2P",
+                "0: 0 bg=4; 1 reverse; 6-7 bg=4",
+            ),
+            (
+                "\x1b[7m\u{6771}x\x1b[0m\x1b[44m\x1b[1G\x1b[P",
+                "0: 0 bg=4; 1 reverse; 7 bg=4",
+            ),
+            (
+                "\x1b[7mabcdef\u{6771}\x1b[0m\x1b[44m\x1b[7G\x1b[P",
+                "0: 0-5 reverse; 6-7 bg=4",
+            ),
+            (
+                "\x1b[7m\u{6771}a\u{6771}\x1b[0m\x1b[44m\x1b[2G\x1b[3P",
+                "0: 0-1 bg=4; 5-7 bg=4",
+            ),
+            (
+                "\x1b[7mabcde\u{6771}\x1b[0m\x1b[44m\x1b[6G\x1b[5P",
+                "0: 0-4 reverse; 5-7 bg=4",
+            ),
+            (
+                "\x1b[7ma\u{6771}b\x1b[44m\x1b[1G\x1b[2P",
+                "0: 0 bg=4; 1 reverse; 6-7 bg=4",
+            ),
+            (
+                "\x1b[7;5;9ma\u{6771}b\x1b[1G\x1b[2P",
+                "0: 1 blink reverse strikethrough",
+            ),
+        ] {
+            let stream = format!("{stream}\x1b[0m");
+            assert_eq!(styles_of(2, 8, &stream), styles, "{stream:?}");
+        }
+        for (stream, text, cursor) in [
+            ("a\u{6771}b\x1b[1G\x1b[2P", " b", (0, 0)),
+            ("\u{6771}a\u{6771}x\x1b[2G\x1b[3P", "  x", (0, 1)),
+            ("abcdef\u{6771}\x1b[7G\x1b[PX", "abcdefX", (0, 7)),
         ] {
             let (whole, bytewise) = whole_and_bytewise(2, 8, 0, stream.as_bytes());
             assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");

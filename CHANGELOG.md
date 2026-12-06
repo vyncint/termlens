@@ -262,12 +262,15 @@ reads that marker.
   `^[[22;0t` for `CSI 22 ; t` should expect `^[[22;t`. (#827)
 - `DCH` (`CSI P`) with the cursor on the second half of a wide character
   blanks the first half in the colours in force, as xterm's `DeleteChar`
-  does: `CSI 7 m` `ab漢` `CSI 0 m`, `CSI 4 G`, `CSI P` leaves `ab` in
+  does, and a `DCH` that ends on a first half blanks the second half the
+  same way: `CSI 7 m` `ab漢` `CSI 0 m`, `CSI 4 G`, `CSI P` leaves `ab` in
   reverse video and a default blank after it. termlens kept the
   attributes the character was drawn in on that blank, so it read as
-  reverse video, in the grid, `styles:` and the HTML and SVG renderings.
-  A test that expected the character's attributes where its first half
-  stood should expect the colours in force. (#891)
+  reverse video, in the grid, `styles:` and the HTML and SVG renderings,
+  and gave the second half's blank the default colours. A test that
+  expected the character's attributes where its first half stood, or the
+  default colours where its second half stood, should expect the colours
+  in force. (#891)
 - `DECRC` (`ESC 8`) under origin mode puts a cursor saved below the
   scroll region back on the region's bottom margin, as xterm's
   `CursorRestore` does, and so does the restore of `CSI ? 1049 l`: on
