@@ -342,7 +342,10 @@ section_case() {
       status=1 ;;
   esac
 }
-section_case "a workspace version with no section fails (#857)" nonzero 0.11.12 "$root/CHANGELOG.md"
+# A version the real file will never hold: one it does hold today (the next
+# release's, before its release PR moves the section) would turn this case
+# red the moment the section exists.
+section_case "a workspace version with no section fails (#857)" nonzero 9.9.9 "$root/CHANGELOG.md"
 section_case "a workspace version with an empty section fails" nonzero 0.0.1 "$fixture"
 section_case "a workspace version with a section passes" zero 0.6.0 "$fixture"
 got=0
