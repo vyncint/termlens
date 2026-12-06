@@ -93,11 +93,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         threads: [1, 2, 4, 8, 16]
-        # Balanced by wall time rather than by count. Measured on this suite:
-        # a serial iteration costs 43s against 16s at four threads and 14s at
-        # sixteen, so an even split would leave four machines idle while the
-        # serial one finished, and the whole point of sharding was the clock.
-        # The weights are percentages of `iterations` and sum to 100.
+        # Balanced by wall time rather than by count. Measured on the 0.11.12
+        # suite (runs 47646225401 and 47656416541): a serial iteration costs
+        # 145 to 155s on every OS, against 80 to 90s at two threads and 45 to
+        # 75s at four to sixteen, so an even split would leave four machines
+        # idle while the serial one finished, and the whole point of sharding
+        # was the clock. Past four threads the waits the suite sits through,
+        # not the CPU, set the pace. The weights are percentages of
+        # `iterations` and sum to 100.
         include:
           - threads: 1
             weight: 10
@@ -118,13 +121,16 @@ jobs:
         # On Unix this only adds `pipefail`, which the loop does not use.
         shell: bash
     # A shard is 10 to 25 iterations, weighted so that each takes a similar
-    # few minutes of wall time. Generous, but no longer two hours: a shard
-    # that hangs should say so while the run is still worth watching. Windows
-    # gets double, because an iteration there costs roughly two to three
-    # times a Linux one and the serial shard is the long pole — a timeout
-    # that fires on a healthy run is a false alarm that costs more than the
-    # minutes it saves.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 30 }}
+    # wall time: 21 to 30 minutes on the 0.11.12 suite, on every OS. The
+    # limit is half again the longest, and no more: a shard that hangs should
+    # say so while the run is still worth watching. Linux and macOS had 30
+    # minutes, set when a shard took a few, and a healthy run lost three
+    # shards to it at their 23rd to 25th iteration of 25 (run 47656416541) —
+    # a timeout that fires on a healthy run is a false alarm that costs more
+    # than the minutes it saves. Windows keeps the 60 it was given when its
+    # iterations cost two to three times a Linux one: they now cost about the
+    # same, and 60 is twice its longest shard.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 45 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
