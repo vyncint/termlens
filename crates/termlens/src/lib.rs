@@ -217,6 +217,11 @@ pub use insta;
 ///    records reads the same snapshot, so what insta shows is one consistent
 ///    picture, never two waits' worth.
 ///
+/// A predicate given by name is borrowed, not moved, so one predicate can
+/// serve several snapshots and still be called after them. One that only
+/// reads needs no `mut` binding; an `FnMut`, which changes what it
+/// captures, needs `let mut`, as calling it directly would.
+///
 /// Given a [`Screen`] instead of a terminal, the macro records it as it is
 /// (`after =` is refused: an instant has nothing to wait for). Failures come
 /// from insta unchanged; review them with `cargo insta review`. The macro
@@ -257,18 +262,32 @@ macro_rules! assert_screen_snapshot {
             );
         }
     }};
+    // A predicate named by a bare binding is called through a closure,
+    // which borrows it only as far as calling it needs: shared when it only
+    // reads, so the binding need not be `mut` (#852), mutably when it is an
+    // `FnMut`. Either way the binding is the caller's again afterwards, as
+    // 0.11.11's `&mut` borrow left it, so one predicate can serve several
+    // snapshots and be called after them.
+    ($source:expr, after = $after:ident $(,)?) => {
+        $crate::assert_screen_snapshot!($source, after = $after, styles = true)
+    };
+    ($source:expr, after = $after:ident, styles = $styles:expr $(,)?) => {
+        $crate::assert_screen_snapshot!(
+            $source,
+            after = |__screen: &$crate::Screen| -> bool { $after(__screen) },
+            styles = $styles
+        )
+    };
     ($source:expr, after = $after:expr $(,)?) => {
         $crate::assert_screen_snapshot!($source, after = $after, styles = true)
     };
     ($source:expr, after = $after:expr, styles = $styles:expr $(,)?) => {{
         use $crate::SnapshotSource as _;
-        // The bound preserves inference for closure literals while moving a
-        // named predicate into a mutable local, as snapshot_after does.
-        fn __predicate<F: ::core::ops::FnMut(&$crate::Screen) -> bool>(predicate: F) -> F {
-            predicate
-        }
-        let mut __after = __predicate($after);
-        let __screen = ($source).screen_for_snapshot(::core::option::Option::Some(&mut __after))?;
+        // Any other expression is evaluated once, into a temporary the
+        // snapshot borrows; the `dyn` type is what a closure literal takes
+        // its parameter type from.
+        let __after: &mut dyn ::core::ops::FnMut(&$crate::Screen) -> bool = &mut $after;
+        let __screen = ($source).screen_for_snapshot(::core::option::Option::Some(__after))?;
         // The caller's expression, not this macro's binding, is what the
         // snapshot records as its `expression` (#851).
         if $styles {

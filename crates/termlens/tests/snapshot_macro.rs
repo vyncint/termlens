@@ -22,16 +22,52 @@ fn emit(steps: &[&str]) -> termlens::Result<Terminal> {
 fn a_terminal_is_settled_and_snapshotted_with_styles() -> termlens::Result<()> {
     let mut t = emit(&["--raw", r"\e[1mReady\e[0m later", "--wait"])?;
     let mut calls = 0;
-    // A mutable capture makes this FnMut closure non-Copy, but its binding
-    // need not be mutable: snapshot_after accepts the predicate by value.
-    let ready = |s: &Screen| {
+    // An FnMut is borrowed mutably, as calling it needs, and handed back.
+    let mut ready = |s: &Screen| {
         calls += 1;
         s.contains("later")
     };
     termlens::assert_screen_snapshot!(t, after = ready);
-    assert!(calls > 0);
+    assert!(ready(&t.screen()));
+    assert!(calls > 1);
     termlens::assert_screen_snapshot!(t, after = |s| s.contains("later"), styles = false);
     termlens::assert_screen_snapshot!(t);
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+#[test]
+fn a_named_predicate_is_borrowed_and_can_serve_again() -> termlens::Result<()> {
+    fn fixed(screen: &Screen) -> bool {
+        screen.contains("ready")
+    }
+    // A predicate passed on as `&mut dyn FnMut`, called again afterwards:
+    // the parameter is reborrowed, so it needs no `mut` either.
+    fn snapshot_through_dyn(
+        t: &mut Terminal,
+        pred: &mut dyn FnMut(&Screen) -> bool,
+    ) -> termlens::Result<()> {
+        termlens::assert_screen_snapshot!(t, after = pred, styles = false);
+        assert!(pred(&t.screen()));
+        Ok(())
+    }
+
+    let mut t = emit(&["ready", "--wait"])?;
+    // #852: a binding that only reads needs no `mut`. It owns a String, so
+    // it is not Copy, and two snapshots share it, as 0.11.11 allowed.
+    let needle = String::from("ready");
+    let ready = move |s: &Screen| s.contains(&needle);
+    termlens::assert_screen_snapshot!(t, after = ready, styles = false);
+    termlens::assert_screen_snapshot!(t, after = ready, styles = false);
+    assert!(ready(&t.screen()));
+    termlens::assert_screen_snapshot!(t, after = fixed, styles = false);
+    let mut looks = 0;
+    snapshot_through_dyn(&mut t, &mut |s| {
+        looks += 1;
+        s.contains("ready")
+    })?;
+    assert!(looks > 1);
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())
