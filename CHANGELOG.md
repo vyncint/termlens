@@ -240,7 +240,9 @@ reads that marker.
   as a bell rung in a loop, still settles. `wait_idle` does not answer
   while the reader holds any. A test that settled on such a grid should
   expect the finished screen, or a timeout from an application that never
-  stops painting. (#893)
+  stops painting, though one whose pictures come round again between two
+  snapshots can still settle, as it could in 0.11.11 (see LIMITATIONS).
+  (#893)
 - A 96-character designation (`ESC - A`, `ESC . A`, `ESC / A`) and a
   `%` one (`ESC ( % 5` and the other finals xterm takes at its default
   level) replace the set in their slot and read as ASCII, as

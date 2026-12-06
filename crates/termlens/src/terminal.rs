@@ -5145,8 +5145,9 @@ impl Terminal {
     /// finished, not proof — so an application that emits DEC 2026
     /// synchronized updates should prefer [`wait_frame`](Self::wait_frame),
     /// whose frames are complete by construction; and an application that
-    /// keeps painting *different* content cannot settle here, and times
-    /// out saying so.
+    /// keeps painting *different* content times out here saying so, unless
+    /// its pictures come round again between two snapshots, which can
+    /// settle it ([`wait_stable`](Self::wait_stable) says when).
     ///
     /// Both halves run under the deadline (builder `timeout`), each on its
     /// own, so a predicate that takes most of it does not starve the
@@ -5218,6 +5219,13 @@ impl Terminal {
     /// has passed, as [`wait_until`](Self::wait_until) puts off its
     /// evaluations, so a paint of the whole grid can be waited through
     /// (#854).
+    ///
+    /// Stillness is read off the snapshots alone, so a picture that changes
+    /// and changes back between two of them reads as still: two pictures
+    /// drawn in turn, or a spinner whose cycle comes round by the next
+    /// snapshot. The further apart they are, the likelier that is, so on a
+    /// paced grid an application that never holds still can settle here
+    /// (`docs/LIMITATIONS.md`, #899).
     ///
     /// # Errors
     ///
