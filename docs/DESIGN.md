@@ -508,7 +508,10 @@ screen dump** — a CI log alone answers "what was the app showing?".
   still settle. `wait_idle` does not count as silent while the reader
   holds any. Snapshots are spaced as `wait_until`'s evaluations are, once
   one costs 5 ms or more, so a paint of a large grid can be waited
-  through.
+  through. Stillness is read off the snapshots alone, so a picture that
+  changes and changes back between two of them reads as still, the
+  likelier the further apart they are: on a paced grid an application
+  that never holds still can settle (LIMITATIONS, #899).
 - `snapshot_after(pred)` — `wait_until(pred)`, then `wait_stable` with a
   fixed 100ms window, returning the settled screen: rules 1–3 below as one
   call, for the common case of "wait for the app to show X, then snapshot
