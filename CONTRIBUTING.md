@@ -81,7 +81,7 @@ tools/gates-listed-selftest/run.sh                      # …and the gates-liste
 tools/snippet-gate-selftest/run.sh                      # …and the snippet gate reads indented, tilde-fenced and variant-tagged Rust blocks
 tools/release-notes-selftest/run.sh                     # …and the release notes carry the link definitions their section uses
 tools/unsafe-gate-selftest/run.sh                       # …and the unsafe gate counts two blocks on one line, and fails an `unsafe impl`
-.github/scripts/check-semver.sh 0.11.11                 # …and the public API is compatible with the last published release
+.github/scripts/check-semver.sh 0.11.12                 # …and the public API is compatible with the last published release
 ```
 
 The list is written out here rather than left as a pointer because a first
