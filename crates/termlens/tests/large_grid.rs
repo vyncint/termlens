@@ -3,7 +3,9 @@
 //!
 //! A file of its own, so that no other test of this binary competes with it
 //! for the CPU: the claim is about what one wait costs, and the stress
-//! workflow runs every binary's tests in parallel.
+//! workflow runs every binary's tests in parallel. Unix only: the paint is
+//! a `sh` and `awk` program.
+#![cfg(unix)]
 
 use std::time::{Duration, Instant};
 
@@ -32,15 +34,14 @@ fn paint(n: u16, tail: &str) -> String {
 /// writes through the PTY, and the CI runners this suite runs on wait
 /// through it in two to three times what that machine takes, up to the
 /// 5 s timeout itself. The wait is held to a multiple of the paint
-/// measured here, in the same process. Both waits get
-/// a minute, so a slow machine fails on the ratio, with both numbers, and
-/// not on a timeout. A timer or a scheduler can stall one attempt on a
-/// loaded machine, so the wait has three, and one must keep to the bound;
-/// without the spacing none comes near it.
+/// measured here, in the same process. Both waits get a minute, so a slow
+/// machine fails on the ratio, with both numbers, and not on a timeout. A
+/// timer or a scheduler can stall one attempt on a loaded machine, so the
+/// wait has three, and one must keep to the bound; without the spacing
+/// none comes near it.
 ///
 /// A release-build test: a debug snapshot of this grid takes 600 ms.
 #[test]
-#[cfg(unix)]
 #[cfg_attr(
     debug_assertions,
     ignore = "a timing claim about release builds; run with --release"
