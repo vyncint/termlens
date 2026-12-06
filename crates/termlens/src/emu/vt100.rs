@@ -7,7 +7,7 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::seq::{Motion, SeqEvent, SeqTracker, TabOp};
+use super::seq::{Motion, SeqEvent, SeqTracker, SyncEdge, TabOp};
 use super::shadow::{AttrShadow, ColorNormalizer};
 use super::unhandled::{CutOsc, Unhandled};
 use super::{Emulator, FrameSpan, InputModes, ModeState, MouseEncoding, Processed, Stop};
@@ -1637,7 +1637,7 @@ impl Emulator for Vt100Emulator {
                     fed = i + 1;
                     None
                 }
-                SeqEvent::AlternateScreen { leaving } => {
+                SeqEvent::AlternateScreen { leaving, sync } => {
                     // On the way in, everything before the final byte goes
                     // first, so the capture that feed runs reads the main
                     // screen's history while it is still the one on display
@@ -1656,6 +1656,11 @@ impl Emulator for Vt100Emulator {
                     // and the margins can be carried across the switch as
                     // xterm keeps them (#820): read before it, and set on
                     // the new screen after it.
+                    //
+                    // A list naming 2026 too opens or closes an update as
+                    // well, once the switch is carried out: a frame event
+                    // returned in place of this one had left the switch
+                    // half done, the grid's region its own.
                     self.feed_staged(&bytes[fed..i]);
                     let screen = self.parser.screen();
                     let before = (screen.cursor_position(), screen.alternate_screen());
@@ -1674,7 +1679,14 @@ impl Emulator for Vt100Emulator {
                             self.enter_1049(usize::from(before.1), save);
                         }
                     }
-                    None
+                    match sync {
+                        Some(SyncEdge::Begin) => {
+                            self.frame_started = Some(Instant::now());
+                            None
+                        }
+                        Some(SyncEdge::End) => Some(Stop::FrameComplete(self.close_frame())),
+                        None => None,
+                    }
                 }
                 SeqEvent::CursorSaved => {
                     self.feed_staged(&bytes[fed..=i]);
@@ -3012,6 +3024,34 @@ mod tests {
             assert_eq!(span.printable, 12, "bytewise {bytewise}");
             assert!(emu.snapshot().contains("AAAAAAAAAABB"));
         }
+    }
+
+    /// A mode list naming `2026` and a switch of screens opens or closes
+    /// the update and switches too: the End in `CSI ? 2026 ; 1049 l` stops
+    /// `process` after the list, on the main screen with the cursor the set
+    /// saved. Both took the update alone, and the switch was left to
+    /// vt100, which did not carry the cursor or the region (#820).
+    #[test]
+    fn a_list_naming_2026_and_a_switch_does_both() {
+        let mut emu = Vt100Emulator::new(4, 10, 0, crate::graphics::DEFAULT_CAPTURE, false);
+        let (open, close) = (
+            b"ab\r\nabc\x1b[?1049;2026hX" as &[u8],
+            b"\x1b[?2026;1049lnext" as &[u8],
+        );
+        feed_all(&mut emu, open);
+        assert!(emu.in_sync_update());
+        assert_eq!(emu.snapshot().find("X"), Some((1, 3)));
+        let done = emu.process(close);
+        assert!(
+            matches!(done.stop, Some(Stop::FrameComplete(_))),
+            "stop: {:?}",
+            done.stop
+        );
+        assert_eq!(&close[..done.consumed], b"\x1b[?2026;1049l" as &[u8]);
+        assert!(!emu.in_sync_update());
+        let s = emu.snapshot();
+        assert_eq!(s.text(), "ab\nabc\n\n");
+        assert_eq!(s.cursor(), (1, 3, true));
     }
 
     #[test]
@@ -6756,6 +6796,22 @@ mod tests {
             // keeps one, and the next character starts the next row.
             ("abcdefghij\x1b[?1049hX", "         X\n\n\n", (0, 9)),
             ("abcdefghij\x1b[?47hX", "\nX\n\n", (1, 1)),
+            // A list naming `2026` with the switch opens or closes the
+            // update and switches as the switch alone does, so the region
+            // a line feed scrolls and fills (#818) is the one carried, and
+            // no row is cleared.
+            ("ab\r\nabc\x1b[?1049;2026hX", "\n   X\n\n", (1, 4)),
+            ("ab\r\nabc\x1b[?2026;47hX", "\n   X\n\n", (1, 4)),
+            (
+                "\x1b[3;4H\x1b[?1049;2026h\x1b[2;3r\x1b[?2026;1049lX\x1b[3;1H\nY",
+                "\n   X\nY\n",
+                (2, 1),
+            ),
+            (
+                "\x1b[2;3r\x1b[?1049;2026h\x1b[?2026l\x1b[3HX\x1b[44m\nY\x1b[0m",
+                "\nX\n Y\n",
+                (2, 2),
+            ),
         ] {
             let (whole, bytewise) = whole_and_bytewise(4, 10, 0, stream.as_bytes());
             assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
