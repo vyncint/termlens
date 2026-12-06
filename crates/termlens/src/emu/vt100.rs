@@ -1536,9 +1536,31 @@ impl Vt100Emulator {
                     self.feed(last);
                 }
             }
-            Motion::DeleteChars(n) if pending => {
-                self.feed(CSI_IGNORED);
-                self.feed(format!("\x1b[{cols}G\x1b[{n}P").as_bytes());
+            Motion::DeleteChars(n) => {
+                // xterm's `DeleteChar` (util.c 1987) clears a wide
+                // character the cursor splits before it shifts the row:
+                // `DamagedCurCells` finds it and `ClearInLine` blanks the
+                // first half (util.c 2036-2042), in the colours in force,
+                // as every erase is. vt100's `Row::remove` blanks it with
+                // `clear_wide`, which kept the character's attributes on
+                // the blank (#891). So the character is erased first, as
+                // for `ICH` (#822), and the `DCH` follows, which deletes
+                // the second half, from the last column at a pending wrap
+                // (#814).
+                let splits = at > 0
+                    && screen
+                        .cell(row, at)
+                        .is_some_and(::vt100::Cell::is_wide_continuation);
+                if splits || pending {
+                    self.feed(CSI_IGNORED);
+                    if splits {
+                        self.feed(format!("\x1b[{at}G\x1b[2X").as_bytes());
+                        self.erase_in_colours("\x1b[2X");
+                    }
+                    self.feed(format!("\x1b[{}G\x1b[{n}P", at + 1).as_bytes());
+                } else {
+                    self.feed(last);
+                }
             }
             // xterm's `CursorBack` goes left from the last column, without
             // reverse wrap, which termlens does not model.
@@ -1587,7 +1609,6 @@ impl Vt100Emulator {
             | Motion::NextLine(_)
             | Motion::PrevLine(_)
             | Motion::Row(_)
-            | Motion::DeleteChars(_)
             | Motion::Back(_) => self.feed(last),
         }
     }
@@ -6933,6 +6954,51 @@ mod tests {
         // `ClearInLine2` clears with the current background.
         let s = emu_with_size(2, 10, "\u{6f22}x\x1b[2G\x1b[41m\x1b[@".as_bytes()).snapshot();
         assert_eq!(s.cell(0, 0).unwrap().style().bg, Color::Indexed(1), "{s}");
+    }
+
+    /// `DCH` with the cursor on the second half of a wide character blanks
+    /// the first half in the colours in force before it shifts the row, as
+    /// xterm's `DeleteChar` does (`DamagedCurCells` and `ClearInLine`,
+    /// util.c 2036-2042). vt100's `Row::remove` blanked it in the
+    /// character's own attributes, in the grid and in the shadow (#891).
+    /// From a pending wrap the delete starts on the last column (#814),
+    /// here the second half. A delete from the first half splits nothing
+    /// under the cursor; with no colour in force the blank its second half
+    /// leaves is the default, in xterm as here.
+    #[test]
+    fn dch_on_the_second_half_of_a_wide_character_blanks_it_in_colours() {
+        for (stream, styles) in [
+            ("\x1b[7mab\u{6771}\x1b[0m\x1b[4G\x1b[P", "0: 0-1 reverse"),
+            (
+                "\x1b[7;5;9mab\u{6771}\x1b[0m\x1b[4G\x1b[P",
+                "0: 0-1 blink reverse strikethrough",
+            ),
+            (
+                "\x1b[7mab\u{6771}\x1b[0m\x1b[44m\x1b[4G\x1b[P",
+                "0: 0-1 reverse; 2 bg=4; 7 bg=4",
+            ),
+            ("\x1b[7mabcdef\u{6771}\x1b[0m\x1b[P", "0: 0-5 reverse"),
+            ("\x1b[7m\u{6771}x\x1b[0m\x1b[1G\x1b[P", "0: 1 reverse"),
+        ] {
+            let stream = format!("{stream}\x1b[0m");
+            assert_eq!(styles_of(2, 8, &stream), styles, "{stream:?}");
+        }
+        for (stream, text, cursor) in [
+            ("ab\u{6771}x\x1b[4G\x1b[P", "ab x", (0, 3)),
+            ("ab\u{6771}xy\x1b[4G\x1b[2P", "ab y", (0, 3)),
+            ("abcdef\u{6771}\x1b[PX", "abcdef X", (0, 7)),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(2, 8, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
+            assert_eq!((s.cursor().0, s.cursor().1), cursor, "{stream:?}: {s}");
+            assert!(
+                s.unsupported().is_empty(),
+                "{stream:?}: {:?}",
+                s.unsupported()
+            );
+        }
     }
 
     /// The scroll region and origin mode move the cursor as xterm's do
