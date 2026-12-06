@@ -7833,13 +7833,20 @@ mod tests {
     /// A save not pending wrap is moved by a resize as vt100 moves it, onto
     /// the last column at most, where xterm's `CursorSet` puts it back: a
     /// save on the last column is not pending, though on the narrower
-    /// screen it has the column a save pending wrap is cut to. And a save
-    /// pending wrap stays so while its slot is lent to the cursor's own
-    /// wrap over a blank last column, through a second resize.
+    /// screen it has the column a save pending wrap is cut to. A save whose
+    /// slot the first resize lends to the cursor's own wrap over a blank
+    /// last column is moved by the second the same way, or kept pending
+    /// wrap if it was.
     #[test]
     fn a_save_not_pending_wrap_is_moved_as_before_by_a_resize() {
         assert_resized_cases(&[
             (0, "\x1b[2;3H\x1b7\x1b[H|R4x5|\x1b8X", "\n  X\n\n", (1, 3)),
+            (
+                0,
+                "\x1b[2;3H\x1b7\x1b[4;8HZ|R4x5|R3x5|\x1b8X",
+                "  X\n\n",
+                (0, 3),
+            ),
             (0, "\x1b[2;8H\x1b7\x1b[H|R4x5|\x1b8X", "\n    X\n\n", (1, 4)),
             (
                 0,
