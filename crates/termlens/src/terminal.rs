@@ -2045,9 +2045,10 @@ impl TerminalBuilder {
     /// | 1000x1000 | 1M | 90ms | 620ms | 1.7s | 3.3s |
     ///
     /// On an Intel Core i5-13500 under Linux, with other builds running.
-    /// A wait evaluates its predicate under the lock the reader needs, so
-    /// once one evaluation costs 5 ms or more the next is put off by as long
-    /// again, and the reader keeps at least half the lock's time (#854): the
+    /// A wait snapshots the screen under the lock the reader needs, to
+    /// evaluate its predicate or to compare the picture, so once one
+    /// snapshot costs 5 ms or more the next is put off by as long again,
+    /// and the reader keeps at least half the lock's time (#854): the
     /// 1000x1000 paint took 8 to 14 s to wait through before, past the
     /// default 5 s timeout. The paint
     /// itself, `awk` writing a character at a time, takes 0.95 s there to
@@ -3112,7 +3113,7 @@ fn reader_loop(
             // writer thread under the state lock, and written after it
             // is released; the state lock and the writer lock are never
             // held together.
-            shared.mutate(|state| {
+            shared.mutate_held(|state| {
                 // A panicked emulator is never fed again: its grid is in
                 // whatever state the panic left it. The loop still runs, so
                 // the PTY keeps draining and the child does not block
@@ -5045,7 +5046,10 @@ impl Terminal {
                 return Ok(());
             }
             let elapsed = guard.last_activity.elapsed();
+            // Bytes the reader holds, kept out while this wait or anything
+            // else held the lock, arrived: not silence (#893).
             if elapsed >= quiet
+                && !self.shared.input_held()
                 && !guard.emu.mid_sequence()
                 && !guard.utf8_pending
                 && !guard.emu.in_sync_update()
@@ -5205,6 +5209,15 @@ impl Terminal {
     /// [`snapshot_after`](Self::snapshot_after) for the common case of a
     /// predicate followed by a whole-screen snapshot.
     ///
+    /// A snapshot holds the lock the reader needs for every read, so output
+    /// can wait unread while one is taken, and nothing counts as still
+    /// while the reader holds bytes it has not applied (#893). On a grid
+    /// large enough that one snapshot costs 5 ms or more (the table under
+    /// [`TerminalBuilder::size`]), the next is put off until as long again
+    /// has passed, as [`wait_until`](Self::wait_until) puts off its
+    /// evaluations, so a paint of the whole grid can be waited through
+    /// (#854).
+    ///
     /// # Errors
     ///
     /// [`Error::Timeout`] when the deadline (builder `timeout`) expires
@@ -5235,9 +5248,14 @@ impl Terminal {
         // Bytes are the only thing that can change the grid, so the last
         // byte's arrival bounds the last change: stillness before the call
         // counts, exactly as silence before a `wait_idle` does.
+        let began = Instant::now();
         let mut last = guard.snapshot();
         let mut since = guard.last_activity;
         let mut seen_generation = guard.generation;
+        // When the last snapshot ended and what it cost, so that a costly
+        // one puts the next off as `wait_until` puts off its evaluations
+        // (#854).
+        let mut taken = Some((Instant::now(), began.elapsed()));
         loop {
             self.exit_watch
                 .tick(&mut self.child, &mut self.exit_status, &mut guard);
@@ -5246,9 +5264,20 @@ impl Terminal {
             if let Some(failure) = guard.emulator_failure() {
                 return Err(failure);
             }
-            if guard.generation != seen_generation {
+            let changed = guard.generation != seen_generation;
+            // A change not looked at yet, because the last snapshot was
+            // costly: until it is, nothing is known to have held still. At
+            // EOF nothing more can arrive, so it is looked at at once.
+            let put_off = if changed && !guard.eof {
+                paced_until(taken, Instant::now(), deadline)
+            } else {
+                None
+            };
+            if changed && put_off.is_none() {
                 seen_generation = guard.generation;
+                let began = Instant::now();
                 let now = guard.snapshot();
+                taken = Some((Instant::now(), began.elapsed()));
                 if !now.same_picture(&last) {
                     since = guard.last_activity;
                 }
@@ -5260,7 +5289,14 @@ impl Terminal {
                 return Ok(last);
             }
             let held = since.elapsed();
-            if held >= quiet
+            // While this wait holds the lock nothing can be read, so time
+            // can pass with the picture unchanged and bytes waiting: a
+            // snapshot of a large grid outlasted `quiet`, and that alone
+            // read as stillness (#893). Bytes the reader holds and has not
+            // applied are output, not stillness.
+            if put_off.is_none()
+                && held >= quiet
+                && !self.shared.input_held()
                 && !guard.emu.mid_sequence()
                 && !guard.utf8_pending
                 && !guard.emu.in_sync_update()
@@ -5304,12 +5340,17 @@ impl Terminal {
                 }
                 .recorded());
             }
-            // Sleep until the stillness could complete, the deadline hits,
-            // or new bytes arrive — whichever first; poll-cap while only a
-            // mid-sequence stall is being waited out.
-            let sleep = if held < quiet { quiet - held } else { POLL_CAP }
-                .min(deadline - now)
-                .max(Duration::from_millis(1));
+            // Sleep until the change put off may be looked at, the
+            // stillness could complete, the deadline hits, or new bytes
+            // arrive — whichever first; poll-cap while only a mid-sequence
+            // stall is being waited out.
+            let sleep = match put_off {
+                Some(by) => by.saturating_duration_since(now),
+                None if held < quiet => quiet - held,
+                None => POLL_CAP,
+            }
+            .min(deadline - now)
+            .max(Duration::from_millis(1));
             guard = self.shared.wait_timeout(guard, sleep);
         }
     }

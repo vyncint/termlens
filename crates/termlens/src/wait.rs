@@ -5,6 +5,7 @@
 //! with a bounded timeout, so time-based conditions (deadlines, quiet
 //! periods) fire even when no bytes ever arrive.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,10 @@ pub(crate) struct Expired;
 pub(crate) struct Monitor<S> {
     state: Mutex<S>,
     cond: Condvar,
+    /// Set while the producer holds input it has not applied: from when it
+    /// took the input in until it has applied it under the lock. See
+    /// [`input_held`](Self::input_held).
+    held: AtomicBool,
 }
 
 impl<S> Monitor<S> {
@@ -68,6 +73,7 @@ impl<S> Monitor<S> {
         Self {
             state: Mutex::new(state),
             cond: Condvar::new(),
+            held: AtomicBool::new(false),
         }
     }
 
@@ -89,6 +95,36 @@ impl<S> Monitor<S> {
         };
         self.cond.notify_all();
         value
+    }
+
+    /// [`mutate`](Self::mutate) for input the caller has already taken in
+    /// and must apply: it counts as held from now until `f` has applied it,
+    /// so a waiter can tell its own hold of the lock is keeping input out.
+    pub(crate) fn mutate_held<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
+        /// Clears the flag when dropped, so a panic in `f` cannot leave
+        /// input marked held for good.
+        struct Applied<'a>(&'a AtomicBool);
+        impl Drop for Applied<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        self.held.store(true, Ordering::SeqCst);
+        let value = {
+            let mut guard = self.lock();
+            // Dropped before the guard, so the flag clears under the lock.
+            let _applied = Applied(&self.held);
+            f(&mut guard)
+        };
+        self.cond.notify_all();
+        value
+    }
+
+    /// Whether the producer holds input it has not applied yet. A waiter
+    /// holding the lock that sees this is what keeps the input out, so
+    /// nothing it finds unchanged has been shown to stay so (#893).
+    pub(crate) fn input_held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
     }
 
     /// One bounded condvar sleep; returns the reacquired guard.
@@ -146,8 +182,40 @@ impl<S> Monitor<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::panic::{self, AssertUnwindSafe};
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn input_is_held_while_the_producer_waits_for_the_lock() {
+        let monitor = Arc::new(Monitor::new(0u32));
+        let guard = monitor.lock();
+        assert!(!monitor.input_held());
+        let m2 = Arc::clone(&monitor);
+        let producer = thread::spawn(move || m2.mutate_held(|v| *v += 1));
+        let start = Instant::now();
+        while !monitor.input_held() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "never marked held"
+            );
+            thread::yield_now();
+        }
+        drop(guard);
+        producer.join().unwrap();
+        assert!(!monitor.input_held());
+        assert_eq!(*monitor.lock(), 1);
+    }
+
+    #[test]
+    fn a_panic_while_applying_leaves_nothing_held() {
+        let monitor = Monitor::new(0u32);
+        let applied = panic::catch_unwind(AssertUnwindSafe(|| {
+            monitor.mutate_held(|_| panic!("the producer died applying its input"))
+        }));
+        assert!(applied.is_err());
+        assert!(!monitor.input_held());
+    }
 
     #[test]
     fn wait_until_wakes_on_notification() {

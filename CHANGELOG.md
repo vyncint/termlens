@@ -203,22 +203,33 @@ reads that marker.
   expected an image or an `OK` from such an escape should expect none.
   (#841)
 - `wait_until` (and the waits built on it: `snapshot_after`,
-  `resize_and_wait`, the regex waits) spaces its evaluations by their own
-  cost on a large grid: after one that took d, 5 ms or more, the next
-  waits until d has passed, then looks at the screen as it is by then. An
-  evaluation snapshots the grid under the lock the reader needs for every
-  read, so on a large grid the reader got one read of at most 8 KiB in
-  per snapshot, and one paint of a 1000x1000 grid took 8 to 14 s to wait
-  through, past the default 5 s timeout; it now takes 1.7 s in release
-  and 3.3 s in debug, on a machine where the paint takes 0.95 s to arrive
-  with no wait pending, and a slower machine takes longer for both. An
-  ordinary screen's evaluations cost less than 5 ms, are not spaced, and
-  nothing changes there. The
+  `resize_and_wait`, the regex waits) and `wait_stable` (the settle of
+  `snapshot_after` and `assert_screen_snapshot!`) space their snapshots by
+  their own cost on a large grid: after one that took d, 5 ms or more, the
+  next waits until d has passed, then looks at the screen as it is by
+  then. A snapshot holds the lock the reader needs for every read, so on
+  a large grid the reader got one read of at most 8 KiB in per snapshot,
+  and one paint of a 1000x1000 grid took 8 to 16 s to wait through, past
+  the default 5 s timeout. On a machine where the paint takes 0.95 s to
+  arrive with no wait pending, `wait_until` now waits through it in 1.7 s
+  in release and 3.3 s in debug, and `snapshot_after` in 1.9 s and 3.1 s;
+  a slower machine takes longer for both. An ordinary screen's snapshots
+  cost less than 5 ms, are not spaced, and nothing changes there. The
   `TerminalBuilder::size` table is measured again: a 1000x1000 snapshot
   costs about 90 ms in release and 620 ms in debug, not the 10 ms and
   297 ms it claimed. A predicate that counted its evaluations, or that
   held only on a screen lasting less than one evaluation on a large grid,
   should wait on the last thing painted instead. (#854)
+- `wait_stable`, and with it `snapshot_after` and
+  `assert_screen_snapshot!`, no longer takes the time a snapshot holds the
+  lock for stillness, nor `wait_idle` for silence: neither answers while
+  the reader holds bytes it could not apply because the lock was held.
+  Once one snapshot cost more than `quiet` (at `snapshot_after`'s 100 ms
+  settle, a grid of about 400x400 in a debug build), nothing could change
+  while it ran, and the wait returned at once, on a screen the application
+  was still painting. A test that settled on such a grid should expect the
+  finished screen, or a timeout from an application that never stops
+  painting. (#893)
 
 ### Fixed
 
