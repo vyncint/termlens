@@ -251,7 +251,16 @@ CHANGELOG entry.
   the next transmission that carries its data. And chunks that break the protocol's rule that every chunk but
   the last is a multiple of four base64 characters are decoded joined, not
   one escape at a time as kitty decodes them (#637); a stream that keeps
-  the rule decodes exactly as kitty decodes it.
+  the rule decodes exactly as kitty decodes it. A control block is read as
+  kitty 0.49's parser reads it, a repeated key keeping its last value
+  (#843), and an escape that parser refuses is no command: an unknown key
+  (`e=`, kitty 0.50's feature query, among them), a flag value outside its
+  set, a value with no digits or past `u32`, or anything but `,` or `;`
+  after a value (#841). So is a transmission or a query declaring more than
+  10000 pixels a side; the query gets kitty's `EINVAL`, but the
+  transmission's error, which kitty addresses to the command that started
+  its previous load, is not named. An animation frame (`a=f`) over that
+  size is not refused.
 - **Hyperlinks are captured, not attributed to cells.** `links()` reports
   every `OSC 8` span with its target, its `id`, and the text it wrapped, so
   "did it link the right place?" is assertable — but a `Cell` does not carry

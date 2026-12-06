@@ -30,7 +30,9 @@ use crate::keys::{mouse_legacy, mouse_sgr, mouse_urxvt, mouse_utf8};
 use crate::screen::{MouseMode, Screen};
 use crate::spawn::{spawn_child, PtyChild};
 use crate::utf8::Utf8Sanitizer;
-use crate::wait::{deadline_after, next_backoff, Expired, Monitor, INITIAL_BACKOFF, POLL_CAP};
+use crate::wait::{
+    deadline_after, next_backoff, Check, Expired, Monitor, INITIAL_BACKOFF, POLL_CAP,
+};
 
 /// How long `wait_exit` keeps draining PTY output after the child has been
 /// reaped, so the final screen is complete. Best effort: a grandchild
@@ -534,7 +536,8 @@ pub enum Graphics {
     /// Kitty graphics: the `a=q` capability probe is answered as kitty
     /// answers it — `OK` echoing its `i=`, kitty's error where kitty refuses
     /// it, and not at all when it names no image id, asks for quiet with
-    /// `q=`, or joins an upload still waiting for chunks.
+    /// `q=`, joins an upload still waiting for chunks, or is an escape
+    /// kitty 0.49's parser refuses, such as a feature query (`e=`).
     Kitty,
 }
 
@@ -1698,6 +1701,17 @@ impl EmuState {
                         )
                         .into_bytes()
                     }
+                    // kitty's `handle_add_command` refuses an image over
+                    // 10000 pixels a side before it loads anything (#841).
+                    (Some(id), KittyLoad::TooLarge) => {
+                        if *quiet >= 2 {
+                            return None;
+                        }
+                        format!(
+                            "\x1b_Gi={id};EINVAL:Image too large, width or height greater than 10000\x1b\\"
+                        )
+                        .into_bytes()
+                    }
                     // No data loaded yet and no error: kitty says nothing
                     // (`finish_command_response` returns no reply), and a
                     // load the query joined never answers it later. Named
@@ -2019,17 +2033,31 @@ impl TerminalBuilder {
     /// A snapshot holds one entry per cell and is taken afresh on every
     /// state change, so the cost is O(cells) — the same for `1000x100` as
     /// for `100x1000`. Repeat reads of an unchanged screen are served from
-    /// a cache and are free. Measured, first snapshot after a change:
+    /// a cache and are free. Measured: `screen()` after a change, and the
+    /// first [`wait_until`](Terminal::wait_until) through one paint of
+    /// every cell (about cols × rows bytes) to a mark drawn last:
     ///
-    /// | size | cells | release | debug |
-    /// |---|---|---|---|
-    /// | 80x24 | 1.9k | 47µs | 0.8ms |
-    /// | 200x60 | 12k | 0.3ms | 4.7ms |
-    /// | 500x500 | 250k | 3.7ms | 72ms |
-    /// | 1000x1000 | 1M | 10ms | 297ms |
+    /// | size | cells | snapshot, release | debug | paint waited through, release | debug |
+    /// |---|---|---|---|---|---|
+    /// | 80x24 | 1.9k | 0.15ms | 1.2ms | 6ms | 9ms |
+    /// | 200x60 | 12k | 1.0ms | 7.0ms | 17ms | 27ms |
+    /// | 500x500 | 250k | 18ms | 145ms | 0.3s | 0.8s |
+    /// | 1000x1000 | 1M | 90ms | 620ms | 1.7s | 3.3s |
+    ///
+    /// On an Intel Core i5-13500 under Linux, with other builds running.
+    /// A wait snapshots the screen under the lock the reader needs, to
+    /// evaluate its predicate or to compare the picture, so once one
+    /// snapshot costs 5 ms or more the next is put off by as long again,
+    /// and the reader keeps at least half the lock's time (#854): the
+    /// 1000x1000 paint took 8 to 14 s to wait through before, past the
+    /// default 5 s timeout. The paint
+    /// itself, `awk` writing a character at a time, takes 0.95 s there to
+    /// arrive with no wait pending, so a wait through it costs under twice
+    /// what the application takes to write it, and a slower machine pays
+    /// more for both: CI runners took two to three times as long.
     ///
     /// The debug column is the one most suites see, since `cargo test`
-    /// builds unoptimized by default. Ordinary terminal sizes are free in
+    /// builds unoptimized by default. Ordinary terminal sizes are cheap in
     /// either; a deliberately huge grid is a known trade-off rather than a
     /// surprise, and past 1000 per axis it stops being a trade-off — hence
     /// the limit.
@@ -2201,9 +2229,14 @@ impl TerminalBuilder {
     /// scrolled rows as cells — one `Cell` per column instead of one string
     /// per row. Measured on 20,000 lines through an 80x24 screen with the
     /// default 1,000-row history, release build: about 70 ms text-only,
-    /// about 90 ms styled, on a workload well past what a test drives. A
-    /// snapshot pays one refcount per retained row either way, so the cost
-    /// of a wait does not grow with the depth of history.
+    /// about 90 ms styled, on a workload well past what a test drives.
+    ///
+    /// A snapshot shares the retained history, styled or not, rather than
+    /// copying it (#856): one refcount while no row has scrolled since the
+    /// last snapshot, and once one has, one pointer per 256 rows and a copy
+    /// of at most 255. So the cost of a wait barely grows with the depth of
+    /// history. It used to pay one refcount per retained row, about 10 µs
+    /// for every 1,000 rows.
     ///
     /// The attributes only the shadow parser sees — blink, conceal and
     /// strikethrough — are retained too: the shadow keeps the same history
@@ -2250,6 +2283,13 @@ impl TerminalBuilder {
     /// completed, as well as its cells. Their data is bounded by
     /// [`capture_graphics`](Self::capture_graphics), not by this: the
     /// oldest frames are dropped for whichever bound is passed first.
+    ///
+    /// A frame holds the [`scrollback`](Self::scrollback) history too,
+    /// shared and not counted here (#856). Frames with no row scrolled
+    /// between them hold one copy of it; a frame after a scroll adds one
+    /// pointer per 256 rows of history and at most 255 rows of its own,
+    /// about 6 KiB at 32,000 rows. Each frame used to hold an index of the
+    /// whole history, 16 bytes a row.
     #[must_use]
     pub fn record_budget(mut self, cells: usize) -> Self {
         self.record_budget = cells;
@@ -2661,11 +2701,13 @@ fn strip_paste_markers(text: &str) -> String {
 ///
 /// Ten times a normal terminal on each side, so no real test is anywhere
 /// near it, and low enough that the worst case stays bounded: a snapshot
-/// costs O(cells), so 1000x1000 is a million cells — about 10ms per
-/// snapshot in release and 300ms in debug, which `cargo test` builds by
-/// default. Past this the numbers stop being slow and start being a wedge:
-/// 5000x5000 was accepted and turned the first wait into a 16-second
-/// timeout that blamed the predicate.
+/// costs O(cells), so 1000x1000 is a million cells — about 90 ms per
+/// snapshot in release and 620 ms in debug, which `cargo test` builds by
+/// default, and one paint of every cell takes 1.7 s and 3.3 s to wait
+/// through (`TerminalBuilder::size` has the table; #854). Past this the
+/// numbers stop being slow and start being a wedge: 5000x5000 was accepted
+/// and turned the first wait into a 16-second timeout that blamed the
+/// predicate.
 pub(crate) const MAX_DIMENSION: u16 = 1000;
 /// The smallest grid the emulator can serve. Not 1: see `check_size`.
 const MIN_DIMENSION: u16 = 2;
@@ -2875,6 +2917,39 @@ fn frames_phrase(n: u64) -> String {
     }
 }
 
+/// What one evaluation of a wait's predicate must cost before the next is
+/// spaced by it (#854).
+///
+/// An evaluation holds the state lock for as long as its snapshot and the
+/// predicate take, and the reader needs that lock for every read, so a wait
+/// that evaluates after each read lets the reader in for one read, of at
+/// most 8 KiB, per evaluation. At 1000x1000, about 90 ms a snapshot in
+/// release, one full-screen paint took 8 to 14 s to wait through. Below
+/// this cost the reader still gets 8 KiB in every 5 ms, over 1.6 MB/s,
+/// and spacing evaluations only moves when the wait answers: on Windows,
+/// where a timed sleep can last a scheduler tick whatever it asks for,
+/// spacing an ordinary screen's evaluations made `resize_and_wait` answer
+/// on ConPTY's repaint of the old screen in 9 of 200 runs, against none in
+/// 240 without it (windows.yml runs 47642410377 and 47642938151).
+const PACE_FROM: Duration = Duration::from_millis(5);
+
+/// When a wait should look next instead of now, given when its last
+/// evaluation ended and what it cost (#854): for an evaluation that cost
+/// [`PACE_FROM`] or more, not before as long again has passed, so that
+/// evaluating keeps to at most half the lock's time, and then at the screen
+/// as it is by then, whether or not anything else arrives. Never past the
+/// point where the deadline would pass unasked: the last screen before it
+/// is evaluated.
+fn paced_until(
+    last: Option<(Instant, Duration)>,
+    now: Instant,
+    deadline: Instant,
+) -> Option<Instant> {
+    let (ended, cost) = last?;
+    let by = ended + cost;
+    (cost >= PACE_FROM && now < by && now + cost < deadline).then_some(by)
+}
+
 /// One-line note for a content wait that failed while history exists.
 ///
 /// A predicate reads the visible grid, and so does the screen embedded in
@@ -3038,7 +3113,7 @@ fn reader_loop(
             // writer thread under the state lock, and written after it
             // is released; the state lock and the writer lock are never
             // held together.
-            shared.mutate(|state| {
+            shared.mutate_held(|state| {
                 // A panicked emulator is never fed again: its grid is in
                 // whatever state the panic left it. The loop still runs, so
                 // the PTY keeps draining and the child does not block
@@ -4318,10 +4393,19 @@ impl Terminal {
     /// [`Error::Eof`] as soon as the PTY closes with the predicate still
     /// false — both embed the screen for debugging.
     ///
+    /// On a grid large enough that one evaluation costs 5 ms or more (the
+    /// table under [`TerminalBuilder::size`]), the next is put off until as
+    /// long again has passed, and then looks at the screen as it is by then,
+    /// whether or not more output arrives: evaluating after every read held
+    /// the lock the reader needs for every read, and a 1000x1000 paint took
+    /// longer to wait through than the default timeout (#854).
+    ///
     /// # Race-free waiting
     ///
     /// The guarantee is precise: every byte up to and including the ones
-    /// that made the predicate true has been processed — and nothing more.
+    /// that made the predicate true has been processed — and nothing more,
+    /// except on such a large grid, where an evaluation put off also sees
+    /// what was read while it waited.
     /// No byte marks where a repaint ends, so a predicate can fire on a
     /// half-painted screen, including half a row. Three rules (with the
     /// field stories behind them: `docs/DESIGN.md` §2):
@@ -4430,11 +4514,13 @@ impl Terminal {
         };
         let deadline = deadline_after(timeout);
         let mut seen_generation = None;
+        // When the last evaluation ended, and what it cost (#854).
+        let mut last: Option<(Instant, Duration)> = None;
         // Once the application has drawn since the resize, every screen is
         // asked, as `wait_until` asks them, even one that has since come
         // back to what the resize left: it was drawn.
         let mut drawn = resized.is_none();
-        let outcome = self.shared.wait_until(deadline, |state| {
+        let outcome = self.shared.wait_paced(deadline, |state| {
             // Ahead of the generation check: a child that exited changes
             // nothing on the grid, and on Windows is the only EOF there is.
             self.exit_watch
@@ -4442,14 +4528,20 @@ impl Terminal {
             // Spurious wake (poll-cap tick, unrelated notify): the state is
             // unchanged, so the predicate's verdict is too.
             if seen_generation == Some(state.generation) {
-                return None;
+                return Check::Wait;
+            }
+            // An evaluation costly enough to starve the reader is spaced
+            // by its own cost (#854); see `paced_until`.
+            if let Some(by) = paced_until(last, Instant::now(), deadline) {
+                return Check::WaitUntil(by);
             }
             seen_generation = Some(state.generation);
+            let began = Instant::now();
 
             // Before the predicate: a frozen screen can still satisfy one,
             // and a match on a grid that stopped advancing is not an answer.
             if let Some(failure) = state.emulator_failure() {
-                return Some(Err(failure));
+                return Check::Done(Err(failure));
             }
             // A read counts once it has been processed, and the resize took
             // its counts under the lock that processes them, so no read falls
@@ -4463,18 +4555,19 @@ impl Terminal {
             if drawn {
                 let screen = state.snapshot();
                 if predicate(&screen) {
-                    return Some(Ok(screen));
+                    return Check::Done(Ok(screen));
                 }
             }
             if state.eof {
                 let screen = state.snapshot();
-                return Some(Err(Error::Eof {
+                return Check::Done(Err(Error::Eof {
                     waiting_for: format!("{what}{}{}", state.query_note(), history_note(&screen)),
                     screen,
                 }
                 .recorded()));
             }
-            None
+            last = Some((Instant::now(), began.elapsed()));
+            Check::Wait
         });
         match outcome {
             Ok(inner) => inner,
@@ -4953,7 +5046,10 @@ impl Terminal {
                 return Ok(());
             }
             let elapsed = guard.last_activity.elapsed();
+            // Bytes the reader holds, kept out while this wait or anything
+            // else held the lock, arrived: not silence (#893).
             if elapsed >= quiet
+                && !self.shared.input_held()
                 && !guard.emu.mid_sequence()
                 && !guard.utf8_pending
                 && !guard.emu.in_sync_update()
@@ -5113,6 +5209,15 @@ impl Terminal {
     /// [`snapshot_after`](Self::snapshot_after) for the common case of a
     /// predicate followed by a whole-screen snapshot.
     ///
+    /// A snapshot holds the lock the reader needs for every read, so output
+    /// can wait unread while one is taken, and nothing counts as still
+    /// while the reader holds bytes it has not applied (#893). On a grid
+    /// large enough that one snapshot costs 5 ms or more (the table under
+    /// [`TerminalBuilder::size`]), the next is put off until as long again
+    /// has passed, as [`wait_until`](Self::wait_until) puts off its
+    /// evaluations, so a paint of the whole grid can be waited through
+    /// (#854).
+    ///
     /// # Errors
     ///
     /// [`Error::Timeout`] when the deadline (builder `timeout`) expires
@@ -5143,9 +5248,14 @@ impl Terminal {
         // Bytes are the only thing that can change the grid, so the last
         // byte's arrival bounds the last change: stillness before the call
         // counts, exactly as silence before a `wait_idle` does.
+        let began = Instant::now();
         let mut last = guard.snapshot();
         let mut since = guard.last_activity;
         let mut seen_generation = guard.generation;
+        // When the last snapshot ended and what it cost, so that a costly
+        // one puts the next off as `wait_until` puts off its evaluations
+        // (#854).
+        let mut taken = Some((Instant::now(), began.elapsed()));
         loop {
             self.exit_watch
                 .tick(&mut self.child, &mut self.exit_status, &mut guard);
@@ -5154,9 +5264,20 @@ impl Terminal {
             if let Some(failure) = guard.emulator_failure() {
                 return Err(failure);
             }
-            if guard.generation != seen_generation {
+            let changed = guard.generation != seen_generation;
+            // A change not looked at yet, because the last snapshot was
+            // costly: until it is, nothing is known to have held still. At
+            // EOF nothing more can arrive, so it is looked at at once.
+            let put_off = if changed && !guard.eof {
+                paced_until(taken, Instant::now(), deadline)
+            } else {
+                None
+            };
+            if changed && put_off.is_none() {
                 seen_generation = guard.generation;
+                let began = Instant::now();
                 let now = guard.snapshot();
+                taken = Some((Instant::now(), began.elapsed()));
                 if !now.same_picture(&last) {
                     since = guard.last_activity;
                 }
@@ -5168,7 +5289,14 @@ impl Terminal {
                 return Ok(last);
             }
             let held = since.elapsed();
-            if held >= quiet
+            // While this wait holds the lock nothing can be read, so time
+            // can pass with the picture unchanged and bytes waiting: a
+            // snapshot of a large grid outlasted `quiet`, and that alone
+            // read as stillness (#893). Bytes the reader holds and has not
+            // applied are output, not stillness.
+            if put_off.is_none()
+                && held >= quiet
+                && !self.shared.input_held()
                 && !guard.emu.mid_sequence()
                 && !guard.utf8_pending
                 && !guard.emu.in_sync_update()
@@ -5212,12 +5340,17 @@ impl Terminal {
                 }
                 .recorded());
             }
-            // Sleep until the stillness could complete, the deadline hits,
-            // or new bytes arrive — whichever first; poll-cap while only a
-            // mid-sequence stall is being waited out.
-            let sleep = if held < quiet { quiet - held } else { POLL_CAP }
-                .min(deadline - now)
-                .max(Duration::from_millis(1));
+            // Sleep until the change put off may be looked at, the
+            // stillness could complete, the deadline hits, or new bytes
+            // arrive — whichever first; poll-cap while only a mid-sequence
+            // stall is being waited out.
+            let sleep = match put_off {
+                Some(by) => by.saturating_duration_since(now),
+                None if held < quiet => quiet - held,
+                None => POLL_CAP,
+            }
+            .min(deadline - now)
+            .max(Duration::from_millis(1));
             guard = self.shared.wait_timeout(guard, sleep);
         }
     }
@@ -6277,12 +6410,48 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        cells_between, check_mouse_in_grid, check_size, history_note, panic_detail, reader_loop,
-        EmuState, Graphics, Monitor, Responder, Scroll, ScrollChord,
+        cells_between, check_mouse_in_grid, check_size, history_note, paced_until, panic_detail,
+        reader_loop, EmuState, Graphics, Monitor, Responder, Scroll, ScrollChord, PACE_FROM,
     };
     use crate::emu::{Emulator, InputModes, KittyLoad, ModeState, MouseEncoding, Processed, Query};
     use crate::screen::{Cell, Style, TermState};
     use crate::{Error, Screen};
+    use std::time::{Duration, Instant};
+
+    /// An evaluation that cost [`PACE_FROM`] or more puts the next off by as
+    /// long again, and one that cost less does not, so an ordinary screen is
+    /// asked after every read as before #854. A deadline closer than the
+    /// cost is never passed unasked, and a wait with no evaluation yet looks
+    /// at once.
+    #[test]
+    fn only_a_costly_evaluation_puts_the_next_one_off() {
+        let ended = Instant::now();
+        let far = ended + Duration::from_secs(60);
+        let costly = PACE_FROM * 2;
+        let cheap = PACE_FROM - Duration::from_micros(1);
+
+        assert_eq!(paced_until(None, ended, far), None);
+        assert_eq!(
+            paced_until(Some((ended, costly)), ended + PACE_FROM, far),
+            Some(ended + costly)
+        );
+        assert_eq!(
+            paced_until(Some((ended, PACE_FROM)), ended, far),
+            Some(ended + PACE_FROM)
+        );
+        assert_eq!(paced_until(Some((ended, cheap)), ended, far), None);
+        // Once as long again has passed, the wait looks.
+        assert_eq!(
+            paced_until(Some((ended, costly)), ended + costly, far),
+            None
+        );
+        // With the deadline nearer than the cost, the wait looks now rather
+        // than let it pass unasked.
+        assert_eq!(
+            paced_until(Some((ended, costly)), ended, ended + costly),
+            None
+        );
+    }
 
     /// Each asciicast event leaves the player's cursor where the frame had
     /// it, hidden when it was hidden (#646). A menu that hid its cursor and

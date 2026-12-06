@@ -11,8 +11,10 @@ use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::graphics::GraphicsSeen;
+pub(crate) use history::{HistoryRows, RowLog};
 
 mod diff;
+mod history;
 mod parse;
 mod render;
 #[cfg(feature = "serde")]
@@ -587,13 +589,14 @@ pub(crate) struct TermState {
     ///
     /// Text rather than cells, deliberately: a thousand rows of styled
     /// cells per snapshot would dominate the cost of every wait, and
-    /// history is asserted on for its content. The rows are shared, so a
-    /// snapshot pays one `Arc` clone each.
+    /// history is asserted on for its content. Shared with the emulator and
+    /// every other snapshot taken since the history last changed, and in
+    /// chunks with the ones before that (#856).
     #[cfg_attr(
         feature = "serde",
         serde(deserialize_with = "serde_impl::history_text")
     )]
-    pub(crate) scrollback: Arc<[Arc<str>]>,
+    pub(crate) scrollback: HistoryRows<Arc<str>>,
     /// The scrolled-off rows as cells, when the terminal retains styled
     /// history; `None` when it does not. In lockstep with `scrollback`.
     // `default` keeps what the derive did for a missing `Option` field,
@@ -602,7 +605,7 @@ pub(crate) struct TermState {
         feature = "serde",
         serde(default, deserialize_with = "serde_impl::history_cells")
     )]
-    pub(crate) scrollback_cells: Option<Arc<[Arc<[Cell]>]>>,
+    pub(crate) scrollback_cells: Option<HistoryRows<Arc<[Cell]>>>,
     /// Per row, whether it ended in a soft wrap rather than a line end —
     /// the backend's own record, never asked for before #265.
     pub(crate) wrapped: Arc<[bool]>,
@@ -633,7 +636,7 @@ impl Default for TermState {
             links: Arc::new(Vec::new()),
             graphics: GraphicsSeen::default(),
             repaints: 0,
-            scrollback: Arc::from([] as [Arc<str>; 0]),
+            scrollback: HistoryRows::default(),
             scrollback_cells: None,
             wrapped: Arc::from([] as [bool; 0]),
             insert_mode: false,
@@ -1391,6 +1394,13 @@ impl Screen {
             out.push_str(line.trim_end());
         }
         out
+    }
+
+    /// Where history row `row` is stored, so a test can tell a history two
+    /// snapshots share from two equal copies (#856).
+    #[cfg(test)]
+    pub(crate) fn history_slot(&self, row: usize) -> *const Arc<str> {
+        &self.state.scrollback[row]
     }
 
     /// How many rows have scrolled off the top and are still retained.
@@ -3467,7 +3477,7 @@ mod tests {
             }]),
             graphics: GraphicsSeen::for_test(1, 1, 2, 160),
             repaints: 9,
-            scrollback: Arc::from([Arc::from("scrolled away")]),
+            scrollback: vec![Arc::from("scrolled away")].into(),
             ..TermState::default()
         };
         let cells = vec![Cell::new("x".into(), Style::default(), false, false)];

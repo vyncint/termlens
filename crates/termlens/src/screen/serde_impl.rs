@@ -34,7 +34,7 @@ use serde::de::{
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{parse, Cell, Link, MouseModes, Screen, TermState};
+use super::{parse, Cell, HistoryRows, Link, MouseModes, Screen, TermState};
 use crate::terminal::MAX_DIMENSION;
 
 /// The cursor as three named fields rather than a tuple, so the JSON reads.
@@ -552,13 +552,13 @@ const LINKS: usize = 64;
 /// error.
 pub(super) fn history_text<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Arc<[Arc<str>]>, D::Error> {
+) -> Result<HistoryRows<Arc<str>>, D::Error> {
     let _spare = Spare::hold();
     deserializer.deserialize_seq(HistoryText)
 }
 
 /// Styled history as a `Screen` holds it: shared rows of cells.
-type StyledRows = Arc<[Arc<[Cell]>]>;
+type StyledRows = HistoryRows<Arc<[Cell]>>;
 
 /// `state.scrollback_cells`, held as [`history_text`] holds the text: each
 /// row at most [`MAX_DIMENSION`] cells of at most [`CELL_BYTES`], the empty
@@ -653,6 +653,14 @@ impl<T> Gather<T> {
         ask_for_arc(std::mem::size_of_val(self.0.as_slice()))?;
         Ok(Arc::from(self.0))
     }
+
+    /// The gathered rows as the history a [`Screen`] holds, in chunks
+    /// that together take the room one shared slice would, asked for
+    /// first as [`into_shared`](Self::into_shared) asks (#856).
+    fn into_history(self) -> Result<HistoryRows<T>, TryReserveError> {
+        ask_for_arc(std::mem::size_of_val(self.0.as_slice()))?;
+        Ok(self.0.into_iter().collect())
+    }
 }
 
 /// Ask the allocator for the room an `Arc` of `bytes` takes, the two counts
@@ -745,7 +753,7 @@ impl Visitor<'_> for Contents {
 struct HistoryText;
 
 impl<'de> Visitor<'de> for HistoryText {
-    type Value = Arc<[Arc<str>]>;
+    type Value = HistoryRows<Arc<str>>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a sequence of rows")
@@ -766,7 +774,7 @@ impl<'de> Visitor<'de> for HistoryText {
             })?;
         }
         let count = rows.0.len();
-        rows.into_shared()
+        rows.into_history()
             .map_err(|_| refused(format_args!("{} of history", Count(count, "row"))))
     }
 }
@@ -864,7 +872,7 @@ impl<'de> Visitor<'de> for HistoryCells {
             })?;
         }
         let count = rows.0.len();
-        rows.into_shared()
+        rows.into_history()
             .map_err(|_| refused(format_args!("{} of styled history", Count(count, "row"))))
     }
 }

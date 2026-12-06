@@ -394,3 +394,140 @@ fn p_and_u_decide_the_cursor_move_by_value() -> termlens::Result<()> {
     }
     Ok(())
 }
+
+/// `emit` with `steps`, on a terminal declared to speak kitty graphics with
+/// a 10x20 cell, as the kitty issues' repros use.
+fn kitty_emit(steps: &[&str]) -> termlens::Result<Terminal> {
+    util::spawn_emit(
+        Terminal::builder()
+            .size(20, 5)
+            .timeout(Duration::from_secs(30))
+            .graphics(termlens::Graphics::Kitty)
+            .cell_size(10, 20),
+        steps,
+    )
+}
+
+/// A control block that repeats a key is read with the key's last value,
+/// as kitty reads it (#843): `X` lands where kitty leaves it. The first
+/// value was read, so the first and third were transmitted only and the
+/// third taken for a query.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+)]
+fn a_repeated_kitty_key_takes_its_last_value() -> termlens::Result<()> {
+    let mut seen = Vec::new();
+    for control in [
+        "a=t,f=24,s=1,v=1,c=3,r=2,a=T",
+        "a=T,f=24,s=1,v=1,c=3,r=2,c=5",
+        "a=q,i=31,f=24,s=1,v=1,c=3,r=2,a=T",
+    ] {
+        let escape = format!(r"\e_G{control};AAAA\e\\X");
+        let mut t = kitty_emit(&["--raw", escape.as_str(), "--wait"])?;
+        t.wait_until(|s| s.contains("X"))?;
+        seen.push(t.screen().find("X"));
+        t.send(termlens::Key::Enter)?;
+        t.wait_exit()?;
+    }
+    assert_eq!(seen, [Some((1, 3)), Some((1, 5)), Some((1, 3))]);
+    Ok(())
+}
+
+/// A query that repeats its id is answered with the last one, as kitty
+/// answers it (#843). The first was echoed.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+)]
+fn a_repeated_kitty_id_is_echoed_by_its_last_value() -> termlens::Result<()> {
+    let mut t = kitty_emit(&[
+        "--raw-mode",
+        "--raw",
+        r"\e_Ga=q,i=31,s=1,v=1,f=24,i=32;AAAA\e\\",
+        "--read",
+        "12",
+        "|",
+        "--wait",
+    ])?;
+    t.wait_until(|s| s.contains("|"))?;
+    assert_eq!(t.screen().row_text(0).trim_end(), r"E_Gi=32;OKE\|");
+    t.send(termlens::Key::Enter)?;
+    t.wait_exit()?;
+    Ok(())
+}
+
+/// A kitty escape kitty's parser refuses is no command (#841): nothing is
+/// counted as an image, and `X` stays where it was. kitty 0.49 refuses each
+/// of these, the last as "Image too large"; termlens placed all six.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+)]
+fn a_command_kitty_rejects_is_not_an_image() -> termlens::Result<()> {
+    let mut seen = Vec::new();
+    for control in [
+        "a=T,f=24,s=1,v=1,c=3,r=2,",
+        "a=T,f=24,s=1,v=1,c=3,r=2,W=5",
+        "a=T,f=24,s=1,v=1,c=3,r=2,o=x",
+        "a=T,f=24,s=1,v=1,c=3,r=2,X=-1",
+        "a=T,f=24,s=1,v=1,c=3,r=2,i=4294967296",
+        "a=T,f=24,s=20000,v=1,c=3,r=2",
+    ] {
+        let escape = format!(r"\e_G{control};AAAA\e\\X");
+        let mut t = kitty_emit(&["--raw", escape.as_str(), "--wait"])?;
+        t.wait_until(|s| s.contains("X"))?;
+        let screen = t.screen();
+        seen.push((screen.graphics().total(), screen.find("X")));
+        t.send(termlens::Key::Enter)?;
+        t.wait_exit()?;
+    }
+    assert_eq!(seen, [(0, Some((0, 0))); 6]);
+    Ok(())
+}
+
+/// A query kitty's parser refuses gets no reply (#841): a malformed one,
+/// and a feature query (`e=`), whose key kitty 0.49 does not have. Both
+/// were answered `OK`. A query kitty refuses as too large is answered with
+/// kitty's error.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+)]
+fn a_query_kitty_rejects_is_not_answered() -> termlens::Result<()> {
+    let mut replies = Vec::new();
+    for control in [
+        "a=q,i=31,s=1,v=1,f=24,",
+        "a=q,i=31,e=T,U=1,C=1",
+        "a=q,i=31,s=20000,v=1,f=24",
+    ] {
+        let escape = format!(r"\e_G{control};AAAA\e\\");
+        let mut t = kitty_emit(&[
+            "--raw-mode",
+            "--raw",
+            escape.as_str(),
+            "--read-quiet",
+            "96",
+            "|",
+            "--wait",
+        ])?;
+        t.wait_until(|s| s.contains("|"))?;
+        // The error wraps across rows: read it with its spaces taken out.
+        replies.push(t.screen().text().split_whitespace().collect::<String>());
+        t.send(termlens::Key::Enter)?;
+        t.wait_exit()?;
+    }
+    assert_eq!(
+        replies,
+        [
+            "|",
+            "|",
+            r"E_Gi=31;EINVAL:Imagetoolarge,widthorheightgreaterthan10000E\|"
+        ]
+    );
+    Ok(())
+}

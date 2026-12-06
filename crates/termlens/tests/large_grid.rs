@@ -1,0 +1,192 @@
+//! The largest grid termlens accepts, painted whole and waited through
+//! (#854), and watched for stillness while it never holds still (#893).
+//!
+//! A file of its own, whose tests take turns, so that no other test
+//! competes with one for the CPU: the claims are about what one wait costs,
+//! and the harness runs a binary's tests in parallel. Unix only: the paint
+//! is a `sh` and `awk` program.
+#![cfg(unix)]
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// This file's tests run one at a time.
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How long one paint of every cell of an `n` x `n` grid takes to arrive
+/// with no wait pending, from the spawn until the exit has drained. It goes
+/// first in a test, so that whatever a first `sh` and `awk` cost the machine
+/// falls on it, which only loosens the bound it sets.
+fn paint_alone(n: u16, patience: Duration) -> termlens::Result<Duration> {
+    let mut t = termlens::Terminal::builder()
+        .size(n, n)
+        .timeout(patience)
+        .args(["-c", paint(n, "exit 0").as_str()])
+        .spawn("sh")?;
+    let start = Instant::now();
+    t.wait_exit()?;
+    let alone = start.elapsed();
+    assert!(t.screen().contains("END"), "{}", t.screen().row_text(0));
+    Ok(alone)
+}
+
+/// A program painting every cell of an `n` x `n` grid, about n² bytes,
+/// a character at a time, then `END` over the top-left corner, then running
+/// `tail`.
+fn paint(n: u16, tail: &str) -> String {
+    format!(
+        r#"stty -echo; awk 'BEGIN {{ for (r = 1; r <= {n}; r++) {{ printf "\033[%d;1H", r; for (c = 0; c < {n}; c++) printf "%c", 97 + (r + c) % 26 }} printf "\033[1;1HEND" }}'; {tail}"#
+    )
+}
+
+/// One paint of every cell of a 1000x1000 grid, about 1 MB, waited through
+/// by the first `wait_until` on `END`. Each evaluation of the predicate
+/// snapshots the grid under the state lock the reader needs for every
+/// read, about 90 ms in release, and the wait evaluated after every read:
+/// the reader got one read in per snapshot. On the machine #854 was
+/// measured on, the paint arrives in 0.95 s with no wait pending, and the
+/// wait took 13.4 s, fourteen times that and past the default 5 s timeout.
+/// Evaluations are now spaced by their own cost, which keeps the reader at
+/// least half the lock's time, and the wait takes 1.7 s there, under twice
+/// the paint.
+///
+/// So the claim is relative. How long the paint takes to arrive is the
+/// machine's: `awk` writes it a character or two at a time, half a million
+/// writes through the PTY, and the CI runners this suite runs on wait
+/// through it in two to three times what that machine takes, up to the
+/// 5 s timeout itself. The wait is held to a multiple of the paint
+/// measured here, in the same process. Both waits get a minute, so a slow
+/// machine fails on the ratio, with both numbers, and not on a timeout. A
+/// timer or a scheduler can stall one attempt on a loaded machine, so the
+/// wait has three, and one must keep to the bound; without the spacing
+/// none comes near it.
+///
+/// A release-build test: a debug snapshot of this grid takes 600 ms.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "a timing claim about release builds; run with --release"
+)]
+fn a_wait_through_the_largest_paint_costs_a_multiple_of_the_paint() -> termlens::Result<()> {
+    let _turn = one_at_a_time();
+    let n = 1000;
+    let patience = Duration::from_secs(60);
+    let alone = paint_alone(n, patience)?;
+
+    // Twice the paint is what the spacing allows, and a final evaluation;
+    // three times and a second leave room for a noisy machine.
+    let bound = alone * 3 + Duration::from_secs(1);
+    let mut attempts = Vec::new();
+    for _ in 0..3 {
+        let mut t = termlens::Terminal::builder()
+            .size(n, n)
+            .timeout(patience)
+            .args(["-c", paint(n, "read done").as_str()])
+            .spawn("sh")?;
+        let start = Instant::now();
+        t.wait_until(|s| s.contains("END"))?;
+        let waited = start.elapsed();
+        // Every row painted, the last one too: row 1000 starts at
+        // `97 + 1000 % 26`, an `m`.
+        assert!(t.screen().row_text(n - 1).starts_with("mnopqrstuv"));
+        t.send(termlens::Key::Enter)?;
+        t.wait_exit()?;
+        attempts.push(waited);
+        if waited < bound {
+            return Ok(());
+        }
+    }
+    panic!(
+        "the paint arrives in {alone:.2?} with no wait pending, and every wait \
+         through it took longer than {bound:.2?}: {attempts:.2?}"
+    );
+}
+
+/// The same paint, waited through by `wait_stable` (#854): it snapshots the
+/// grid to compare the picture, under the same lock, and took a snapshot
+/// after every read, so a settle through the paint, the second half of
+/// `snapshot_after`, ran past the default timeout. Its snapshots are now
+/// spaced as `wait_until`'s evaluations are. The settle starts once the
+/// paint has, and asks for half a second of stillness, more than any stall
+/// of the paint on a loaded machine; the screen it returns is the finished
+/// paint. The bound is the same multiple, plus that half second.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "a timing claim about release builds; run with --release"
+)]
+fn a_settle_through_the_largest_paint_costs_a_multiple_of_the_paint() -> termlens::Result<()> {
+    let _turn = one_at_a_time();
+    let n = 1000;
+    let patience = Duration::from_secs(60);
+    let quiet = Duration::from_millis(500);
+    let alone = paint_alone(n, patience)?;
+
+    let bound = alone * 3 + Duration::from_secs(1) + quiet;
+    let mut attempts = Vec::new();
+    for _ in 0..3 {
+        let mut t = termlens::Terminal::builder()
+            .size(n, n)
+            .timeout(patience)
+            .args(["-c", paint(n, "read done").as_str()])
+            .spawn("sh")?;
+        let start = Instant::now();
+        // Row 1 starts at `97 + 1 % 26`, a `b`: the paint is under way.
+        t.wait_until(|s| s.row_text(0).starts_with("bcd"))?;
+        let settled = t.wait_stable(quiet)?;
+        let waited = start.elapsed();
+        assert!(settled.contains("END"), "{}", settled.row_text(0));
+        assert!(settled.row_text(n - 1).starts_with("mnopqrstuv"));
+        t.send(termlens::Key::Enter)?;
+        t.wait_exit()?;
+        attempts.push(waited);
+        if waited < bound {
+            return Ok(());
+        }
+    }
+    panic!(
+        "the paint arrives in {alone:.2?} with no wait pending, and every settle \
+         through it took longer than {bound:.2?}: {attempts:.2?}"
+    );
+}
+
+/// A screen that never holds still never settles, however long one snapshot
+/// of it takes (#893). The application rewrites a counter at the top-left
+/// without a pause. `wait_stable` counted from the last byte's arrival, and
+/// a snapshot of this grid, about 90 ms in release and 600 ms in debug,
+/// holds the lock the reader needs: once one cost more than `quiet`, the
+/// time the waiter itself held the lock read as stillness, and the wait
+/// returned at once on a screen still changing. A pause of the application
+/// longer than `quiet` is real stillness, so one settle on a loaded
+/// machine proves nothing: each of three tries must time out or settle,
+/// and one must time out. Without the fix every try settles.
+#[test]
+fn a_screen_that_never_holds_still_never_settles_however_costly_its_snapshot(
+) -> termlens::Result<()> {
+    let _turn = one_at_a_time();
+    let n = 1000;
+    let quiet = Duration::from_millis(50);
+    let mut settled = Vec::new();
+    for _ in 0..3 {
+        let mut t = termlens::Terminal::builder()
+            .size(n, n)
+            .timeout(Duration::from_secs(60))
+            .args([
+                "-c",
+                "stty -echo; i=0; while :; do i=$((i+1)); printf '\\033[1;1H%d ' $i; done",
+            ])
+            .spawn("sh")?;
+        t.wait_until(|s| s.row_text(0).trim_end().len() >= 3)?;
+        match t.wait_stable_for(quiet, Duration::from_millis(1500)) {
+            Err(termlens::Error::Timeout { .. }) => return Ok(()),
+            Err(other) => return Err(other),
+            Ok(screen) => settled.push(screen.row_text(0).trim_end().to_owned()),
+        }
+    }
+    panic!(
+        "a counter rewritten without a pause settled for {quiet:?} on every try, at {settled:?}"
+    );
+}

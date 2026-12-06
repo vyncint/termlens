@@ -181,6 +181,55 @@ reads that marker.
   restore after a second `CSI ? 1049 h` went to the top-left. A test that
   expected text after a full-screen program exits in the colours that
   program saved should expect the main screen's own. (#819)
+- A kitty control block that repeats a key is read with the key's last
+  value, as kitty reads it: `a=t,…,a=T` transmits and places,
+  `a=T,c=3,…,c=5` covers five columns, `a=q,…,a=T` is a transmission and
+  not a query, and `a=q,i=31,…,i=32` is answered `i=32`. Each reader took
+  the first value, and the query test took any `a=q` in the block, so an
+  application that appends overrides to a set of defaults was read with
+  the defaults. A test that relied on the first of two values should
+  expect the last. (#843)
+- A kitty graphics escape that kitty 0.49's parser refuses is no command:
+  an unknown key (`W=`, or `e=`, the feature query kitty 0.50 added), a
+  flag value outside its set (`o=x`), a value with no digits (`X=-1`) or
+  past `u32`, anything but `,` or `;` after a value, and a `,` right
+  before the `;`. Its bytes are counted, but no image is captured or
+  placed, the cursor does not move, an upload in progress goes on, and a
+  query is not answered: a malformed or feature query got `OK`. A
+  transmission or query declaring more than 10000 pixels a side (`s=`,
+  `v=`) is refused as kitty refuses it, and the query is answered with
+  kitty's `EINVAL` error. `m=` is read as kitty reads it, any nonzero
+  value meaning more chunks follow, where only `m=1` did. A test that
+  expected an image or an `OK` from such an escape should expect none.
+  (#841)
+- `wait_until` (and the waits built on it: `snapshot_after`,
+  `resize_and_wait`, the regex waits) and `wait_stable` (the settle of
+  `snapshot_after` and `assert_screen_snapshot!`) space their snapshots by
+  their own cost on a large grid: after one that took d, 5 ms or more, the
+  next waits until d has passed, then looks at the screen as it is by
+  then. A snapshot holds the lock the reader needs for every read, so on
+  a large grid the reader got one read of at most 8 KiB in per snapshot,
+  and one paint of a 1000x1000 grid took 8 to 16 s to wait through, past
+  the default 5 s timeout. On a machine where the paint takes 0.95 s to
+  arrive with no wait pending, `wait_until` now waits through it in 1.7 s
+  in release and 3.3 s in debug, and `snapshot_after` in 1.9 s and 3.1 s;
+  a slower machine takes longer for both. An ordinary screen's snapshots
+  cost less than 5 ms, are not spaced, and nothing changes there. The
+  `TerminalBuilder::size` table is measured again: a 1000x1000 snapshot
+  costs about 90 ms in release and 620 ms in debug, not the 10 ms and
+  297 ms it claimed. A predicate that counted its evaluations, or that
+  held only on a screen lasting less than one evaluation on a large grid,
+  should wait on the last thing painted instead. (#854)
+- `wait_stable`, and with it `snapshot_after` and
+  `assert_screen_snapshot!`, no longer takes the time a snapshot holds the
+  lock for stillness, nor `wait_idle` for silence: neither answers while
+  the reader holds bytes it could not apply because the lock was held.
+  Once one snapshot cost more than `quiet` (at `snapshot_after`'s 100 ms
+  settle, a grid of about 400x400 in a debug build), nothing could change
+  while it ran, and the wait returned at once, on a screen the application
+  was still painting. A test that settled on such a grid should expect the
+  finished screen, or a timeout from an application that never stops
+  painting. (#893)
 
 ### Fixed
 
@@ -369,6 +418,16 @@ reads that marker.
   PTY nobody held. The session's other groups are now hung up and killed
   with the child's. macOS and the other Unixes still stop the child's
   group only, as `docs/LIMITATIONS.md` says. (#835)
+- A snapshot shares the retained history with the emulator and with the
+  snapshots before it, rather than collecting an index of every row, so a
+  wait evaluation and a recorded frame no longer cost O(history). The
+  history is kept in sealed chunks of 256 rows: a snapshot with no row
+  scrolled since the last is one refcount, and one after a scroll a
+  pointer per chunk. On an 80x24 terminal with 32,000 rows of history,
+  one snapshot took 606 µs and now takes 128 µs, as at 1,000 rows, and a
+  recording of 1,000 frames grew the process by 591 MiB and now by
+  102 MiB. The `scrollback_styles` and `record_budget` docs say what a
+  snapshot and a frame now hold. (#856)
 
 ## [0.11.11] - 2026-11-25
 
