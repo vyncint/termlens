@@ -1296,7 +1296,12 @@ impl Vt100Emulator {
     /// position with it, where xterm's `ToAlternate` leaves the alternate
     /// screen's save alone, so the position that screen saved last is
     /// saved there again: the cursor is put on it, saved, and put back. A
-    /// position a resize has since cut is brought inside the grid.
+    /// position a resize has since cut is brought inside the grid, onto
+    /// the last column at most, where xterm's `CursorSet` brings back the
+    /// `sc[1]` its resize leaves alone (cursor.c 484-494). Brought to the
+    /// column past the last, where vt100 keeps a pending wrap, a save made
+    /// with no wrap pending was made pending, and the next character after
+    /// a `DECRC` started the next row.
     ///
     /// A pending wrap is saved as one, though the grid was just cleared and
     /// its last column is blank: drawing the last column again found
@@ -1341,14 +1346,13 @@ impl Vt100Emulator {
         if saved_origin != origin {
             self.feed(decom(saved_origin));
         }
-        let col = if pending { cols } else { col.min(cols) };
         let row = row.min(rows - 1);
-        if col < cols {
-            self.move_to(row, col);
-            self.feed(b"\x1b7");
-        } else {
+        if pending {
             self.save_pending_at(row);
             self.pending_saves[1] = Some(row);
+        } else {
+            self.move_to(row, col.min(cols - 1));
+            self.feed(b"\x1b7");
         }
         if saved_origin != origin {
             self.feed(decom(origin));
@@ -7807,6 +7811,22 @@ mod tests {
                 "X\n\n\n",
                 (0, 1),
             ),
+        ]);
+    }
+
+    /// The alternate screen's save, made again at `CSI ? 1049 h`, is
+    /// brought onto the last column when a narrower screen has cut it, as
+    /// xterm's `CursorSet` brings back its `sc[1]`, which `ScreenResize`
+    /// leaves alone (cursor.c 484-494). Brought to the column past the
+    /// last, it was made pending wrap, and the next character started the
+    /// next row. One that fits is made where it was.
+    #[test]
+    fn the_alternate_screen_s_save_cut_by_a_resize_is_not_made_pending() {
+        let saved = |at: &str| format!("\x1b[?1049h{at}\x1b7\x1b[?1049l|R4x5|\x1b[?1049h\x1b8X");
+        assert_resized_cases(&[
+            (0, &saved("\x1b[1;7H"), "    X\n\n\n", (0, 4)),
+            (0, &saved("\x1b[2;5H"), "\n    X\n\n", (1, 4)),
+            (0, &saved("\x1b[2;3H"), "\n  X\n\n", (1, 3)),
         ]);
     }
 
