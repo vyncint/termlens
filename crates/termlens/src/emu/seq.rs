@@ -1394,6 +1394,28 @@ impl SeqTracker {
         self.frame().saved_origin
     }
 
+    /// Whether the CSI just completed, a `?` mode list naming `1049`,
+    /// names `47` before it: vt100 then switches screens first, and the
+    /// save `1049` makes goes to the alternate screen's slot.
+    pub(crate) fn names_47_before_1049(&self) -> bool {
+        let modes = &self.csi_frame_modes[..usize::from(self.csi_frame_mode_count)];
+        modes
+            .iter()
+            .position(|&mode| mode == 1049)
+            .is_some_and(|at| modes[..at].contains(&47))
+    }
+
+    /// Whether the CSI just completed, a `?` mode list naming `1049`,
+    /// names `6` after the last `1049`: vt100 then homes the cursor that
+    /// `1049`'s reset restored.
+    pub(crate) fn names_6_after_1049(&self) -> bool {
+        let modes = &self.csi_frame_modes[..usize::from(self.csi_frame_mode_count)];
+        modes
+            .iter()
+            .rposition(|&mode| mode == 1049)
+            .is_some_and(|at| modes[at..].contains(&6))
+    }
+
     /// Save the character sets into the slot of the screen on display.
     fn save_charsets(&mut self) {
         let saved = SavedCharsets {
