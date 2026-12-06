@@ -1387,6 +1387,13 @@ impl SeqTracker {
         self.frame().origin
     }
 
+    /// The origin mode the cursor save of the screen on display holds,
+    /// which `DECRC` restores — the half of xterm's `sc->flags` vt100
+    /// saves with the position.
+    pub(crate) fn saved_origin(&self) -> bool {
+        self.frame().saved_origin
+    }
+
     /// Save the character sets into the slot of the screen on display.
     fn save_charsets(&mut self) {
         let saved = SavedCharsets {
@@ -1480,11 +1487,14 @@ impl SeqTracker {
             // vt100 saves the cursor, clears the alternate grid — margins,
             // origin mode and saved cursor with it — and switches; and on
             // the way back switches, then restores. The alternate screen's
-            // charset slot is xterm's and survives, as it does there.
+            // save is xterm's `sc[1]`, which `ToAlternate` leaves alone, so
+            // it survives: the charsets, and the origin mode, which the
+            // emulator saves there again with the position (#819).
             (1049, true) => {
                 self.save_cursor();
                 let alternate = &mut self.screens[1];
                 *alternate = ScreenFrame {
+                    saved_origin: alternate.saved_origin,
                     saved_charsets: alternate.saved_charsets,
                     ..ScreenFrame::default()
                 };

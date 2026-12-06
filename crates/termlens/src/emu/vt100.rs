@@ -1039,10 +1039,11 @@ impl Vt100Emulator {
     /// saved there again: the cursor is put on it, saved, and put back. A
     /// position a resize has since cut is brought inside the grid.
     ///
-    /// The save is made with origin mode off, as the cleared grid saved
-    /// it and as the tracker holds it, even where the same mode list set
-    /// origin mode after the switch (`CSI ? 1049 ; 6 h`): vt100 saves the
-    /// mode with the position.
+    /// The save is made with the origin mode that screen saved last, which
+    /// the tracker keeps across the switch, as xterm keeps `sc[1]` (#819).
+    /// Made with origin mode off, a `DECRC` there under origin mode turned
+    /// it off, and the region set next homed the cursor to row 0, not to
+    /// the region's top.
     fn enter_1049(&mut self, from: usize, save: SavedCursor) {
         self.saved[from] = Some(save);
         let Some((row, col)) = self.saved[1].as_ref().map(|saved| saved.at) else {
@@ -1052,13 +1053,14 @@ impl Vt100Emulator {
         let (rows, cols) = size(screen);
         let (here_row, here_col) = screen.cursor_position();
         let origin = self.tracker.origin_mode();
-        if origin {
-            self.feed(b"\x1b[?6l");
+        let saved_origin = self.tracker.saved_origin();
+        if saved_origin != origin {
+            self.feed(decom(saved_origin));
         }
         self.place_cursor(row.min(rows - 1), col.min(cols));
         self.feed(b"\x1b7");
-        if origin {
-            self.feed(b"\x1b[?6h");
+        if saved_origin != origin {
+            self.feed(decom(origin));
         }
         self.place_cursor(here_row, here_col);
     }
@@ -1250,6 +1252,16 @@ fn primary_sgr(cell: &::vt100::Cell) -> String {
     }
     sgr.push('m');
     sgr
+}
+
+/// The `DECOM` that sets origin mode to `on`. vt100 homes the cursor for
+/// either.
+fn decom(on: bool) -> &'static [u8] {
+    if on {
+        b"\x1b[?6h"
+    } else {
+        b"\x1b[?6l"
+    }
 }
 
 /// What ends a CSI the emulator carries out itself in place of its final
@@ -2762,6 +2774,10 @@ mod tests {
                 (3, 1),
             ),
             ("\x1b[?1049h\x1b[?1049l\x1b[?1049h\x1b8X", (0, 0)),
+            // The save keeps the origin mode it was made under, as xterm's
+            // `CursorSave` keeps `ORIGIN` in `sc[1]`: restored, the region
+            // set next homes the cursor to its top.
+            ("\x1b[?6h\x1b[?1049h\x1b[?1049h\x1b8\x1b[2;3rX", (1, 0)),
         ] {
             let (whole, bytewise) = whole_and_bytewise(4, 12, 0, stream.as_bytes());
             assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
