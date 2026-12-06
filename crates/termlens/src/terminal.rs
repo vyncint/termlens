@@ -2046,9 +2046,10 @@ impl TerminalBuilder {
     ///
     /// On an Intel Core i5-13500 under Linux, with other builds running.
     /// A wait evaluates its predicate under the lock the reader needs, so
-    /// its evaluations are spaced by their own cost, and the reader keeps
-    /// at least half the lock's time (#854): the 1000x1000 paint took 8 to
-    /// 14 s to wait through before, past the default 5 s timeout. The paint
+    /// once one evaluation costs 5 ms or more the next is put off by as long
+    /// again, and the reader keeps at least half the lock's time (#854): the
+    /// 1000x1000 paint took 8 to 14 s to wait through before, past the
+    /// default 5 s timeout. The paint
     /// itself, `awk` writing a character at a time, takes 0.95 s there to
     /// arrive with no wait pending, so a wait through it costs under twice
     /// what the application takes to write it, and a slower machine pays
@@ -2913,6 +2914,39 @@ fn frames_phrase(n: u64) -> String {
     } else {
         format!("{n} complete frames")
     }
+}
+
+/// What one evaluation of a wait's predicate must cost before the next is
+/// spaced by it (#854).
+///
+/// An evaluation holds the state lock for as long as its snapshot and the
+/// predicate take, and the reader needs that lock for every read, so a wait
+/// that evaluates after each read lets the reader in for one read, of at
+/// most 8 KiB, per evaluation. At 1000x1000, about 90 ms a snapshot in
+/// release, one full-screen paint took 8 to 14 s to wait through. Below
+/// this cost the reader still gets 8 KiB in every 5 ms, over 1.6 MB/s,
+/// and spacing evaluations only moves when the wait answers: on Windows,
+/// where a timed sleep can last a scheduler tick whatever it asks for,
+/// spacing an ordinary screen's evaluations made `resize_and_wait` answer
+/// on ConPTY's repaint of the old screen in 9 of 200 runs, against none in
+/// 240 without it (windows.yml runs 47642410377 and 47642938151).
+const PACE_FROM: Duration = Duration::from_millis(5);
+
+/// When a wait should look next instead of now, given when its last
+/// evaluation ended and what it cost (#854): for an evaluation that cost
+/// [`PACE_FROM`] or more, not before as long again has passed, so that
+/// evaluating keeps to at most half the lock's time, and then at the screen
+/// as it is by then, whether or not anything else arrives. Never past the
+/// point where the deadline would pass unasked: the last screen before it
+/// is evaluated.
+fn paced_until(
+    last: Option<(Instant, Duration)>,
+    now: Instant,
+    deadline: Instant,
+) -> Option<Instant> {
+    let (ended, cost) = last?;
+    let by = ended + cost;
+    (cost >= PACE_FROM && now < by && now + cost < deadline).then_some(by)
 }
 
 /// One-line note for a content wait that failed while history exists.
@@ -4358,10 +4392,19 @@ impl Terminal {
     /// [`Error::Eof`] as soon as the PTY closes with the predicate still
     /// false — both embed the screen for debugging.
     ///
+    /// On a grid large enough that one evaluation costs 5 ms or more (the
+    /// table under [`TerminalBuilder::size`]), the next is put off until as
+    /// long again has passed, and then looks at the screen as it is by then,
+    /// whether or not more output arrives: evaluating after every read held
+    /// the lock the reader needs for every read, and a 1000x1000 paint took
+    /// longer to wait through than the default timeout (#854).
+    ///
     /// # Race-free waiting
     ///
     /// The guarantee is precise: every byte up to and including the ones
-    /// that made the predicate true has been processed — and nothing more.
+    /// that made the predicate true has been processed — and nothing more,
+    /// except on such a large grid, where an evaluation put off also sees
+    /// what was read while it waited.
     /// No byte marks where a repaint ends, so a predicate can fire on a
     /// half-painted screen, including half a row. Three rules (with the
     /// field stories behind them: `docs/DESIGN.md` §2):
@@ -4486,24 +4529,10 @@ impl Terminal {
             if seen_generation == Some(state.generation) {
                 return Check::Wait;
             }
-            // An evaluation holds the lock for as long as its snapshot and
-            // the predicate take, and the reader needs the lock for every
-            // read, so a wait that evaluated after each read let the reader
-            // in for one read per evaluation. At 1000x1000, about 89 ms a
-            // snapshot and at most 8 KiB a read, waiting through one
-            // full-screen paint took 8 to 13 s (#854). So the next
-            // evaluation waits for as long again as the last one took,
-            // which keeps evaluating to at most half the lock's time, and
-            // then looks at the screen as it is by then, whether or not
-            // anything else arrives. On a screen whose snapshot takes
-            // microseconds that is microseconds. Never past the point
-            // where the deadline would pass unasked: the last screen
-            // before it is evaluated.
-            if let Some((ended, cost)) = last {
-                let now = Instant::now();
-                if now.duration_since(ended) < cost && now + cost < deadline {
-                    return Check::WaitUntil(ended + cost);
-                }
+            // An evaluation costly enough to starve the reader is spaced
+            // by its own cost (#854); see `paced_until`.
+            if let Some(by) = paced_until(last, Instant::now(), deadline) {
+                return Check::WaitUntil(by);
             }
             seen_generation = Some(state.generation);
             let began = Instant::now();
@@ -6340,12 +6369,48 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        cells_between, check_mouse_in_grid, check_size, history_note, panic_detail, reader_loop,
-        EmuState, Graphics, Monitor, Responder, Scroll, ScrollChord,
+        cells_between, check_mouse_in_grid, check_size, history_note, paced_until, panic_detail,
+        reader_loop, EmuState, Graphics, Monitor, Responder, Scroll, ScrollChord, PACE_FROM,
     };
     use crate::emu::{Emulator, InputModes, KittyLoad, ModeState, MouseEncoding, Processed, Query};
     use crate::screen::{Cell, Style, TermState};
     use crate::{Error, Screen};
+    use std::time::{Duration, Instant};
+
+    /// An evaluation that cost [`PACE_FROM`] or more puts the next off by as
+    /// long again, and one that cost less does not, so an ordinary screen is
+    /// asked after every read as before #854. A deadline closer than the
+    /// cost is never passed unasked, and a wait with no evaluation yet looks
+    /// at once.
+    #[test]
+    fn only_a_costly_evaluation_puts_the_next_one_off() {
+        let ended = Instant::now();
+        let far = ended + Duration::from_secs(60);
+        let costly = PACE_FROM * 2;
+        let cheap = PACE_FROM - Duration::from_micros(1);
+
+        assert_eq!(paced_until(None, ended, far), None);
+        assert_eq!(
+            paced_until(Some((ended, costly)), ended + PACE_FROM, far),
+            Some(ended + costly)
+        );
+        assert_eq!(
+            paced_until(Some((ended, PACE_FROM)), ended, far),
+            Some(ended + PACE_FROM)
+        );
+        assert_eq!(paced_until(Some((ended, cheap)), ended, far), None);
+        // Once as long again has passed, the wait looks.
+        assert_eq!(
+            paced_until(Some((ended, costly)), ended + costly, far),
+            None
+        );
+        // With the deadline nearer than the cost, the wait looks now rather
+        // than let it pass unasked.
+        assert_eq!(
+            paced_until(Some((ended, costly)), ended, ended + costly),
+            None
+        );
+    }
 
     /// Each asciicast event leaves the player's cursor where the frame had
     /// it, hidden when it was hidden (#646). A menu that hid its cursor and

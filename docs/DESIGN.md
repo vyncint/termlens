@@ -405,16 +405,20 @@ screen dump** — a CI log alone answers "what was the app showing?".
 - `wait_until(pred)` — re-evaluates `pred` on a fresh snapshot whenever the
   reader delivers bytes (condvar notification), with a 50ms poll cap as a
   missed-wakeup backstop. An evaluation holds the state lock the reader
-  needs for every read, so the next one waits for as long as the last
-  took, then looks at the screen as it is by then (#854): evaluating keeps
-  to at most half the lock's time. On an ordinary screen that is
-  microseconds; at 1000x1000, about 90 ms a snapshot in release, it is
-  what lets one full-screen paint be waited through in 1.7 s rather than
-  13, when the reader got one 8 KiB read in per snapshot, on a machine
-  where the paint takes 0.95 s to arrive with no wait at all. So a wait
-  costs under twice what the application takes to write, and
-  `tests/large_grid.rs` holds it to a multiple of that, not to a time,
-  since the writing is the machine's. The wait still
+  needs for every read, so once one costs 5 ms or more the next waits for
+  as long as the last took, then looks at the screen as it is by then
+  (#854): evaluating keeps to at most half the lock's time. At
+  1000x1000, about 90 ms a snapshot in release, that is what lets one
+  full-screen paint be waited through in 1.7 s rather than 13, when the
+  reader got one 8 KiB read in per snapshot, on a machine where the paint
+  takes 0.95 s to arrive with no wait at all. So a wait costs under twice
+  what the application takes to write, and `tests/large_grid.rs` holds it
+  to a multiple of that, not to a time, since the writing is the
+  machine's. An ordinary screen is not spaced at all: below 5 ms the
+  reader still gets 8 KiB in every 5 ms, and spacing only moved when a
+  wait answers — on Windows, where a timed sleep can last a scheduler
+  tick, it made `resize_and_wait` answer on ConPTY's repaint of the old
+  screen in 9 runs of 200, against none in 240 without. The wait still
   evaluates every screen it stops on, and the last before its deadline. Fails fast with `Error::Eof` the moment the PTY
   closes while `pred` is false: more waiting can never succeed. When rows
   have scrolled into history, both errors say how many and point at

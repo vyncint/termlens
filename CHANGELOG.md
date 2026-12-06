@@ -204,15 +204,16 @@ reads that marker.
   (#841)
 - `wait_until` (and the waits built on it: `snapshot_after`,
   `resize_and_wait`, the regex waits) spaces its evaluations by their own
-  cost: after one that took d, the next waits until d has passed, then
-  looks at the screen as it is by then. An evaluation snapshots the grid
-  under the lock the reader needs for every read, so on a large grid the
-  reader got one read of at most 8 KiB in per snapshot, and one paint of
-  a 1000x1000 grid took 8 to 14 s to wait through, past the default 5 s
-  timeout; it now takes 1.7 s in release and 3.3 s in debug, on a machine
-  where the paint takes 0.95 s to arrive with no wait pending, and a
-  slower machine takes longer for both. On an ordinary screen d is
-  microseconds and nothing changes. The
+  cost on a large grid: after one that took d, 5 ms or more, the next
+  waits until d has passed, then looks at the screen as it is by then. An
+  evaluation snapshots the grid under the lock the reader needs for every
+  read, so on a large grid the reader got one read of at most 8 KiB in
+  per snapshot, and one paint of a 1000x1000 grid took 8 to 14 s to wait
+  through, past the default 5 s timeout; it now takes 1.7 s in release
+  and 3.3 s in debug, on a machine where the paint takes 0.95 s to arrive
+  with no wait pending, and a slower machine takes longer for both. An
+  ordinary screen's evaluations cost less than 5 ms, are not spaced, and
+  nothing changes there. The
   `TerminalBuilder::size` table is measured again: a 1000x1000 snapshot
   costs about 90 ms in release and 620 ms in debug, not the 10 ms and
   297 ms it claimed. A predicate that counted its evaluations, or that
