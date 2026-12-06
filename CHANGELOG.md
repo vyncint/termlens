@@ -137,7 +137,8 @@ reads that marker.
   `FF`, `IND`) and `RI` move from it, so on five columns `abcde`
   `CSI D` `X` is `abcXe` and `abcde` LF `X` puts the `X` under the `e`.
   `HT` and `CHT` there keep the wrap, and so does a resize to a screen no
-  wider, so the next character starts the next row. A cursor saved at a
+  wider, unless it arrives inside an escape sequence (see LIMITATIONS), so
+  the next character starts the next row. A cursor saved at a
   pending wrap keeps the wrap across any resize, as xterm's save keeps
   it, so after `DECRC` or `CSI ? 1049 l` the next character starts the
   row after the save's. termlens kept the cursor past the margin: the
