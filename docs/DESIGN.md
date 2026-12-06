@@ -499,12 +499,16 @@ screen dump** — a CI log alone answers "what was the app showing?".
   still, the screen returned is the newest observation of the picture so
   its counters are current, and the heuristic caveat is the same. A
   snapshot holds the lock the reader needs, so output can wait unread
-  while one runs, and nothing counts as still, nor for `wait_idle` as
-  silent, while the reader holds bytes it has not applied: on a grid whose
-  snapshot cost more than `quiet`, the wait returned a screen still being
-  painted, its own snapshot the only quiet it saw (#893). Snapshots are
-  spaced as `wait_until`'s evaluations are, once one costs 5 ms or more,
-  so a paint of a large grid can be waited through.
+  while one runs: on a grid whose snapshot cost more than `quiet`, the
+  wait returned a screen still being painted, its own snapshot the only
+  quiet it saw (#893). So the bytes the reader holds when the picture is
+  found still are waited for, and the picture counts as still only if they
+  leave it so. Bytes taken in after that look are not waited for: output
+  that never pauses always has some held, and a bell rung in a loop must
+  still settle. `wait_idle` does not count as silent while the reader
+  holds any. Snapshots are spaced as `wait_until`'s evaluations are, once
+  one costs 5 ms or more, so a paint of a large grid can be waited
+  through.
 - `snapshot_after(pred)` — `wait_until(pred)`, then `wait_stable` with a
   fixed 100ms window, returning the settled screen: rules 1–3 below as one
   call, for the common case of "wait for the app to show X, then snapshot

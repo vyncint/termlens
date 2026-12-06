@@ -222,14 +222,17 @@ reads that marker.
   should wait on the last thing painted instead. (#854)
 - `wait_stable`, and with it `snapshot_after` and
   `assert_screen_snapshot!`, no longer takes the time a snapshot holds the
-  lock for stillness, nor `wait_idle` for silence: neither answers while
-  the reader holds bytes it could not apply because the lock was held.
-  Once one snapshot cost more than `quiet` (at `snapshot_after`'s 100 ms
-  settle, a grid of about 400x400 in a debug build), nothing could change
-  while it ran, and the wait returned at once, on a screen the application
-  was still painting. A test that settled on such a grid should expect the
-  finished screen, or a timeout from an application that never stops
-  painting. (#893)
+  lock for stillness, nor `wait_idle` for silence. Once one snapshot cost
+  more than `quiet` (at `snapshot_after`'s 100 ms settle, a grid of about
+  400x400 in a debug build), nothing could change while it ran, and the
+  wait returned at once, on a screen the application was still painting.
+  `wait_stable` now waits for the bytes the reader held, kept out by the
+  lock, when it finds the picture still, and counts the picture still only
+  if they leave it so; output that never pauses but changes no cell, such
+  as a bell rung in a loop, still settles. `wait_idle` does not answer
+  while the reader holds any. A test that settled on such a grid should
+  expect the finished screen, or a timeout from an application that never
+  stops painting. (#893)
 
 ### Fixed
 

@@ -5,7 +5,7 @@
 //! with a bounded timeout, so time-based conditions (deadlines, quiet
 //! periods) fire even when no bytes ever arrive.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -58,14 +58,58 @@ pub(crate) enum Check<T> {
 #[derive(Debug)]
 pub(crate) struct Expired;
 
+/// What a wait for stillness owes the input the producer held when the
+/// wait last found the state unchanged long enough (#893).
+///
+/// While the waiter holds the lock nothing can be applied, so time passes
+/// with the state unchanged and input waiting. That is not stillness: the
+/// input may change the state. But output that never pauses always has
+/// some input held, so a wait that settled only with none held never
+/// settled under output that changes nothing, such as a bell rung in a
+/// loop. So the input held at that look is owed instead: once it is
+/// applied with the state still unchanged, everything taken in before the
+/// look has been seen to leave the state as it was, and input taken in
+/// since came after the stillness the look found.
+#[derive(Debug, Default)]
+pub(crate) struct Owed(Option<u64>);
+
+impl Owed {
+    /// Forget what is owed: the state changed, and the stillness it was
+    /// owed for with it.
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    /// Whether a state found unchanged long enough has settled, given how
+    /// much input the producer has `taken` in and how much of it it has
+    /// `applied`: when nothing is held, or once what was held at the first
+    /// such look since the last change is applied. Owes what is held when
+    /// nothing is owed yet.
+    pub(crate) fn settled(&mut self, taken: u64, applied: u64) -> bool {
+        if applied >= taken {
+            return true;
+        }
+        match self.0 {
+            Some(owed) => applied >= owed,
+            None => {
+                self.0 = Some(taken);
+                false
+            }
+        }
+    }
+}
+
 /// State + condvar, with poison recovery.
 pub(crate) struct Monitor<S> {
     state: Mutex<S>,
     cond: Condvar,
-    /// Set while the producer holds input it has not applied: from when it
-    /// took the input in until it has applied it under the lock. See
-    /// [`input_held`](Self::input_held).
-    held: AtomicBool,
+    /// How many inputs the producer has taken in, one per
+    /// [`mutate_held`](Self::mutate_held) call, and how many of them it has
+    /// applied under the lock. They differ while it holds input it has not
+    /// applied: from when it took the input in until it has applied it.
+    /// See [`input_held`](Self::input_held).
+    taken: AtomicU64,
+    applied: AtomicU64,
 }
 
 impl<S> Monitor<S> {
@@ -73,7 +117,8 @@ impl<S> Monitor<S> {
         Self {
             state: Mutex::new(state),
             cond: Condvar::new(),
-            held: AtomicBool::new(false),
+            taken: AtomicU64::new(0),
+            applied: AtomicU64::new(0),
         }
     }
 
@@ -101,19 +146,19 @@ impl<S> Monitor<S> {
     /// and must apply: it counts as held from now until `f` has applied it,
     /// so a waiter can tell its own hold of the lock is keeping input out.
     pub(crate) fn mutate_held<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
-        /// Clears the flag when dropped, so a panic in `f` cannot leave
-        /// input marked held for good.
-        struct Applied<'a>(&'a AtomicBool);
+        /// Counts the input applied when dropped, so a panic in `f` cannot
+        /// leave it held for good.
+        struct Applied<'a>(&'a AtomicU64);
         impl Drop for Applied<'_> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
+                self.0.fetch_add(1, Ordering::SeqCst);
             }
         }
-        self.held.store(true, Ordering::SeqCst);
+        self.taken.fetch_add(1, Ordering::SeqCst);
         let value = {
             let mut guard = self.lock();
-            // Dropped before the guard, so the flag clears under the lock.
-            let _applied = Applied(&self.held);
+            // Dropped before the guard, so the count moves under the lock.
+            let _applied = Applied(&self.applied);
             f(&mut guard)
         };
         self.cond.notify_all();
@@ -124,7 +169,24 @@ impl<S> Monitor<S> {
     /// holding the lock that sees this is what keeps the input out, so
     /// nothing it finds unchanged has been shown to stay so (#893).
     pub(crate) fn input_held(&self) -> bool {
-        self.held.load(Ordering::SeqCst)
+        let (taken, applied) = self.input_counts();
+        taken != applied
+    }
+
+    /// Whether a state found unchanged long enough has settled, by
+    /// [`Owed::settled`], from the input taken in and applied now. Called
+    /// with the lock held, which keeps what is applied as it is.
+    pub(crate) fn input_settled(&self, owed: &mut Owed) -> bool {
+        let (taken, applied) = self.input_counts();
+        owed.settled(taken, applied)
+    }
+
+    /// The inputs taken in and applied, applied read first: what is taken
+    /// is counted before it is applied, so read in this order the first is
+    /// never behind the second.
+    fn input_counts(&self) -> (u64, u64) {
+        let applied = self.applied.load(Ordering::SeqCst);
+        (self.taken.load(Ordering::SeqCst), applied)
     }
 
     /// One bounded condvar sleep; returns the reacquired guard.
@@ -215,6 +277,71 @@ mod tests {
         }));
         assert!(applied.is_err());
         assert!(!monitor.input_held());
+    }
+
+    /// What is held at the first look is owed, and settles a later look
+    /// once applied, whatever has been taken in since (#893).
+    #[test]
+    fn owed_input_settles_once_applied_whatever_is_taken_in_since() {
+        let mut owed = Owed::default();
+        // Nothing held: settled at once.
+        assert!(owed.settled(3, 3));
+        // Held: what was taken in by then, 4, is owed, and nothing settles
+        // until it is applied, however much more is taken in.
+        assert!(!owed.settled(4, 3));
+        assert!(!owed.settled(9, 3));
+        assert!(owed.settled(9, 4));
+        // A change clears it, and what is held at the next look is owed.
+        owed.clear();
+        assert!(!owed.settled(12, 9));
+        assert!(!owed.settled(15, 11));
+        assert!(owed.settled(15, 12));
+    }
+
+    /// A producer that never pauses holds input at every look made while it
+    /// waits for the lock, so a waiter that settled only with nothing held
+    /// never settled; owing what was held, it settles once that is applied
+    /// (#893). Every look here is made with input held, as such output
+    /// leaves no gap to look in.
+    #[test]
+    fn input_that_never_pauses_settles_once_what_was_held_is_applied() {
+        use std::sync::atomic::AtomicBool;
+
+        let monitor = Arc::new(Monitor::new(0u64));
+        let stop = Arc::new(AtomicBool::new(false));
+        let producer = {
+            let (monitor, stop) = (Arc::clone(&monitor), Arc::clone(&stop));
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    monitor.mutate_held(|applied| *applied += 1);
+                }
+            })
+        };
+        let start = Instant::now();
+        let mut owed = Owed::default();
+        let mut looks = 0;
+        let mut guard = monitor.lock();
+        loop {
+            while !monitor.input_held() {
+                assert!(start.elapsed() < Duration::from_secs(10), "never held");
+                thread::yield_now();
+            }
+            looks += 1;
+            if monitor.input_settled(&mut owed) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "never settled, after {looks} looks"
+            );
+            guard = monitor.wait_timeout(guard, Duration::from_millis(1));
+        }
+        let applied = *guard;
+        drop(guard);
+        stop.store(true, Ordering::SeqCst);
+        producer.join().unwrap();
+        assert!(looks >= 2, "the first look owes what is held: {looks}");
+        assert!(applied >= 1);
     }
 
     #[test]

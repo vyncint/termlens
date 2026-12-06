@@ -190,3 +190,33 @@ fn a_screen_that_never_holds_still_never_settles_however_costly_its_snapshot(
         "a counter rewritten without a pause settled for {quiet:?} on every try, at {settled:?}"
     );
 }
+
+/// Output that never pauses but changes no cell settles, however costly a
+/// snapshot of the grid (#893). The application draws its screen, then
+/// rings a bell without a pause. Every look at the picture follows a
+/// snapshot, taken because the bells moved the terminal on, and a snapshot
+/// of this grid holds the lock the reader needs for longer than the bells
+/// take to arrive: the reader always holds some it has not applied when
+/// the wait looks. A wait that counted the picture still only with nothing
+/// held timed out here; one that waits for what was held, and finds the
+/// picture as it was, settles.
+#[test]
+fn output_that_never_pauses_but_changes_no_cell_settles_however_costly_its_snapshot(
+) -> termlens::Result<()> {
+    let _turn = one_at_a_time();
+    let n = 300;
+    let quiet = Duration::from_millis(100);
+    let mut t = termlens::Terminal::builder()
+        .size(n, n)
+        .timeout(Duration::from_secs(60))
+        .args([
+            "-c",
+            "stty -echo; printf 'noisy'; while :; do printf '\\a'; done",
+        ])
+        .spawn("sh")?;
+    t.wait_until(|s| s.contains("noisy") && s.bells() > 0)?;
+    let screen = t.wait_stable_for(quiet, Duration::from_secs(30))?;
+    assert_eq!(screen.row_text(0).trim_end(), "noisy");
+    assert!(screen.bells() > 0, "the screen handed back is current");
+    Ok(())
+}
