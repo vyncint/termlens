@@ -113,11 +113,16 @@ CHANGELOG entry.
   out in passing, leaves the wrap as the backend has it.
 - **A switch of screens keeps the cursor, the scroll region and origin
   mode**, as xterm's does: `?1049h`, `?47h` and `?47l` leave the cursor
-  where it was, and `?1049l` restores the one `?1049h` saved. One case
-  differs from xterm: a list naming origin mode with the switch
+  where it was, and `?1049l` restores the one `?1049h` saved. Two cases
+  differ from xterm. A list naming origin mode with the switch
   (`CSI ? 6 ; 1049 h`) carries the cursor from before the list, where
-  xterm homes it (#820). `?1047` is not carried out at all, and
-  `unsupported()` names it.
+  xterm homes it (#820). And in a list naming both switches
+  (`CSI ? 47 ; 1049 h`), xterm makes `1049`'s save on the alternate
+  screen, which `47` has switched to, so an `ESC 8` there puts the
+  cursor back where it was at the list; termlens leaves that screen's
+  earlier save in place, and `ESC 8` restores it, or homes the cursor if
+  there is none. `?1047` is not carried out at all, and `unsupported()`
+  names it.
 - **A row a character's wrap scrolls in is not filled.** A line feed,
   `IND`, `NEL`, `RI`, `IL`, `DL`, `ICH`, `DCH`, `SU` and `SD` fill what
   they bring in with the colours in force, as xterm does for the `bce`
