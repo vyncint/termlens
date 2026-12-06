@@ -267,6 +267,16 @@ reads that marker.
   reverse video, in the grid, `styles:` and the HTML and SVG renderings.
   A test that expected the character's attributes where its first half
   stood should expect the colours in force. (#891)
+- `DECRC` (`ESC 8`) under origin mode puts a cursor saved below the
+  scroll region back on the region's bottom margin, as xterm's
+  `CursorRestore` does, and so does the restore of `CSI ? 1049 l`: on
+  five rows, `CSI ? 6 h` `CSI 9 d` `ESC 7` `CSI 2;4 r` `ESC 8` `Z` draws
+  the `Z` on row 3, the region's last. termlens put the cursor back on
+  the saved row, row 4, below the region, though origin mode keeps the
+  cursor inside it. A cursor saved above the region comes back where it
+  was, and one saved at a pending wrap keeps the wrap, as in xterm. A test
+  that expected the cursor below the region after such a restore should
+  expect it on the bottom margin. (#892)
 - An empty regex match at the end of a row is reported one past the
   last cell the text covers, by one rule for every row, as `find` reports
   a match after a wide character: on six columns `find_all_matches($)`

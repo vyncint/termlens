@@ -1185,6 +1185,22 @@ impl Vt100Emulator {
         self.shadow.feed_verbatim(shadow.as_bytes());
     }
 
+    /// Keep a cursor `DECRC` just restored under origin mode above the
+    /// bottom margin, as xterm's restore does: `CursorRestoreFlags` puts
+    /// the cursor back through `CursorSet` with the restored flags, which
+    /// under `ORIGIN` clamp the row to `bot_marg` and only from below, so a
+    /// row saved above the region stays (cursor.c 484-494 and 86-91). The
+    /// wrap flag goes back after it, so a pending wrap stays pending on the
+    /// margin, which `VPA` keeps. vt100 restored the row as it was saved,
+    /// below a region set since (#892).
+    fn keep_restored_cursor_in_region(&mut self) {
+        let row = self.parser.screen().cursor_position().0;
+        let bottom = self.tracker.bottom_margin();
+        if self.tracker.origin_mode() && row > bottom {
+            self.feed(format!("\x1b[{}d", bottom + 1).as_bytes());
+        }
+    }
+
     /// Settle a `CSI ? 1049 h` just carried out, given the screen it was
     /// written on and what a save held just before it. vt100 saved the
     /// cursor before it switched, into the slot it shares, so `save` goes
@@ -1664,12 +1680,15 @@ impl Vt100Emulator {
     /// or the other; it is carried from before the list, as if it named the
     /// switch alone.
     ///
-    /// A pending wrap the restore puts back stays pending, as xterm's
-    /// `CursorRestore` puts the wrap flag back (cursor.c 494): vt100's
-    /// restore left it pending and its save still holds it, so `DECRC`
-    /// puts it back again, whatever the last column holds. Drawing the last
-    /// column again found nothing to draw on a blank one and left the
-    /// cursor at the start of the next row.
+    /// The restore is xterm's `CursorRestore`, which puts the cursor back
+    /// through `CursorSet`: under origin mode that keeps it above the
+    /// bottom margin, which the region carried across may have moved up
+    /// since the save (cursor.c 484-494 and 86-91, #892). And it puts a
+    /// pending wrap back after, which vt100's restore left pending and its
+    /// save still holds, so `DECRC` puts it back again, whatever the last
+    /// column holds, and `VPA` keeps it on the way to the margin. Drawing
+    /// the last column again found nothing to draw on a blank one and left
+    /// the cursor at the start of the next row, below the region.
     fn carry_across_switch(&mut self, before: ((u16, u16), bool), leaving: bool) {
         let ((row, col), was_alternate) = before;
         let screen = self.parser.screen();
@@ -1685,13 +1704,20 @@ impl Vt100Emulator {
             (false, _) => (row, col),
         };
         let (top, bottom) = (self.tracker.top_margin(), self.tracker.bottom_margin());
-        let origin = if self.tracker.origin_mode() { 'h' } else { 'l' };
+        let origin = self.tracker.origin_mode();
         // Both home the cursor in vt100, which is put back after them.
-        self.feed(format!("\x1b[{};{}r\x1b[?6{origin}", top + 1, bottom + 1).as_bytes());
-        if named_1049 && leaving && col >= cols {
-            self.feed(b"\x1b8");
+        self.feed(format!("\x1b[{};{}r", top + 1, bottom + 1).as_bytes());
+        self.feed(decom(origin));
+        let restored = named_1049 && leaving;
+        let to = if restored && origin {
+            row.min(bottom)
         } else {
-            self.place_cursor(row, col);
+            row
+        };
+        if restored && col >= cols {
+            self.feed(format!("\x1b8\x1b[{}d", to + 1).as_bytes());
+        } else {
+            self.place_cursor(to, col);
         }
     }
 }
@@ -1948,6 +1974,7 @@ impl Emulator for Vt100Emulator {
                     } else {
                         self.feed(&bytes[i..=i]);
                     }
+                    self.keep_restored_cursor_in_region();
                     self.restore_rendition();
                     None
                 }
@@ -7105,6 +7132,50 @@ mod tests {
         let emu = emu_with_size(6, 10, b"\x1b[2;4r\x1b[4;4r\x1b[?6h\x1b[2;3H");
         assert_eq!(emu.reported_position(), (1, 2));
         assert_eq!(emu.snapshot().cursor(), (2, 2, true));
+    }
+
+    /// A restore under origin mode keeps the cursor inside the region:
+    /// xterm's `CursorRestoreFlags` puts it back through `CursorSet` with
+    /// the restored flags, which under `ORIGIN` clamp the row to the bottom
+    /// margin, and only from below, then puts back the wrap flag (cursor.c
+    /// 484-494 and 86-91). vt100 restored the saved row, below a region set
+    /// since (#892). The issue's two cases on 8x5, then a row saved above
+    /// the region, a save made without origin mode, and a pending wrap,
+    /// which stays pending on the margin: the next character scrolls the
+    /// region.
+    #[test]
+    fn a_restore_under_origin_mode_keeps_the_cursor_in_the_region() {
+        for (stream, text, cursor) in [
+            ("\x1b[?6h\x1b[9d\x1b7\x1b[2;4r\x1b8Z", "\n\n\nZ\n", (3, 1)),
+            (
+                "\x1b[?6h\x1b[9d\x1b[?1049h\x1b[2;4r\x1b[?1049lZ",
+                "\n\n\nZ\n",
+                (3, 1),
+            ),
+            ("\x1b[?6h\x1b7\x1b[3;4r\x1b8Z", "Z\n\n\n\n", (0, 1)),
+            ("\x1b[9d\x1b7\x1b[2;4r\x1b[?6h\x1b8Z", "\n\n\n\nZ", (4, 1)),
+            (
+                "\x1b[?6h\x1b[5;1Habcdefgh\x1b7\x1b[2;4r\x1b[2;1Hxy\x1b8Z",
+                "\nxy\n\nZ\nabcdefgh",
+                (3, 1),
+            ),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(5, 8, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert_eq!(s.text(), text, "{stream:?}: {s}");
+            assert_eq!((s.cursor().0, s.cursor().1), cursor, "{stream:?}: {s}");
+            assert!(
+                s.unsupported().is_empty(),
+                "{stream:?}: {:?}",
+                s.unsupported()
+            );
+        }
+        // The report counts from the top margin, as the restore left
+        // origin mode on.
+        let emu = emu_with_size(5, 8, b"\x1b[?6h\x1b[9d\x1b7\x1b[2;4r\x1b8");
+        assert_eq!(emu.reported_position(), (2, 0));
+        assert_eq!(emu.snapshot().cursor(), (3, 0, true));
     }
 
     /// A switch of screens keeps the cursor, the scroll region and origin
