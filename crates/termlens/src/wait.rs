@@ -167,25 +167,38 @@ mod tests {
 
     /// A check that puts off a look is woken by the time it asked for,
     /// sooner than the poll tick and with nothing notified (#854).
+    ///
+    /// A timed sleep can overrun by tens of milliseconds on a loaded
+    /// machine (a macOS runner overran 45 ms), so the claim is that one of
+    /// ten attempts wakes before the poll tick. A wait that slept to the
+    /// tick would make none of them: nothing notifies here, and a timed
+    /// sleep never ends early.
     #[test]
     fn a_paced_wait_wakes_by_the_time_its_check_asked_for() {
         let monitor = Monitor::new(());
-        let start = Instant::now();
-        let by = start + Duration::from_millis(5);
-        let mut looks = 0;
-        let woke = monitor
-            .wait_paced(start + Duration::from_secs(5), |()| {
-                looks += 1;
-                if Instant::now() >= by {
-                    Check::Done(Instant::now())
-                } else {
-                    Check::WaitUntil(by)
-                }
-            })
-            .unwrap();
-        assert!(woke >= by);
-        assert!(woke - start < POLL_CAP, "{:?}", woke - start);
-        assert!(looks >= 2);
+        let mut took = Vec::new();
+        for _ in 0..10 {
+            let start = Instant::now();
+            let by = start + Duration::from_millis(5);
+            let mut looks = 0;
+            let woke = monitor
+                .wait_paced(start + Duration::from_secs(5), |()| {
+                    looks += 1;
+                    if Instant::now() >= by {
+                        Check::Done(Instant::now())
+                    } else {
+                        Check::WaitUntil(by)
+                    }
+                })
+                .unwrap();
+            assert!(woke >= by);
+            assert!(looks >= 2);
+            took.push(woke - start);
+            if woke - start < POLL_CAP {
+                return;
+            }
+        }
+        panic!("every attempt slept to the poll tick or past it: {took:?}");
     }
 
     #[test]

@@ -2048,7 +2048,11 @@ impl TerminalBuilder {
     /// A wait evaluates its predicate under the lock the reader needs, so
     /// its evaluations are spaced by their own cost, and the reader keeps
     /// at least half the lock's time (#854): the 1000x1000 paint took 8 to
-    /// 14 s to wait through before, past the default 5 s timeout.
+    /// 14 s to wait through before, past the default 5 s timeout. The paint
+    /// itself, `awk` writing a character at a time, takes 0.95 s there to
+    /// arrive with no wait pending, so a wait through it costs under twice
+    /// what the application takes to write it, and a slower machine pays
+    /// more for both: CI runners took two to three times as long.
     ///
     /// The debug column is the one most suites see, since `cargo test`
     /// builds unoptimized by default. Ordinary terminal sizes are cheap in

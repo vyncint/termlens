@@ -410,7 +410,11 @@ screen dump** — a CI log alone answers "what was the app showing?".
   to at most half the lock's time. On an ordinary screen that is
   microseconds; at 1000x1000, about 90 ms a snapshot in release, it is
   what lets one full-screen paint be waited through in 1.7 s rather than
-  13, when the reader got one 8 KiB read in per snapshot. The wait still
+  13, when the reader got one 8 KiB read in per snapshot, on a machine
+  where the paint takes 0.95 s to arrive with no wait at all. So a wait
+  costs under twice what the application takes to write, and
+  `tests/large_grid.rs` holds it to a multiple of that, not to a time,
+  since the writing is the machine's. The wait still
   evaluates every screen it stops on, and the last before its deadline. Fails fast with `Error::Eof` the moment the PTY
   closes while `pred` is false: more waiting can never succeed. When rows
   have scrolled into history, both errors say how many and point at
