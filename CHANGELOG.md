@@ -111,21 +111,22 @@ reads that marker.
 - The scroll region and origin mode move the cursor as xterm's do.
   `DECSTBM` homes the cursor to row 0 outside origin mode, where it went
   to the top margin, and a region whose bottom is not below its top is
-  ignored, where it removed the region. `CUD`, `CNL`, `CUU` and `CPL`
-  from outside the region stop at its near margin, where they went on to
-  the screen's edge. `RI` above the region moves the cursor up and
-  scrolls nothing, where at row 0 it scrolled the region down. And `VPA`
-  under origin mode counts from the top margin and stops at the bottom
-  one, where it counted from row 0. A test that expected the old
-  positions should expect xterm's: a program that writes a header with
-  `CSI 3;5 r` then text now draws it at the top-left. (#821)
+  ignored, where it removed the region. `CUU` and `CPL` from below the
+  region stop at its top margin, and `CUD` and `CNL` from above it at its
+  bottom margin, where they went on to the screen's edge. `RI` above the
+  region moves the cursor up and scrolls nothing, where at row 0 it
+  scrolled the region down. And `VPA` under origin mode counts from the
+  top margin and stops at the bottom one, where it counted from row 0. A
+  test that expected the old positions should expect xterm's: a program
+  that writes a header with `CSI 3;5 r` then text now draws it at the
+  top-left. (#821)
 - A switch of screens keeps the cursor, the scroll region and origin
   mode, as xterm's does, which keeps one of each for both screens.
   `CSI ? 1049 h` and `CSI ? 47 h` left the cursor at the top-left of the
   alternate screen with no region and origin mode off, and `CSI ? 47 l`
   put it back where the main screen last had it; `CSI ? 1049 l` still
-  restores the cursor `CSI ? 1049 h` saved. Every child enters through
-  `smcup`, which is `CSI ? 1049 h`, so a test that asserted the cursor at
+  restores the cursor `CSI ? 1049 h` saved. A full-screen program enters
+  through `smcup` (`CSI ? 1049 h`), so a test that asserted the cursor at
   0,0 right after start-up should expect it where the program left it on
   the main screen, or have the program position it first. (#820)
 - At a pending wrap, the motions and edits xterm starts from the cursor's

@@ -1496,8 +1496,9 @@ impl Vt100Emulator {
         let (top, bottom) = (self.tracker.top_margin(), self.tracker.bottom_margin());
         let origin = self.tracker.origin_mode();
         // The row xterm's vertical motion leaves the cursor on, when
-        // vt100's would differ: from outside the region xterm stops at the
-        // near margin where vt100 goes on to the screen's edge (#821),
+        // vt100's would differ: `CUU` and `CPL` from below the region stop
+        // at its top margin, and `CUD` and `CNL` from above it at its
+        // bottom margin, where vt100 goes on to the screen's edge (#821),
         // under origin mode VPA counts from the top margin where vt100
         // counts from row 0 (#821), and at a pending wrap vt100 keeps the
         // wrap. Inside the region, outside origin mode and with no wrap
@@ -7031,12 +7032,13 @@ mod tests {
     /// The scroll region and origin mode move the cursor as xterm's do
     /// (#821): `DECSTBM` sets a region only when its bottom is below its
     /// top and homes to row 0 outside origin mode (`CASE_DECSTBM`,
-    /// charproc.c 4773); `CUD`, `CUU`, `CNL` and `CPL` stop at the near
-    /// margin from outside the region (`CursorDown` and `CursorUp`,
-    /// cursor.c 251 and 271); `RI` above the region is `CursorUp`
-    /// (`RevIndex`, cursor.c 319); and `VPA` under origin mode counts from
-    /// the top margin and stops at the bottom one (`CASE_VPA`, charproc.c
-    /// 3952). One case per row of the issue's table, on 10x6.
+    /// charproc.c 4773); `CUU` and `CPL` from below the region stop at its
+    /// top margin, and `CUD` and `CNL` from above it at its bottom margin
+    /// (`CursorDown` and `CursorUp`, cursor.c 251 and 271); `RI` above the
+    /// region is `CursorUp` (`RevIndex`, cursor.c 319); and `VPA` under
+    /// origin mode counts from the top margin and stops at the bottom one
+    /// (`CASE_VPA`, charproc.c 3952). One case per row of the issue's
+    /// table, on 10x6.
     #[test]
     fn the_scroll_region_and_origin_mode_move_the_cursor_as_xterm_does() {
         let rows = "0\r\n1\r\n2\r\n3\r\n4\r\n5";
