@@ -1400,10 +1400,14 @@ struct EmuState {
     snapshot_cache: Option<(u64, Screen)>,
     /// Completed synchronized updates (DEC 2026) observed so far.
     frames_seen: u64,
-    /// A DEC 2026 update was open when the last resize landed and has
-    /// neither completed nor been abandoned since. It was begun at the old
-    /// size, so its frame is not the repaint that answers the resize (#836).
-    open_at_resize: bool,
+    /// The number ([`Emulator::updates_begun`]) of the DEC 2026 update that
+    /// was open when the last resize landed, while it has neither completed
+    /// nor been abandoned since. It was begun at the old size, so its frame
+    /// is not the repaint that answers the resize (#836). Kept as a number,
+    /// not a flag: a hard reset can close it and a new update begin and end
+    /// inside one `process` call, and only the number tells that frame from
+    /// the old update's.
+    open_at_resize: Option<u64>,
     /// The index of the frame that completed the update open at the last
     /// resize, once it has: `wait_frame` steps past it while no frame has
     /// been returned since that resize. Cleared by every resize.
@@ -1511,7 +1515,7 @@ impl EmuState {
             // spawned with is exactly that.
             snapshot_cache: Some((0, emu_snapshot)),
             frames_seen: 0,
-            open_at_resize: false,
+            open_at_resize: None,
             stale_frame: None,
             frames: VecDeque::with_capacity(FRAME_HISTORY),
             timings: VecDeque::new(),
@@ -3148,9 +3152,12 @@ fn reader_loop(
                                 state.frames_seen += 1;
                                 // The update open at the resize ended here,
                                 // and every later one began after it (#836).
-                                if state.open_at_resize {
-                                    state.open_at_resize = false;
-                                    state.stale_frame = Some(state.frames_seen);
+                                // Processing stops at the End, so the update
+                                // that just ended is the last one begun.
+                                if let Some(open) = state.open_at_resize.take() {
+                                    if state.emu.updates_begun() == open {
+                                        state.stale_frame = Some(state.frames_seen);
+                                    }
                                 }
                                 // Through `build_snapshot`, so a retained
                                 // frame carries the repaint count like every
@@ -3191,12 +3198,14 @@ fn reader_loop(
                         // Closed without a frame, by a hard reset: the next
                         // frame was begun after the resize and is offered
                         // (#836). Processing stops at each frame's End, so
-                        // an update that ended above was handled there, and
-                        // one closed and another begun inside this call is
-                        // the one case read as still open: it costs that
-                        // frame, never offers a stale one.
-                        if state.open_at_resize && !state.emu.in_sync_update() {
-                            state.open_at_resize = false;
+                        // an update that ended above was handled there. One
+                        // closed and another begun inside this call leaves
+                        // an update open, but a later-numbered one, which
+                        // is offered like any begun after the resize.
+                        if let Some(open) = state.open_at_resize {
+                            if !state.emu.in_sync_update() || state.emu.updates_begun() != open {
+                                state.open_at_resize = None;
+                            }
                         }
                     }
                 }));
@@ -4843,7 +4852,7 @@ impl Terminal {
                     let mut guard = self.shared.lock();
                     let screen = guard.snapshot();
                     let open = guard.in_open_update();
-                    let open_at_resize = after_resize && guard.open_at_resize;
+                    let open_at_resize = after_resize && guard.open_at_resize.is_some();
                     (
                         guard.frames_seen,
                         screen,
@@ -5706,8 +5715,10 @@ impl Terminal {
             // offered either. The application finishes such a frame before
             // it handles SIGWINCH (#836). Its index is unknown until it
             // ends, and it may never end (RIS closes it with no frame), so
-            // the reader marks it rather than the cursor counting it here.
-            state.open_at_resize = state.in_open_update();
+            // the reader marks it rather than the cursor counting it here,
+            // by its number, since another may begin and end in the read
+            // that closes it.
+            state.open_at_resize = state.in_open_update().then(|| state.emu.updates_begun());
             state.stale_frame = None;
             // Built, not stored: the screen an emulator panic freezes is the
             // last one a test took (#775), and no test has taken this one.
@@ -6574,6 +6585,9 @@ mod tests {
         fn in_sync_update(&self) -> bool {
             false
         }
+        fn updates_begun(&self) -> u64 {
+            0
+        }
         fn printed(&self) -> u64 {
             0
         }
@@ -6645,6 +6659,10 @@ mod tests {
         fn in_sync_update(&self) -> bool {
             self.called();
             self.inner.in_sync_update()
+        }
+        fn updates_begun(&self) -> u64 {
+            self.called();
+            self.inner.updates_begun()
         }
         fn printed(&self) -> u64 {
             self.called();

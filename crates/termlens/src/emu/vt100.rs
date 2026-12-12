@@ -33,6 +33,9 @@ pub(crate) struct Vt100Emulator {
     /// When the current synchronized update began, stamped at the byte that
     /// opened it. `None` outside a frame.
     frame_started: Option<Instant>,
+    /// How many synchronized updates the stream has begun, ever: see
+    /// [`Emulator::updates_begun`].
+    updates_begun: u64,
     /// Rows that have scrolled off the top, oldest first, as text.
     ///
     /// Materialized here — once per read that scrolled — rather than in
@@ -165,6 +168,13 @@ enum ImageStep {
 }
 
 impl Vt100Emulator {
+    /// Open a frame at the byte that began its update: its clock starts,
+    /// and it is counted, so the update it belongs to has a number.
+    fn begin_frame(&mut self) {
+        self.frame_started = Some(Instant::now());
+        self.updates_begun += 1;
+    }
+
     /// Close out the frame that just ended: how long it ran between the
     /// application's own markers, and how much it drew.
     fn close_frame(&mut self) -> FrameSpan {
@@ -203,6 +213,7 @@ impl Vt100Emulator {
             colors: ColorNormalizer::new(),
             scrollback_len,
             frame_started: None,
+            updates_begun: 0,
             history: RowLog::default(),
             captured: 0,
             history_reset: false,
@@ -2199,7 +2210,7 @@ impl Emulator for Vt100Emulator {
                     }
                     match sync {
                         Some(SyncEdge::Begin) => {
-                            self.frame_started = Some(Instant::now());
+                            self.begin_frame();
                             None
                         }
                         Some(SyncEdge::End) => Some(Stop::FrameComplete(self.close_frame())),
@@ -2352,7 +2363,7 @@ impl Emulator for Vt100Emulator {
                     // rather than when the read arrived: a read can carry a
                     // whole burst, and stamping per chunk would fold PTY
                     // scheduling into the measurement.
-                    self.frame_started = Some(Instant::now());
+                    self.begin_frame();
                     None
                 }
             };
@@ -2526,6 +2537,10 @@ impl Emulator for Vt100Emulator {
 
     fn in_sync_update(&self) -> bool {
         self.tracker.in_sync_update()
+    }
+
+    fn updates_begun(&self) -> u64 {
+        self.updates_begun
     }
 
     fn printed(&self) -> u64 {

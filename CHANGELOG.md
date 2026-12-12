@@ -162,6 +162,13 @@ reads that marker.
   takes one as `wait_until_matches` does; the list ends "and nothing else
   is delegated", so by its letter that parameter was termlens's own
   promise. A test now holds the list to the library's signatures. (#904)
+- `wait_frame` after a `resize` offers the application's repaint when a
+  hard reset that closes the update open at the resize arrives in the
+  same read as the next update. The reader took the frame that update
+  ended for the old update's and stepped past it, so the wait timed out
+  saying the application had not repainted since the resize. Updates
+  are now told apart by number, and only the frame of the one open at
+  the resize is skipped. (#PR)
 
 ## [0.11.12] - 2026-12-06
 

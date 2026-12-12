@@ -156,6 +156,17 @@ pub(crate) trait Emulator: Send {
     /// the app has begun a repaint and not finished it.
     fn in_sync_update(&self) -> bool;
 
+    /// How many DEC 2026 synchronized updates the stream has begun, ever:
+    /// never reset, so the update open at one reading and the one a later
+    /// frame end closes can be told apart. A Begin inside an open update
+    /// begins none. Read after a frame-end stop, it is the number of the
+    /// update that just ended, since processing stops at its End.
+    ///
+    /// One `process` call can close an update with a hard reset and begin
+    /// and end another, so whether an update is open at two readings does
+    /// not say it is the same one (#836).
+    fn updates_begun(&self) -> u64;
+
     /// How many printable characters the stream has written to the grid,
     /// ever: never reset, so two readings tell whether anything was drawn
     /// between them. Escape sequences and controls are not counted, so a

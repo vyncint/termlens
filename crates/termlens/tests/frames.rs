@@ -868,6 +868,42 @@ fn a_resize_inside_an_update_a_reset_abandons_offers_the_next_frame() -> termlen
     Ok(())
 }
 
+/// The same, with the reset and the whole next update in one write, so in
+/// one read: the reset closes the old update, and the new one begins and
+/// ends before the reader looks again. The frame that ends is the new
+/// update's, begun after the resize, so it is offered; it was taken for
+/// the old one's and skipped.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
+fn a_reset_and_the_next_update_in_one_read_offer_that_frame() -> termlens::Result<()> {
+    let mut t = emit(
+        Terminal::builder()
+            .size(80, 24)
+            .timeout(Duration::from_secs(10)),
+        &[
+            "--raw-mode",
+            "--raw",
+            r"\e[?2026h\e[H\e[2Jstale",
+            "--wait",
+            "--raw",
+            r"\ec\e[?2026h\e[H\e[2Jlayout new\e[?2026l",
+            "--wait",
+        ],
+    )?;
+    t.wait_until(|s| s.contains("stale"))?;
+    t.resize(100, 30)?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("layout new"))?;
+    let frame = t.wait_frame_for(|s| s.contains("layout new"), Duration::from_secs(3))?;
+    assert_eq!(frame.size(), (100, 30), "{frame}");
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 /// An update still open at the timeout, begun before the resize, is named
 /// as that: its frame will not be offered (#836).
 #[test]
