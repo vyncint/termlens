@@ -2183,6 +2183,15 @@ impl Emulator for Vt100Emulator {
                     }
                     None
                 }
+                SeqEvent::Withheld => {
+                    // A CSI xterm does nothing for, which vt100 would carry
+                    // out: it is handed a sequence vte ignores in place of
+                    // this one, as for `REP`, and the record lists nothing.
+                    self.feed_staged(&bytes[fed..i]);
+                    self.feed(CSI_IGNORED);
+                    fed = i + 1;
+                    None
+                }
                 SeqEvent::Index { next_line } => {
                     // vt100 has no arm for either escape, so it is handed
                     // one vte ignores, and the line feed xterm's
@@ -3182,6 +3191,40 @@ mod tests {
         }
         let text = whole.snapshot().with_styles().to_string();
         assert!(text.ends_with("styles:\n2: 0-9 bg=4"), "{text}");
+    }
+
+    /// `CSI T` is `SD` only with one parameter, and not 0: xterm takes
+    /// `CSI 0 T` and `CSI T` with more than one parameter for mouse
+    /// highlight tracking (`CASE_TRACK_MOUSE`, charproc.c 4030-4053), which
+    /// draws nothing without a highlight-tracking press to answer. vt100
+    /// scrolled the region down for every one, reading the 0 as 1, and the
+    /// rows it brought in took the colours in force. Nothing is listed
+    /// either, since xterm ignores them as termlens now does.
+    #[test]
+    fn csi_t_with_a_zero_or_more_than_one_parameter_scrolls_nothing() {
+        for (written, text) in [
+            ("\x1b[0T", "1\n2\n3"),
+            ("\x1b[00T", "1\n2\n3"),
+            ("\x1b[1;2T", "1\n2\n3"),
+            ("\x1b[;T", "1\n2\n3"),
+            ("\x1b[2;T", "1\n2\n3"),
+            ("\x1b[0;1;1;1;3T", "1\n2\n3"),
+            ("\x1b[44m\x1b[0T\x1b[0m", "1\n2\n3"),
+            // `SD` itself, by its one parameter, an omitted one as 1.
+            ("\x1b[T", "\n1\n2"),
+            ("\x1b[1T", "\n1\n2"),
+            ("\x1b[2T", "\n\n1"),
+        ] {
+            let stream = format!("1\r\n2\r\n3\x1b[H{written}");
+            let (whole, bytewise) = whole_and_bytewise(3, 4, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{written:?}");
+            let screen = whole.snapshot();
+            assert_eq!(screen.text(), text, "{written:?}");
+            assert_eq!(screen.cursor(), (0, 0, true), "{written:?}");
+            assert!(screen.unsupported().is_empty(), "{written:?}");
+            let styled = screen.with_styles().to_string();
+            assert!(styled.ends_with("styles:\n(none)"), "{written:?}: {styled}");
+        }
     }
 
     /// A cursor save keeps the rendition per screen, as xterm keeps a save

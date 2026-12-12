@@ -602,6 +602,11 @@ pub(crate) enum SeqEvent {
     /// [`shift_written`](SeqTracker::shift_written). `ICH` and `DCH` are
     /// [`Motion`]s, filled where the emulator carries them out.
     Shifted,
+    /// A CSI completed that vt100 carries out and xterm does not: `CSI 0 T`
+    /// and `CSI T` with more than one parameter, which are mouse highlight
+    /// tracking to xterm, not `SD`. The emulator hands vt100 a final byte
+    /// vte ignores in place of this one, as it does for `REP`.
+    Withheld,
     /// `DECSC` (`ESC 7`) completed. vt100 saves the rendition in one slot
     /// for both screens, where xterm keeps a cursor save per screen
     /// (`screen->sc[screen->whichBuf]`, cursor.c 419), so the emulator
@@ -2189,6 +2194,10 @@ impl SeqTracker {
         if self.csi_invalid || (self.csi_colon && !matches!(b, b'J' | b'r' | b'L' | b'M')) {
             return SeqEvent::None;
         }
+        // Whether a `;` was written: each one ended a parameter, so the
+        // sequence has more than one, as xterm and vte count them, however
+        // many the tracker read.
+        let separated = self.csi_param_count > 0;
         if self.csi_has_digits {
             self.end_csi_param();
         }
@@ -2450,6 +2459,18 @@ impl SeqTracker {
                 // IL and DL, whatever their parameters: vt100 dispatches
                 // every plain one.
                 b'L' | b'M' => return SeqEvent::LinesMoved,
+                // `CSI T` is `SD` to xterm only with one parameter, and not
+                // 0: `CASE_TRACK_MOUSE` takes the rest for mouse highlight
+                // tracking (charproc.c 4030-4053), which acts only on the
+                // answer to a highlight-tracking press (`CSI ? 1001 h`,
+                // `TrackMouse` in button.c), and termlens makes none. So
+                // xterm does nothing here; vt100 scrolled the region down,
+                // reading the 0 as 1.
+                b'T' if self.csi_collected == [0, 0]
+                    && (separated || (self.csi_param_count == 1 && self.csi_first_param == 0)) =>
+                {
+                    return SeqEvent::Withheld;
+                }
                 // SU and SD bring in blank rows, which the emulator fills
                 // with the colours in force (#818). Not with an
                 // intermediate, which vt100 carries out as no edit.

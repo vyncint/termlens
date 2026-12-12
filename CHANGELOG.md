@@ -17,6 +17,17 @@ reads that marker.
 
 ## [Unreleased]
 
+### Changed
+
+- `CSI 0 T`, and `CSI T` with more than one parameter (`CSI 1;2 T`,
+  `CSI ; T`), scroll nothing, as in xterm, which takes them for mouse
+  highlight tracking and draws nothing without a highlight-tracking press
+  to answer; only `CSI Ps T` with one parameter other than 0 is `SD`.
+  termlens scrolled the region down for every one, reading the 0 as 1,
+  and filled the rows it brought in with the colours in force. A test
+  that expected the scroll should expect the screen as it was, or the
+  application should write `CSI T` or `CSI 1 T`. (#PR)
+
 ## [0.11.12] - 2026-12-06
 
 ### Changed
