@@ -24,8 +24,10 @@
 #     each CR a character reference, none left raw (#708)
 #   - a relative artifact directory, as `artifact-dir` or as
 #     TERMLENS_ARTIFACT_DIR: cargo put the screens in a crate's directory,
-#     so the step warns and its summary says why it found none (#712); an
-#     absolute one, Windows drive paths included, draws no warning
+#     so the step warns and its summary says why it found none (#712), or,
+#     when a .snap.new found from the root fills the summary, that the
+#     crate's directory went unsearched; an absolute one, Windows drive
+#     paths included, draws no warning
 #   - six screens of about 200 KB each, 1.2 MB in all: the summary stops
 #     before GitHub's 1 MiB limit, which drops a step's whole summary, says
 #     how many more screens the artifact holds, and the artifact holds all
@@ -284,6 +286,18 @@ input=""
 env_dir=rel-art
 expect "  and so does a relative TERMLENS_ARTIFACT_DIR" \
   "\`rel-art\` is a relative path"
+# The summary said so only when it was otherwise empty: a .snap.new found
+# from the root filled it, and nothing said the crate's own directory,
+# where its screens were, went unsearched.
+workspace relative-and-found
+mkdir -p "$ws/crates/app/tests/snapshots" "$ws/crates/app/rel-art"
+printf 'a screen\n' > "$ws/crates/app/tests/snapshots/app__main.snap.new"
+printf 'a screen\n' > "$ws/crates/app/rel-art/smoke-1.screen.txt"
+input=rel-art
+warns=1
+expect "  and says so beside a .snap.new it found" \
+  "<code>./crates/app/tests/snapshots/app__main.snap.new</code>" \
+  "\`rel-art\` is a relative path" "which this step does not search"
 for abs in 'D:\a\_temp\termlens' 'D:/a/_temp/termlens' '\\server\share\termlens'; do
   workspace "absolute-$(printf '%s' "$abs" | tr -c 'A-Za-z0-9' _)"
   input="$abs"

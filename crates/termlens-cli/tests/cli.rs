@@ -1208,6 +1208,63 @@ fn inspect_stdout_is_a_saved_screen_and_the_trailer_is_on_stderr() -> termlens::
     Ok(())
 }
 
+/// A screen saved without its `styles:` block (`assert_snapshot!(t.screen())`)
+/// ends on its last row, and a program that runs `termlens inspect` in its
+/// own terminal shows the trailer there. That row is content. `diff` and
+/// `render` dropped it as a pre-0.11 trailer, so two screens that differ
+/// only in it diffed as the same picture, exit 0. Only a line past the rows
+/// the header declares is a trailer, as it is in a file a 0.10 `inspect`
+/// wrote, since `Display` writes every row.
+#[test]
+fn a_last_row_that_reads_like_a_trailer_is_content() -> termlens::Result<()> {
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_termlens");
+    let dir = std::env::temp_dir().join(format!("termlens-trailer-row-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let screen =
+        |code: u8| format!("size: 30x3  cursor: 2,0\nhello\n--- exited: exit code {code} ---\n");
+    let zero = dir.join("zero.txt");
+    std::fs::write(&zero, screen(0))?;
+    let one = dir.join("one.snap.new");
+    std::fs::write(
+        &one,
+        format!(
+            "---\nsource: tests/cli.rs\nexpression: t.screen()\n---\n{}",
+            screen(1)
+        ),
+    )?;
+    let (zero, one) = (zero.to_str().unwrap(), one.to_str().unwrap());
+
+    let diff = Command::new(bin)
+        .args(["diff", "--color", "never", zero, one])
+        .output()?;
+    assert_eq!(diff.status.code(), Some(1), "the rows differ: {diff:?}");
+    assert!(
+        String::from_utf8_lossy(&diff.stdout).contains("exit code 1"),
+        "{diff:?}"
+    );
+    let render = Command::new(bin).args(["render", "--text", one]).output()?;
+    assert_eq!(render.status.code(), Some(0), "{render:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&render.stdout),
+        "size: 30x3  cursor: 2,0\nhello\n--- exited: exit code 1 ---\n\n\nstyles:\n(none)\n",
+        "the row is rendered"
+    );
+
+    // The trailer a 0.10 `inspect` printed after every row is still not a
+    // row, with or without a styles block before it.
+    for old in [
+        "size: 30x3  cursor: 2,0\nhello\n--- exited: exit code 0 ---\n\n--- exited: exit code 1 ---\n",
+        "size: 30x3  cursor: 2,0\nhello\n--- exited: exit code 0 ---\n\n\nstyles:\n(none)\n\
+         --- still running at the deadline (killed on exit) ---\n",
+    ] {
+        let diff = with_stdin(&["diff", zero, "-"], old);
+        assert_eq!(diff.status.code(), Some(0), "{old:?}: {diff:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// `inspect --` ends the options, and it changes the outcome in exactly one
 /// case: a program named like a flag (#453). Options already stop at the
 /// first argument that does not begin with `-`, so without `--` such a name
@@ -1818,6 +1875,24 @@ fn render_out_writes_the_file_and_creates_none_when_the_render_fails() -> termle
         to_stdout.stdout,
         "the same bytes stdout would have carried"
     );
+    // Again over the file now there, which is replaced whole — on Windows
+    // too, where the rename onto an existing file has rules of its own —
+    // with nothing left beside it.
+    let text = Command::new(bin)
+        .args(["render", "--text", &data("before.snap")])
+        .output()?;
+    let out = Command::new(bin)
+        .args([
+            "render",
+            "--text",
+            "--out",
+            written.to_str().expect("utf-8 path"),
+            &data("before.snap"),
+        ])
+        .output()?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(std::fs::read(&written)?, text.stdout);
+    assert_eq!(std::fs::read_dir(&dir)?.count(), 1, "only the file itself");
 
     // An unreadable input: exit 2, and nothing where the file would go.
     let junk = dir.join("junk.txt");
@@ -1838,6 +1913,87 @@ fn render_out_writes_the_file_and_creates_none_when_the_render_fails() -> termle
         "a failing render left a file behind: {}",
         missing.display()
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A write that fails part way leaves the file `--out` names as it was.
+/// The file used to be truncated before the write, so a full disk or a
+/// file size limit left the start of the new rendering where the old one
+/// had been, though `--help` promises `--out` does not. The rendering now
+/// goes to a file beside it, renamed over it once whole.
+#[test]
+#[cfg(unix)]
+fn render_out_leaves_the_file_as_it_was_when_the_write_fails() -> termlens::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_termlens");
+    let snap = data("before.snap");
+    let dir =
+        std::env::temp_dir().join(format!("termlens-render-out-fails-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let shot = dir.join("shot.json");
+    let entries = || std::fs::read_dir(&dir).map(Iterator::count).unwrap_or(0);
+    std::fs::write(&shot, "the previous rendering\n")?;
+    let full = Command::new(bin)
+        .args(["render", "--json", &snap])
+        .output()?;
+    assert!(full.stdout.len() > 4096, "longer than the limit below");
+
+    // A file size limit of one block (512 bytes, or 1 KiB in bash) with
+    // SIGXFSZ ignored: the write fails with EFBIG part way.
+    let out = Command::new("sh")
+        .args([
+            "-c",
+            "trap '' XFSZ; ulimit -f 1; exec \"$0\" render --json --out \"$1\" \"$2\"",
+            bin,
+            shot.to_str().unwrap(),
+            &snap,
+        ])
+        .output()?;
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("shot.json: "),
+        "{out:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&shot)?,
+        "the previous rendering\n",
+        "a failed write spoiled the file"
+    );
+    assert_eq!(entries(), 1, "a temporary file was left behind");
+
+    // Whole, the rendering replaces the file, which keeps its permissions.
+    std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o640))?;
+    let out = Command::new(bin)
+        .args(["render", "--json", "--out", shot.to_str().unwrap(), &snap])
+        .output()?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(std::fs::read(&shot)?, full.stdout);
+    assert_eq!(
+        std::fs::metadata(&shot)?.permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(entries(), 1, "a temporary file was left behind");
+
+    // A symbolic link is followed: its target is replaced, the link kept.
+    let link = dir.join("link.json");
+    std::os::unix::fs::symlink("shot.json", &link)?;
+    std::fs::write(&shot, "the previous rendering\n")?;
+    let out = Command::new(bin)
+        .args(["render", "--json", "--out", link.to_str().unwrap(), &snap])
+        .output()?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
+    assert_eq!(std::fs::read(&shot)?, full.stdout);
+
+    // A device is written in place, as before: nothing can sit beside it.
+    let out = Command::new(bin)
+        .args(["render", "--json", "--out", "/dev/null", &snap])
+        .output()?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

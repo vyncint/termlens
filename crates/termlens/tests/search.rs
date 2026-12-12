@@ -841,3 +841,51 @@ fn every_search_costs_a_small_multiple_of_the_work_it_cannot_avoid() {
         );
     }
 }
+
+/// STABILITY.md names the methods whose `regex::Regex` parameter follows
+/// `regex`'s major version, "and nothing else is delegated", so a public
+/// method taking one that the list leaves out falls under termlens's own
+/// promise by the letter. `wait_until_matches_for` was left out. Every
+/// public function in the library's source whose signature names
+/// `regex::Regex` has to be in the list.
+#[test]
+fn stability_names_every_method_that_takes_a_regex() {
+    fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("the source directory") {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let stability =
+        std::fs::read_to_string(root.join("../../docs/STABILITY.md")).expect("docs/STABILITY.md");
+    let start = stability
+        .find("the `regex::Regex` parameter type of")
+        .expect("STABILITY.md names the regex boundary");
+    let listed = &stability[start..][..stability[start..].find("follows").unwrap()];
+    let mut files = Vec::new();
+    sources(&root.join("src"), &mut files);
+    let mut found = Vec::new();
+    for file in files {
+        let source = std::fs::read_to_string(&file).unwrap();
+        for (at, _) in source.match_indices("pub fn ") {
+            let rest = &source[at + "pub fn ".len()..];
+            let signature = &rest[..rest.find('{').unwrap_or(rest.len())];
+            if !signature.contains("regex::Regex") {
+                continue;
+            }
+            let name = &signature[..signature.find(['(', '<']).unwrap()];
+            found.push(name.to_owned());
+            assert!(
+                listed.contains(&format!("`{name}`")),
+                "{name} in {} takes a regex::Regex, and STABILITY.md does not name it:\n{listed}",
+                file.display()
+            );
+        }
+    }
+    assert!(found.len() >= 6, "found only {found:?}");
+}

@@ -408,7 +408,8 @@ impl Screen {
     /// The screen as HTML: a `<pre>` with one `<span style>` per run, so it
     /// pastes into a GitHub step summary or a pull-request comment. The
     /// same run model as [`to_svg`](Self::to_svg); concealed text is shown
-    /// as blanks, and blink is a `termlens-blink` animation on the run's
+    /// as blanks, without its underline or strikethrough, as in the SVG
+    /// and in xterm, and blink is a `termlens-blink` animation on the run's
     /// colour — not its opacity — so a dim blinking run keeps its dim and
     /// the run's background keeps painting, as it does in a terminal. Dim
     /// is the same picture as the SVG's: the foreground at 60% over the
@@ -462,11 +463,15 @@ impl Screen {
                 if style.blink {
                     css.push_str(";animation:termlens-blink 1s step-end infinite");
                 }
+                // A concealed run's lines go with its text, as in the SVG,
+                // which skips the run: xterm draws concealed cells with the
+                // background as their foreground, and the underline and
+                // strikethrough in the foreground.
                 let mut decoration = Vec::new();
-                if style.underline {
+                if style.underline && !style.conceal {
                     decoration.push("underline");
                 }
-                if style.strikethrough {
+                if style.strikethrough && !style.conceal {
                     decoration.push("line-through");
                 }
                 if !decoration.is_empty() {
@@ -510,6 +515,29 @@ mod tests {
         assert_eq!(sgr(&style), "\x1b[0;1;91;48;2;30;30;46m");
         style.fg = Color::Indexed(200);
         assert_eq!(sgr(&style), "\x1b[0;1;38;5;200;48;2;30;30;46m");
+    }
+
+    /// Conceal hides a run's lines with its text. xterm draws a concealed
+    /// cell with the background as its foreground and draws the underline
+    /// and the strikethrough in the foreground, and the SVG skips the
+    /// run's text and the lines with it; the HTML drew them under blanks.
+    #[test]
+    fn a_concealed_run_draws_no_underline_or_strikethrough() {
+        for attributes in ["underline", "strikethrough", "underline strikethrough"] {
+            let screen = Screen::parse(&format!(
+                "size: 8x1  cursor: 0,0\nsecret\n\nstyles:\n0: 0-5 {attributes} conceal\n"
+            ))
+            .unwrap();
+            let html = screen.to_html();
+            assert!(!html.contains("text-decoration"), "{attributes}: {html}");
+            assert!(html.contains(">      </span>"), "{attributes}: {html}");
+            let svg = screen.to_svg();
+            assert!(!svg.contains("text-decoration"), "{attributes}: {svg}");
+        }
+        // Not concealed, the lines are drawn.
+        let screen =
+            Screen::parse("size: 8x1  cursor: 0,0\nsecret\n\nstyles:\n0: 0-5 underline\n").unwrap();
+        assert!(screen.to_html().contains("text-decoration:underline"));
     }
 
     #[test]

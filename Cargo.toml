@@ -41,6 +41,10 @@ miniz_oxide = "0.9"
 # The `regex` feature: a pattern over a row of the screen, for the
 # expect-style wait and for masking volatile content by shape.
 regex = "1"
+# The parser regex itself uses: the `regex` feature folds a pattern's
+# literal runs to NFC, which needs the pattern's syntax tree (#847). No
+# default features; regex turns on the Unicode tables it needs.
+regex-syntax = { version = "0.8", default-features = false }
 # The `serde` feature: a Screen as JSON, and back. `rc` because the grid and
 # the out-of-band state live behind `Arc`s so a snapshot stays cheap.
 serde = { version = "1", features = ["derive", "rc"] }
