@@ -1481,6 +1481,69 @@ struct EmuState {
     /// that it can be read without calling into an emulator that may since
     /// have panicked.
     printed: u64,
+    /// What a stillness wait in progress has seen of the picture since its
+    /// last look: see [`Watch`].
+    watch: Watch,
+    /// When the reader may next compare the whole picture for the
+    /// stillness wait: see [`Watch`].
+    whole_after: Option<Instant>,
+}
+
+/// A stillness wait's watch over the picture between its looks (#899).
+///
+/// A look is a snapshot, too costly to take at every read, so `wait_stable`
+/// judged stillness from its looks alone, and a picture that changed and
+/// changed back between two of them read as still. While a wait is armed,
+/// the reader compares the picture on display with the one the last look
+/// kept ([`Emulator::keep_picture`]) wherever a read leaves a picture on
+/// display, and a difference there is a change the next look counts even
+/// if it finds the picture as it was. An identical repaint compares equal
+/// everywhere and still settles.
+///
+/// At every such read only the size, the cursor and a few rows are
+/// compared; the whole picture is, as a costly look is put off (#854),
+/// only once [`WATCH_SPACING`] times what the last whole comparison cost
+/// has passed. On a grid where one costs more than a read, comparing it
+/// at every read slowed the reader until it fell behind output that never
+/// pauses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Watch {
+    /// No stillness wait is in progress; nothing is compared.
+    Off,
+    /// The picture on display has been the one the last look kept at every
+    /// read end compared since that look.
+    Armed,
+    /// A read end since the last look showed another picture. Nothing more
+    /// is compared until the next look.
+    Moved,
+}
+
+/// How far apart, in multiples of its cost, the reader's whole comparisons
+/// for a stillness wait come: they take at most a quarter of its time.
+const WATCH_SPACING: u32 = 3;
+
+/// Ends a stillness wait's [`Watch`] when the wait does, under the lock it
+/// already holds; on an unwind, which leaves it unended, by taking the
+/// lock when dropped. Left armed, the reader would go on comparing every
+/// read with a picture nobody looks at.
+struct WatchEnd {
+    shared: Arc<Monitor<EmuState>>,
+    ended: bool,
+}
+
+impl WatchEnd {
+    fn end(&mut self, state: &mut EmuState) {
+        state.unwatch();
+        self.ended = true;
+    }
+}
+
+impl Drop for WatchEnd {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.shared.lock().unwatch();
+        }
+    }
 }
 
 impl EmuState {
@@ -1533,6 +1596,8 @@ impl EmuState {
             replies_dropped: 0,
             replies_pending,
             reads: 0,
+            watch: Watch::Off,
+            whole_after: None,
         }
     }
 
@@ -1858,6 +1923,54 @@ impl EmuState {
     /// anything this decides.
     fn in_open_update(&self) -> bool {
         self.emu_panic.is_none() && self.emu.in_sync_update()
+    }
+
+    /// Whether a read end since a stillness wait last kept the picture
+    /// showed another (#899).
+    fn moved(&self) -> bool {
+        self.watch == Watch::Moved
+    }
+
+    /// A stillness wait is about to let the reader run again: keep the
+    /// picture it last looked at, unchanged since as the wait held the
+    /// lock, and watch for another until it looks again. Kept only then,
+    /// so a wait that settles on its first look keeps nothing.
+    fn watch_from_here(&mut self) {
+        if self.emu_panic.is_none() {
+            self.emu.keep_picture();
+            self.watch = Watch::Armed;
+        }
+    }
+
+    /// The reader left a picture on display: while a stillness wait
+    /// watches, note whether it differs from the one its last look kept.
+    /// Compared only until the first difference, the whole picture no
+    /// sooner than [`WATCH_SPACING`] allows, and never after the emulator
+    /// panicked, which is called no more.
+    fn watch_picture(&mut self) {
+        if self.watch != Watch::Armed || self.emu_panic.is_some() {
+            return;
+        }
+        let began = Instant::now();
+        let whole = self.whole_after.is_none_or(|after| began >= after);
+        if self.emu.picture_changed(whole) {
+            self.watch = Watch::Moved;
+        }
+        if whole {
+            let ended = Instant::now();
+            self.whole_after = Some(ended + (ended - began) * WATCH_SPACING);
+        }
+    }
+
+    /// The stillness wait is over: stop comparing, and drop the copy.
+    fn unwatch(&mut self) {
+        if self.watch != Watch::Off {
+            self.watch = Watch::Off;
+            self.whole_after = None;
+            if self.emu_panic.is_none() {
+                self.emu.forget_picture();
+            }
+        }
     }
 
     fn emulator_failure(&self) -> Option<Error> {
@@ -3198,6 +3311,9 @@ fn reader_loop(
                                             .push(frame.clone());
                                     }
                                     state.frames.push_back((state.frames_seen, frame));
+                                    // A frame is a picture on display, so a
+                                    // stillness wait compares it too (#899).
+                                    state.watch_picture();
                                 }
                                 // Timings outlive the frame ring: a
                                 // performance line is held over a run, not
@@ -3230,6 +3346,13 @@ fn reader_loop(
                                 state.open_at_resize = None;
                             }
                         }
+                    }
+                    // The picture this read leaves on display, for a
+                    // stillness wait watching (#899). Inside an open update
+                    // a terminal shows the last frame, compared where it
+                    // completed.
+                    if !state.emu.in_sync_update() {
+                        state.watch_picture();
                     }
                 }));
                 if let Err(payload) = processing {
@@ -5177,9 +5300,9 @@ impl Terminal {
     /// finished, not proof — so an application that emits DEC 2026
     /// synchronized updates should prefer [`wait_frame`](Self::wait_frame),
     /// whose frames are complete by construction; and an application that
-    /// keeps painting *different* content times out here saying so, unless
-    /// its pictures come round again between two snapshots, which can
-    /// settle it ([`wait_stable`](Self::wait_stable) says when).
+    /// keeps painting *different* content times out here saying so, even
+    /// when its pictures come round again between two snapshots
+    /// ([`wait_stable`](Self::wait_stable) says what is still not seen).
     ///
     /// Both halves run under the deadline (builder `timeout`), each on its
     /// own, so a predicate that takes most of it does not starve the
@@ -5252,12 +5375,15 @@ impl Terminal {
     /// evaluations, so a paint of the whole grid can be waited through
     /// (#854).
     ///
-    /// Stillness is read off the snapshots alone, so a picture that changes
-    /// and changes back between two of them reads as still: two pictures
-    /// drawn in turn, or a spinner whose cycle comes round by the next
-    /// snapshot. The further apart they are, the likelier that is, so on a
-    /// paced grid an application that never holds still can settle here
-    /// (`docs/LIMITATIONS.md`, #899).
+    /// Between two snapshots the reader watches the picture too: it
+    /// compares the picture each read leaves with the one the last snapshot
+    /// showed, and a difference is a change even when the next snapshot
+    /// finds the picture as it was. So two pictures drawn in turn, or a
+    /// spinner whose cycle comes round by the next snapshot, do not read as
+    /// still (#899). Not seen: a change made and undone within one read,
+    /// and on a large grid, where the whole picture is compared only now
+    /// and then, one away from the cursor's row that is undone before the
+    /// next such comparison (`docs/LIMITATIONS.md`).
     ///
     /// # Errors
     ///
@@ -5284,6 +5410,12 @@ impl Terminal {
 
     fn wait_stable_deadline(&mut self, quiet: Duration, timeout: Duration) -> Result<Screen> {
         let deadline = deadline_after(timeout);
+        // Ahead of the lock guard, so that on an unwind it is dropped after
+        // the guard and can take the lock itself.
+        let mut watch = WatchEnd {
+            shared: Arc::clone(&self.shared),
+            ended: false,
+        };
         let mut guard = self.shared.lock();
         // The picture as last observed, and since when it has looked so.
         // Bytes are the only thing that can change the grid, so the last
@@ -5291,6 +5423,9 @@ impl Terminal {
         // counts, exactly as silence before a `wait_idle` does.
         let began = Instant::now();
         let mut last = guard.snapshot();
+        // A look whose picture the reader has not been set to watch yet:
+        // see `watch_from_here`.
+        let mut unwatched = true;
         let mut since = guard.last_activity;
         let mut seen_generation = guard.generation;
         // When the last snapshot ended and what it cost, so that a costly
@@ -5306,6 +5441,7 @@ impl Terminal {
             // Ahead of the EOF shortcut: a grid that stopped changing
             // because the emulator died has not settled.
             if let Some(failure) = guard.emulator_failure() {
+                watch.end(&mut guard);
                 return Err(failure);
             }
             let changed = guard.generation != seen_generation;
@@ -5321,8 +5457,13 @@ impl Terminal {
                 seen_generation = guard.generation;
                 let began = Instant::now();
                 let now = guard.snapshot();
+                // Another picture at a read end since the last look is a
+                // change, even when this look finds the picture that one
+                // did: it changed and changed back in between (#899).
+                let moved = guard.moved();
+                unwatched = true;
                 taken = Some((Instant::now(), began.elapsed()));
-                if !now.same_picture(&last) {
+                if moved || !now.same_picture(&last) {
                     since = guard.last_activity;
                     owed.clear();
                 }
@@ -5331,6 +5472,7 @@ impl Terminal {
                 last = now;
             }
             if guard.eof {
+                watch.end(&mut guard);
                 return Ok(last);
             }
             let held = since.elapsed();
@@ -5351,6 +5493,7 @@ impl Terminal {
                 && !guard.emu.in_sync_update()
                 && self.shared.input_settled(&mut owed)
             {
+                watch.end(&mut guard);
                 return Ok(last);
             }
 
@@ -5366,6 +5509,7 @@ impl Terminal {
                 };
                 let screen = guard.snapshot();
                 let query = guard.query_note();
+                watch.end(&mut guard);
                 drop(guard);
                 let note = format!("{query}{}{}", self.unread_note(), history_note(&screen));
                 let waiting_for = if stuck_mid_frame {
@@ -5401,6 +5545,9 @@ impl Terminal {
             }
             .min(deadline - now)
             .max(Duration::from_millis(1));
+            if std::mem::take(&mut unwatched) {
+                guard.watch_from_here();
+            }
             guard = self.shared.wait_timeout(guard, sleep);
         }
     }
@@ -6611,6 +6758,11 @@ mod tests {
         fn updates_begun(&self) -> u64 {
             0
         }
+        fn keep_picture(&mut self) {}
+        fn forget_picture(&mut self) {}
+        fn picture_changed(&mut self, _whole: bool) -> bool {
+            false
+        }
         fn printed(&self) -> u64 {
             0
         }
@@ -6690,6 +6842,18 @@ mod tests {
         fn frame_ends_ahead(&self, bytes: &[u8]) -> u64 {
             self.called();
             self.inner.frame_ends_ahead(bytes)
+        }
+        fn keep_picture(&mut self) {
+            self.called();
+            self.inner.keep_picture();
+        }
+        fn forget_picture(&mut self) {
+            self.called();
+            self.inner.forget_picture();
+        }
+        fn picture_changed(&mut self, whole: bool) -> bool {
+            self.called();
+            self.inner.picture_changed(whole)
         }
         fn printed(&self) -> u64 {
             self.called();
@@ -6959,6 +7123,15 @@ mod tests {
         }
         fn frame_ends_ahead(&self, bytes: &[u8]) -> u64 {
             self.inner.frame_ends_ahead(bytes)
+        }
+        fn keep_picture(&mut self) {
+            self.inner.keep_picture();
+        }
+        fn forget_picture(&mut self) {
+            self.inner.forget_picture();
+        }
+        fn picture_changed(&mut self, whole: bool) -> bool {
+            self.inner.picture_changed(whole)
         }
         fn printed(&self) -> u64 {
             self.inner.printed()

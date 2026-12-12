@@ -518,10 +518,26 @@ screen dump** — a CI log alone answers "what was the app showing?".
   still settle. `wait_idle` does not count as silent while the reader
   holds any. Snapshots are spaced as `wait_until`'s evaluations are, once
   one costs 5 ms or more, so a paint of a large grid can be waited
-  through. Stillness is read off the snapshots alone, so a picture that
-  changes and changes back between two of them reads as still, the
-  likelier the further apart they are: on a paced grid an application
-  that never holds still can settle (LIMITATIONS, #899).
+  through. Between two snapshots the reader watches for change (#899):
+  each look keeps a copy of the picture, every row as vt100 renders it
+  and a few rows cell by cell, and at the end of every read outside an
+  open synchronized update the reader compares the live picture with it.
+  A difference marks the next look changed even when that look finds the
+  picture as it was, so a picture that changes and changes back between
+  snapshots no longer reads as still, while a repaint of the same picture
+  compares equal and settles. A row renders from its own cells, without
+  the wrap carried from the row above, so an unchanged picture never
+  compares different. Every read compares the size, the cursor, and,
+  cell by cell, the cursor's row and the last rows a change was found
+  in. The whole picture, up to the first row that differs, is compared
+  only once three times what the last whole comparison cost has passed,
+  so comparing takes at most a quarter of the reader's time. Compared at
+  every read, a 300x300 grid in a debug build slowed the reader until
+  its reads of output that never pauses were all full, all one length,
+  and all ended inside the same escape sequence, so the wait never found
+  the stream outside one. A change made and undone within one read, or away from the rows
+  compared at every read and between two whole comparisons, is not seen
+  (LIMITATIONS).
 - `snapshot_after(pred)` — `wait_until(pred)`, then `wait_stable` with a
   fixed 100ms window, returning the settled screen: rules 1–3 below as one
   call, for the common case of "wait for the app to show X, then snapshot

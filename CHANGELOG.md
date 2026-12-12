@@ -132,6 +132,18 @@ reads that marker.
   scrolled in default. A kitty image's rows stay default, as kitty
   leaves them. A test that expected default rows there should expect
   the colours in force. (#905)
+- `wait_stable`, `snapshot_after` and `assert_screen_snapshot!` no
+  longer settle on a picture that changes and changes back between two
+  of their snapshots. They judged stillness from the snapshots alone,
+  spaced by their cost on a large grid, so a spinner drawing a frame
+  every 20 ms settled at 300x300 in a debug build in every run measured,
+  and two pictures drawn in turn could settle at any size. While one
+  waits, the reader now compares the picture each read leaves with the
+  one the wait last looked at, and a difference counts as a change; a
+  repaint of the same picture still settles. A wait that settled on such
+  a screen now times out saying the screen did not hold still: wait on
+  what the application shows with `wait_until`, or on frames with
+  `wait_frame`. (#899)
 
 ### Fixed
 

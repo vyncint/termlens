@@ -194,17 +194,23 @@ CHANGELOG entry.
   synchronized updates, and only the last 8 completed frames are retained;
   everything else waits with `wait_until`, under the three rules in
   [DESIGN.md](DESIGN.md) §2.
-- **`wait_stable` judges stillness from the snapshots it takes**, and so
-  do `snapshot_after` and `assert_screen_snapshot!`. A picture that
-  changes and changes back between two snapshots reads as still: two
-  pictures drawn in turn without a pause, or a spinner or a blinking
-  cursor whose cycle comes round by the next snapshot. The further apart
-  the snapshots, the likelier that is. On a grid whose snapshot costs
-  5 ms or more they are spaced by that cost (#854): at 300x300 in a debug
-  build they come about 84 ms apart, and a four-frame spinner that draws
-  a frame every 20 ms settled there in every run measured. 0.11.11
-  sampled the same way, at other periods. Where an application animates, wait on what it
-  shows with `wait_until`, or on complete frames with `wait_frame` (#899).
+- **`wait_stable` sees the picture as each read leaves it**, and so do
+  `snapshot_after` and `assert_screen_snapshot!`. While one waits, the
+  reader compares the picture at the end of every read with the one the
+  wait last looked at, so a picture that changes and changes back between
+  two of the wait's snapshots no longer reads as still (#899). A change
+  made and undone within one read is not seen: the bytes of a read are
+  applied together, so an application that draws a picture and its
+  replacement in one write, or faster than the reader takes them in,
+  shows it only the second, and so do bytes that arrive while the wait
+  takes a snapshot, which the reader takes in together once it is done.
+  At every read only the size, the cursor, the cursor's row and the last
+  rows a change was found in are compared; the whole picture is compared
+  only as often as a quarter of the reader's time allows, which at
+  300x300 in a debug build is about every 20 ms. So on a large grid a
+  change away from those rows that is undone sooner can be missed too.
+  Where an application animates, wait on what it shows with `wait_until`,
+  or on complete frames with `wait_frame`.
 - Some questions stay deliberately unanswered — kitty's `CSI ? u`, DECRQSS,
   DA3, XTVERSION, XTSMGRAPHICS (`CSI ? Pi ; Pa ; Pv S`, which sixel programs
   ask once DA1 claims sixel), the `OSC 4` palette query, `OSC 12` to

@@ -8,6 +8,7 @@
 //! vt100 drops.
 
 mod lookahead;
+mod picture;
 mod seq;
 mod shadow;
 mod unhandled;
@@ -177,6 +178,30 @@ pub(crate) trait Emulator: Send {
     fn frame_ends_ahead(&self, _bytes: &[u8]) -> u64 {
         0
     }
+
+    /// Keep a copy of the picture on display now, what
+    /// `Screen::same_picture` compares (every cell's text, width and style,
+    /// the cursor and the size), for
+    /// [`picture_changed`](Self::picture_changed) to compare the live one
+    /// with (#899). Replaces the copy kept before. A stillness wait keeps
+    /// one of the picture each look found, when it goes on waiting: far
+    /// cheaper than the snapshot it took there.
+    fn keep_picture(&mut self);
+
+    /// Drop the copy [`keep_picture`](Self::keep_picture) kept, and forget
+    /// where changes were found.
+    fn forget_picture(&mut self);
+
+    /// Whether the picture on display differs from the kept copy, as
+    /// `same_picture` would find a snapshot of each: a hidden cursor's
+    /// position is no difference. False with no copy kept.
+    ///
+    /// Without `whole`, only the size, the cursor and a few rows are
+    /// compared, cheaply: the cursor's row when the copy was kept, and the
+    /// last rows a difference was found in, which later copies watch too.
+    /// With it, every row is, up to the first that differs, which costs
+    /// about what keeping the copy did when none does.
+    fn picture_changed(&mut self, whole: bool) -> bool;
 
     /// How many printable characters the stream has written to the grid,
     /// ever: never reset, so two readings tell whether anything was drawn
