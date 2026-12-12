@@ -180,7 +180,7 @@ reads that marker.
   ended for the old update's and stepped past it, so the wait timed out
   saying the application had not repainted since the resize. Updates
   are now told apart by number, and only the frame of the one open at
-  the resize is skipped. (#PR)
+  the resize is skipped. (#907)
 - A flood of DEC 2026 updates no longer holds the state lock for
   seconds a read on a large grid. The reader built a whole-grid snapshot
   at every frame end, under the lock every wait and `screen()` need,
@@ -198,12 +198,12 @@ reads that marker.
   looked exactly like one that had stopped. It now writes 1 KiB at a
   time, and a send that gives up while the application is still taking
   bytes in says it "is reading its input more slowly than the deadline
-  allows", with how many of its bytes were written. (#PR)
+  allows", with how many of its bytes were written. (#907)
 - `record()` and `resize()` no longer build a snapshot of the whole grid
   to read its size. Each built one under the lock the reader needs, when
   the grid had changed since the last: at 1000x1000 in a debug build a
   `resize` took 605 ms and a `record` 588 ms, and they now take 0.14 ms
-  and 4 µs. (#PR)
+  and 4 µs. (#907)
 - `wait_stable`, `snapshot_after` and `assert_screen_snapshot!` settle on
   an application that repaints one picture in DEC 2026 updates without a
   pause. Such output is inside an update at almost every read, and the
@@ -214,7 +214,7 @@ reads that marker.
   of the picture that held still, no longer holds the wait once a later
   read has done the same, and the screen returned shows that frame's
   picture. An update left open, never ended or drawn across several reads,
-  is waited for as before. (#PR)
+  is waited for as before. (#907)
 
 ## [0.11.12] - 2026-12-06
 
