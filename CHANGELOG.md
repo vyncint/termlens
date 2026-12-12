@@ -27,6 +27,14 @@ reads that marker.
   and filled the rows it brought in with the colours in force. A test
   that expected the scroll should expect the screen as it was, or the
   application should write `CSI T` or `CSI 1 T`. (#PR)
+- An insert that pushes a wide character across the right margin erases
+  both its halves in the colours in force first, as xterm's `InsertChar`
+  does: `ICH` (`CSI @`), and every character drawn in insert mode. The
+  half left on the row was a blank in the character's own attributes, so
+  on eight columns `CSI 7 m` `abcdef漢` `CSI 0 m` `CSI H` `CSI @` left a
+  reverse blank in the last column, where xterm leaves a default one. A
+  test that expected the character's attributes there should expect the
+  colours in force. (#PR)
 
 ## [0.11.12] - 2026-12-06
 

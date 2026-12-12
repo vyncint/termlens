@@ -862,16 +862,49 @@ impl Vt100Emulator {
         let insert = self.tracker.insert_mode();
         match widened {
             Some(contents) if col >= cols => {
-                let reserve = if insert { "\x1b[2@" } else { "" };
-                let moved = format!(
-                    "\x1b[{cols}G\x1b[X\n\x1b[1G{reserve}{contents}{}",
-                    crate::width::VS16
-                );
-                self.feed(moved.as_bytes());
+                self.feed(format!("\x1b[{cols}G\x1b[X\n\x1b[1G").as_bytes());
+                if insert {
+                    self.insert_blanks(2);
+                }
+                self.feed(format!("{contents}{}", crate::width::VS16).as_bytes());
             }
-            Some(_) if insert => self.feed(b"\x1b[@\xef\xb8\x8f"),
+            Some(_) if insert => {
+                self.insert_blanks(1);
+                self.feed(VS16_BYTES);
+            }
             _ => self.feed(VS16_BYTES),
         }
+    }
+
+    /// Insert `n` blank columns at the cursor, as insert mode reserves
+    /// them, with the `ICH` vt100 dispatches, which leaves the cursor where
+    /// it is: off a pending wrap, as every reservation is made.
+    ///
+    /// A wide character the insert pushes across the right margin is
+    /// erased first, both halves, in the colours in force, as xterm's
+    /// `InsertChar` repairs "the text which will be shifted into the
+    /// right-margin" (util.c 1935-1952) before every character insert mode
+    /// draws: vt100's `Row::insert` left the half that stays a blank in
+    /// the character's own attributes — see
+    /// [`pushed_past_margin`].
+    fn insert_blanks(&mut self, n: usize) {
+        let n = u16::try_from(n).unwrap_or(u16::MAX);
+        let screen = self.parser.screen();
+        let (row, col) = screen.cursor_position();
+        if let Some(first) = pushed_past_margin(screen, row, col, n) {
+            self.erase_wide(first);
+            self.feed(format!("\x1b[{}G", col + 1).as_bytes());
+        }
+        self.feed(format!("\x1b[{n}@").as_bytes());
+    }
+
+    /// Erase the wide character whose first half is column `first` of the
+    /// cursor's row, both halves, in the colours in force alone, as
+    /// xterm's `ClearInLine2` clears through `ClearCells` (#817). The
+    /// cursor is left on `first`.
+    fn erase_wide(&mut self, first: u16) {
+        self.feed(format!("\x1b[{}G\x1b[2X", first + 1).as_bytes());
+        self.erase_in_colours("\x1b[2X");
     }
 
     /// Make room, in insert mode, for the characters starting at `text`
@@ -922,7 +955,7 @@ impl Vt100Emulator {
             end = at + c.len_utf8();
         }
         if width > 0 {
-            self.feed(format!("\x1b[{width}@").as_bytes());
+            self.insert_blanks(width);
         }
         // Never zero, so the caller always moves on: a byte that is not
         // UTF-8 cannot reach here past the reader's sanitizer, but if one
@@ -946,7 +979,9 @@ impl Vt100Emulator {
         if self.parser.screen().cursor_position().0 == row {
             return;
         }
-        self.feed(format!("\x1b[1G\x1b[{width}@\x1b[{}d", row + 1).as_bytes());
+        self.feed(b"\x1b[1G");
+        self.insert_blanks(width);
+        self.feed(format!("\x1b[{}d", row + 1).as_bytes());
         let (_, cols) = size(self.parser.screen());
         if col < cols {
             self.feed(format!("\x1b[{}G", col + 1).as_bytes());
@@ -1580,6 +1615,25 @@ fn last_drawn(screen: &::vt100::Screen, row: u16) -> Option<(u16, &::vt100::Cell
         .map(|cell| (col, cell))
 }
 
+/// The first half of the wide character an insert of `n` columns at
+/// column `at` of `row` pushes across the right margin, when one is: the
+/// character whose second half is the first column pushed out. xterm's
+/// `InsertChar` finds it with `DamagedCells` at `max_col - amount + 1` and
+/// clears both halves before it shifts the row (util.c 1935-1952), so the
+/// half that stays is a blank in the colours in force; vt100's
+/// `Row::insert` leaves it a blank in the character's own attributes. One
+/// whose first half is left of `at` is the character the cursor splits,
+/// which the insert repairs as its own (#822).
+fn pushed_past_margin(screen: &::vt100::Screen, row: u16, at: u16, n: u16) -> Option<u16> {
+    let (_, cols) = size(screen);
+    let out = cols - n.min(cols.saturating_sub(at));
+    (out > at
+        && screen
+            .cell(row, out)
+            .is_some_and(::vt100::Cell::is_wide_continuation))
+    .then(|| out - 1)
+}
+
 /// What ends a CSI the emulator carries out itself in place of its final
 /// byte: [`REP_IGNORED`], which vte ignores, so neither parser acts on the
 /// sequence and the record lists nothing.
@@ -1647,17 +1701,26 @@ impl Vt100Emulator {
                 // So the character is erased first, by `ECH` from its first
                 // half in the colours in force, and the `ICH` follows,
                 // from the last column at a pending wrap (#814).
+                //
+                // xterm then repairs a character the insert pushes across
+                // the right margin the same way, which vt100's
+                // `Row::insert` left half there, a blank in the
+                // character's own attributes — see [`pushed_past_margin`].
                 let splits = at > 0
                     && screen
                         .cell(row, at)
                         .is_some_and(::vt100::Cell::is_wide_continuation);
-                if splits || pending {
+                let pushed = pushed_past_margin(screen, row, at, n);
+                if splits || pending || pushed.is_some() {
                     self.feed(CSI_IGNORED);
                     if splits {
                         self.feed(format!("\x1b[{at}G\x1b[2X").as_bytes());
                         // In the colours alone, as `ClearInLine2` clears
                         // through `ClearCells` (#817).
                         self.erase_in_colours("\x1b[2X");
+                    }
+                    if let Some(first) = pushed {
+                        self.erase_wide(first);
                     }
                     self.feed(format!("\x1b[{}G\x1b[{n}@", at + 1).as_bytes());
                 } else {
@@ -7300,6 +7363,67 @@ mod tests {
             let s = whole.snapshot();
             assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
             assert_eq!((s.cursor().0, s.cursor().1), cursor, "{stream:?}: {s}");
+            assert!(
+                s.unsupported().is_empty(),
+                "{stream:?}: {:?}",
+                s.unsupported()
+            );
+        }
+    }
+
+    /// An insert that pushes a wide character across the right margin
+    /// erases both its halves in the colours in force first, as xterm's
+    /// `InsertChar` repairs "the text which will be shifted into the
+    /// right-margin" (`DamagedCells` at `max_col - amount + 1`, util.c
+    /// 1935-1952): `ICH`, and every character insert mode draws, which
+    /// xterm's `WriteText` inserts with `InsertChar`. vt100's `Row::insert`
+    /// left the half that stays a blank in the character's own attributes,
+    /// in the grid and in the shadow. The first half on the cursor's own
+    /// column, a character that wraps in insert mode, and the selector that
+    /// widens a character in insert mode push it the same way. On 8x2.
+    #[test]
+    fn an_insert_that_pushes_a_wide_character_past_the_margin_erases_it_in_colours() {
+        for (stream, styles) in [
+            ("\x1b[7mabcdef\u{6771}\x1b[0m\x1b[H\x1b[@", "0: 1-6 reverse"),
+            ("\x1b[7mabcde\u{6771}\x1b[0m\x1b[H\x1b[2@", "0: 2-6 reverse"),
+            (
+                "\x1b[7mabcdef\u{6771}\x1b[0m\x1b[1;7H\x1b[@",
+                "0: 0-5 reverse",
+            ),
+            (
+                "\x1b[7;5;9mabcdef\u{6771}\x1b[0m\x1b[H\x1b[@",
+                "0: 1-6 blink reverse strikethrough",
+            ),
+            ("abcdef\u{6771}\x1b[H\x1b[44m\x1b[@", "0: 0 bg=4; 7 bg=4"),
+            (
+                "\x1b[7mabcde\u{6771}\x1b[0m\x1b[H\x1b[4hXY",
+                "0: 2-6 reverse",
+            ),
+            (
+                "\x1b[2;1H\x1b[7mabcdef\u{6771}\x1b[0m\x1b[1;8H\x1b[4hXY",
+                "1: 1-6 reverse",
+            ),
+            (
+                "ab\x1b[7mcde\u{6771}\x1b[0m\x1b[H\x1b[4h\x1b[C\u{2764}\u{fe0f}",
+                "0: 4-6 reverse",
+            ),
+        ] {
+            let stream = format!("{stream}\x1b[0m");
+            assert_eq!(styles_of(2, 8, &stream), styles, "{stream:?}");
+        }
+        for (stream, text) in [
+            ("abcdef\u{6771}\x1b[H\x1b[@", " abcdef"),
+            ("abcdef\u{6771}\x1b[H\x1b[4hX", "Xabcdef"),
+            ("abcdef\u{6771}\x1b[1;7H\x1b[@", "abcdef"),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(2, 8, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
+            assert!(
+                !s.cell(0, 7).unwrap().is_wide_continuation(),
+                "{stream:?}: {s}"
+            );
             assert!(
                 s.unsupported().is_empty(),
                 "{stream:?}: {:?}",
