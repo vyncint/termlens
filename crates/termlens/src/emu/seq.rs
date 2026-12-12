@@ -1231,6 +1231,20 @@ pub(crate) struct SeqTracker {
     /// is incomplete.
     rep_partial: [u8; 4],
     rep_partial_len: u8,
+    /// Whether a byte stepped since the emulator last looked may have put
+    /// the cursor on the second half of a wide character, where the next
+    /// character drawn must erase the character it splits — see
+    /// [`take_split_check`](Self::take_split_check). Any control or
+    /// completed sequence but a carriage return, which leaves the cursor
+    /// on column 0, never a second half, and a plain SGR, which moves
+    /// nothing. Drawing never leaves the cursor on one: vt100 blanks the
+    /// rest of a character it draws over the first half of.
+    split_check: bool,
+    /// Whether a character two columns wide, or the selector that widens
+    /// one (U+FE0F), has been printed: until one has, no cell is a wide
+    /// character's second half, so a stream with none never has the
+    /// cursor checked for one.
+    wide_printed: bool,
 }
 
 impl SeqTracker {
@@ -1316,6 +1330,8 @@ impl SeqTracker {
             rep: None,
             rep_partial: [0; 4],
             rep_partial_len: 0,
+            split_check: false,
+            wide_printed: false,
         }
     }
 
@@ -1343,6 +1359,9 @@ impl SeqTracker {
         }
         (self.rows, self.cols) = size;
         self.tabs.set_cols(cols);
+        // A resize cuts rows and brings others back from the history, under
+        // a cursor it may move.
+        self.split_check = true;
         cleared
     }
 
@@ -3076,9 +3095,25 @@ impl SeqTracker {
             } else {
                 self.rep = None;
                 self.rep_partial_len = 0;
+                let sgr = !in_ground && b == b'm' && self.csi_collected == [0, 0];
+                if !sgr && !(in_ground && b == b'\r') {
+                    self.split_check = true;
+                }
             }
         }
         event
+    }
+
+    /// Whether the cursor may stand on the second half of a wide character
+    /// now, so that the character about to be drawn must first erase the
+    /// character it splits, as xterm's `WriteText` does (util.c 1563-1572):
+    /// something since the last look may have moved the cursor or the cells
+    /// under it, and a wide character has been printed. The answer is
+    /// cleared by asking.
+    ///
+    /// Asked at the first byte of a character, before it is stepped.
+    pub(crate) fn take_split_check(&mut self) -> bool {
+        std::mem::take(&mut self.split_check) && self.wide_printed
     }
 
     /// Follow one byte of a character printed in ground: when it completes
@@ -3113,8 +3148,17 @@ impl SeqTracker {
         };
         self.rep_partial_len = 0;
         match complete.map(|c| (c, crate::width::char_columns(c))) {
-            Some((_, Some(0))) => {}
-            Some((c, Some(_))) => self.rep = Some(c),
+            Some((c, Some(0))) => {
+                if c == crate::width::VS16 {
+                    self.wide_printed = true;
+                }
+            }
+            Some((c, Some(width))) => {
+                self.rep = Some(c);
+                if width > 1 {
+                    self.wide_printed = true;
+                }
+            }
             _ => self.rep = None,
         }
     }

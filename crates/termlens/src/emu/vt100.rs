@@ -898,6 +898,28 @@ impl Vt100Emulator {
         self.feed(format!("\x1b[{n}@").as_bytes());
     }
 
+    /// Before a character is drawn with the cursor on the second half of a
+    /// wide character, erase the character, both halves, in the colours in
+    /// force, and put the cursor back. xterm's `WriteText` "fill[s] the
+    /// rest of it with blanks" (`DamagedCurCells` and `ClearInLine`, util.c
+    /// 1563-1572), in the colours alone, as every erase; vt100's
+    /// `text_cleanup` blanked the first half in the character's own
+    /// attributes, so `CSI 7 m` `東` `CSI 0 m` `CSI 2 G` `X` left a reverse
+    /// blank before the `X`. The half the cursor is on is drawn over.
+    fn erase_split_wide(&mut self) {
+        let screen = self.parser.screen();
+        let (row, col) = screen.cursor_position();
+        if col == 0
+            || !screen
+                .cell(row, col)
+                .is_some_and(::vt100::Cell::is_wide_continuation)
+        {
+            return;
+        }
+        self.erase_wide(col - 1);
+        self.feed(format!("\x1b[{}G", col + 1).as_bytes());
+    }
+
     /// Erase the wide character whose first half is column `first` of the
     /// cursor's row, both halves, in the colours in force alone, as
     /// xterm's `ClearInLine2` clears through `ClearCells` (#817). The
@@ -1980,16 +2002,28 @@ impl Emulator for Vt100Emulator {
             // bottom margin (#619) and which insert mode must make room for.
             // And in insert mode every character pushes the rest of its row
             // right — see `reserve_insert`.
+            //
+            // A third kind is the character drawn after something that may
+            // have put the cursor on a wide character's second half, which
+            // erases the character it splits first — see
+            // `erase_split_wide`. Text drawn in a run never lands on one.
             if i >= run_until && !self.tracker.mid_sequence() && is_printable(byte) {
                 if bytes[i..].starts_with(VS16_BYTES) {
                     self.feed_staged(&bytes[fed..i]);
                     self.draw_selector();
                     fed = i + VS16_BYTES.len();
                     run_until = fed;
-                } else if self.tracker.insert_mode() {
-                    self.feed_staged(&bytes[fed..i]);
-                    fed = i;
-                    run_until = i + self.reserve_insert(&bytes[i..]);
+                } else {
+                    if self.tracker.take_split_check() {
+                        self.feed_staged(&bytes[fed..i]);
+                        fed = i;
+                        self.erase_split_wide();
+                    }
+                    if self.tracker.insert_mode() {
+                        self.feed_staged(&bytes[fed..i]);
+                        fed = i;
+                        run_until = i + self.reserve_insert(&bytes[i..]);
+                    }
                 }
             }
             // The body of an OSC string past the tracker's bound is cut out
@@ -7424,6 +7458,45 @@ mod tests {
                 !s.cell(0, 7).unwrap().is_wide_continuation(),
                 "{stream:?}: {s}"
             );
+            assert!(
+                s.unsupported().is_empty(),
+                "{stream:?}: {:?}",
+                s.unsupported()
+            );
+        }
+    }
+
+    /// A character drawn on the second half of a wide character erases the
+    /// character first, both halves, in the colours in force, as xterm's
+    /// `WriteText` "fill[s] the rest of it with blanks" (`DamagedCurCells`
+    /// and `ClearInLine`, util.c 1563-1572). vt100's `text_cleanup` blanked
+    /// the first half in the character's own attributes, in the grid and in
+    /// the shadow. Any motion gets the cursor there, a `BS` too, and a wide
+    /// character or insert mode draws the same; on the first half nothing
+    /// changes. On 8x1, whole and a byte at a time.
+    #[test]
+    fn a_character_drawn_on_a_wide_characters_second_half_erases_it_in_colours() {
+        for (stream, text, styles) in [
+            ("\x1b[7m\u{6771}\x1b[0m\x1b[2GX", " X", "(none)"),
+            (
+                "\x1b[7m\u{6771}\x1b[0m\x1b[44m\x1b[2GX",
+                " X",
+                "0: 0-1 bg=4",
+            ),
+            ("\x1b[5;9m\u{6771}\x1b[0m\x08X", " X", "(none)"),
+            ("ab\x1b[7m\u{6771}\x1b[0m\x1b[4D\x1b[3CX", "ab X", "(none)"),
+            (
+                "\x1b[7m\u{6771}\u{4eac}\x1b[0m\x1b[2G\u{4eac}",
+                " \u{4eac}",
+                "(none)",
+            ),
+            ("\x1b[7m\u{6771}\x1b[0m\x1b[2G\x1b[4hX", " X", "(none)"),
+            ("\x1b[7m\u{6771}\x1b[0m\x1b[44m\x1b[HX", "X", "0: 0-1 bg=4"),
+        ] {
+            let stream = format!("{stream}\x1b[0m");
+            assert_eq!(styles_of(1, 8, &stream), styles, "{stream:?}");
+            let s = emu_with_size(1, 8, stream.as_bytes()).snapshot();
+            assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
             assert!(
                 s.unsupported().is_empty(),
                 "{stream:?}: {:?}",

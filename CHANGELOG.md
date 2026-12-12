@@ -35,6 +35,13 @@ reads that marker.
   reverse blank in the last column, where xterm leaves a default one. A
   test that expected the character's attributes there should expect the
   colours in force. (#PR)
+- A character drawn on the second half of a wide character erases the
+  character first, both halves, in the colours in force, as xterm's
+  `WriteText` does. The first half was left a blank in the character's
+  own attributes, so `CSI 7 m` `東` `CSI 0 m` `CSI 2 G` `X` showed a
+  reverse blank before the `X`, where xterm shows a default one. A test
+  that expected the character's attributes there should expect the
+  colours in force. (#PR)
 
 ## [0.11.12] - 2026-12-06
 
