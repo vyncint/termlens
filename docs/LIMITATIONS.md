@@ -247,7 +247,11 @@ CHANGELOG entry.
   0.11.11 did not record `P2`, and its sixels decode as `P2 = 0`. Every
   pixel, painted or filled, decodes in its register's colour as the data
   leaves it, as xterm draws it: a register redefined after painting
-  recolours what it painted.
+  recolours what it painted. A colour definition xterm refuses (other
+  than five parameters, one left empty, a component out of range, or a
+  colour space other than HLS and RGB) leaves the register as it was and
+  drops the byte that ended it, as xterm does; one in HLS that xterm
+  accepts is reported unsupported rather than converted.
 - **The cursor moves past an image as the declared terminal moves it**,
   and only as far as the escape says. A `Graphics::Kitty` terminal moves
   it for a placement whose size in cells is known: from `c=` and `r=`, or
@@ -471,15 +475,18 @@ CHANGELOG entry.
   unicode-torture fixture pins the current behaviour.
 - **Needle matching is NFC, then substring, not grapheme matching.**
   `contains`, `find` and `mask_matching` fold both sides to NFC, as the
-  `regex` methods fold the row and the pattern (#847), which
-  joins a base and a mark only where Unicode has a precomposed character
+  `regex` methods fold the row and the pattern's literal runs (#847),
+  which joins a base and a mark only where Unicode has a precomposed character
   (`e` + U+0301 is `é`, so `contains("e")` misses it). Any other mark —
   U+0353, Thai and Devanagari vowel signs — stays a character of its
   own, so `contains("q")` is true on a screen showing only `q` with
   U+0353 under it, and a mask covers that cell. A multi-row needle has to
   include such a mark wherever its row ends in one, so `"q\nq"` is not
-  found over two of those rows (#726). Making the match grapheme-shaped
-  would change which needles match, so it is left for a 0.12 candidate.
+  found over two of those rows (#726). A pattern that keeps a base and a
+  mark apart, under a quantifier (`e\u{301}?`) or in a class, cannot
+  match the one character NFC joins them into. Making the match
+  grapheme-shaped would change which needles match, so it is left for a
+  0.12 candidate.
 - **A saved text screen from before 0.11.7 can read a VS16 emoji a column
   too wide.** Releases up to 0.11.6 drew `⚠️` and other emoji with a
   presentation selector (U+FE0F) one column wide; later ones draw two,

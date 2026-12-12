@@ -2482,13 +2482,19 @@ impl Screen {
 /// reported is a cell column, mapped back through wide characters exactly
 /// as [`find`](Self::find) does.
 ///
-/// The pattern is folded to NFC as well, as a needle is, so
+/// The pattern's literal text is folded to NFC as well, as a needle is, so
 /// `regex::escape` of decomposed text (the form macOS keeps file names in)
-/// matches it on screen. A pattern that is not NFC already is matched as a
-/// copy compiled from its NFC form with the default options: give flags
-/// inline, as `(?i)`, rather than through `regex::RegexBuilder`, whose
-/// options a `Regex` does not carry. A class that lists a base and a mark
-/// apart, `[e\u{301}]`, folds into one character and changes meaning.
+/// matches it on screen. Only a run of characters written as themselves
+/// and matched one after another is folded, so the fold never changes
+/// what the pattern means: a quantifier keeps the character it applies
+/// to (`e\u{301}?` is still `e` and an optional mark), and a class
+/// (`[e\u{301}]`) or a character written as an escape (`\u{301}`) is
+/// taken as written. A base and a mark the pattern keeps apart that way
+/// cannot match a row where NFC joined them into one character
+/// (`\u{e9}`). A pattern whose fold changes it is matched as a copy
+/// compiled with the default options: give flags inline, as `(?i)`,
+/// rather than through `regex::RegexBuilder`, whose options a `Regex` does
+/// not carry.
 #[cfg(feature = "regex")]
 #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
 impl Screen {
@@ -2574,12 +2580,12 @@ impl Screen {
 }
 
 /// `re` as a pattern over NFC-folded rows: itself when its pattern is NFC
-/// already, as every ASCII pattern is, and otherwise a copy compiled from
-/// the pattern folded to NFC. The rows were folded and the pattern was not,
-/// so `regex::escape("cafe\u{301}")` never matched the `cafe\u{301}` that
-/// `contains` found on the same row (#847). Regex syntax is ASCII, so the
-/// fold changes only the pattern's literals. A pattern whose fold does not
-/// compile, which no NFC text of a valid pattern should be, is used as
+/// already, as every ASCII pattern is, or when folding its literal runs
+/// changes nothing, and otherwise a copy compiled from the pattern with
+/// those runs folded. The rows were folded and the pattern was not, so
+/// `regex::escape("cafe\u{301}")` never matched the `cafe\u{301}` that
+/// `contains` found on the same row (#847). A pattern that does not parse
+/// with the default options, or whose fold does not compile, is used as
 /// written rather than refused.
 #[cfg(feature = "regex")]
 fn nfc_regex(re: &regex::Regex) -> std::borrow::Cow<'_, regex::Regex> {
@@ -2587,7 +2593,124 @@ fn nfc_regex(re: &regex::Regex) -> std::borrow::Cow<'_, regex::Regex> {
     if pattern.is_ascii() || unicode_normalization::is_nfc(pattern) {
         return std::borrow::Cow::Borrowed(re);
     }
-    regex::Regex::new(&nfc(pattern)).map_or(std::borrow::Cow::Borrowed(re), std::borrow::Cow::Owned)
+    nfc_pattern(pattern)
+        .and_then(|folded| regex::Regex::new(&folded).ok())
+        .map_or(std::borrow::Cow::Borrowed(re), std::borrow::Cow::Owned)
+}
+
+/// `pattern` with each run of literals written as themselves folded to
+/// NFC, or `None` when no run changes. Folding the pattern's whole text
+/// was wrong: a quantifier applies to the one character before it, so
+/// `cafe\u{301}?` ("cafe", then an optional mark) became `caf\u{e9}?`
+/// ("caf", then an optional `\u{e9}`), and a class `[e\u{301}]` of two
+/// characters became a class of one. So the pattern is parsed and only a
+/// run of plain literals that the concatenation matches one after another
+/// is folded: that is text the row holds as written, folded as the row
+/// was. A literal a repetition applies to is a run of its own, so the mark
+/// under `?` stays a mark; a class, and a character written as an escape
+/// (`\u{301}`), are left as written, as the text fold left them.
+#[cfg(feature = "regex")]
+fn nfc_pattern(pattern: &str) -> Option<String> {
+    let ast = regex_syntax::ast::parse::Parser::new()
+        .parse(pattern)
+        .ok()?;
+    let mut edits = Vec::new();
+    fold_literal_runs(&ast, &mut edits);
+    if edits.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut at = 0;
+    for (start, end, folded) in edits {
+        out.push_str(pattern.get(at..start)?);
+        out.push_str(&folded);
+        at = end;
+    }
+    out.push_str(pattern.get(at..)?);
+    Some(out)
+}
+
+/// Collect, in pattern order, `(start, end, replacement)` for each run of
+/// verbatim literals in `ast` that NFC changes. The parser bounds the
+/// nesting (250 deep by default), so this recursion is bounded too.
+#[cfg(feature = "regex")]
+fn fold_literal_runs(ast: &regex_syntax::ast::Ast, edits: &mut Vec<(usize, usize, String)>) {
+    use regex_syntax::ast::{Ast, Literal, LiteralKind};
+    fn verbatim(ast: &Ast) -> Option<&Literal> {
+        match ast {
+            Ast::Literal(lit) if lit.kind == LiteralKind::Verbatim => Some(lit),
+            _ => None,
+        }
+    }
+    match ast {
+        Ast::Concat(concat) => {
+            let mut run = Vec::new();
+            for item in &concat.asts {
+                if let Some(lit) = verbatim(item) {
+                    run.push(lit);
+                } else {
+                    push_folded_run(&run, false, edits);
+                    run.clear();
+                    fold_literal_runs(item, edits);
+                }
+            }
+            push_folded_run(&run, false, edits);
+        }
+        // Alone, a literal may be what a repetition applies to, so a fold
+        // into more than one character (U+0344 is U+0308 U+0301) must stay
+        // one atom.
+        Ast::Literal(_) => {
+            if let Some(lit) = verbatim(ast) {
+                push_folded_run(&[lit], true, edits);
+            }
+        }
+        Ast::Repetition(rep) => fold_literal_runs(&rep.ast, edits),
+        Ast::Group(group) => fold_literal_runs(&group.ast, edits),
+        Ast::Alternation(alt) => {
+            for branch in &alt.asts {
+                fold_literal_runs(branch, edits);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Record `run` folded to NFC, if that changes it, grouped when `atom`
+/// and the fold is more than one character. The fold is written with
+/// every character that is not alphanumeric as a `\x{…}` escape: an ASCII
+/// one may be a meta character, and under `(?x)` a space, or a character
+/// NFC maps to one (U+2000 is U+2002), would be skipped.
+#[cfg(feature = "regex")]
+fn push_folded_run(
+    run: &[&regex_syntax::ast::Literal],
+    atom: bool,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    use std::fmt::Write as _;
+    let (Some(first), Some(last)) = (run.first(), run.last()) else {
+        return;
+    };
+    let text: String = run.iter().map(|lit| lit.c).collect();
+    if unicode_normalization::is_nfc(&text) {
+        return;
+    }
+    let folded: Vec<char> = text.nfc().collect();
+    let group = atom && folded.len() > 1;
+    let mut out = String::with_capacity(text.len() + 8);
+    if group {
+        out.push_str("(?:");
+    }
+    for c in folded {
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else {
+            let _ = write!(out, "\\x{{{:X}}}", u32::from(c));
+        }
+    }
+    if group {
+        out.push(')');
+    }
+    edits.push((first.span.start.offset, last.span.end.offset, out));
 }
 
 /// `s` folded to NFC, the form a needle and the screen are compared in.
@@ -3002,6 +3125,43 @@ mod tests {
                 assert_eq!(s.mask_matches(&re, '#').row_text(0).trim_end(), "#### ok");
             }
         }
+        // Flags given inline still apply to the folded copy.
+        let s = screen(10, 1, &[&format!("{nfd} ok")]);
+        let re = regex::Regex::new("(?i)CAFE\u{301} OK").unwrap();
+        assert_eq!(s.find_match(&re), Some((0, 0, format!("{nfc} ok"))));
+    }
+
+    /// The fold keeps the pattern's structure. Folding its whole text moved
+    /// a quantifier from a mark onto the letter NFC joined it to:
+    /// `cafe\u{301}?` read as `caf\u{e9}?`, so it matched `caf` on a row
+    /// reading `cafe` and `caf\u{e9}` where it wants `cafe`, and a class of
+    /// a base and a mark read as a class of one character.
+    #[cfg(feature = "regex")]
+    #[test]
+    fn a_pattern_fold_leaves_quantifiers_and_classes_where_they_were() {
+        let s = screen(12, 2, &["cafe menu", "caf\u{e9} ok"]);
+        for pattern in ["cafe\u{301}?", "cafe\u{301}*"] {
+            let re = regex::Regex::new(pattern).unwrap();
+            assert_eq!(
+                s.find_all_matches(&re),
+                [(0, 0, "cafe".to_owned())],
+                "{pattern:?}"
+            );
+            assert_eq!(s.mask_matches(&re, '#').row_text(0).trim_end(), "#### menu");
+        }
+        assert!(s.matches(&regex::Regex::new("cafe\u{301}? menu").unwrap()));
+        let class = regex::Regex::new("cafe[e\u{301}] ").unwrap();
+        assert!(!s.matches(&class), "no row has a second e");
+        let class = regex::Regex::new("caf[e\u{301}] menu").unwrap();
+        assert_eq!(s.find_match(&class), Some((0, 0, "cafe menu".to_owned())));
+        // A lone literal that folds into two characters stays one atom
+        // under its quantifier: U+0344 is U+0308 U+0301 in NFC.
+        let s = screen(12, 1, &["q\u{344}\u{344} ok"]);
+        let re = regex::Regex::new("q\u{344}+ ok").unwrap();
+        assert_eq!(
+            s.find_match(&re),
+            Some((0, 0, "q\u{308}\u{301}\u{308}\u{301} ok".to_owned()))
+        );
     }
 
     /// A mark with a precomposed form folds into its base: the screen is

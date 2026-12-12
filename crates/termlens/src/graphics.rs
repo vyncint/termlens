@@ -794,7 +794,9 @@ fn decode_chunked_base64(data: &[u8]) -> Option<Vec<u8>> {
 /// the current band whose bits it sets with the selected register;
 /// `!<count>` repeats the next such byte; `$` returns to the left margin
 /// within the band; `-` ends the band. Each pixel takes its register's
-/// colour as the stream ends, not as it is painted (#842).
+/// colour as the stream ends, not as it is painted (#842). A definition
+/// xterm refuses leaves the register as it was and drops the byte that
+/// ended it, as xterm's data error does.
 ///
 /// `background` is the area the header's background select has filled
 /// with colour register 0 before anything is painted, `None` for none
@@ -891,8 +893,11 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
             }
             b'#' => {
                 at += 1;
-                let values = params(data, &mut at);
-                let index = values.first().copied().unwrap_or(0) as usize;
+                let mut colour = ColourParams::default();
+                while at < data.len() && colour.take(data[at]) {
+                    at += 1;
+                }
+                let index = colour.values[0].unwrap_or(0) as usize;
                 if index >= MAX_SIXEL_REGISTERS {
                     return Err(DecodeError::TooLarge(
                         "a sixel colour register index past 65536",
@@ -901,29 +906,24 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
                 if index >= registers.len() {
                     registers.resize(index + 1, BLACK);
                 }
-                if values.len() >= 5 {
-                    match values[1] {
-                        // `#n;1;…` is HLS; only RGB (`2`) is defined here,
-                        // and a guessed conversion would put wrong colours
-                        // into an assertion that reads as exact.
-                        1 => return Err(DecodeError::Unsupported("sixel HLS colours")),
-                        2 => {
-                            // A component over 100 % is a data error to
-                            // xterm (`graphics_sixel.c`), which ignores the
-                            // definition and leaves the register as it was.
-                            let components = [values[2], values[3], values[4]];
-                            if components.iter().all(|&value| value <= 100) {
-                                registers[index] = rgb(components);
-                            }
-                        }
-                        // Any other colour space is a data error to xterm
-                        // (`graphics_sixel.c`), which ignores the definition
-                        // and leaves the register as it was.
-                        _ => {}
-                    }
-                }
+                // xterm selects the register as its parameter ends, before
+                // it reads a definition, so a refused one still selects it.
                 // Below `MAX_SIXEL_REGISTERS`, refused above, so it fits.
                 current = index as u16;
+                match colour.introducer() {
+                    ColourIntroducer::Select => {}
+                    ColourIntroducer::Rgb(components) => registers[index] = rgb(components),
+                    // Only RGB is defined here, and a guessed conversion
+                    // would put wrong colours into an assertion that reads
+                    // as exact.
+                    ColourIntroducer::Hls => {
+                        return Err(DecodeError::Unsupported("sixel HLS colours"));
+                    }
+                    // The register stays as it was, and the byte that ended
+                    // the definition is dropped: `~` paints nothing, `#`
+                    // selects nothing (#845, #846).
+                    ColourIntroducer::Refused => at = (at + 1).min(data.len()),
+                }
             }
             b'!' => {
                 at += 1;
@@ -1462,6 +1462,80 @@ impl GraphicsBuilder {
     }
 }
 
+/// A sixel colour introducer's parameters (`#Pc;Pu;Px;Py;Pz`), read a byte
+/// at a time as xterm's `parse_sixel_char` (`graphics_sixel.c`) reads
+/// them: digits make a parameter, `;` starts the next, whitespace and NUL
+/// are skipped wherever they fall, and a parameter given no digits is
+/// `None`. Six are kept: past five a definition is refused whatever they
+/// hold, so a sixth takes the digits of any after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ColourParams {
+    values: [Option<u32>; 6],
+    len: usize,
+}
+
+impl Default for ColourParams {
+    fn default() -> Self {
+        Self {
+            values: [None; 6],
+            len: 1,
+        }
+    }
+}
+
+impl ColourParams {
+    /// Take `byte` as part of the parameters, or return false for the byte
+    /// that ends them.
+    fn take(&mut self, byte: u8) -> bool {
+        match byte {
+            b'0'..=b'9' => {
+                let value = &mut self.values[self.len - 1];
+                *value = Some(
+                    value
+                        .unwrap_or(0)
+                        .saturating_mul(10)
+                        .saturating_add(u32::from(byte - b'0')),
+                );
+            }
+            b';' => self.len = (self.len + 1).min(self.values.len()),
+            b'\0' | b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' => {}
+            _ => return false,
+        }
+        true
+    }
+
+    fn introducer(&self) -> ColourIntroducer {
+        match self.values[..self.len] {
+            [_] => ColourIntroducer::Select,
+            [_, Some(2), Some(r), Some(g), Some(b)] if r <= 100 && g <= 100 && b <= 100 => {
+                ColourIntroducer::Rgb([r, g, b])
+            }
+            [_, Some(1), Some(h), Some(l), Some(s)] if h <= 360 && l <= 100 && s <= 100 => {
+                ColourIntroducer::Hls
+            }
+            _ => ColourIntroducer::Refused,
+        }
+    }
+}
+
+/// What xterm makes of a colour introducer once the byte after its
+/// parameters arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColourIntroducer {
+    /// `#Pc` alone selects a register.
+    Select,
+    /// A definition in RGB, in percent.
+    Rgb([u32; 3]),
+    /// A definition in HLS that xterm carries out.
+    Hls,
+    /// Anything else is a data error to xterm: a parameter count other
+    /// than five, one left empty, a component out of range, or a colour
+    /// space other than HLS (1) or RGB (2). It leaves the register as it
+    /// was and returns from the byte that ended the definition without
+    /// carrying that byte out.
+    Refused,
+}
+
 /// What the sixel stream says about the image's extent, measured a byte at
 /// a time as the stream arrives — before, and whatever, the capture bound
 /// keeps of it (#635).
@@ -1492,6 +1566,10 @@ pub(crate) struct SixelMeter {
     past_number: bool,
     /// The background select, `P2`: 0 where the header leaves it out.
     background_select: u32,
+    /// Inside a colour introducer (`#`), its parameters so far: a byte
+    /// that ends a definition xterm refuses is dropped, and must neither
+    /// paint nor end a band here either.
+    colour: Option<ColourParams>,
 }
 
 /// How far into the leading raster record a [`SixelMeter`] is.
@@ -1553,6 +1631,19 @@ impl SixelMeter {
 
     /// Take one byte of the stream.
     pub(crate) fn feed(&mut self, byte: u8) {
+        if let Some(colour) = &mut self.colour {
+            if colour.take(byte) {
+                return;
+            }
+            let refused = colour.introducer() == ColourIntroducer::Refused;
+            self.colour = None;
+            if refused {
+                return;
+            }
+        }
+        if byte == b'#' {
+            self.colour = Some(ColourParams::default());
+        }
         let painted = (0x3f..=0x7e).contains(&byte);
         self.raster = match self.raster {
             Raster::Leading if byte == b'"' => Raster::Reading {
@@ -2195,6 +2286,35 @@ mod tests {
         let (payload, placement) = builder.finish_placed().expect("a payload");
         assert_eq!(payload.data(), None, "dropped by the bound");
         assert_eq!(placement.height, 45);
+    }
+
+    /// The byte that ends a colour definition xterm refuses is dropped, so
+    /// the height that moves the cursor is the decoded image's: a dropped
+    /// `-` ends no band and a dropped sixel paints no row.
+    #[cfg(feature = "decode")]
+    #[test]
+    fn a_byte_a_refused_colour_definition_drops_is_not_measured() {
+        for (data, height) in [
+            (&b"#1;2;150;0;0-~"[..], 6),
+            (b"#1;2;100;0;0-~", 12),
+            (b"~-#1;2;0;0;100;7~", 6),
+            (b"~-#1;2;0;0;100~", 12),
+            (b"~-#1;2;0;0;100#2~", 12),
+        ] {
+            assert_eq!(
+                SixelMeter::over(data).painted_height(),
+                height,
+                "{}",
+                String::from_utf8_lossy(data)
+            );
+            let decoded = sixel_payload(data).decode().expect("decodes");
+            assert_eq!(
+                decoded.height(),
+                height,
+                "{}",
+                String::from_utf8_lossy(data)
+            );
+        }
     }
 
     #[test]
@@ -3168,6 +3288,45 @@ mod tests {
         // 100 itself is in range.
         let bitmap = sixel_payload(b"#1;2;100;0;0#1~").decode().expect("decodes");
         assert_eq!(bitmap.pixel(0, 0), Some([255, 0, 0, 255]));
+    }
+
+    /// A definition xterm refuses is a data error there:
+    /// `parse_sixel_char` returns from the byte that ended it without
+    /// carrying that byte out, so a `~` after it paints nothing and a `#`
+    /// after it selects nothing. A sixth parameter is one too many, an
+    /// empty one is refused, and so is an HLS definition out of range
+    /// (`graphics_sixel.c`).
+    #[cfg(feature = "decode")]
+    #[test]
+    fn a_refused_colour_definition_drops_the_byte_that_ends_it() {
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let top = |data: &[u8]| -> Vec<[u8; 4]> {
+            let bitmap = sixel_payload(data).decode().expect("decodes");
+            (0..bitmap.width())
+                .map(|x| bitmap.pixel(x, 0).unwrap())
+                .collect()
+        };
+        for refused in [
+            "#1;2;150;0;0",
+            "#1;2;100;0;0;7",
+            "#1;2;100;0;0;7;8",
+            "#1;2;100;0",
+            "#1;2",
+            "#1;",
+            "#1;2;;100;0",
+            "#1;3;100;0;0",
+            "#1;1;400;50;100",
+        ] {
+            let data = format!("#1;2;0;0;100{refused}~~~");
+            assert_eq!(top(data.as_bytes()), [BLUE; 2], "{refused}");
+        }
+        // The `#` that ends one selects nothing: its digits are stray, and
+        // register 1, which the refused definition selected, paints.
+        assert_eq!(top(b"#1;2;0;0;100#2;2;0;100;0#1;2;255;0;0#2~~~"), [BLUE; 3]);
+        // Whitespace inside the parameters is skipped, so the byte after a
+        // space is the one that ends the definition.
+        assert_eq!(top(b"#1;2; 100;0;0 ~"), [[255, 0, 0, 255]]);
+        assert_eq!(top(b"#1;2;0;0;100#1;2;150; 0;0 ~~~"), [BLUE; 2]);
     }
 
     /// xterm keeps the register each pixel was painted with, not its colour,

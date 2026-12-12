@@ -19,6 +19,46 @@ reads that marker.
 
 ### Changed
 
+- The `regex` methods fold only a pattern's runs of literal characters to
+  NFC, so a quantifier keeps the character it applies to. 0.11.12 folded
+  the pattern's whole text, which turned `cafe\u{301}?` ("cafe", then an
+  optional U+0301) into `caf\u{e9}?` ("caf", then an optional `\u{e9}`):
+  on a row reading `cafe menu` it matched `caf` and `mask_matches` left
+  the `e`, and `cafe\u{301}? menu` matched nothing. A class that lists a
+  base and a mark (`[e\u{301}]`) is a class of two characters again,
+  and a lone literal that NFC writes as two characters stays one atom
+  under its quantifier. `regex::escape` of decomposed text still matches
+  the composed text on screen, and a flag given inline still applies. A
+  test that expected 0.11.12's match of such a pattern should expect the
+  match the pattern makes on the row as written, as in 0.11.11. (#904)
+- A sixel colour definition xterm refuses drops the byte that ends it, as
+  xterm's data error does, and a definition with more than five
+  parameters, or one left empty, is refused. `#1;2;150;0;0~~~` paints two
+  columns, not three; `#1;2;100;0;0;7` no longer redefines register 1;
+  and a `#` that ends a refused definition selects nothing, so the
+  digits after it are stray and the register the refused one named
+  paints. Whitespace inside the parameters is skipped, as xterm skips it,
+  and an HLS definition out of range (hue over 360) is refused like any
+  other rather than failing the decode with `Unsupported`. The height
+  that moves the cursor past the image skips the dropped byte too, so a
+  `-` dropped that way ends no band. A test that expected the column
+  after a refused definition, or the colour of a six-parameter one,
+  should expect neither. (#904)
+- `to_html` draws no underline or strikethrough under a concealed run,
+  as `to_svg` draws none and xterm, which draws a concealed cell with the
+  background as its foreground, shows none: the run was blanks with a
+  `text-decoration` line under them. A test that expected
+  `text-decoration` on a concealed span should expect none. (#904)
+- `termlens diff` and `termlens render` keep a screen's last row when it
+  reads like an `inspect` trailer (`--- exited: exit code 0 ---`) but is
+  one of the rows the header declares. They dropped it as the trailer a
+  0.10 `inspect` printed to stdout, so in a screen saved without its
+  `styles:` block, such as a program's that runs `inspect` in its own
+  terminal, `diff` called two screens that differ only in that row the
+  same (exit 0), and `render` drew the row blank. A trailer past the
+  declared rows, where 0.10 printed it, is still dropped. A script that
+  expected `diff` to exit 0 on such a pair should expect 1. (#904)
+
 - `CSI 0 T`, and `CSI T` with more than one parameter (`CSI 1;2 T`,
   `CSI ; T`), scroll nothing, as in xterm, which takes them for mouse
   highlight tracking and draws nothing without a highlight-tracking press
@@ -93,6 +133,37 @@ reads that marker.
   scrolled in default. A kitty image's rows stay default, as kitty
   leaves them. A test that expected default rows there should expect
   the colours in force. (#905)
+||||||| 31fc281
+
+### Fixed
+
+- `Screen::parse`'s rustdoc and DESIGN §3 describe every shape the reader
+  accepts beyond what termlens writes: `\r\n` line ends, loose
+  whitespace in the header and the span lines, a `+` or leading zeros on
+  any number, an upper-case hex colour, rows in any order. They listed
+  some (#849) and then said any other line was an error. They also say
+  what overlapping spans mean: the later span's style replaces the
+  earlier one's for the cells they share, so `0: 0-1 bold; 1 italic`
+  reads column 1 as italic only. The reader is unchanged. (#904)
+- `termlens render --out PATH` leaves a file already at PATH as it was
+  when the write fails, as `--help` and the CLI README promise. It
+  truncated PATH and then wrote, so a full disk or a file size limit left
+  the start of the new rendering where the old one had been. It now
+  writes a file beside PATH and renames it over PATH once whole, keeping
+  an existing file's permissions and replacing a symbolic link's target,
+  not the link. A device or a pipe (`/dev/stdout`), or a directory that
+  takes no new file, is written in place as before. (#904)
+- The report action's summary says a relative artifact directory went
+  unsearched whenever one is given, as its README says, not only when
+  nothing at all was found (#712). A failing run that left a `.snap.new`,
+  found from the workspace root, and screens in a crate's relative
+  `TERMLENS_ARTIFACT_DIR` showed the one and said nothing of the others
+  but the step's warning. (#904)
+- STABILITY.md's list of the methods whose `regex::Regex` parameter
+  follows `regex`'s major version names `wait_until_matches_for`, which
+  takes one as `wait_until_matches` does; the list ends "and nothing else
+  is delegated", so by its letter that parameter was termlens's own
+  promise. A test now holds the list to the library's signatures. (#904)
 
 ## [0.11.12] - 2026-12-06
 

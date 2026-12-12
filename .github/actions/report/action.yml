@@ -115,6 +115,9 @@ runs:
           if [ -d "$dir" ]; then find "$dir" -type f -print0 || true; fi
         } | sort -z > "${work}/files.z"
 
+        # The relative directory goes unsearched whatever else was found: a
+        # .snap.new found from the root filled the summary, and it said
+        # nothing of the screens left in each crate's own directory.
         {
           echo "## termlens: screens from the failing tests"
           echo
@@ -125,6 +128,9 @@ runs:
               echo "No \`.snap.new\` files and nothing under \`${dir}\`: the failures left no screen behind."
             fi
             echo "On CI, insta writes a \`.snap.new\` only when the test step sets \`INSTA_UPDATE: new\`; inline snapshots (\`.pending-snap\`) are not rendered here."
+          elif [ -n "$relative" ]; then
+            echo "\`${dir}\` is a relative path, and \`cargo test\` runs each test binary in its own package's directory, so a package below the workspace root wrote its screens to its own \`${dir}\`, which this step does not search: the failures may have left more screens than are shown here. Give \`TERMLENS_ARTIFACT_DIR\` and \`artifact-dir\` an absolute path, such as \`\$RUNNER_TEMP/termlens\`."
+            echo
           fi
         } >> "$GITHUB_STEP_SUMMARY"
 
