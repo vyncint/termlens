@@ -136,9 +136,9 @@ pub enum Error {
     Parse(String),
 
     /// Typed input could not be delivered: the child is gone and the OS
-    /// tore the terminal down, or it stopped reading its input and the
-    /// write gave up at the terminal's deadline rather than blocking
-    /// forever.
+    /// tore the terminal down, or it stopped reading its input, or reads it
+    /// more slowly than the deadline allows, and the write gave up at the
+    /// terminal's deadline rather than blocking forever.
     ///
     /// Distinct from [`Error::Input`] on purpose. `Input` means the
     /// application cannot make sense of these bytes — a test bug. This

@@ -191,6 +191,14 @@ reads that marker.
   wait could be offered; with a recorder attached it still builds
   every one. `screen()` during such a flood waited 4.4 s at the median
   and now waits 0.37 s. (#900)
+- A send to an application that reads its input, slowly, no longer
+  fails saying the application "is not reading its input". The writer
+  handed a send to `write(2)` in one piece, which says nothing until all
+  of it is in, so an application still taking bytes in at the deadline
+  looked exactly like one that had stopped. It now writes 1 KiB at a
+  time, and a send that gives up while the application is still taking
+  bytes in says it "is reading its input more slowly than the deadline
+  allows", with how many of its bytes were written. (#PR)
 
 ## [0.11.12] - 2026-12-06
 

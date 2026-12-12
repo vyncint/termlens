@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -245,7 +245,17 @@ struct WriteRequest {
     /// wrote, so a send the application read at last cleared the budget of
     /// replies still queued behind it (#704).
     reply_bytes: usize,
+    /// How many of `bytes` the writer has written so far, for a send that
+    /// gives up to say. `None` for replies, which nobody waits on.
+    written: Option<Arc<AtomicUsize>>,
 }
+
+/// The most the writer hands `write(2)` at once. A write into a PTY
+/// reports nothing until all of it is in, so a send to an application
+/// reading slowly looked exactly like one to an application not reading at
+/// all: blocked, whatever it had taken in. Written a piece at a time, it
+/// shows how far it got, and when it last got further.
+const WRITE_CHUNK: usize = 1024;
 
 /// The least time a send waits for the writer to acknowledge its bytes,
 /// whatever the terminal's deadline.
@@ -2682,6 +2692,9 @@ impl TerminalBuilder {
         // Whether the writer thread is inside `write(2)` right now, so a send
         // that gives up can tell a blocked write from one not yet begun.
         let writer_busy = Arc::new(AtomicBool::new(false));
+        // How many bytes the writer thread has written, ever, so a send that
+        // gives up can tell whether the application is still taking them.
+        let writer_written = Arc::new(AtomicU64::new(0));
         // Reply bytes waiting for the writer, so the drain can refuse on a
         // memory bound instead of on a queue-slot count.
         let queued_bytes = Arc::new(AtomicUsize::new(0));
@@ -2746,9 +2759,12 @@ impl TerminalBuilder {
         let written = Arc::clone(&replies_pending);
         let drained = Arc::clone(&queued_bytes);
         let busy = Arc::clone(&writer_busy);
+        let ever = Arc::clone(&writer_written);
         thread::Builder::new()
             .name("termlens-pty-writer".into())
-            .spawn(move || writer_loop(&mut pty_writer, &write_rx, &written, &drained, &busy))
+            .spawn(move || {
+                writer_loop(&mut pty_writer, &write_rx, &written, &drained, &busy, &ever);
+            })
             .map_err(Error::Io)?;
 
         let reader_shared = Arc::clone(&shared);
@@ -2781,6 +2797,7 @@ impl TerminalBuilder {
             writer,
             write_tx,
             writer_busy,
+            writer_written,
             shared,
             default_timeout: self.timeout,
             exit_status: None,
@@ -3145,26 +3162,34 @@ fn writer_loop(
     pending: &AtomicUsize,
     queued_bytes: &AtomicUsize,
     busy: &AtomicBool,
+    written_ever: &AtomicU64,
 ) {
     while let Ok(request) = requests.recv() {
-        // Take everything already queued behind this one and write it as a
-        // single `write(2)`. One syscall per burst instead of one per entry
-        // is what keeps the writer from becoming the bottleneck the reader
-        // outruns.
+        // Take everything already queued behind this one and write it as
+        // one burst. A write per burst instead of one per entry is what
+        // keeps the writer from becoming the bottleneck the reader outruns;
+        // a burst past `WRITE_CHUNK` goes in pieces of that size.
+        let mut sends = vec![(0, request.bytes.len(), request.written)];
         let mut bytes = request.bytes;
         let mut acks: Vec<_> = request.ack.into_iter().collect();
         let mut replies = request.replies;
         let mut reply_bytes = request.reply_bytes;
         while let Ok(next) = requests.try_recv() {
+            sends.push((bytes.len(), next.bytes.len(), next.written));
             bytes.extend_from_slice(&next.bytes);
             acks.extend(next.ack);
             replies += next.replies;
             reply_bytes += next.reply_bytes;
         }
         busy.store(true, Ordering::Relaxed);
-        let result = pty_writer
-            .write_all(&bytes)
-            .and_then(|()| pty_writer.flush());
+        let result = write_in_chunks(pty_writer, &bytes, |done, chunk| {
+            written_ever.fetch_add(chunk as u64, Ordering::Relaxed);
+            for (start, len, written) in &sends {
+                if let Some(written) = written {
+                    written.store(done.saturating_sub(*start).min(*len), Ordering::Relaxed);
+                }
+            }
+        });
         busy.store(false, Ordering::Relaxed);
         // Only after the bytes are actually out: while this write is
         // blocked, those replies are undelivered, and that is precisely what
@@ -3187,6 +3212,23 @@ fn writer_loop(
             break; // terminal gone; nothing left to write
         }
     }
+}
+
+/// Write `bytes` [`WRITE_CHUNK`] at a time, then flush, telling `progress`
+/// after each piece how many are written in all and how many that piece
+/// held.
+fn write_in_chunks(
+    pty_writer: &mut dyn Write,
+    bytes: &[u8],
+    mut progress: impl FnMut(usize, usize),
+) -> io::Result<()> {
+    let mut done = 0;
+    for chunk in bytes.chunks(WRITE_CHUNK) {
+        pty_writer.write_all(chunk)?;
+        done += chunk.len();
+        progress(done, chunk.len());
+    }
+    pty_writer.flush()
 }
 
 /// Drain the PTY into the emulator until EOF, handing query replies to the
@@ -3432,6 +3474,7 @@ fn queue_replies(
         ack: None, // fire and forget: never wait
         replies: count,
         reply_bytes: size,
+        written: None,
     };
     if tx.send(request).is_err() {
         pending.fetch_sub(count, Ordering::Relaxed);
@@ -3503,6 +3546,8 @@ pub struct Terminal {
     write_tx: mpsc::Sender<WriteRequest>,
     /// Set by the writer thread while it is inside `write(2)`.
     writer_busy: Arc<AtomicBool>,
+    /// How many bytes the writer thread has written, ever.
+    writer_written: Arc<AtomicU64>,
     shared: Arc<Monitor<EmuState>>,
     default_timeout: Duration,
     exit_status: Option<ExitStatus>,
@@ -3681,8 +3726,10 @@ impl Terminal {
     /// # Errors
     ///
     /// [`Error::Write`] when the bytes cannot be handed to the child — it
-    /// released the terminal, or it stopped reading its input and the write
-    /// gave up at the terminal's deadline rather than blocking forever. A
+    /// released the terminal, or it stopped reading its input, or reads it
+    /// more slowly than the deadline allows, and the write gave up at the
+    /// terminal's deadline rather than blocking forever; the error says
+    /// which, and for a slow reader how many bytes went. A
     /// write still blocked when the child releases the terminal fails then,
     /// naming the exit, rather than at the deadline. The error embeds the
     /// screen, so a CI log shows what the application was displaying when
@@ -4450,12 +4497,14 @@ impl Terminal {
     /// the six-hour CI job `docs/DESIGN.md` §2 exists to prevent.
     fn write_within_deadline(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let written = Arc::new(AtomicUsize::new(0));
         let request = WriteRequest {
             bytes: bytes.to_vec(),
             ack: Some(ack_tx),
             // Typed input, not a reply: it reports through `ack`.
             replies: 0,
             reply_bytes: 0,
+            written: Some(Arc::clone(&written)),
         };
         // The queue is unbounded, so handing off cannot block and there is
         // no full-queue case to retry. The deadline that matters is the
@@ -4467,6 +4516,11 @@ impl Terminal {
         let mut waited = self.default_timeout.max(ACK_FLOOR);
         let mut deadline = deadline_after(waited);
         let mut floor_given = false;
+        // When the writer was last seen to get further, this send's bytes
+        // or those ahead of it: what tells an application reading slowly
+        // from one that stopped.
+        let mut seen_written = self.writer_written.load(Ordering::Relaxed);
+        let mut progressed: Option<Instant> = None;
         // Waited for in slices, with the terminal looked at between them. An
         // application that exits while the write is blocked leaves nothing to
         // end it: Linux does not wake a master write when the other side
@@ -4477,6 +4531,11 @@ impl Terminal {
             match ack_rx.recv_timeout(left.min(POLL_CAP)) {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 outcome => break outcome,
+            }
+            let now_written = self.writer_written.load(Ordering::Relaxed);
+            if now_written != seen_written {
+                seen_written = now_written;
+                progressed = Some(Instant::now());
             }
             if self.terminal_closed() {
                 // The write may have finished in the meantime: then the
@@ -4527,7 +4586,22 @@ impl Terminal {
             // thread, which no portable call can interrupt, and the rest of
             // it follows once the application reads again (#590). A full
             // buffer is claimed only while a write is seen blocked, this one
-            // or one ahead of it (#632).
+            // or one ahead of it (#632), and not reading only when the writer
+            // got no further for the last quarter of the wait: an
+            // application still taking bytes in is reading, if slowly.
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if busy()
+                    && progressed.is_some_and(|at| at.elapsed() <= (waited / 4).max(ACK_FLOOR)) =>
+            {
+                Err(format!(
+                    "the application is reading its input more slowly than the deadline \
+                     allows — {} of {} bytes were written in {waited:?}, and it was still \
+                     taking them in; what was not written stays queued and reaches the \
+                     application as it reads",
+                    written.load(Ordering::Relaxed),
+                    bytes.len()
+                ))
+            }
             Err(mpsc::RecvTimeoutError::Timeout) if busy() => Err(format!(
                 "the application is not reading its input, and the PTY buffer is \
                  full — a write into it was still blocked after {waited:?}; what was not \
@@ -7491,15 +7565,39 @@ mod tests {
         reader.join().expect("the reader ends at EOF");
     }
 
-    /// A writer that takes a write only when the test lets it, as a PTY
+    /// A writer that finishes a burst only when the test lets it, as a PTY
     /// takes none while its application is not reading, and reports the
-    /// size of each write as it begins.
+    /// size of each burst as it is flushed. The writer flushes once a
+    /// burst, after the pieces it writes it in.
     struct GatedWriter {
+        began: std::sync::mpsc::Sender<usize>,
+        release: std::sync::mpsc::Receiver<()>,
+        burst: usize,
+    }
+
+    impl std::io::Write for GatedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.burst += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            let _ = self.began.send(std::mem::take(&mut self.burst));
+            self.release
+                .recv()
+                .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+            Ok(())
+        }
+    }
+
+    /// A writer that takes each piece only when the test lets it, and
+    /// reports its size as it begins: an application reading slowly.
+    struct SteppedWriter {
         began: std::sync::mpsc::Sender<usize>,
         release: std::sync::mpsc::Receiver<()>,
     }
 
-    impl std::io::Write for GatedWriter {
+    impl std::io::Write for SteppedWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             let _ = self.began.send(buf.len());
             self.release
@@ -7511,6 +7609,84 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A burst goes out a piece at a time, and each send in it learns how
+    /// much of it is written as each piece goes, so that one that gives up
+    /// can say how far it got. A single `write(2)` of the burst said
+    /// nothing until all of it was in, and an application reading slowly
+    /// read as one not reading at all.
+    #[test]
+    fn a_burst_is_written_a_piece_at_a_time_and_each_send_sees_its_progress() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use super::{writer_loop, WriteRequest, WRITE_CHUNK};
+
+        const WATCHDOG: Duration = Duration::from_secs(30);
+        let (tx, rx) = mpsc::channel::<WriteRequest>();
+        let (began_tx, began) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let ever = Arc::new(AtomicU64::new(0));
+        let writer = {
+            let ever = Arc::clone(&ever);
+            std::thread::spawn(move || {
+                let mut pty = SteppedWriter {
+                    began: began_tx,
+                    release: release_rx,
+                };
+                let none = AtomicUsize::new(0);
+                writer_loop(
+                    &mut pty,
+                    &rx,
+                    &none,
+                    &AtomicUsize::new(0),
+                    &AtomicBool::new(false),
+                    &ever,
+                );
+            })
+        };
+        let send = |bytes: usize| {
+            let written = Arc::new(AtomicUsize::new(0));
+            let request = WriteRequest {
+                bytes: vec![b'x'; bytes],
+                ack: None,
+                replies: 0,
+                reply_bytes: 0,
+                written: Some(Arc::clone(&written)),
+            };
+            (request, written)
+        };
+        // The first piece of a first send blocks; two more sends queue
+        // behind it and go out together, as one burst.
+        let (first, first_written) = send(10);
+        tx.send(first).expect("the writer is running");
+        assert_eq!(began.recv_timeout(WATCHDOG), Ok(10));
+        let (second, second_written) = send(WRITE_CHUNK / 2);
+        let (third, third_written) = send(2 * WRITE_CHUNK);
+        tx.send(second).expect("the writer is running");
+        tx.send(third).expect("the writer is running");
+        release.send(()).expect("the writer is running");
+        // Each piece begins only once the one before is counted.
+        assert_eq!(began.recv_timeout(WATCHDOG), Ok(WRITE_CHUNK));
+        assert_eq!(first_written.load(Ordering::Relaxed), 10);
+        assert_eq!(ever.load(Ordering::Relaxed), 10);
+        release.send(()).expect("the writer is running");
+        assert_eq!(began.recv_timeout(WATCHDOG), Ok(WRITE_CHUNK));
+        assert_eq!(second_written.load(Ordering::Relaxed), WRITE_CHUNK / 2);
+        assert_eq!(third_written.load(Ordering::Relaxed), WRITE_CHUNK / 2);
+        release.send(()).expect("the writer is running");
+        assert_eq!(began.recv_timeout(WATCHDOG), Ok(WRITE_CHUNK / 2));
+        assert_eq!(third_written.load(Ordering::Relaxed), 3 * WRITE_CHUNK / 2);
+        release.send(()).expect("the writer is running");
+        drop(tx);
+        writer
+            .join()
+            .expect("the writer ends when its queue closes");
+        assert_eq!(third_written.load(Ordering::Relaxed), 2 * WRITE_CHUNK);
+        let total = 10 + WRITE_CHUNK / 2 + 2 * WRITE_CHUNK;
+        assert_eq!(ever.load(Ordering::Relaxed), total as u64);
     }
 
     /// Replies queued behind a blocked send stay on the reply budget until
@@ -7545,8 +7721,16 @@ mod tests {
                 let mut pty = GatedWriter {
                     began: began_tx,
                     release: release_rx,
+                    burst: 0,
                 };
-                writer_loop(&mut pty, &rx, &pending, &queued, &AtomicBool::new(false));
+                writer_loop(
+                    &mut pty,
+                    &rx,
+                    &pending,
+                    &queued,
+                    &AtomicBool::new(false),
+                    &std::sync::atomic::AtomicU64::new(0),
+                );
             })
         };
         let typed = |bytes: usize| {
@@ -7556,6 +7740,7 @@ mod tests {
                 ack: Some(ack),
                 replies: 0,
                 reply_bytes: 0,
+                written: None,
             };
             (request, acked)
         };

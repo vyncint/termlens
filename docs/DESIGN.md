@@ -156,7 +156,13 @@ terminal looked at between them, because nothing else ends a write the
 application exits under: Linux leaves a master write asleep when the other
 side closes. Such a send fails as the terminal closes and names the exit,
 rather than blaming a program that is gone for not reading (#770). How much
-of it went is not said, since a blocked `write(2)` reports no count.
+of it went is not said, since a blocked `write(2)` reports no count. For
+that reason the writer hands `write(2)` at most 1 KiB at a time: a send
+written in one piece said nothing until all of it was in, so one to an
+application reading slowly failed blaming it for not reading at all. A
+send that gives up while the writer still got further in the last quarter
+of the wait says the application reads more slowly than the deadline
+allows, and how many of its bytes were written.
 
 The thread writes through a duplicate of the master, so that the PTY
 layer's own writer can stay with the terminal and close under the
