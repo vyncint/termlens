@@ -1382,9 +1382,10 @@ vendoring a patched vt100: 3,950 lines of someone else's code carried
 permanently, in a crate whose value is being reviewable, to hold an
 80-line patch. The rewriter's one real trap is that the `5` in `38;5;196`
 selects palette mode rather than blink, so extended-colour parameters are
-stepped over in both the semicolon and colon forms; anything that is not a
-plain SGR (private prefix, intermediate byte, aborted sequence) passes
-through byte-for-byte, which is what makes "cannot diverge" true rather
+stepped over in the semicolon and colon forms and in the mixed one, where
+the form and its values are the next parameter (`38;5:196`); anything
+that is not a plain SGR (private prefix, intermediate byte, aborted
+sequence) passes through byte-for-byte, which is what makes "cannot diverge" true rather
 than merely likely. The one byte that moves is a control inside a
 sequence: vte carries out a C0 control where it stands and goes on with
 the sequence, so the rewriter sends it on at once, right behind the

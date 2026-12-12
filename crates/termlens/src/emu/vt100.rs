@@ -3148,6 +3148,42 @@ mod tests {
         }
     }
 
+    /// xterm's `parse_extended_colors` (charproc.c 2122-2165) reads an
+    /// extended colour with sub-parameters in more spellings than vt100:
+    /// the form and its values in the parameter after the `38`, with or
+    /// without a colour-space id, and a colour-space id in the colon form
+    /// whatever it is. vt100 ignored the one-parameter spellings it does not
+    /// read, and gave up on the whole SGR at the two-parameter ones, losing
+    /// the bold and the blink after them too, and listed the sequence. An
+    /// index past a byte drops the colour alone; a form xterm reads no
+    /// colour from is skipped and listed. Whole and split at every byte.
+    #[test]
+    fn every_extended_colour_spelling_xterm_reads_applies_with_the_rest_of_the_sgr() {
+        let (none, rgb) = (Color::Default, Color::Rgb(1, 2, 3));
+        for (sgr, fg, bg, listed) in [
+            ("\x1b[38;5:100;1;5m", Color::Indexed(100), none, false),
+            ("\x1b[48;2:1:2:3;1;5m", none, rgb, false),
+            ("\x1b[38;2::1:2:3;1;5m", rgb, none, false),
+            ("\x1b[38;2:9:1:2:3;1;5m", rgb, none, false),
+            ("\x1b[38:2:0:1:2:3;1;5m", rgb, none, false),
+            ("\x1b[48:5:7:9;1;5m", none, Color::Indexed(7), false),
+            ("\x1b[1;48;5:;5m", none, Color::Indexed(0), false),
+            ("\x1b[38;5:300;1;5m", none, none, false),
+            ("\x1b[38;3:1;1;5m", none, none, true),
+            ("\x1b[48;2:1:2;1;5m", none, none, true),
+        ] {
+            let stream = format!("{sgr}X");
+            let (whole, bytewise) = whole_and_bytewise(2, 10, 0, stream.as_bytes());
+            for emu in [whole, bytewise] {
+                let s = emu.snapshot();
+                let style = *s.cell(0, 0).unwrap().style();
+                assert_eq!((style.fg, style.bg), (fg, bg), "{sgr:?}: {style:?}");
+                assert!(style.bold && style.blink, "{sgr:?}: {style:?}");
+                assert_eq!(s.unsupported().len(), usize::from(listed), "{sgr:?}");
+            }
+        }
+    }
+
     #[test]
     fn colon_form_rgb_colours_match_semicolon_form() {
         let emu = emu_with(b"\x1b[38;2;10;20;30mA\x1b[0m\x1b[38:2::10:20:30mB");

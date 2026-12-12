@@ -48,6 +48,16 @@ reads that marker.
   widened: on ten columns, `abcdefghij` `ESC H` and a resize to twenty
   put the second tab at column 16, where xterm stops at 9. A test that
   expected the old stops should expect the last column's. (#PR)
+- An extended colour is read in every spelling xterm's
+  `parse_extended_colors` reads: the form and its values as the next
+  parameter's sub-parameters (`38;5:n`, `38;2:r:g:b`, and
+  `38;2:id:r:g:b` with a colour-space id), and the colon form with any
+  colour-space id (`38:2:id:r:g:b`), for `48` too. termlens ignored the
+  colon form with an id, and gave up on the whole SGR at the mixed form
+  and listed it, so `38;5:100;1;4` lost the bold and the underline too.
+  A mixed form xterm reads no colour from is skipped, and still listed.
+  A test that expected the colour or the rest of the SGR to be dropped
+  should expect them applied. (#PR)
 
 ## [0.11.12] - 2026-12-06
 
