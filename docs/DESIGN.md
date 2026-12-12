@@ -1139,8 +1139,12 @@ naming its line. termlens itself writes two things
   to **stderr** and stdout carries the screen alone, so `termlens inspect
   prog > file` saves a screen `diff` and `render` read back (#340); the
   CLI still drops exactly those three shapes when they are the last line of
-  a file, so a file saved by a 0.10 `inspect` reads too. Nothing else
-  trailing is skipped: a grid row that merely begins with `---` is content.
+  a file and lie past the rows its header declares, where a 0.10 `inspect`
+  printed them after every row, so a file it saved reads too. Nothing else
+  trailing is skipped: a grid row that merely begins with `---` is content,
+  and so is a last row that reads exactly like a trailer, as on the screen
+  of a program that runs `inspect` in its own terminal, saved without its
+  `styles:` block.
 
 The split is deliberate. The library reads the *format*; the tool knows
 its own *wrappers*. A consumer parsing a file with `Screen::parse` sees

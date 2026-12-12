@@ -49,6 +49,15 @@ reads that marker.
   background as its foreground, shows none: the run was blanks with a
   `text-decoration` line under them. A test that expected
   `text-decoration` on a concealed span should expect none. (#PR)
+- `termlens diff` and `termlens render` keep a screen's last row when it
+  reads like an `inspect` trailer (`--- exited: exit code 0 ---`) but is
+  one of the rows the header declares. They dropped it as the trailer a
+  0.10 `inspect` printed to stdout, so in a screen saved without its
+  `styles:` block, such as a program's that runs `inspect` in its own
+  terminal, `diff` called two screens that differ only in that row the
+  same (exit 0), and `render` drew the row blank. A trailer past the
+  declared rows, where 0.10 printed it, is still dropped. A script that
+  expected `diff` to exit 0 on such a pair should expect 1. (#PR)
 
 ### Fixed
 

@@ -1208,6 +1208,63 @@ fn inspect_stdout_is_a_saved_screen_and_the_trailer_is_on_stderr() -> termlens::
     Ok(())
 }
 
+/// A screen saved without its `styles:` block (`assert_snapshot!(t.screen())`)
+/// ends on its last row, and a program that runs `termlens inspect` in its
+/// own terminal shows the trailer there. That row is content. `diff` and
+/// `render` dropped it as a pre-0.11 trailer, so two screens that differ
+/// only in it diffed as the same picture, exit 0. Only a line past the rows
+/// the header declares is a trailer, as it is in a file a 0.10 `inspect`
+/// wrote, since `Display` writes every row.
+#[test]
+fn a_last_row_that_reads_like_a_trailer_is_content() -> termlens::Result<()> {
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_termlens");
+    let dir = std::env::temp_dir().join(format!("termlens-trailer-row-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let screen =
+        |code: u8| format!("size: 30x3  cursor: 2,0\nhello\n--- exited: exit code {code} ---\n");
+    let zero = dir.join("zero.txt");
+    std::fs::write(&zero, screen(0))?;
+    let one = dir.join("one.snap.new");
+    std::fs::write(
+        &one,
+        format!(
+            "---\nsource: tests/cli.rs\nexpression: t.screen()\n---\n{}",
+            screen(1)
+        ),
+    )?;
+    let (zero, one) = (zero.to_str().unwrap(), one.to_str().unwrap());
+
+    let diff = Command::new(bin)
+        .args(["diff", "--color", "never", zero, one])
+        .output()?;
+    assert_eq!(diff.status.code(), Some(1), "the rows differ: {diff:?}");
+    assert!(
+        String::from_utf8_lossy(&diff.stdout).contains("exit code 1"),
+        "{diff:?}"
+    );
+    let render = Command::new(bin).args(["render", "--text", one]).output()?;
+    assert_eq!(render.status.code(), Some(0), "{render:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&render.stdout),
+        "size: 30x3  cursor: 2,0\nhello\n--- exited: exit code 1 ---\n\n\nstyles:\n(none)\n",
+        "the row is rendered"
+    );
+
+    // The trailer a 0.10 `inspect` printed after every row is still not a
+    // row, with or without a styles block before it.
+    for old in [
+        "size: 30x3  cursor: 2,0\nhello\n--- exited: exit code 0 ---\n\n--- exited: exit code 1 ---\n",
+        "size: 30x3  cursor: 2,0\nhello\n--- exited: exit code 0 ---\n\n\nstyles:\n(none)\n\
+         --- still running at the deadline (killed on exit) ---\n",
+    ] {
+        let diff = with_stdin(&["diff", zero, "-"], old);
+        assert_eq!(diff.status.code(), Some(0), "{old:?}: {diff:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// `inspect --` ends the options, and it changes the outcome in exactly one
 /// case: a program named like a flag (#453). Options already stop at the
 /// first argument that does not begin with `-`, so without `--` such a name

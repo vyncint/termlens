@@ -976,8 +976,14 @@ fn strip_insta_header(text: &str) -> &str {
 /// goes to stderr, and a file saved that way still reads: the last
 /// non-blank line is dropped when it is one of the trailers `inspect`
 /// writes — exactly those, so a grid row that happens to start with `---`
-/// is left alone. `--- still running` is matched as a prefix so that both
-/// of the two still-running trailers (#374) and the single one every
+/// is left alone — and lies past the rows the header declares. `Display`
+/// writes every row, so the trailer always followed them; a line among
+/// them is a row of the grid, whatever it reads. A screen saved without
+/// its `styles:` block (`assert_snapshot!(t.screen())`) ends on its last
+/// row, and a program that runs `inspect` in its own terminal shows the
+/// trailer there: dropping that row made `diff` call two different
+/// screens the same. `--- still running` is matched as a prefix so that
+/// both of the two still-running trailers (#374) and the single one every
 /// release up to 0.11.2 wrote are all stripped from a saved screen.
 fn strip_inspect_trailer(text: &str) -> &str {
     let trimmed = text.trim_end_matches('\n');
@@ -991,11 +997,26 @@ fn strip_inspect_trailer(text: &str) -> &str {
         ]
         .iter()
         .any(|prefix| last.starts_with(prefix));
-    if is_trailer {
+    // The newline that ends the grid's last row: the header is line 0 and
+    // the rows follow it. Without one the text holds no line past them.
+    let past_grid = declared_rows(text)
+        .and_then(|rows| trimmed.match_indices('\n').nth(usize::from(rows)))
+        .is_some_and(|(grid_end, _)| start > grid_end);
+    if is_trailer && past_grid {
         &trimmed[..start]
     } else {
         text
     }
+}
+
+/// The rows the text format's header on the first line of `text` declares,
+/// read as `Screen::parse` reads them, or `None` when it is no header, for
+/// `Screen::parse` to refuse.
+fn declared_rows(text: &str) -> Option<u16> {
+    let header = text.lines().next()?;
+    let (size, _) = header.strip_prefix("size: ")?.split_once("cursor:")?;
+    let (_, rows) = size.trim().split_once('x')?;
+    rows.parse().ok()
 }
 
 // ------------------------------------------------------------------------ diff
@@ -1661,8 +1682,8 @@ mod tests {
     use std::io::Read as _;
 
     use super::{
-        decode, json_body, open, read, read_bounded, Encoding, Head, JsonText, NotText, Source,
-        Utf16Text, Utf8Text, MAX_DEPTH, MAX_STRING,
+        decode, json_body, open, read, read_bounded, strip_inspect_trailer, Encoding, Head,
+        JsonText, NotText, Source, Utf16Text, Utf8Text, MAX_DEPTH, MAX_STRING,
     };
     use termlens::Screen;
 
@@ -2092,6 +2113,37 @@ mod tests {
                 read(source(bytes, 4096), 1 << 30),
                 Err("t: stream did not contain valid UTF-8".into())
             );
+        }
+    }
+
+    /// A trailer is dropped only past the rows the header declares, read
+    /// as `Screen::parse` reads the count; a line among them is a row.
+    #[test]
+    fn only_a_trailer_past_the_declared_rows_is_dropped() {
+        let trailer = "--- exited: exit code 0 ---";
+        for (text, kept) in [
+            // The last of the declared rows.
+            (format!("size: 30x1  cursor: 0,0\n{trailer}\n"), None),
+            (format!("size: 30x2  cursor: 0,0\nhi\n{trailer}"), None),
+            (format!("size: 30x02  cursor: 0,0\nhi\n{trailer}"), None),
+            // Past them, after blank rows or a styles block.
+            (
+                format!("size: 30x1  cursor: 0,0\nhi\n{trailer}\n"),
+                Some("size: 30x1  cursor: 0,0\nhi\n"),
+            ),
+            (
+                format!("size: 30x+2  cursor: 0,0\nhi\n\n{trailer}"),
+                Some("size: 30x+2  cursor: 0,0\nhi\n\n"),
+            ),
+            (
+                format!("size: 30x1  cursor: 0,0\nhi\n\nstyles:\n(none)\n{trailer}\n\n"),
+                Some("size: 30x1  cursor: 0,0\nhi\n\nstyles:\n(none)\n"),
+            ),
+            // No header: left for `Screen::parse` to refuse.
+            (format!("not a header\n\n\n{trailer}"), None),
+        ] {
+            let expected = kept.unwrap_or(&text);
+            assert_eq!(strip_inspect_trailer(&text), expected, "{text:?}");
         }
     }
 }
