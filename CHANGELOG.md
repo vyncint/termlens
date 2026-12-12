@@ -58,7 +58,6 @@ reads that marker.
   same (exit 0), and `render` drew the row blank. A trailer past the
   declared rows, where 0.10 printed it, is still dropped. A script that
   expected `diff` to exit 0 on such a pair should expect 1. (#904)
-
 - `CSI 0 T`, and `CSI T` with more than one parameter (`CSI 1;2 T`,
   `CSI ; T`), scroll nothing, as in xterm, which takes them for mouse
   highlight tracking and draws nothing without a highlight-tracking press
@@ -133,7 +132,6 @@ reads that marker.
   scrolled in default. A kitty image's rows stay default, as kitty
   leaves them. A test that expected default rows there should expect
   the colours in force. (#905)
-||||||| 31fc281
 
 ### Fixed
 
