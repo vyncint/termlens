@@ -2581,10 +2581,13 @@ impl Emulator for Vt100Emulator {
         }
     }
 
+    /// As xterm's `do_ansi_rqm` answers (misc.c 5408-5454), where termlens
+    /// does what xterm does. Only insert mode was answered, and every
+    /// other mode "not recognized", where xterm answers twenty of them.
     fn ansi_mode_state(&self, mode: u32) -> ModeState {
         match mode {
             // Insert mode, which the tracker keeps and the emulator
-            // carries out (#261). No other ANSI mode is modelled (#830).
+            // carries out (#261).
             4 => {
                 if self.tracker.insert_mode() {
                     ModeState::Set
@@ -2592,6 +2595,20 @@ impl Emulator for Vt100Emulator {
                     ModeState::Reset
                 }
             }
+            // GATM, SRTM, VEM, HEM, PUM and FEAM to EBM, which xterm knows
+            // and never sets, and CRM, which it answers reset however it
+            // was asked.
+            1 | 5 | 7 | 10 | 11 | 13..=19 => ModeState::PermanentlyReset,
+            3 => ModeState::Reset,
+            // KAM, SRM and LNM, which xterm keeps and termlens does not
+            // model: it carries out xterm's defaults whatever the
+            // application sets, which `unsupported()` lists, so that is
+            // what it reports. The keyboard is never locked (KAM reset),
+            // nothing sent is echoed to the grid (SRM set, xterm's default
+            // and what its `RIS` restores, charproc.c 11738 and 14450),
+            // and a line feed is no new line (LNM reset).
+            2 | 20 => ModeState::Reset,
+            12 => ModeState::Set,
             _ => ModeState::NotRecognized,
         }
     }
@@ -6989,7 +7006,7 @@ mod tests {
         let mut emu = emu_with(b"\x1b[?6h\x1b[4h");
         assert_eq!(emu.mode_state(6), ModeState::Set);
         assert_eq!(emu.ansi_mode_state(4), ModeState::Set);
-        assert_eq!(emu.ansi_mode_state(20), ModeState::NotRecognized);
+        assert_eq!(emu.ansi_mode_state(20), ModeState::Reset);
         // Origin mode is one of xterm's flags, not a screen's: it goes
         // with a switch (#820), and `1049` restores the one it saved.
         feed_all(&mut emu, b"\x1b[?1049h");
@@ -6999,6 +7016,33 @@ mod tests {
         assert_eq!(emu.ansi_mode_state(4), ModeState::Reset);
         feed_all(&mut emu, b"\x1b[?47h\x1b[?6l\x1b[?47l");
         assert_eq!(emu.mode_state(6), ModeState::Reset, "back from `47`");
+    }
+
+    /// ANSI-mode DECRQM answers as xterm's `do_ansi_rqm` (misc.c
+    /// 5408-5454): "permanently reset" for the modes xterm knows and never
+    /// sets, reset for CRM, and for KAM, SRM and LNM the state termlens
+    /// carries out, xterm's default, which no set or reset of theirs
+    /// changes. Every mode but insert mode was "not recognized".
+    #[test]
+    fn ansi_decrqm_answers_the_modes_xterm_answers() {
+        use ModeState::{NotRecognized, PermanentlyReset, Reset, Set};
+        let expected = |mode| match mode {
+            1 | 5 | 7 | 10 | 11 | 13..=19 => PermanentlyReset,
+            2 | 3 | 4 | 20 => Reset,
+            12 => Set,
+            _ => NotRecognized,
+        };
+        for stream in [&b""[..], b"\x1b[2;20h\x1b[12l", b"\x1b[2;20h\x1b[12l\x1bc"] {
+            let emu = emu_with(stream);
+            for mode in 0..=25 {
+                assert_eq!(
+                    emu.ansi_mode_state(mode),
+                    expected(mode),
+                    "{stream:?}: {mode}"
+                );
+            }
+        }
+        assert_eq!(PermanentlyReset.report_value(), 4);
     }
 
     /// `DECSTR` clears the rendition, as xterm's soft reset does: a

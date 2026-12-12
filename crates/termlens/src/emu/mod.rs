@@ -84,13 +84,17 @@ pub(crate) enum MouseEncoding {
     Urxvt,
 }
 
-/// What a `DECRQM` request can be told about a private mode.
+/// What a `DECRQM` request can be told about a mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModeState {
     /// The mode is implemented and currently set.
     Set,
     /// The mode is implemented and currently reset.
     Reset,
+    /// The mode is one the terminal knows and never sets, as xterm
+    /// answers for most of the ANSI modes it does not implement
+    /// (`do_ansi_rqm`, misc.c 5408-5454).
+    PermanentlyReset,
     /// Not implemented, or implemented but not tracked precisely enough
     /// to answer honestly. Reported as "not recognized", never guessed:
     /// an application told a mode is reset when it may be set is worse
@@ -104,6 +108,7 @@ impl ModeState {
         match self {
             ModeState::Set => 1,
             ModeState::Reset => 2,
+            ModeState::PermanentlyReset => 4,
             ModeState::NotRecognized => 0,
         }
     }
@@ -166,7 +171,8 @@ pub(crate) trait Emulator: Send {
 
     /// Whether ANSI mode `mode` is set, for answering the ANSI form of
     /// `DECRQM` (`CSI Ps $ p`). "Not recognized" unless the emulator holds
-    /// the mode exactly, as for [`mode_state`](Self::mode_state).
+    /// the mode exactly, as for [`mode_state`](Self::mode_state), or knows
+    /// what it carries out whatever the application asks.
     fn ansi_mode_state(&self, _mode: u32) -> ModeState {
         ModeState::NotRecognized
     }

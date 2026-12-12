@@ -60,9 +60,13 @@ output turn it on against termlens — so `wait_frame` can work against a
 program nobody modified for us. Every reply is truthful or absent:
 modes whose state the emulator holds exactly report set/reset, and
 anything else reports "not recognized" rather than a guess. The ANSI
-form (`CSI Ps $ p`) follows the same rule: insert mode, which termlens
-carries out, reports set/reset, and every other ANSI mode "not
-recognized" (#830).
+form (`CSI Ps $ p`) is answered as xterm's `do_ansi_rqm` answers it,
+where termlens does what xterm does: insert mode, which termlens carries
+out, reports set/reset (#830); the modes xterm knows and never sets
+report "permanently reset", and CRM reset; KAM, SRM and LNM, which
+termlens does not model, report the state it carries out whatever the
+application sets, xterm's default, since that is no guess; and every
+other ANSI mode "not recognized".
 
 The mouse tracking modes used to show where that line falls. The
 backend collapses `9`/`1000`/`1002`/`1003` into one mutually exclusive

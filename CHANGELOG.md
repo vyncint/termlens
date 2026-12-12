@@ -75,6 +75,13 @@ reads that marker.
   It was answered and listed (#833 exempted only a list of `?`), where an
   empty parameter sets nothing, in xterm as in termlens. A test that
   expected the entry should expect none. (#PR)
+- ANSI-mode DECRQM answers the modes xterm's `do_ansi_rqm` answers:
+  `4`, permanently reset, for GATM, SRTM, VEM, HEM, PUM and FEAM to EBM
+  (1, 5, 7, 10, 11, 13 to 19), `2`, reset, for CRM (3), and for KAM (2),
+  SRM (12) and LNM (20) the state termlens carries out whatever the
+  application sets, xterm's default: reset, set and reset. It answered
+  `0`, not recognized, for all of them. A test that expected
+  `^[[20;0$y` should expect `^[[20;2$y`, and so on. (#PR)
 
 ## [0.11.12] - 2026-12-06
 
@@ -99,9 +106,9 @@ reads that marker.
   reported 1003 set while termlens itself sent no mouse report. A test
   that expected the modes a reset did not name in `mouse_modes()` should
   expect an empty set. (#832)
-- ANSI-mode DECRQM (`CSI Ps $ p`) is answered, as xterm answers it:
-  insert mode (`CSI 4 $ p`) reports set or reset, and every other ANSI
-  mode `0`, not recognized. It got no reply, so a program that asked
+- ANSI-mode DECRQM (`CSI Ps $ p`) is answered: insert mode
+  (`CSI 4 $ p`) reports set or reset, and every other ANSI mode `0`,
+  not recognized. It got no reply, so a program that asked
   waited out its own timeout, which named the request. And `CSI ? 6 $ p`
   reports origin mode set or reset, where it reported `0` though the
   mode is followed per screen. A test that expected `^[[4$p` in a
