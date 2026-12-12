@@ -1835,13 +1835,24 @@ impl SeqTracker {
     /// byte. A C0 control in the body is withheld too, which changes nothing:
     /// vte ignores it there.
     ///
+    /// And whether `b` is a 0x9C byte inside a DCS-class string, which
+    /// vte reads as ST in a DCS's data, as a raw byte: “ (`e2 80 9c`), М
+    /// (`d0 9c`) and U+009C (`c2 9c`) ended the DCS on the grid, and the
+    /// rest of the payload was drawn as text, while this tracker kept the
+    /// string open to its `ESC \`. xterm decodes UTF-8 first and ignores a
+    /// C1 control that came from it (charproc.c 3318-3335), and a lone
+    /// 0x9C is no UTF-8. vte ignores the byte in the rest of a DCS-class
+    /// string, and vt100 keeps no DCS data, so withholding it changes
+    /// nothing else.
+    ///
     /// Consulted **before** the byte is stepped, as
     /// [`charset_glyph`](Self::charset_glyph) is: the answer depends on the
     /// state the byte arrives in.
     pub(crate) fn withholds(&self, b: u8) -> bool {
-        self.state == State::Osc
+        (self.state == State::Osc
             && self.osc_buf.len() >= OSC_CAPTURE_MAX
-            && !matches!(b, 0x07 | 0x18 | 0x1a | 0x1b)
+            && !matches!(b, 0x07 | 0x18 | 0x1a | 0x1b))
+            || (self.state == State::Dcs && b == 0x9c)
     }
 
     /// The content of the `OSC` string `b` ends for the parsers, or `None`

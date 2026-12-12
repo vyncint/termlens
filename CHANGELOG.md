@@ -64,6 +64,12 @@ reads that marker.
   `58:5:3`, and an empty sub-parameter as 0: `58:2::255:0:0` was
   `^[[58:2:0:255:0:0m`. A test that expected the rewritten form should
   expect the written one, `^[[58;5;3m` and `^[[58:2::255:0:0m`. (#PR)
+- A 0x9C byte inside a DCS no longer ends it on the grid. The backend's
+  parser read the raw byte as ST, so a payload with “ (`e2 80 9c`), М
+  (`d0 9c`) or U+009C in it drew the rest of the payload as text, where
+  xterm, which decodes UTF-8 first and ignores a C1 control that came
+  from it, draws nothing until the `ESC \`. A test that expected that
+  text on the grid should expect none. (#PR)
 
 ## [0.11.12] - 2026-12-06
 

@@ -2036,8 +2036,9 @@ impl Emulator for Vt100Emulator {
             }
             // The body of an OSC string past the tracker's bound is cut out
             // of what both parsers are fed, so neither holds more of it than
-            // the tracker does (#694). Only the first byte of a run feeds
-            // anything; the rest find nothing owed.
+            // the tracker does (#694), and so is a 0x9C byte in a DCS, which
+            // vte would end the DCS at and the tracker does not. Only the
+            // first byte of a run feeds anything; the rest find nothing owed.
             if self.tracker.withholds(byte) {
                 self.feed_staged(&bytes[fed..i]);
                 fed = i + 1;
@@ -3949,6 +3950,34 @@ mod tests {
             from = cut;
         }
         emu
+    }
+
+    /// A 0x9C byte inside a DCS does not end it. vte reads the raw byte as
+    /// ST in a DCS's data, so “ (`e2 80 9c`), М (`d0 9c`) and U+009C
+    /// (`c2 9c`) ended the DCS on the grid and the rest of the payload was
+    /// drawn as text, while the tracker kept the string open to its
+    /// `ESC \`. xterm decodes UTF-8 first and ignores a C1 control that
+    /// came from it (charproc.c 3318-3335). Whole and split at every byte.
+    #[test]
+    fn a_0x9c_byte_inside_a_dcs_does_not_end_it() {
+        for stream in [
+            "\x1bP+q\u{201c}abc\x1b\\X",
+            "\x1bP+q\u{9c}abc\x1b\\X",
+            "\x1bP+q\u{41c}41\x1b\\X",
+            "\x1bP1$r\u{201c}abc\x1b\\X",
+            "\x1bPab\u{9c}cd\x1b\\X",
+            // Unterminated: nothing of it is drawn, in the line-drawing set
+            // or out of it.
+            "\x1b(0\x1bP+q\u{9c}qqq",
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(2, 30, 0, stream.as_bytes());
+            for emu in [whole, bytewise] {
+                let s = emu.snapshot();
+                let text = if stream.ends_with('X') { "X" } else { "" };
+                assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
+                assert!(s.unsupported().is_empty(), "{stream:?}");
+            }
+        }
     }
 
     #[test]
