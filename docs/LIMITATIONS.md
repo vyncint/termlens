@@ -93,7 +93,10 @@ CHANGELOG entry.
   plausible-looking wrong grid from a right one. An `OSC` is listed by the
   first 64 bytes of its content and at most its first sixteen parameters,
   ending in `…` where it was cut, so an iTerm2 inline image
-  (`OSC 1337 ; File=…`) is named there, not kept.
+  (`OSC 1337 ; File=…`) is named there, not kept. ANSI-mode `DECRQM`
+  reports KAM, SRM and LNM as termlens carries them out, xterm's
+  defaults (the keyboard unlocked, no local echo, a line feed without a
+  carriage return), whatever the application set.
 - **REP (`CSI n b`) repeats what xterm repeats**: the character printed
   just before it, drawn through the character set invoked now, and
   nothing when any other byte came between — a control, an SGR, a
@@ -119,7 +122,8 @@ CHANGELOG entry.
   in the last column, xterm keeps the cursor on that column with the wrap
   pending. `CUU`, `CUD`, `VPA`, `CUB`, `BS`, `ICH`, `DCH`, `RI`, a line
   feed and the erases cancel the wrap and work from that column, and
-  `HT`, `CHT` and a resize keep it, here as there (#809, #814). The
+  `HT`, `CHT` and a resize keep it, here as there (#809, #814), as do
+  `HTS` and `TBC`, which set and clear the stop at that column. The
   backend holds a pending wrap only as the column past the last, so five
   cases differ from xterm. `CBT` lands on its stop with no wrap pending,
   where xterm keeps the wrap pending there and the next character starts
@@ -152,15 +156,28 @@ CHANGELOG entry.
   cursor if there is none. `?1047` is not carried out at all, and
   `unsupported()` names it.
 - **A row a character's wrap scrolls in is not filled.** A line feed,
-  `IND`, `NEL`, `RI`, `IL`, `DL`, `ICH`, `DCH`, `SU` and `SD` fill what
-  they bring in with the colours in force, as xterm does for the `bce`
-  that `xterm-256color` declares (#818). A character drawn past the right
-  margin on the bottom margin scrolls a row in too, and there the backend
-  leaves the rest of the row past the character in the default
-  background, where xterm fills it; so does a line feed written inside an
-  escape sequence, which both parsers are still reading. Telling the wrap
-  that scrolls would mean reading the cursor after every character drawn
-  while a colour is in force.
+  `IND`, `NEL`, `RI`, `IL`, `DL`, `ICH`, `DCH`, `SU`, `SD` and a sixel
+  image's scroll fill what they bring in with the colours in force, as
+  xterm does for the `bce` that `xterm-256color` declares (#818); a kitty
+  image's scroll leaves its rows default, as kitty does. A character
+  drawn past the right margin on the bottom margin scrolls a row in too,
+  and there the backend leaves the rest of the row past the character in
+  the default background, where xterm fills it; so does a line feed
+  written inside an escape sequence, which both parsers are still
+  reading. Telling the wrap that scrolls would mean reading the cursor
+  after every character drawn while a colour is in force.
+- **A wide character's stranded half keeps the attributes in force.** A
+  character drawn on a wide character's second half erases the whole
+  character in the colours in force, as xterm does; only the first
+  character after a control or a sequence can land there. But a character
+  drawn over a wide character's first half, at the start of a run of text
+  or in the middle of one, strands the second half, and so does a wide
+  character whose right half lands on another's first half. The stranded
+  half keeps all the attributes in force, where xterm keeps only the
+  colours. It shows in the styles only, never in the text: `東京`, `CR`,
+  `CSI 7 m`, `abc` gives `0: 0-3 reverse`, where xterm gives
+  `0: 0-2 reverse`. Catching it would mean reading the grid before every
+  character drawn.
 - **Tab stops are the application's to set.** `HTS` (`ESC H`), `TBC`
   (`CSI g`, `CSI 3 g`), `CHT` (`CSI I`) and `CBT` (`CSI Z`) all work, and a
   plain `\t` honours whatever stops are set rather than a fixed eight.

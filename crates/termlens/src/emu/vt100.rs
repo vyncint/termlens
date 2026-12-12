@@ -318,7 +318,9 @@ impl Vt100Emulator {
     /// that every row it pushed out was blank. The cap is on the scroll,
     /// not on the line feeds, which first walk the cursor down to the
     /// margin: capped there, an image taller than the screen scrolled it by
-    /// that walk too little (#765).
+    /// that walk too little (#765). The rows a sixel image scrolls in are
+    /// filled with the colours in force, as xterm fills them; kitty's are
+    /// left default, as kitty leaves them.
     ///
     /// Past the bottom margin of a scroll region, kitty does not leave the
     /// cursor on the margin, as line feeds do: `screen_handle_graphics_command`
@@ -351,6 +353,22 @@ impl Vt100Emulator {
             }
             _ => {}
         }
+        if across.is_none() && self.colours_in_force() {
+            // xterm scrolls a sixel image's rows in with `xtermScroll`
+            // (graphics_sixel.c 329 and 855), which fills them with the
+            // colours in force, as a line feed's scroll is filled (#818);
+            // they were left default. kitty clears the rows its image
+            // scrolls in to the default (`INDEX_UP`), as vt100 leaves them.
+            for _ in 0..down {
+                let scrolls = self.scrolls_at_line_feed();
+                self.feed(b"\n");
+                if scrolls {
+                    let bottom = self.tracker.bottom_margin();
+                    self.fill_rows(bottom, bottom);
+                }
+            }
+            return;
+        }
         self.feed(&bytes);
         // Where kitty leaves it, clamped to the screen: the line feeds above
         // stopped short of it only by scrolling at the bottom margin, and
@@ -380,7 +398,17 @@ impl Vt100Emulator {
         let bytes = stand_in_for_replacement(bytes);
         let normalized = self.colors.feed(&bytes);
         self.wrap_settled = false;
-        self.parser.process(&normalized);
+        // An SGR whose entry vt100 would write in another form than the
+        // application's has the record told it at its final byte.
+        let mut from = 0;
+        for (fin, shape) in self.colors.take_written() {
+            self.parser.process(&normalized[from..fin]);
+            self.parser.callbacks_mut().expect_written(shape);
+            self.parser.process(&normalized[fin..=fin]);
+            self.parser.callbacks_mut().forget_written();
+            from = fin + 1;
+        }
+        self.parser.process(&normalized[from..]);
         // What the emulator told the record of a CSI this feed carried ends
         // here, taken or not.
         self.parser.callbacks_mut().settle();
@@ -429,10 +457,7 @@ impl Vt100Emulator {
     /// nothing and only moves the cursor.
     fn apply_tabs(&mut self, op: TabOp, before: &[u8], last: &[u8]) {
         self.feed_staged(before);
-        // The *raw* column, not the clamped one a snapshot reports: `HTS`
-        // at the right margin is dropped by `TabStops::set`, on purpose —
-        // clamping it would set a stop the application never asked for,
-        // and that stop outlives the wrap once the grid is widened.
+        // vt100's raw column, which is past the last one at a pending wrap.
         let screen = self.parser.screen();
         let (col, cols) = (screen.cursor_position().1, size(screen).1);
         // At a pending wrap xterm's cursor is on the last column with the
@@ -452,11 +477,12 @@ impl Vt100Emulator {
             }
             return;
         }
-        let col = if matches!(op, TabOp::Back(_)) {
-            col.min(cols - 1)
-        } else {
-            col
-        };
+        // `HTS` and `TBC` act on the cursor's column, which at a pending
+        // wrap is the last one in xterm (`TabSet` and `TabClear` of
+        // `cur_col`, charproc.c 5456 and 4301). Given vt100's column past
+        // it, they set or cleared no stop, so a stop set there was missing
+        // once the grid was widened, and one cleared there was kept.
+        let col = col.min(cols - 1);
         let target = self.tracker.tab_op(op, col);
         self.feed_staged(last);
         if let Some(target) = target {
@@ -862,16 +888,71 @@ impl Vt100Emulator {
         let insert = self.tracker.insert_mode();
         match widened {
             Some(contents) if col >= cols => {
-                let reserve = if insert { "\x1b[2@" } else { "" };
-                let moved = format!(
-                    "\x1b[{cols}G\x1b[X\n\x1b[1G{reserve}{contents}{}",
-                    crate::width::VS16
-                );
-                self.feed(moved.as_bytes());
+                self.feed(format!("\x1b[{cols}G\x1b[X\n\x1b[1G").as_bytes());
+                if insert {
+                    self.insert_blanks(2);
+                }
+                self.feed(format!("{contents}{}", crate::width::VS16).as_bytes());
             }
-            Some(_) if insert => self.feed(b"\x1b[@\xef\xb8\x8f"),
+            Some(_) if insert => {
+                self.insert_blanks(1);
+                self.feed(VS16_BYTES);
+            }
             _ => self.feed(VS16_BYTES),
         }
+    }
+
+    /// Insert `n` blank columns at the cursor, as insert mode reserves
+    /// them, with the `ICH` vt100 dispatches, which leaves the cursor where
+    /// it is: off a pending wrap, as every reservation is made.
+    ///
+    /// A wide character the insert pushes across the right margin is
+    /// erased first, both halves, in the colours in force, as xterm's
+    /// `InsertChar` repairs "the text which will be shifted into the
+    /// right-margin" (util.c 1935-1952) before every character insert mode
+    /// draws: vt100's `Row::insert` left the half that stays a blank in
+    /// the character's own attributes — see
+    /// [`pushed_past_margin`].
+    fn insert_blanks(&mut self, n: usize) {
+        let n = u16::try_from(n).unwrap_or(u16::MAX);
+        let screen = self.parser.screen();
+        let (row, col) = screen.cursor_position();
+        if let Some(first) = pushed_past_margin(screen, row, col, n) {
+            self.erase_wide(first);
+            self.feed(format!("\x1b[{}G", col + 1).as_bytes());
+        }
+        self.feed(format!("\x1b[{n}@").as_bytes());
+    }
+
+    /// Before a character is drawn with the cursor on the second half of a
+    /// wide character, erase the character, both halves, in the colours in
+    /// force, and put the cursor back. xterm's `WriteText` "fill[s] the
+    /// rest of it with blanks" (`DamagedCurCells` and `ClearInLine`, util.c
+    /// 1563-1572), in the colours alone, as every erase; vt100's
+    /// `text_cleanup` blanked the first half in the character's own
+    /// attributes, so `CSI 7 m` `東` `CSI 0 m` `CSI 2 G` `X` left a reverse
+    /// blank before the `X`. The half the cursor is on is drawn over.
+    fn erase_split_wide(&mut self) {
+        let screen = self.parser.screen();
+        let (row, col) = screen.cursor_position();
+        if col == 0
+            || !screen
+                .cell(row, col)
+                .is_some_and(::vt100::Cell::is_wide_continuation)
+        {
+            return;
+        }
+        self.erase_wide(col - 1);
+        self.feed(format!("\x1b[{}G", col + 1).as_bytes());
+    }
+
+    /// Erase the wide character whose first half is column `first` of the
+    /// cursor's row, both halves, in the colours in force alone, as
+    /// xterm's `ClearInLine2` clears through `ClearCells` (#817). The
+    /// cursor is left on `first`.
+    fn erase_wide(&mut self, first: u16) {
+        self.feed(format!("\x1b[{}G\x1b[2X", first + 1).as_bytes());
+        self.erase_in_colours("\x1b[2X");
     }
 
     /// Make room, in insert mode, for the characters starting at `text`
@@ -922,7 +1003,7 @@ impl Vt100Emulator {
             end = at + c.len_utf8();
         }
         if width > 0 {
-            self.feed(format!("\x1b[{width}@").as_bytes());
+            self.insert_blanks(width);
         }
         // Never zero, so the caller always moves on: a byte that is not
         // UTF-8 cannot reach here past the reader's sanitizer, but if one
@@ -946,7 +1027,9 @@ impl Vt100Emulator {
         if self.parser.screen().cursor_position().0 == row {
             return;
         }
-        self.feed(format!("\x1b[1G\x1b[{width}@\x1b[{}d", row + 1).as_bytes());
+        self.feed(b"\x1b[1G");
+        self.insert_blanks(width);
+        self.feed(format!("\x1b[{}d", row + 1).as_bytes());
         let (_, cols) = size(self.parser.screen());
         if col < cols {
             self.feed(format!("\x1b[{}G", col + 1).as_bytes());
@@ -1580,6 +1663,25 @@ fn last_drawn(screen: &::vt100::Screen, row: u16) -> Option<(u16, &::vt100::Cell
         .map(|cell| (col, cell))
 }
 
+/// The first half of the wide character an insert of `n` columns at
+/// column `at` of `row` pushes across the right margin, when one is: the
+/// character whose second half is the first column pushed out. xterm's
+/// `InsertChar` finds it with `DamagedCells` at `max_col - amount + 1` and
+/// clears both halves before it shifts the row (util.c 1935-1952), so the
+/// half that stays is a blank in the colours in force; vt100's
+/// `Row::insert` leaves it a blank in the character's own attributes. One
+/// whose first half is left of `at` is the character the cursor splits,
+/// which the insert repairs as its own (#822).
+fn pushed_past_margin(screen: &::vt100::Screen, row: u16, at: u16, n: u16) -> Option<u16> {
+    let (_, cols) = size(screen);
+    let out = cols - n.min(cols.saturating_sub(at));
+    (out > at
+        && screen
+            .cell(row, out)
+            .is_some_and(::vt100::Cell::is_wide_continuation))
+    .then(|| out - 1)
+}
+
 /// What ends a CSI the emulator carries out itself in place of its final
 /// byte: [`REP_IGNORED`], which vte ignores, so neither parser acts on the
 /// sequence and the record lists nothing.
@@ -1647,17 +1749,26 @@ impl Vt100Emulator {
                 // So the character is erased first, by `ECH` from its first
                 // half in the colours in force, and the `ICH` follows,
                 // from the last column at a pending wrap (#814).
+                //
+                // xterm then repairs a character the insert pushes across
+                // the right margin the same way, which vt100's
+                // `Row::insert` left half there, a blank in the
+                // character's own attributes — see [`pushed_past_margin`].
                 let splits = at > 0
                     && screen
                         .cell(row, at)
                         .is_some_and(::vt100::Cell::is_wide_continuation);
-                if splits || pending {
+                let pushed = pushed_past_margin(screen, row, at, n);
+                if splits || pending || pushed.is_some() {
                     self.feed(CSI_IGNORED);
                     if splits {
                         self.feed(format!("\x1b[{at}G\x1b[2X").as_bytes());
                         // In the colours alone, as `ClearInLine2` clears
                         // through `ClearCells` (#817).
                         self.erase_in_colours("\x1b[2X");
+                    }
+                    if let Some(first) = pushed {
+                        self.erase_wide(first);
                     }
                     self.feed(format!("\x1b[{}G\x1b[{n}@", at + 1).as_bytes());
                 } else {
@@ -1917,22 +2028,35 @@ impl Emulator for Vt100Emulator {
             // bottom margin (#619) and which insert mode must make room for.
             // And in insert mode every character pushes the rest of its row
             // right — see `reserve_insert`.
+            //
+            // A third kind is the character drawn after something that may
+            // have put the cursor on a wide character's second half, which
+            // erases the character it splits first — see
+            // `erase_split_wide`. Text drawn in a run never lands on one.
             if i >= run_until && !self.tracker.mid_sequence() && is_printable(byte) {
                 if bytes[i..].starts_with(VS16_BYTES) {
                     self.feed_staged(&bytes[fed..i]);
                     self.draw_selector();
                     fed = i + VS16_BYTES.len();
                     run_until = fed;
-                } else if self.tracker.insert_mode() {
-                    self.feed_staged(&bytes[fed..i]);
-                    fed = i;
-                    run_until = i + self.reserve_insert(&bytes[i..]);
+                } else {
+                    if self.tracker.take_split_check() {
+                        self.feed_staged(&bytes[fed..i]);
+                        fed = i;
+                        self.erase_split_wide();
+                    }
+                    if self.tracker.insert_mode() {
+                        self.feed_staged(&bytes[fed..i]);
+                        fed = i;
+                        run_until = i + self.reserve_insert(&bytes[i..]);
+                    }
                 }
             }
             // The body of an OSC string past the tracker's bound is cut out
             // of what both parsers are fed, so neither holds more of it than
-            // the tracker does (#694). Only the first byte of a run feeds
-            // anything; the rest find nothing owed.
+            // the tracker does (#694), and so is a 0x9C byte in a DCS, which
+            // vte would end the DCS at and the tracker does not. Only the
+            // first byte of a run feeds anything; the rest find nothing owed.
             if self.tracker.withholds(byte) {
                 self.feed_staged(&bytes[fed..i]);
                 fed = i + 1;
@@ -2181,6 +2305,15 @@ impl Emulator for Vt100Emulator {
                     if let Some(glyph) = glyph {
                         self.draw_repeated(glyph, count);
                     }
+                    None
+                }
+                SeqEvent::Withheld => {
+                    // A CSI xterm does nothing for, which vt100 would carry
+                    // out: it is handed a sequence vte ignores in place of
+                    // this one, as for `REP`, and the record lists nothing.
+                    self.feed_staged(&bytes[fed..i]);
+                    self.feed(CSI_IGNORED);
+                    fed = i + 1;
                     None
                 }
                 SeqEvent::Index { next_line } => {
@@ -2466,10 +2599,13 @@ impl Emulator for Vt100Emulator {
         }
     }
 
+    /// As xterm's `do_ansi_rqm` answers (misc.c 5408-5454), where termlens
+    /// does what xterm does. Only insert mode was answered, and every
+    /// other mode "not recognized", where xterm answers twenty of them.
     fn ansi_mode_state(&self, mode: u32) -> ModeState {
         match mode {
             // Insert mode, which the tracker keeps and the emulator
-            // carries out (#261). No other ANSI mode is modelled (#830).
+            // carries out (#261).
             4 => {
                 if self.tracker.insert_mode() {
                     ModeState::Set
@@ -2477,6 +2613,20 @@ impl Emulator for Vt100Emulator {
                     ModeState::Reset
                 }
             }
+            // GATM, SRTM, VEM, HEM, PUM and FEAM to EBM, which xterm knows
+            // and never sets, and CRM, which it answers reset however it
+            // was asked.
+            1 | 5 | 7 | 10 | 11 | 13..=19 => ModeState::PermanentlyReset,
+            3 => ModeState::Reset,
+            // KAM, SRM and LNM, which xterm keeps and termlens does not
+            // model: it carries out xterm's defaults whatever the
+            // application sets, which `unsupported()` lists, so that is
+            // what it reports. The keyboard is never locked (KAM reset),
+            // nothing sent is echoed to the grid (SRM set, xterm's default
+            // and what its `RIS` restores, charproc.c 11738 and 14450),
+            // and a line feed is no new line (LNM reset).
+            2 | 20 => ModeState::Reset,
+            12 => ModeState::Set,
             _ => ModeState::NotRecognized,
         }
     }
@@ -3044,6 +3194,42 @@ mod tests {
         }
     }
 
+    /// xterm's `parse_extended_colors` (charproc.c 2122-2165) reads an
+    /// extended colour with sub-parameters in more spellings than vt100:
+    /// the form and its values in the parameter after the `38`, with or
+    /// without a colour-space id, and a colour-space id in the colon form
+    /// whatever it is. vt100 ignored the one-parameter spellings it does not
+    /// read, and gave up on the whole SGR at the two-parameter ones, losing
+    /// the bold and the blink after them too, and listed the sequence. An
+    /// index past a byte drops the colour alone; a form xterm reads no
+    /// colour from is skipped and listed. Whole and split at every byte.
+    #[test]
+    fn every_extended_colour_spelling_xterm_reads_applies_with_the_rest_of_the_sgr() {
+        let (none, rgb) = (Color::Default, Color::Rgb(1, 2, 3));
+        for (sgr, fg, bg, listed) in [
+            ("\x1b[38;5:100;1;5m", Color::Indexed(100), none, false),
+            ("\x1b[48;2:1:2:3;1;5m", none, rgb, false),
+            ("\x1b[38;2::1:2:3;1;5m", rgb, none, false),
+            ("\x1b[38;2:9:1:2:3;1;5m", rgb, none, false),
+            ("\x1b[38:2:0:1:2:3;1;5m", rgb, none, false),
+            ("\x1b[48:5:7:9;1;5m", none, Color::Indexed(7), false),
+            ("\x1b[1;48;5:;5m", none, Color::Indexed(0), false),
+            ("\x1b[38;5:300;1;5m", none, none, false),
+            ("\x1b[38;3:1;1;5m", none, none, true),
+            ("\x1b[48;2:1:2;1;5m", none, none, true),
+        ] {
+            let stream = format!("{sgr}X");
+            let (whole, bytewise) = whole_and_bytewise(2, 10, 0, stream.as_bytes());
+            for emu in [whole, bytewise] {
+                let s = emu.snapshot();
+                let style = *s.cell(0, 0).unwrap().style();
+                assert_eq!((style.fg, style.bg), (fg, bg), "{sgr:?}: {style:?}");
+                assert!(style.bold && style.blink, "{sgr:?}: {style:?}");
+                assert_eq!(s.unsupported().len(), usize::from(listed), "{sgr:?}");
+            }
+        }
+    }
+
     #[test]
     fn colon_form_rgb_colours_match_semicolon_form() {
         let emu = emu_with(b"\x1b[38;2;10;20;30mA\x1b[0m\x1b[38:2::10:20:30mB");
@@ -3182,6 +3368,40 @@ mod tests {
         }
         let text = whole.snapshot().with_styles().to_string();
         assert!(text.ends_with("styles:\n2: 0-9 bg=4"), "{text}");
+    }
+
+    /// `CSI T` is `SD` only with one parameter, and not 0: xterm takes
+    /// `CSI 0 T` and `CSI T` with more than one parameter for mouse
+    /// highlight tracking (`CASE_TRACK_MOUSE`, charproc.c 4030-4053), which
+    /// draws nothing without a highlight-tracking press to answer. vt100
+    /// scrolled the region down for every one, reading the 0 as 1, and the
+    /// rows it brought in took the colours in force. Nothing is listed
+    /// either, since xterm ignores them as termlens now does.
+    #[test]
+    fn csi_t_with_a_zero_or_more_than_one_parameter_scrolls_nothing() {
+        for (written, text) in [
+            ("\x1b[0T", "1\n2\n3"),
+            ("\x1b[00T", "1\n2\n3"),
+            ("\x1b[1;2T", "1\n2\n3"),
+            ("\x1b[;T", "1\n2\n3"),
+            ("\x1b[2;T", "1\n2\n3"),
+            ("\x1b[0;1;1;1;3T", "1\n2\n3"),
+            ("\x1b[44m\x1b[0T\x1b[0m", "1\n2\n3"),
+            // `SD` itself, by its one parameter, an omitted one as 1.
+            ("\x1b[T", "\n1\n2"),
+            ("\x1b[1T", "\n1\n2"),
+            ("\x1b[2T", "\n\n1"),
+        ] {
+            let stream = format!("1\r\n2\r\n3\x1b[H{written}");
+            let (whole, bytewise) = whole_and_bytewise(3, 4, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{written:?}");
+            let screen = whole.snapshot();
+            assert_eq!(screen.text(), text, "{written:?}");
+            assert_eq!(screen.cursor(), (0, 0, true), "{written:?}");
+            assert!(screen.unsupported().is_empty(), "{written:?}");
+            let styled = screen.with_styles().to_string();
+            assert!(styled.ends_with("styles:\n(none)"), "{written:?}: {styled}");
+        }
     }
 
     /// A cursor save keeps the rendition per screen, as xterm keeps a save
@@ -3765,6 +3985,34 @@ mod tests {
             from = cut;
         }
         emu
+    }
+
+    /// A 0x9C byte inside a DCS does not end it. vte reads the raw byte as
+    /// ST in a DCS's data, so “ (`e2 80 9c`), М (`d0 9c`) and U+009C
+    /// (`c2 9c`) ended the DCS on the grid and the rest of the payload was
+    /// drawn as text, while the tracker kept the string open to its
+    /// `ESC \`. xterm decodes UTF-8 first and ignores a C1 control that
+    /// came from it (charproc.c 3318-3335). Whole and split at every byte.
+    #[test]
+    fn a_0x9c_byte_inside_a_dcs_does_not_end_it() {
+        for stream in [
+            "\x1bP+q\u{201c}abc\x1b\\X",
+            "\x1bP+q\u{9c}abc\x1b\\X",
+            "\x1bP+q\u{41c}41\x1b\\X",
+            "\x1bP1$r\u{201c}abc\x1b\\X",
+            "\x1bPab\u{9c}cd\x1b\\X",
+            // Unterminated: nothing of it is drawn, in the line-drawing set
+            // or out of it.
+            "\x1b(0\x1bP+q\u{9c}qqq",
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(2, 30, 0, stream.as_bytes());
+            for emu in [whole, bytewise] {
+                let s = emu.snapshot();
+                let text = if stream.ends_with('X') { "X" } else { "" };
+                assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
+                assert!(s.unsupported().is_empty(), "{stream:?}");
+            }
+        }
     }
 
     #[test]
@@ -5016,14 +5264,15 @@ mod tests {
         let emu = emu_with(b"\x1b[4mx\x1b[58;2;0;1;7my");
         let y = *emu.snapshot().cell(0, 1).unwrap().style();
         assert!(y.underline && !y.bold && !y.reverse && !y.dim, "{y:?}");
-        // Still a sequence nobody honoured, so it is still on record.
+        // Still a sequence nobody honoured, so it is still on record, as
+        // the application wrote it.
         let shapes: Vec<String> = emu
             .snapshot()
             .unsupported()
             .iter()
             .map(String::from)
             .collect();
-        assert_eq!(shapes, ["^[[58:2:0:1:7m"]);
+        assert_eq!(shapes, ["^[[58;2;0;1;7m"]);
     }
 
     #[test]
@@ -5053,6 +5302,39 @@ mod tests {
             let style = *s.cell(0, 0).unwrap().style();
             assert!(style.strikethrough && !style.blink, "{seq:?}: {style:?}");
             assert_eq!(s.unsupported(), [shape], "{seq:?}");
+        }
+    }
+
+    /// `unsupported()` lists an SGR as the application wrote it. vt100
+    /// reads the SGR the colour normalizer hands it, rewritten where vt100
+    /// would misread the application's, and vte hands an empty
+    /// sub-parameter on as 0: `58;5;3` was listed as `^[[58:5:3m`, the same
+    /// entry as `58:5:3`, the mixed form below as the colon form, and
+    /// `58:2::255:0:0` as `^[[58:2:0:255:0:0m`. Whole and split at every
+    /// byte, and with a control inside one.
+    #[test]
+    fn an_sgr_is_listed_as_the_application_wrote_it() {
+        let stream = concat!(
+            "\x1b[58;5;3mA\x1b[58:5:3mB\x1b[1;58;2;1;2;3;4mC",
+            "\x1b[38:2::1:2:3;53mD\x1b[58:2::255:0:0mE\x1b[9::1mF",
+            "\x1b[;58;5;1mG\x1b[38;3:1;4mH\x1b[58;5\x07;7mI",
+        );
+        let (whole, bytewise) = whole_and_bytewise(2, 20, 0, stream.as_bytes());
+        for emu in [whole, bytewise] {
+            assert_eq!(
+                emu.snapshot().unsupported(),
+                [
+                    "^[[58;5;3m",
+                    "^[[58:5:3m",
+                    "^[[1;58;2;1;2;3;4m",
+                    "^[[38:2::1:2:3;53m",
+                    "^[[58:2::255:0:0m",
+                    "^[[9::1m",
+                    "^[[;58;5;1m",
+                    "^[[38;3:1;4m",
+                    "^[[58;5;7m",
+                ]
+            );
         }
     }
 
@@ -5929,6 +6211,40 @@ mod tests {
         );
     }
 
+    /// The rows a sixel image scrolls in are filled with the colours in
+    /// force, as xterm's `xtermScroll` fills them (graphics_sixel.c 329
+    /// and 855) and as a line feed's scroll is filled (#818): they were
+    /// left default. kitty's are left default, as kitty clears them. On
+    /// 10x6 with 10x20 cells, a 45-pixel sixel from the bottom row scrolls
+    /// two rows in; in a region, the region's bottom row. Whole and split
+    /// at every byte.
+    #[test]
+    fn the_rows_a_sixel_image_scrolls_in_take_the_colours_in_force() {
+        let sixel = "\x1bP0;1q\"1;1;10;45#1~~~~-~~~~\x1b\\X";
+        let kitty = "\x1b_Ga=T,f=24,s=1,v=1,c=1,r=3;AAAA\x1b\\X";
+        for (support, image, place, styles) in [
+            (
+                Graphics::Sixel,
+                sixel,
+                "\x1b[6;1H",
+                "4: 0-9 bg=4\n5: 0-9 bg=4",
+            ),
+            (
+                Graphics::Sixel,
+                sixel,
+                "\x1b[2;4r\x1b[4;1H",
+                "2: 0-9 bg=4\n3: 0-9 bg=4",
+            ),
+            (Graphics::Kitty, kitty, "\x1b[6;1H", "5: 1 bg=4"),
+        ] {
+            let stream = format!("{place}\x1b[44m{image}\x1b[0m");
+            let emu = graphics_emu_bytewise(support, 6, 10, stream.as_bytes());
+            let text = emu.snapshot().with_styles().to_string();
+            let styles_block = text.split("\n\nstyles:\n").nth(1).unwrap();
+            assert_eq!(styles_block.trim_end(), styles, "{support:?} {place:?}");
+        }
+    }
+
     #[test]
     fn a_sixel_moves_the_cursor_to_its_last_text_row_and_keeps_the_column() {
         // xterm, sixel scrolling on: 45 px over 20-px cells is three rows,
@@ -6367,6 +6683,30 @@ mod tests {
         assert_eq!(emu.snapshot().cursor().1, 32);
     }
 
+    /// `HTS` and `TBC` at a pending wrap act on the last column, where
+    /// xterm's cursor is (`TabSet` and `TabClear` of `cur_col`, charproc.c
+    /// 5456 and 4301). Handed the column past it, they set and cleared
+    /// nothing, which showed once the grid was widened: on ten columns,
+    /// `abcdefghij` `ESC H` then a resize to twenty put the second tab at
+    /// 16, where xterm stops at 9. Either leaves the wrap pending.
+    #[test]
+    fn hts_and_tbc_at_a_pending_wrap_act_on_the_last_column() {
+        let mut emu = emu_with_size(4, 10, b"abcdefghij\x1bH");
+        emu.set_size(4, 20);
+        feed_all(&mut emu, b"\r\t\t");
+        assert_eq!(emu.snapshot().cursor().1, 9);
+        for clear in [&b"\x1b[g"[..], b"\x1b[0g"] {
+            let mut emu = emu_with_size(4, 9, &[&b"abcdefghi"[..], clear].concat());
+            emu.set_size(4, 20);
+            feed_all(&mut emu, b"\r\t");
+            assert_eq!(emu.snapshot().cursor().1, 16, "{clear:?}");
+        }
+        for op in [&b"\x1bH"[..], b"\x1b[g", b"\x1b[3g"] {
+            let s = emu_with_size(2, 5, &[&b"abcde"[..], op, b"X"].concat()).snapshot();
+            assert_eq!(s.text(), "abcde\nX", "{op:?}");
+        }
+    }
+
     /// The rewrite is fed to both parsers, so the attribute shadow moves
     /// with the primary grid. `snapshot` debug-asserts they agree, which is
     /// what this drives — a tab inside a styled span is the shape that would
@@ -6718,7 +7058,7 @@ mod tests {
         let mut emu = emu_with(b"\x1b[?6h\x1b[4h");
         assert_eq!(emu.mode_state(6), ModeState::Set);
         assert_eq!(emu.ansi_mode_state(4), ModeState::Set);
-        assert_eq!(emu.ansi_mode_state(20), ModeState::NotRecognized);
+        assert_eq!(emu.ansi_mode_state(20), ModeState::Reset);
         // Origin mode is one of xterm's flags, not a screen's: it goes
         // with a switch (#820), and `1049` restores the one it saved.
         feed_all(&mut emu, b"\x1b[?1049h");
@@ -6728,6 +7068,33 @@ mod tests {
         assert_eq!(emu.ansi_mode_state(4), ModeState::Reset);
         feed_all(&mut emu, b"\x1b[?47h\x1b[?6l\x1b[?47l");
         assert_eq!(emu.mode_state(6), ModeState::Reset, "back from `47`");
+    }
+
+    /// ANSI-mode DECRQM answers as xterm's `do_ansi_rqm` (misc.c
+    /// 5408-5454): "permanently reset" for the modes xterm knows and never
+    /// sets, reset for CRM, and for KAM, SRM and LNM the state termlens
+    /// carries out, xterm's default, which no set or reset of theirs
+    /// changes. Every mode but insert mode was "not recognized".
+    #[test]
+    fn ansi_decrqm_answers_the_modes_xterm_answers() {
+        use ModeState::{NotRecognized, PermanentlyReset, Reset, Set};
+        let expected = |mode| match mode {
+            1 | 5 | 7 | 10 | 11 | 13..=19 => PermanentlyReset,
+            2 | 3 | 4 | 20 => Reset,
+            12 => Set,
+            _ => NotRecognized,
+        };
+        for stream in [&b""[..], b"\x1b[2;20h\x1b[12l", b"\x1b[2;20h\x1b[12l\x1bc"] {
+            let emu = emu_with(stream);
+            for mode in 0..=25 {
+                assert_eq!(
+                    emu.ansi_mode_state(mode),
+                    expected(mode),
+                    "{stream:?}: {mode}"
+                );
+            }
+        }
+        assert_eq!(PermanentlyReset.report_value(), 4);
     }
 
     /// `DECSTR` clears the rendition, as xterm's soft reset does: a
@@ -7257,6 +7624,106 @@ mod tests {
             let s = whole.snapshot();
             assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
             assert_eq!((s.cursor().0, s.cursor().1), cursor, "{stream:?}: {s}");
+            assert!(
+                s.unsupported().is_empty(),
+                "{stream:?}: {:?}",
+                s.unsupported()
+            );
+        }
+    }
+
+    /// An insert that pushes a wide character across the right margin
+    /// erases both its halves in the colours in force first, as xterm's
+    /// `InsertChar` repairs "the text which will be shifted into the
+    /// right-margin" (`DamagedCells` at `max_col - amount + 1`, util.c
+    /// 1935-1952): `ICH`, and every character insert mode draws, which
+    /// xterm's `WriteText` inserts with `InsertChar`. vt100's `Row::insert`
+    /// left the half that stays a blank in the character's own attributes,
+    /// in the grid and in the shadow. The first half on the cursor's own
+    /// column, a character that wraps in insert mode, and the selector that
+    /// widens a character in insert mode push it the same way. On 8x2.
+    #[test]
+    fn an_insert_that_pushes_a_wide_character_past_the_margin_erases_it_in_colours() {
+        for (stream, styles) in [
+            ("\x1b[7mabcdef\u{6771}\x1b[0m\x1b[H\x1b[@", "0: 1-6 reverse"),
+            ("\x1b[7mabcde\u{6771}\x1b[0m\x1b[H\x1b[2@", "0: 2-6 reverse"),
+            (
+                "\x1b[7mabcdef\u{6771}\x1b[0m\x1b[1;7H\x1b[@",
+                "0: 0-5 reverse",
+            ),
+            (
+                "\x1b[7;5;9mabcdef\u{6771}\x1b[0m\x1b[H\x1b[@",
+                "0: 1-6 blink reverse strikethrough",
+            ),
+            ("abcdef\u{6771}\x1b[H\x1b[44m\x1b[@", "0: 0 bg=4; 7 bg=4"),
+            (
+                "\x1b[7mabcde\u{6771}\x1b[0m\x1b[H\x1b[4hXY",
+                "0: 2-6 reverse",
+            ),
+            (
+                "\x1b[2;1H\x1b[7mabcdef\u{6771}\x1b[0m\x1b[1;8H\x1b[4hXY",
+                "1: 1-6 reverse",
+            ),
+            (
+                "ab\x1b[7mcde\u{6771}\x1b[0m\x1b[H\x1b[4h\x1b[C\u{2764}\u{fe0f}",
+                "0: 4-6 reverse",
+            ),
+        ] {
+            let stream = format!("{stream}\x1b[0m");
+            assert_eq!(styles_of(2, 8, &stream), styles, "{stream:?}");
+        }
+        for (stream, text) in [
+            ("abcdef\u{6771}\x1b[H\x1b[@", " abcdef"),
+            ("abcdef\u{6771}\x1b[H\x1b[4hX", "Xabcdef"),
+            ("abcdef\u{6771}\x1b[1;7H\x1b[@", "abcdef"),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(2, 8, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
+            assert!(
+                !s.cell(0, 7).unwrap().is_wide_continuation(),
+                "{stream:?}: {s}"
+            );
+            assert!(
+                s.unsupported().is_empty(),
+                "{stream:?}: {:?}",
+                s.unsupported()
+            );
+        }
+    }
+
+    /// A character drawn on the second half of a wide character erases the
+    /// character first, both halves, in the colours in force, as xterm's
+    /// `WriteText` "fill[s] the rest of it with blanks" (`DamagedCurCells`
+    /// and `ClearInLine`, util.c 1563-1572). vt100's `text_cleanup` blanked
+    /// the first half in the character's own attributes, in the grid and in
+    /// the shadow. Any motion gets the cursor there, a `BS` too, and a wide
+    /// character or insert mode draws the same; on the first half nothing
+    /// changes. On 8x1, whole and a byte at a time.
+    #[test]
+    fn a_character_drawn_on_a_wide_characters_second_half_erases_it_in_colours() {
+        for (stream, text, styles) in [
+            ("\x1b[7m\u{6771}\x1b[0m\x1b[2GX", " X", "(none)"),
+            (
+                "\x1b[7m\u{6771}\x1b[0m\x1b[44m\x1b[2GX",
+                " X",
+                "0: 0-1 bg=4",
+            ),
+            ("\x1b[5;9m\u{6771}\x1b[0m\x08X", " X", "(none)"),
+            ("ab\x1b[7m\u{6771}\x1b[0m\x1b[4D\x1b[3CX", "ab X", "(none)"),
+            (
+                "\x1b[7m\u{6771}\u{4eac}\x1b[0m\x1b[2G\u{4eac}",
+                " \u{4eac}",
+                "(none)",
+            ),
+            ("\x1b[7m\u{6771}\x1b[0m\x1b[2G\x1b[4hX", " X", "(none)"),
+            ("\x1b[7m\u{6771}\x1b[0m\x1b[44m\x1b[HX", "X", "0: 0-1 bg=4"),
+        ] {
+            let stream = format!("{stream}\x1b[0m");
+            assert_eq!(styles_of(1, 8, &stream), styles, "{stream:?}");
+            let s = emu_with_size(1, 8, stream.as_bytes()).snapshot();
+            assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
             assert!(
                 s.unsupported().is_empty(),
                 "{stream:?}: {:?}",

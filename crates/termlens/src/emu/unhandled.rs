@@ -86,6 +86,9 @@ pub(super) struct Unhandled {
     /// wrote nothing in, as bits by position — see
     /// [`expect_omitted`](Self::expect_omitted).
     omitted: u32,
+    /// The entry for the plain SGR vt100 reports next, as the application
+    /// wrote it — see [`expect_written`](Self::expect_written).
+    written: Option<String>,
     /// The content length of the last OSC recorded, before its entry was
     /// cut: how much of a body reached vt100, which the capture-bound
     /// tests read now that the entry no longer shows it (#694, #695).
@@ -107,6 +110,7 @@ impl Default for Unhandled {
             query: false,
             spaced: None,
             omitted: 0,
+            written: None,
             #[cfg(test)]
             last_osc_len: 0,
         }
@@ -153,6 +157,7 @@ impl Unhandled {
         self.query = false;
         self.spaced = None;
         self.omitted = 0;
+        self.written = None;
     }
 
     /// Tell the record that the sequence vt100 reports next is a query the
@@ -190,6 +195,24 @@ impl Unhandled {
     /// final byte, alone, as for [`expect_spaced`](Self::expect_spaced).
     pub(super) fn expect_omitted(&mut self, omitted: u32) {
         self.omitted = omitted;
+    }
+
+    /// Tell the record the entry for the plain SGR vt100 reports next, as
+    /// the application wrote it. vt100 reads the SGR the emulator's colour
+    /// normalizer hands it, which is rewritten when vt100 would misread the
+    /// application's, and vte hands an empty sub-parameter on as 0: so
+    /// `58;5;3` was listed as `^[[58:5:3m`, the same entry as `58:5:3`, and
+    /// `58:2::1:2:3` as `^[[58:2:0:1:2:3m`. The emulator says so just
+    /// before it hands vt100 the SGR's final byte, and forgets it after;
+    /// vt100 may report the SGR more than once from that one byte.
+    pub(super) fn expect_written(&mut self, shape: String) {
+        self.written = Some(shape);
+    }
+
+    /// Forget what [`expect_written`](Self::expect_written) said, once
+    /// vt100 has read the SGR's final byte.
+    pub(super) fn forget_written(&mut self) {
+        self.written = None;
     }
 
     /// Tell the record what the tracker saw of the next `OSC` vte
@@ -596,6 +619,14 @@ impl Callbacks for Unhandled {
         if handled {
             return;
         }
+        if let Some(written) = self
+            .written
+            .as_ref()
+            .filter(|_| (prefix, intermediate, c) == (None, None, 'm'))
+        {
+            self.record(written.clone());
+            return;
+        }
         let mut shape = String::from("^[[");
         shape.extend(prefix.map(char::from));
         shape.push_str(&params_text(params, omitted));
@@ -626,12 +657,16 @@ impl Callbacks for Unhandled {
         self.icon_name = false;
         let colour_query = match params.first() {
             // The dynamic colours, 10 to 19, when every parameter after the
-            // code asks for one: the responder answers 10 and 11 and names
-            // the rest, as `seq.rs` reads the list (#691, #833). A
+            // code asks for one or is empty: the responder answers 10 and 11
+            // and names the rest, as `seq.rs` reads the list (#691, #833),
+            // and an empty one sets nothing, in xterm's
+            // `ChangeColorsRequest` (misc.c 3685-3694) as here, but moves
+            // the next to the colour after: `10;;?` asks for 11. Only `?`
+            // counted, so `10;?;` and `10;;?` were answered and listed. A
             // parameter that sets a colour is honoured by nobody, and keeps
             // the string here.
             Some(&[b'1', b'0'..=b'9']) => {
-                params.len() >= 2 && params[1..].iter().all(|p| *p == b"?")
+                params.len() >= 2 && params[1..].iter().all(|p| *p == b"?" || p.is_empty())
             }
             Some(&b"4") => cut.map_or_else(
                 || matches!(params.last(), Some(&b"?")),
@@ -961,6 +996,13 @@ mod tests {
             (&b"\x1b]10;?;?\x07"[..], Vec::<&str>::new()),
             (&b"\x1b]17;?\x07"[..], Vec::<&str>::new()),
             (&b"\x1b]13;?;?;?\x07"[..], Vec::<&str>::new()),
+            // An empty parameter sets nothing, in xterm as here, and moves
+            // the next to the colour after: `10;;?` asks for 11. These were
+            // answered and listed.
+            (&b"\x1b]10;?;\x07"[..], Vec::<&str>::new()),
+            (&b"\x1b]10;;?\x07"[..], Vec::<&str>::new()),
+            (&b"\x1b]10;;\x07"[..], Vec::<&str>::new()),
+            (&b"\x1b]10;;#ff0000\x07"[..], vec!["^[]10;;#ff0000"]),
             // xterm reads these as a set and a query, one colour each. The
             // responder answers the query, and the set, honoured by
             // nobody, keeps the string in the record.

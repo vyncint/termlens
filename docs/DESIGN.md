@@ -60,9 +60,13 @@ output turn it on against termlens — so `wait_frame` can work against a
 program nobody modified for us. Every reply is truthful or absent:
 modes whose state the emulator holds exactly report set/reset, and
 anything else reports "not recognized" rather than a guess. The ANSI
-form (`CSI Ps $ p`) follows the same rule: insert mode, which termlens
-carries out, reports set/reset, and every other ANSI mode "not
-recognized" (#830).
+form (`CSI Ps $ p`) is answered as xterm's `do_ansi_rqm` answers it,
+where termlens does what xterm does: insert mode, which termlens carries
+out, reports set/reset (#830); the modes xterm knows and never sets
+report "permanently reset", and CRM reset; KAM, SRM and LNM, which
+termlens does not model, report the state it carries out whatever the
+application sets, xterm's default, since that is no guess; and every
+other ANSI mode "not recognized".
 
 The mouse tracking modes used to show where that line falls. The
 backend collapses `9`/`1000`/`1002`/`1003` into one mutually exclusive
@@ -1406,9 +1410,10 @@ vendoring a patched vt100: 3,950 lines of someone else's code carried
 permanently, in a crate whose value is being reviewable, to hold an
 80-line patch. The rewriter's one real trap is that the `5` in `38;5;196`
 selects palette mode rather than blink, so extended-colour parameters are
-stepped over in both the semicolon and colon forms; anything that is not a
-plain SGR (private prefix, intermediate byte, aborted sequence) passes
-through byte-for-byte, which is what makes "cannot diverge" true rather
+stepped over in the semicolon and colon forms and in the mixed one, where
+the form and its values are the next parameter (`38;5:196`); anything
+that is not a plain SGR (private prefix, intermediate byte, aborted
+sequence) passes through byte-for-byte, which is what makes "cannot diverge" true rather
 than merely likely. The one byte that moves is a control inside a
 sequence: vte carries out a C0 control where it stands and goes on with
 the sequence, so the rewriter sends it on at once, right behind the

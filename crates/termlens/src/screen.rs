@@ -1193,7 +1193,9 @@ impl Screen {
     /// them is not what a terminal would show — as an [`Unsupported`] view:
     /// distinct shapes, first seen first, in the form the timeout messages
     /// use (`^[[20h` for `CSI 20 h`), at most 32 retained, with
-    /// [`overflow`](Unsupported::overflow) counting the rest.
+    /// [`overflow`](Unsupported::overflow) counting the rest. An SGR is
+    /// listed with its parameters as the application wrote them, empty
+    /// sub-parameters and all.
     ///
     /// Empty for an application that uses only what the emulator renders,
     /// which is what makes it worth asserting: the failure this catches is

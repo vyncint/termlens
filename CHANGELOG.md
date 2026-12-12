@@ -59,6 +59,82 @@ reads that marker.
   declared rows, where 0.10 printed it, is still dropped. A script that
   expected `diff` to exit 0 on such a pair should expect 1. (#904)
 
+- `CSI 0 T`, and `CSI T` with more than one parameter (`CSI 1;2 T`,
+  `CSI ; T`), scroll nothing, as in xterm, which takes them for mouse
+  highlight tracking and draws nothing without a highlight-tracking press
+  to answer; only `CSI Ps T` with one parameter other than 0 is `SD`.
+  termlens scrolled the region down for every one, reading the 0 as 1,
+  and filled the rows it brought in with the colours in force. A test
+  that expected the scroll should expect the screen as it was, or the
+  application should write `CSI T` or `CSI 1 T`. (#905)
+- An insert that pushes a wide character across the right margin erases
+  both its halves in the colours in force first, as xterm's `InsertChar`
+  does: `ICH` (`CSI @`), and every character drawn in insert mode. The
+  half left on the row was a blank in the character's own attributes, so
+  on eight columns `CSI 7 m` `abcdef漢` `CSI 0 m` `CSI H` `CSI @` left a
+  reverse blank in the last column, where xterm leaves a default one. A
+  test that expected the character's attributes there should expect the
+  colours in force. (#905)
+- A character drawn on the second half of a wide character erases the
+  character first, both halves, in the colours in force, as xterm's
+  `WriteText` does. The first half was left a blank in the character's
+  own attributes, so `CSI 7 m` `東` `CSI 0 m` `CSI 2 G` `X` showed a
+  reverse blank before the `X`, where xterm shows a default one. Only the
+  first character after a control or a sequence can land on a second
+  half. A character drawn over a first half, at the start of a run or in
+  the middle of one, still strands the second half in the attributes in
+  force (LIMITATIONS). A test that expected the wide character's
+  attributes on its first half should expect the colours in force. (#905)
+- `HTS` (`ESC H`) and `TBC` (`CSI g`, `CSI 0 g`) at a pending wrap set
+  and clear the tab stop at the last column, where xterm's cursor is.
+  They set and cleared no stop there, which showed once the grid was
+  widened: on ten columns, `abcdefghij` `ESC H` and a resize to twenty
+  put the second tab at column 16, where xterm stops at 9. A test that
+  expected the old stops should expect the last column's. (#905)
+- An extended colour is read in every spelling xterm's
+  `parse_extended_colors` reads: the form and its values as the next
+  parameter's sub-parameters (`38;5:n`, `38;2:r:g:b`, and
+  `38;2:id:r:g:b` with a colour-space id), and the colon form with any
+  colour-space id (`38:2:id:r:g:b`), for `48` too. termlens ignored the
+  colon form with an id, and gave up on the whole SGR at the mixed form
+  and listed it, so `38;5:100;1;4` lost the bold and the underline too.
+  A mixed form xterm reads no colour from is skipped, and still listed.
+  A test that expected the colour or the rest of the SGR to be dropped
+  should expect them applied. (#905)
+- `unsupported()` lists an SGR with its parameters as the application
+  wrote them. It listed the form termlens rewrites an SGR to for its
+  backend, so `58;5;3` was listed as `^[[58:5:3m`, the same entry as
+  `58:5:3`, and an empty sub-parameter as 0: `58:2::255:0:0` was
+  `^[[58:2:0:255:0:0m`. A test that expected the rewritten form should
+  expect the written one, `^[[58;5;3m` and `^[[58:2::255:0:0m`. (#905)
+- A 0x9C byte inside a DCS no longer ends it on the grid. The backend's
+  parser read the raw byte as ST, so a payload with “ (`e2 80 9c`), М
+  (`d0 9c`) or U+009C in it drew the rest of the payload as text, where
+  xterm, which decodes UTF-8 first and ignores a C1 control that came
+  from it, draws nothing until the `ESC \`. A test that expected that
+  text on the grid should expect none. (#905)
+- A dynamic-colour string with an empty parameter among its questions,
+  `OSC 10;?;` or `OSC 10;;?`, is no longer listed by `unsupported()`.
+  It was answered and listed (#833 exempted only a list of `?`), where an
+  empty parameter sets nothing, in xterm as in termlens. A test that
+  expected the entry should expect none. (#905)
+- ANSI-mode DECRQM answers the modes xterm's `do_ansi_rqm` answers:
+  `4`, permanently reset, for GATM, SRTM, VEM, HEM, PUM and FEAM to EBM
+  (1, 5, 7, 10, 11, 13 to 19), `2`, reset, for CRM (3), and for KAM (2),
+  SRM (12) and LNM (20) the state termlens carries out whatever the
+  application sets, xterm's default: reset, set and reset. It answered
+  `0`, not recognized, for all of them, and the 0.11.12 entry for #830
+  claimed wrongly that this was how xterm answers. A test that expected
+  `^[[20;0$y` should expect `^[[20;2$y`, and so on. (#905)
+- The rows a sixel image scrolls in are filled with the colours in
+  force, as xterm fills them and as a line feed's scroll has been filled
+  since #818. They were left in the default colours: after `CSI 44 m`,
+  a sixel three rows tall drawn on the bottom row left the two rows it
+  scrolled in default. A kitty image's rows stay default, as kitty
+  leaves them. A test that expected default rows there should expect
+  the colours in force. (#905)
+||||||| 31fc281
+
 ### Fixed
 
 - `Screen::parse`'s rustdoc and DESIGN §3 describe every shape the reader
@@ -112,9 +188,9 @@ reads that marker.
   reported 1003 set while termlens itself sent no mouse report. A test
   that expected the modes a reset did not name in `mouse_modes()` should
   expect an empty set. (#832)
-- ANSI-mode DECRQM (`CSI Ps $ p`) is answered, as xterm answers it:
-  insert mode (`CSI 4 $ p`) reports set or reset, and every other ANSI
-  mode `0`, not recognized. It got no reply, so a program that asked
+- ANSI-mode DECRQM (`CSI Ps $ p`) is answered: insert mode
+  (`CSI 4 $ p`) reports set or reset, and every other ANSI mode `0`,
+  not recognized. It got no reply, so a program that asked
   waited out its own timeout, which named the request. And `CSI ? 6 $ p`
   reports origin mode set or reset, where it reported `0` though the
   mode is followed per screen. A test that expected `^[[4$p` in a

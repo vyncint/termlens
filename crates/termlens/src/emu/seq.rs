@@ -219,6 +219,8 @@ impl TabStops {
 
     /// `HTS`: a stop at `col`. Out-of-range columns are dropped rather than
     /// clamped — clamping would set a stop the application did not ask for.
+    /// The emulator hands over the last column for a cursor pending wrap,
+    /// which is where xterm's cursor is then.
     fn set(&mut self, col: u16) {
         if let Some(stop) = self.stops.get_mut(usize::from(col)) {
             *stop = true;
@@ -602,6 +604,11 @@ pub(crate) enum SeqEvent {
     /// [`shift_written`](SeqTracker::shift_written). `ICH` and `DCH` are
     /// [`Motion`]s, filled where the emulator carries them out.
     Shifted,
+    /// A CSI completed that vt100 carries out and xterm does not: `CSI 0 T`
+    /// and `CSI T` with more than one parameter, which are mouse highlight
+    /// tracking to xterm, not `SD`. The emulator hands vt100 a final byte
+    /// vte ignores in place of this one, as it does for `REP`.
+    Withheld,
     /// `DECSC` (`ESC 7`) completed. vt100 saves the rendition in one slot
     /// for both screens, where xterm keeps a cursor save per screen
     /// (`screen->sc[screen->whichBuf]`, cursor.c 419), so the emulator
@@ -1226,6 +1233,20 @@ pub(crate) struct SeqTracker {
     /// is incomplete.
     rep_partial: [u8; 4],
     rep_partial_len: u8,
+    /// Whether a byte stepped since the emulator last looked may have put
+    /// the cursor on the second half of a wide character, where the next
+    /// character drawn must erase the character it splits — see
+    /// [`take_split_check`](Self::take_split_check). Any control or
+    /// completed sequence but a carriage return, which leaves the cursor
+    /// on column 0, never a second half, and a plain SGR, which moves
+    /// nothing. Drawing never leaves the cursor on one: vt100 blanks the
+    /// rest of a character it draws over the first half of.
+    split_check: bool,
+    /// Whether a character two columns wide, or the selector that widens
+    /// one (U+FE0F), has been printed: until one has, no cell is a wide
+    /// character's second half, so a stream with none never has the
+    /// cursor checked for one.
+    wide_printed: bool,
 }
 
 impl SeqTracker {
@@ -1311,6 +1332,8 @@ impl SeqTracker {
             rep: None,
             rep_partial: [0; 4],
             rep_partial_len: 0,
+            split_check: false,
+            wide_printed: false,
         }
     }
 
@@ -1338,6 +1361,9 @@ impl SeqTracker {
         }
         (self.rows, self.cols) = size;
         self.tabs.set_cols(cols);
+        // A resize cuts rows and brings others back from the history, under
+        // a cursor it may move.
+        self.split_check = true;
         cleared
     }
 
@@ -1809,13 +1835,24 @@ impl SeqTracker {
     /// byte. A C0 control in the body is withheld too, which changes nothing:
     /// vte ignores it there.
     ///
+    /// And whether `b` is a 0x9C byte inside a DCS-class string, which
+    /// vte reads as ST in a DCS's data, as a raw byte: “ (`e2 80 9c`), М
+    /// (`d0 9c`) and U+009C (`c2 9c`) ended the DCS on the grid, and the
+    /// rest of the payload was drawn as text, while this tracker kept the
+    /// string open to its `ESC \`. xterm decodes UTF-8 first and ignores a
+    /// C1 control that came from it (charproc.c 3318-3335), and a lone
+    /// 0x9C is no UTF-8. vte ignores the byte in the rest of a DCS-class
+    /// string, and vt100 keeps no DCS data, so withholding it changes
+    /// nothing else.
+    ///
     /// Consulted **before** the byte is stepped, as
     /// [`charset_glyph`](Self::charset_glyph) is: the answer depends on the
     /// state the byte arrives in.
     pub(crate) fn withholds(&self, b: u8) -> bool {
-        self.state == State::Osc
+        (self.state == State::Osc
             && self.osc_buf.len() >= OSC_CAPTURE_MAX
-            && !matches!(b, 0x07 | 0x18 | 0x1a | 0x1b)
+            && !matches!(b, 0x07 | 0x18 | 0x1a | 0x1b))
+            || (self.state == State::Dcs && b == 0x9c)
     }
 
     /// The content of the `OSC` string `b` ends for the parsers, or `None`
@@ -2189,6 +2226,10 @@ impl SeqTracker {
         if self.csi_invalid || (self.csi_colon && !matches!(b, b'J' | b'r' | b'L' | b'M')) {
             return SeqEvent::None;
         }
+        // Whether a `;` was written: each one ended a parameter, so the
+        // sequence has more than one, as xterm and vte count them, however
+        // many the tracker read.
+        let separated = self.csi_param_count > 0;
         if self.csi_has_digits {
             self.end_csi_param();
         }
@@ -2450,6 +2491,18 @@ impl SeqTracker {
                 // IL and DL, whatever their parameters: vt100 dispatches
                 // every plain one.
                 b'L' | b'M' => return SeqEvent::LinesMoved,
+                // `CSI T` is `SD` to xterm only with one parameter, and not
+                // 0: `CASE_TRACK_MOUSE` takes the rest for mouse highlight
+                // tracking (charproc.c 4030-4053), which acts only on the
+                // answer to a highlight-tracking press (`CSI ? 1001 h`,
+                // `TrackMouse` in button.c), and termlens makes none. So
+                // xterm does nothing here; vt100 scrolled the region down,
+                // reading the 0 as 1.
+                b'T' if self.csi_collected == [0, 0]
+                    && (separated || (self.csi_param_count == 1 && self.csi_first_param == 0)) =>
+                {
+                    return SeqEvent::Withheld;
+                }
                 // SU and SD bring in blank rows, which the emulator fills
                 // with the colours in force (#818). Not with an
                 // intermediate, which vt100 carries out as no edit.
@@ -3055,9 +3108,25 @@ impl SeqTracker {
             } else {
                 self.rep = None;
                 self.rep_partial_len = 0;
+                let sgr = !in_ground && b == b'm' && self.csi_collected == [0, 0];
+                if !sgr && !(in_ground && b == b'\r') {
+                    self.split_check = true;
+                }
             }
         }
         event
+    }
+
+    /// Whether the cursor may stand on the second half of a wide character
+    /// now, so that the character about to be drawn must first erase the
+    /// character it splits, as xterm's `WriteText` does (util.c 1563-1572):
+    /// something since the last look may have moved the cursor or the cells
+    /// under it, and a wide character has been printed. The answer is
+    /// cleared by asking.
+    ///
+    /// Asked at the first byte of a character, before it is stepped.
+    pub(crate) fn take_split_check(&mut self) -> bool {
+        std::mem::take(&mut self.split_check) && self.wide_printed
     }
 
     /// Follow one byte of a character printed in ground: when it completes
@@ -3092,8 +3161,17 @@ impl SeqTracker {
         };
         self.rep_partial_len = 0;
         match complete.map(|c| (c, crate::width::char_columns(c))) {
-            Some((_, Some(0))) => {}
-            Some((c, Some(_))) => self.rep = Some(c),
+            Some((c, Some(0))) => {
+                if c == crate::width::VS16 {
+                    self.wide_printed = true;
+                }
+            }
+            Some((c, Some(width))) => {
+                self.rep = Some(c);
+                if width > 1 {
+                    self.wide_printed = true;
+                }
+            }
             _ => self.rep = None,
         }
     }

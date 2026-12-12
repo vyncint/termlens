@@ -176,6 +176,10 @@ pub(super) struct ColorNormalizer {
     pending: Vec<u8>,
     /// See [`AttrShadow`]'s.
     sent: usize,
+    /// The SGRs of the last [`feed`](Self::feed) whose record vt100 would
+    /// write in another form than the application's — see
+    /// [`take_written`](Self::take_written).
+    written: Vec<(usize, String)>,
 }
 
 impl ColorNormalizer {
@@ -184,17 +188,30 @@ impl ColorNormalizer {
             state: State::Ground,
             pending: Vec::new(),
             sent: 0,
+            written: Vec::new(),
         }
     }
 
     pub(super) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.written.clear();
         rewrite_stream(
             &mut self.state,
             &mut self.pending,
             &mut self.sent,
             bytes,
             normalize_for_grid,
+            Some(&mut self.written),
         )
+    }
+
+    /// Each SGR the last [`feed`](Self::feed) put out whose record would
+    /// not be the application's own: the offset of its final byte in what
+    /// the feed returned, and the entry `unsupported()` should list for
+    /// it, as written. That is an SGR this normalizer rewrote, which vt100
+    /// reports as rewritten, `58;5;1` as `58:5:1` (#579), and one with a
+    /// sub-parameter, whose empty values vte hands on as 0.
+    pub(super) fn take_written(&mut self) -> Vec<(usize, String)> {
+        std::mem::take(&mut self.written)
     }
 }
 
@@ -327,6 +344,7 @@ impl AttrShadow {
             &mut self.sent,
             bytes,
             rewrite_sgr,
+            None,
         )
     }
 }
@@ -346,12 +364,17 @@ impl AttrShadow {
 /// must reach them first; `sent` counts the introducer bytes that went out
 /// with it, and the rest of the sequence is held and rewritten as ever.
 /// DEL and the bytes from 0x80 are ignored inside an escape, and left out.
+///
+/// With `written`, the SGRs whose record would differ from what the
+/// application wrote are noted there — see
+/// [`ColorNormalizer::take_written`].
 fn rewrite_stream(
     state: &mut State,
     pending: &mut Vec<u8>,
     sent: &mut usize,
     bytes: &[u8],
     rewrite: fn(&[u8]) -> Option<Vec<u8>>,
+    mut written: Option<&mut Vec<(usize, String)>>,
 ) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     for &b in bytes {
@@ -415,7 +438,7 @@ fn rewrite_stream(
                     // through.
                     0x40..=0x7e => {
                         *state = State::Ground;
-                        dispatch(pending, sent, b, rewrite, &mut out);
+                        dispatch(pending, sent, b, rewrite, &mut out, written.as_deref_mut());
                     }
                     // CAN or SUB, which abort the sequence: what was held
                     // goes out as it came, and vte ends it there.
@@ -435,7 +458,7 @@ fn rewrite_stream(
                 if (0x40..=0x7e).contains(&b) {
                     long.finish(pending);
                     pending.push(b);
-                    dispatch(pending, sent, b, rewrite, &mut out);
+                    dispatch(pending, sent, b, rewrite, &mut out, written.as_deref_mut());
                 } else {
                     // As in a CSI held whole: what was read goes out, and the
                     // rest of the sequence passes through as it comes. The
@@ -468,26 +491,48 @@ fn dispatch(
     fin: u8,
     rewrite: fn(&[u8]) -> Option<Vec<u8>>,
     out: &mut Vec<u8>,
+    written: Option<&mut Vec<(usize, String)>>,
 ) {
     let seq = std::mem::take(pending);
     let sent = std::mem::take(sent);
-    match (fin == b'm').then(|| rewrite(&seq)).flatten() {
-        Some(rewritten) => out.extend_from_slice(&rewritten[sent..]),
-        None => out.extend_from_slice(&seq[sent..]),
+    let rewritten = (fin == b'm').then(|| rewrite(&seq)).flatten();
+    out.extend_from_slice(&rewritten.as_deref().unwrap_or(&seq)[sent..]);
+    if let Some(written) = written {
+        let params = &seq[2..seq.len() - 1];
+        if fin == b'm'
+            && (rewritten.is_some() || params.contains(&b':'))
+            && params.iter().all(|&b| plain_param(b))
+        {
+            // Digits, `;` and `:` only.
+            let shape = format!("^[[{}m", String::from_utf8_lossy(params));
+            written.push((out.len() - 1, shape));
+        }
     }
 }
 
 /// One plain SGR in the form `vt100` reads right, or `None` to pass it
 /// through unchanged.
 ///
-/// Two forms need it. Colon-form extended colours (`38:2::r:g:b`) become
-/// the semicolon form. And an underline colour (`58`), which vt100 does not
-/// model, in the semicolon form (`58;5;n`, `58;2;r;g;b`) becomes one colon
-/// parameter (`58:5:n`): vt100 reads parameters one at a time, so it took
-/// the arguments for attributes — `58;5;1` was blink and bold, and
-/// `58;5;0` a reset. As one parameter it is skipped whole, and the
-/// sequence is still recorded as one nobody honoured (#579). crossterm
-/// writes the semicolon form for `SetUnderlineColor`.
+/// Two forms need it. An extended colour (`38`, `48`) written with
+/// sub-parameters becomes the semicolon form, in every spelling xterm's
+/// `parse_extended_colors` reads (charproc.c 2122-2165): all of it in one
+/// parameter (`38:5:n`, `38:2:r:g:b`, `38:2:id:r:g:b` with a colour-space
+/// id, which xterm skips, empty or not), or the form and its values in the
+/// parameter after `38` (`38;5:n`, `38;2:r:g:b`, `38;2:id:r:g:b`). vt100
+/// reads only `38:5:n`, `38:2:r:g:b` and the semicolon form: it ignored the
+/// other one-parameter spellings, and for the two-parameter ones it gave up
+/// on the whole SGR, so `38;5:100;1;4` lost the bold and the underline too.
+/// A two-parameter spelling xterm takes no colour from (another form, a
+/// value missing) becomes one parameter, `38:3:1`, which vt100 skips as
+/// xterm skips the two, and records as not carried out, as it does the
+/// same colour written in one parameter. And an underline colour (`58`),
+/// which vt100 does not model, in the semicolon form (`58;5;n`,
+/// `58;2;r;g;b`) becomes one colon parameter (`58:5:n`): vt100 reads
+/// parameters one at a time, so it took the arguments for attributes —
+/// `58;5;1` was blink and bold, and `58;5;0` a reset. As one parameter it
+/// is skipped whole, and the sequence is still recorded as one nobody
+/// honoured (#579). crossterm writes the semicolon form for
+/// `SetUnderlineColor`.
 ///
 /// And an extended colour (`38`, `48`, in either form) with an index or a
 /// channel past 255 is dropped. vt100 returns from the whole SGR when a
@@ -538,6 +583,22 @@ fn normalize_for_grid(seq: &[u8]) -> Option<Vec<u8>> {
             }
         }
         if matches!(group, b"38" | b"48") {
+            // The form and its values as the sub-parameters of the next
+            // parameter, which xterm reads as one colour with the `38`.
+            if let Some(form) = groups.get(next).filter(|g| g.contains(&b':')) {
+                next += 1;
+                changed = true;
+                let parts: Vec<&[u8]> = form.split(|&b| b == b':').collect();
+                match sub_parameter_colour(&parts, 0) {
+                    Some(Ok(values)) => {
+                        normalized.push(group.to_vec());
+                        normalized.extend(values.into_iter().map(<[u8]>::to_vec));
+                    }
+                    Some(Err(())) => {}
+                    None => normalized.push([group, b":", form].concat()),
+                }
+                continue;
+            }
             let arguments = match groups.get(next).copied() {
                 Some(b"5") => 2,
                 Some(b"2") => 4,
@@ -555,22 +616,20 @@ fn normalize_for_grid(seq: &[u8]) -> Option<Vec<u8>> {
             }
         }
         let parts: Vec<&[u8]> = group.split(|&b| b == b':').collect();
-        let replacement = match parts.as_slice() {
-            [first @ (b"38" | b"48"), b"2", b"", red, green, blue]
-            | [first @ (b"38" | b"48"), b"2", red, green, blue] => {
-                Some(vec![*first, b"2", *red, *green, *blue])
-            }
-            [first @ (b"38" | b"48"), b"5", index] => Some(vec![*first, b"5", *index]),
+        let colour = match parts.as_slice() {
+            [b"38" | b"48", _, ..] => sub_parameter_colour(&parts, 1),
             _ => None,
         };
-        if let Some(replacement) = replacement {
-            // The values after the form, which xterm drops the colour for.
-            if !replacement[2..].iter().any(|v| past_a_byte(v)) {
-                normalized.extend(replacement.into_iter().map(<[u8]>::to_vec));
+        match colour {
+            Some(Ok(values)) => {
+                normalized.push(parts[0].to_vec());
+                normalized.extend(values.into_iter().map(<[u8]>::to_vec));
+                changed = true;
             }
-            changed = true;
-        } else {
-            normalized.push(group.to_vec());
+            // A value past a byte, which xterm drops the colour for.
+            Some(Err(())) => changed = true,
+            // Not a colour xterm reads, which vt100 ignores and goes on.
+            None => normalized.push(group.to_vec()),
         }
     }
     if !changed {
@@ -590,6 +649,35 @@ fn normalize_for_grid(seq: &[u8]) -> Option<Vec<u8>> {
     }
     out.push(b'm');
     Some(out)
+}
+
+/// The colour xterm reads from an extended colour's sub-parameters, as
+/// `parse_extended_colors` reads them (charproc.c 2122-2165): `parts` from
+/// the form (`5` or `2`) at `form` on, the `38` before it when it is the
+/// first. The values follow the form, but when there are more of them
+/// than xterm expects the first is a colour-space id, and skipped: more
+/// than four sub-parameters after a `38`, or three after a form in the
+/// parameter that follows one. An empty value is 0, as xterm stores it.
+///
+/// `Some(Ok)` holds the form and its values in order, `Some(Err)` says a
+/// value is past a byte, which xterm drops the colour for, and `None` that
+/// xterm reads no colour at all: another form, or a value missing.
+fn sub_parameter_colour<'a>(parts: &[&'a [u8]], form: usize) -> Option<Result<Vec<&'a [u8]>, ()>> {
+    let need = match *parts.get(form)? {
+        b"5" => 1,
+        b"2" => 3,
+        _ => return None,
+    };
+    // Sub-parameters after the first of the parameter they are in.
+    let have = parts.len() - 1;
+    let first = form + 1 + usize::from(have > form + 3);
+    let values = parts.get(first..first + need)?;
+    if values.iter().any(|v| past_a_byte(v)) {
+        return Some(Err(()));
+    }
+    let mut colour = vec![parts[form]];
+    colour.extend_from_slice(values);
+    Some(Ok(colour))
 }
 
 /// What stands in for an SGR [`normalize_for_grid`] leaves no parameter
@@ -670,6 +758,12 @@ fn rewrite_sgr(seq: &[u8]) -> Option<Vec<u8>> {
                 if group.contains(&b':') {
                     // Colon form (`38:2::r:g:b`) is one self-contained group.
                     i += 1;
+                } else if groups.get(i + 1).is_some_and(|g| g.contains(&b':')) {
+                    // The form and its values in the next group (`38;5:n`,
+                    // `38;2:r:g:b`), which xterm reads as one colour: the
+                    // `5` there is no blink, and the groups after it are
+                    // the SGR's own.
+                    i += 2;
                 } else {
                     i += match groups.get(i + 1).map(|g| value(g)) {
                         Some(2) => 5, // 38;2;r;g;b
@@ -879,6 +973,11 @@ mod tests {
         assert_eq!(shadowed(b"\x1b[4:3mX"), "E[39mX"); // curly underline, not strike
                                                        // A carrier still survives alongside one.
         assert_eq!(shadowed(b"\x1b[38;5;196;9mX"), "E[4mX");
+        // The form and its values in the next group are one colour too:
+        // the `5` there is no blink, and the groups after it still count.
+        assert_eq!(shadowed(b"\x1b[38;5:9;9mX"), "E[4mX");
+        assert_eq!(shadowed(b"\x1b[48;2:1:2:3;5mX"), "E[1mX");
+        assert_eq!(shadowed(b"\x1b[58;5:3;9mX"), "E[4mX");
     }
 
     #[test]
@@ -979,11 +1078,20 @@ mod tests {
         assert_eq!(normalized(b"\x1b[38:2::10:20:30m"), "E[38;2;10;20;30m");
         assert_eq!(normalized(b"\x1b[38:5:196m"), "E[38;5;196m");
         assert_eq!(normalized(b"\x1b[1;38:2::4:5:6;3m"), "E[1;38;2;4;5;6;3m");
+        // The colour-space id xterm skips, and the form in the next
+        // parameter, which vt100 gave the whole SGR up at.
+        assert_eq!(normalized(b"\x1b[38:2:1:10:20:30m"), "E[38;2;10;20;30m");
+        assert_eq!(normalized(b"\x1b[38;5:9;1m"), "E[38;5;9;1m");
+        assert_eq!(normalized(b"\x1b[48;2:1:2:3;1m"), "E[48;2;1;2;3;1m");
+        assert_eq!(normalized(b"\x1b[48;2:7:1:2:3m"), "E[48;2;1;2;3m");
+        assert_eq!(normalized(b"\x1b[38;5:256;1m"), "E[1m");
+        // No colour xterm reads: one parameter, which vt100 skips.
+        assert_eq!(normalized(b"\x1b[38;3:1;1m"), "E[38:3:1;1m");
 
         for seq in [
             &b"\x1b[4:3m"[..],
             &b"\x1b[38:2::9m"[..],
-            &b"\x1b[38:2:1:10:20:30m"[..],
+            &b"\x1b[38:3:1m"[..],
             &b"\x1b[?25l"[..],
             &b"\x1b]8;;http://x/\x1b\\"[..],
         ] {
