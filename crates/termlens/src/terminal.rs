@@ -5483,13 +5483,14 @@ impl Terminal {
     ///
     /// One kind of update does not hold the wait: one begun in the last
     /// read, which completed a frame of the picture that held still, once a
-    /// later read than the first such the wait found has done the same. An application that repaints one picture in DEC 2026
-    /// updates without a pause is inside one at almost every read, and
-    /// inside an update a terminal shows the last frame, so waiting for the
-    /// stream to be found between two timed out on a picture that never
-    /// changed. The screen returned shows the last frame's picture. An
-    /// update left open, never ended or drawn across several reads, is
-    /// waited for as before: no later read completes a frame.
+    /// later read than the first such the wait found has done the same.
+    /// An application that repaints one picture in DEC 2026 updates without
+    /// a pause is inside one at almost every read, and inside an update a
+    /// terminal shows the last frame, so waiting for the stream to be found
+    /// between two timed out on a picture that never changed. The screen
+    /// returned shows the last frame's picture. An update left open, never
+    /// ended or drawn across several reads, is waited for as before: no
+    /// later read completes a frame.
     ///
     /// The difference from [`wait_idle`](Self::wait_idle) is what resets
     /// the clock: bytes there, *changes* here. An application that rings
