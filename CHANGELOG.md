@@ -26,7 +26,7 @@ reads that marker.
   termlens scrolled the region down for every one, reading the 0 as 1,
   and filled the rows it brought in with the colours in force. A test
   that expected the scroll should expect the screen as it was, or the
-  application should write `CSI T` or `CSI 1 T`. (#PR)
+  application should write `CSI T` or `CSI 1 T`. (#905)
 - An insert that pushes a wide character across the right margin erases
   both its halves in the colours in force first, as xterm's `InsertChar`
   does: `ICH` (`CSI @`), and every character drawn in insert mode. The
@@ -34,7 +34,7 @@ reads that marker.
   on eight columns `CSI 7 m` `abcdef漢` `CSI 0 m` `CSI H` `CSI @` left a
   reverse blank in the last column, where xterm leaves a default one. A
   test that expected the character's attributes there should expect the
-  colours in force. (#PR)
+  colours in force. (#905)
 - A character drawn on the second half of a wide character erases the
   character first, both halves, in the colours in force, as xterm's
   `WriteText` does. The first half was left a blank in the character's
@@ -44,13 +44,13 @@ reads that marker.
   half. A character drawn over a first half, at the start of a run or in
   the middle of one, still strands the second half in the attributes in
   force (LIMITATIONS). A test that expected the wide character's
-  attributes on its first half should expect the colours in force. (#PR)
+  attributes on its first half should expect the colours in force. (#905)
 - `HTS` (`ESC H`) and `TBC` (`CSI g`, `CSI 0 g`) at a pending wrap set
   and clear the tab stop at the last column, where xterm's cursor is.
   They set and cleared no stop there, which showed once the grid was
   widened: on ten columns, `abcdefghij` `ESC H` and a resize to twenty
   put the second tab at column 16, where xterm stops at 9. A test that
-  expected the old stops should expect the last column's. (#PR)
+  expected the old stops should expect the last column's. (#905)
 - An extended colour is read in every spelling xterm's
   `parse_extended_colors` reads: the form and its values as the next
   parameter's sub-parameters (`38;5:n`, `38;2:r:g:b`, and
@@ -60,24 +60,24 @@ reads that marker.
   and listed it, so `38;5:100;1;4` lost the bold and the underline too.
   A mixed form xterm reads no colour from is skipped, and still listed.
   A test that expected the colour or the rest of the SGR to be dropped
-  should expect them applied. (#PR)
+  should expect them applied. (#905)
 - `unsupported()` lists an SGR with its parameters as the application
   wrote them. It listed the form termlens rewrites an SGR to for its
   backend, so `58;5;3` was listed as `^[[58:5:3m`, the same entry as
   `58:5:3`, and an empty sub-parameter as 0: `58:2::255:0:0` was
   `^[[58:2:0:255:0:0m`. A test that expected the rewritten form should
-  expect the written one, `^[[58;5;3m` and `^[[58:2::255:0:0m`. (#PR)
+  expect the written one, `^[[58;5;3m` and `^[[58:2::255:0:0m`. (#905)
 - A 0x9C byte inside a DCS no longer ends it on the grid. The backend's
   parser read the raw byte as ST, so a payload with “ (`e2 80 9c`), М
   (`d0 9c`) or U+009C in it drew the rest of the payload as text, where
   xterm, which decodes UTF-8 first and ignores a C1 control that came
   from it, draws nothing until the `ESC \`. A test that expected that
-  text on the grid should expect none. (#PR)
+  text on the grid should expect none. (#905)
 - A dynamic-colour string with an empty parameter among its questions,
   `OSC 10;?;` or `OSC 10;;?`, is no longer listed by `unsupported()`.
   It was answered and listed (#833 exempted only a list of `?`), where an
   empty parameter sets nothing, in xterm as in termlens. A test that
-  expected the entry should expect none. (#PR)
+  expected the entry should expect none. (#905)
 - ANSI-mode DECRQM answers the modes xterm's `do_ansi_rqm` answers:
   `4`, permanently reset, for GATM, SRTM, VEM, HEM, PUM and FEAM to EBM
   (1, 5, 7, 10, 11, 13 to 19), `2`, reset, for CRM (3), and for KAM (2),
@@ -85,14 +85,14 @@ reads that marker.
   application sets, xterm's default: reset, set and reset. It answered
   `0`, not recognized, for all of them, and the 0.11.12 entry for #830
   claimed wrongly that this was how xterm answers. A test that expected
-  `^[[20;0$y` should expect `^[[20;2$y`, and so on. (#PR)
+  `^[[20;0$y` should expect `^[[20;2$y`, and so on. (#905)
 - The rows a sixel image scrolls in are filled with the colours in
   force, as xterm fills them and as a line feed's scroll has been filled
   since #818. They were left in the default colours: after `CSI 44 m`,
   a sixel three rows tall drawn on the bottom row left the two rows it
   scrolled in default. A kitty image's rows stay default, as kitty
   leaves them. A test that expected default rows there should expect
-  the colours in force. (#PR)
+  the colours in force. (#905)
 
 ## [0.11.12] - 2026-12-06
 
