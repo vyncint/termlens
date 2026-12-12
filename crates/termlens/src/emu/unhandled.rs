@@ -86,6 +86,9 @@ pub(super) struct Unhandled {
     /// wrote nothing in, as bits by position — see
     /// [`expect_omitted`](Self::expect_omitted).
     omitted: u32,
+    /// The entry for the plain SGR vt100 reports next, as the application
+    /// wrote it — see [`expect_written`](Self::expect_written).
+    written: Option<String>,
     /// The content length of the last OSC recorded, before its entry was
     /// cut: how much of a body reached vt100, which the capture-bound
     /// tests read now that the entry no longer shows it (#694, #695).
@@ -107,6 +110,7 @@ impl Default for Unhandled {
             query: false,
             spaced: None,
             omitted: 0,
+            written: None,
             #[cfg(test)]
             last_osc_len: 0,
         }
@@ -153,6 +157,7 @@ impl Unhandled {
         self.query = false;
         self.spaced = None;
         self.omitted = 0;
+        self.written = None;
     }
 
     /// Tell the record that the sequence vt100 reports next is a query the
@@ -190,6 +195,24 @@ impl Unhandled {
     /// final byte, alone, as for [`expect_spaced`](Self::expect_spaced).
     pub(super) fn expect_omitted(&mut self, omitted: u32) {
         self.omitted = omitted;
+    }
+
+    /// Tell the record the entry for the plain SGR vt100 reports next, as
+    /// the application wrote it. vt100 reads the SGR the emulator's colour
+    /// normalizer hands it, which is rewritten when vt100 would misread the
+    /// application's, and vte hands an empty sub-parameter on as 0: so
+    /// `58;5;3` was listed as `^[[58:5:3m`, the same entry as `58:5:3`, and
+    /// `58:2::1:2:3` as `^[[58:2:0:1:2:3m`. The emulator says so just
+    /// before it hands vt100 the SGR's final byte, and forgets it after;
+    /// vt100 may report the SGR more than once from that one byte.
+    pub(super) fn expect_written(&mut self, shape: String) {
+        self.written = Some(shape);
+    }
+
+    /// Forget what [`expect_written`](Self::expect_written) said, once
+    /// vt100 has read the SGR's final byte.
+    pub(super) fn forget_written(&mut self) {
+        self.written = None;
     }
 
     /// Tell the record what the tracker saw of the next `OSC` vte
@@ -594,6 +617,14 @@ impl Callbacks for Unhandled {
             _ => false,
         };
         if handled {
+            return;
+        }
+        if let Some(written) = self
+            .written
+            .as_ref()
+            .filter(|_| (prefix, intermediate, c) == (None, None, 'm'))
+        {
+            self.record(written.clone());
             return;
         }
         let mut shape = String::from("^[[");

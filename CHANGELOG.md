@@ -58,6 +58,12 @@ reads that marker.
   A mixed form xterm reads no colour from is skipped, and still listed.
   A test that expected the colour or the rest of the SGR to be dropped
   should expect them applied. (#PR)
+- `unsupported()` lists an SGR with its parameters as the application
+  wrote them. It listed the form termlens rewrites an SGR to for its
+  backend, so `58;5;3` was listed as `^[[58:5:3m`, the same entry as
+  `58:5:3`, and an empty sub-parameter as 0: `58:2::255:0:0` was
+  `^[[58:2:0:255:0:0m`. A test that expected the rewritten form should
+  expect the written one, `^[[58;5;3m` and `^[[58:2::255:0:0m`. (#PR)
 
 ## [0.11.12] - 2026-12-06
 

@@ -380,7 +380,17 @@ impl Vt100Emulator {
         let bytes = stand_in_for_replacement(bytes);
         let normalized = self.colors.feed(&bytes);
         self.wrap_settled = false;
-        self.parser.process(&normalized);
+        // An SGR whose entry vt100 would write in another form than the
+        // application's has the record told it at its final byte.
+        let mut from = 0;
+        for (fin, shape) in self.colors.take_written() {
+            self.parser.process(&normalized[from..fin]);
+            self.parser.callbacks_mut().expect_written(shape);
+            self.parser.process(&normalized[fin..=fin]);
+            self.parser.callbacks_mut().forget_written();
+            from = fin + 1;
+        }
+        self.parser.process(&normalized[from..]);
         // What the emulator told the record of a CSI this feed carried ends
         // here, taken or not.
         self.parser.callbacks_mut().settle();
@@ -5190,14 +5200,15 @@ mod tests {
         let emu = emu_with(b"\x1b[4mx\x1b[58;2;0;1;7my");
         let y = *emu.snapshot().cell(0, 1).unwrap().style();
         assert!(y.underline && !y.bold && !y.reverse && !y.dim, "{y:?}");
-        // Still a sequence nobody honoured, so it is still on record.
+        // Still a sequence nobody honoured, so it is still on record, as
+        // the application wrote it.
         let shapes: Vec<String> = emu
             .snapshot()
             .unsupported()
             .iter()
             .map(String::from)
             .collect();
-        assert_eq!(shapes, ["^[[58:2:0:1:7m"]);
+        assert_eq!(shapes, ["^[[58;2;0;1;7m"]);
     }
 
     #[test]
@@ -5227,6 +5238,39 @@ mod tests {
             let style = *s.cell(0, 0).unwrap().style();
             assert!(style.strikethrough && !style.blink, "{seq:?}: {style:?}");
             assert_eq!(s.unsupported(), [shape], "{seq:?}");
+        }
+    }
+
+    /// `unsupported()` lists an SGR as the application wrote it. vt100
+    /// reads the SGR the colour normalizer hands it, rewritten where vt100
+    /// would misread the application's, and vte hands an empty
+    /// sub-parameter on as 0: `58;5;3` was listed as `^[[58:5:3m`, the same
+    /// entry as `58:5:3`, the mixed form below as the colon form, and
+    /// `58:2::255:0:0` as `^[[58:2:0:255:0:0m`. Whole and split at every
+    /// byte, and with a control inside one.
+    #[test]
+    fn an_sgr_is_listed_as_the_application_wrote_it() {
+        let stream = concat!(
+            "\x1b[58;5;3mA\x1b[58:5:3mB\x1b[1;58;2;1;2;3;4mC",
+            "\x1b[38:2::1:2:3;53mD\x1b[58:2::255:0:0mE\x1b[9::1mF",
+            "\x1b[;58;5;1mG\x1b[38;3:1;4mH\x1b[58;5\x07;7mI",
+        );
+        let (whole, bytewise) = whole_and_bytewise(2, 20, 0, stream.as_bytes());
+        for emu in [whole, bytewise] {
+            assert_eq!(
+                emu.snapshot().unsupported(),
+                [
+                    "^[[58;5;3m",
+                    "^[[58:5:3m",
+                    "^[[1;58;2;1;2;3;4m",
+                    "^[[38:2::1:2:3;53m",
+                    "^[[58:2::255:0:0m",
+                    "^[[9::1m",
+                    "^[[;58;5;1m",
+                    "^[[38;3:1;4m",
+                    "^[[58;5;7m",
+                ]
+            );
         }
     }
 

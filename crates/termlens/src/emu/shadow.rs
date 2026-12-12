@@ -176,6 +176,10 @@ pub(super) struct ColorNormalizer {
     pending: Vec<u8>,
     /// See [`AttrShadow`]'s.
     sent: usize,
+    /// The SGRs of the last [`feed`](Self::feed) whose record vt100 would
+    /// write in another form than the application's — see
+    /// [`take_written`](Self::take_written).
+    written: Vec<(usize, String)>,
 }
 
 impl ColorNormalizer {
@@ -184,17 +188,30 @@ impl ColorNormalizer {
             state: State::Ground,
             pending: Vec::new(),
             sent: 0,
+            written: Vec::new(),
         }
     }
 
     pub(super) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.written.clear();
         rewrite_stream(
             &mut self.state,
             &mut self.pending,
             &mut self.sent,
             bytes,
             normalize_for_grid,
+            Some(&mut self.written),
         )
+    }
+
+    /// Each SGR the last [`feed`](Self::feed) put out whose record would
+    /// not be the application's own: the offset of its final byte in what
+    /// the feed returned, and the entry `unsupported()` should list for
+    /// it, as written. That is an SGR this normalizer rewrote, which vt100
+    /// reports as rewritten, `58;5;1` as `58:5:1` (#579), and one with a
+    /// sub-parameter, whose empty values vte hands on as 0.
+    pub(super) fn take_written(&mut self) -> Vec<(usize, String)> {
+        std::mem::take(&mut self.written)
     }
 }
 
@@ -327,6 +344,7 @@ impl AttrShadow {
             &mut self.sent,
             bytes,
             rewrite_sgr,
+            None,
         )
     }
 }
@@ -346,12 +364,17 @@ impl AttrShadow {
 /// must reach them first; `sent` counts the introducer bytes that went out
 /// with it, and the rest of the sequence is held and rewritten as ever.
 /// DEL and the bytes from 0x80 are ignored inside an escape, and left out.
+///
+/// With `written`, the SGRs whose record would differ from what the
+/// application wrote are noted there — see
+/// [`ColorNormalizer::take_written`].
 fn rewrite_stream(
     state: &mut State,
     pending: &mut Vec<u8>,
     sent: &mut usize,
     bytes: &[u8],
     rewrite: fn(&[u8]) -> Option<Vec<u8>>,
+    mut written: Option<&mut Vec<(usize, String)>>,
 ) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     for &b in bytes {
@@ -415,7 +438,7 @@ fn rewrite_stream(
                     // through.
                     0x40..=0x7e => {
                         *state = State::Ground;
-                        dispatch(pending, sent, b, rewrite, &mut out);
+                        dispatch(pending, sent, b, rewrite, &mut out, written.as_deref_mut());
                     }
                     // CAN or SUB, which abort the sequence: what was held
                     // goes out as it came, and vte ends it there.
@@ -435,7 +458,7 @@ fn rewrite_stream(
                 if (0x40..=0x7e).contains(&b) {
                     long.finish(pending);
                     pending.push(b);
-                    dispatch(pending, sent, b, rewrite, &mut out);
+                    dispatch(pending, sent, b, rewrite, &mut out, written.as_deref_mut());
                 } else {
                     // As in a CSI held whole: what was read goes out, and the
                     // rest of the sequence passes through as it comes. The
@@ -468,12 +491,22 @@ fn dispatch(
     fin: u8,
     rewrite: fn(&[u8]) -> Option<Vec<u8>>,
     out: &mut Vec<u8>,
+    written: Option<&mut Vec<(usize, String)>>,
 ) {
     let seq = std::mem::take(pending);
     let sent = std::mem::take(sent);
-    match (fin == b'm').then(|| rewrite(&seq)).flatten() {
-        Some(rewritten) => out.extend_from_slice(&rewritten[sent..]),
-        None => out.extend_from_slice(&seq[sent..]),
+    let rewritten = (fin == b'm').then(|| rewrite(&seq)).flatten();
+    out.extend_from_slice(&rewritten.as_deref().unwrap_or(&seq)[sent..]);
+    if let Some(written) = written {
+        let params = &seq[2..seq.len() - 1];
+        if fin == b'm'
+            && (rewritten.is_some() || params.contains(&b':'))
+            && params.iter().all(|&b| plain_param(b))
+        {
+            // Digits, `;` and `:` only.
+            let shape = format!("^[[{}m", String::from_utf8_lossy(params));
+            written.push((out.len() - 1, shape));
+        }
     }
 }
 
