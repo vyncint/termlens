@@ -1875,6 +1875,24 @@ fn render_out_writes_the_file_and_creates_none_when_the_render_fails() -> termle
         to_stdout.stdout,
         "the same bytes stdout would have carried"
     );
+    // Again over the file now there, which is replaced whole — on Windows
+    // too, where the rename onto an existing file has rules of its own —
+    // with nothing left beside it.
+    let text = Command::new(bin)
+        .args(["render", "--text", &data("before.snap")])
+        .output()?;
+    let out = Command::new(bin)
+        .args([
+            "render",
+            "--text",
+            "--out",
+            written.to_str().expect("utf-8 path"),
+            &data("before.snap"),
+        ])
+        .output()?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(std::fs::read(&written)?, text.stdout);
+    assert_eq!(std::fs::read_dir(&dir)?.count(), 1, "only the file itself");
 
     // An unreadable input: exit 2, and nothing where the file would go.
     let junk = dir.join("junk.txt");
@@ -1895,6 +1913,87 @@ fn render_out_writes_the_file_and_creates_none_when_the_render_fails() -> termle
         "a failing render left a file behind: {}",
         missing.display()
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A write that fails part way leaves the file `--out` names as it was.
+/// The file used to be truncated before the write, so a full disk or a
+/// file size limit left the start of the new rendering where the old one
+/// had been, though `--help` promises `--out` does not. The rendering now
+/// goes to a file beside it, renamed over it once whole.
+#[test]
+#[cfg(unix)]
+fn render_out_leaves_the_file_as_it_was_when_the_write_fails() -> termlens::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_termlens");
+    let snap = data("before.snap");
+    let dir =
+        std::env::temp_dir().join(format!("termlens-render-out-fails-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let shot = dir.join("shot.json");
+    let entries = || std::fs::read_dir(&dir).map(Iterator::count).unwrap_or(0);
+    std::fs::write(&shot, "the previous rendering\n")?;
+    let full = Command::new(bin)
+        .args(["render", "--json", &snap])
+        .output()?;
+    assert!(full.stdout.len() > 4096, "longer than the limit below");
+
+    // A file size limit of one block (512 bytes, or 1 KiB in bash) with
+    // SIGXFSZ ignored: the write fails with EFBIG part way.
+    let out = Command::new("sh")
+        .args([
+            "-c",
+            "trap '' XFSZ; ulimit -f 1; exec \"$0\" render --json --out \"$1\" \"$2\"",
+            bin,
+            shot.to_str().unwrap(),
+            &snap,
+        ])
+        .output()?;
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("shot.json: "),
+        "{out:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&shot)?,
+        "the previous rendering\n",
+        "a failed write spoiled the file"
+    );
+    assert_eq!(entries(), 1, "a temporary file was left behind");
+
+    // Whole, the rendering replaces the file, which keeps its permissions.
+    std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o640))?;
+    let out = Command::new(bin)
+        .args(["render", "--json", "--out", shot.to_str().unwrap(), &snap])
+        .output()?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(std::fs::read(&shot)?, full.stdout);
+    assert_eq!(
+        std::fs::metadata(&shot)?.permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(entries(), 1, "a temporary file was left behind");
+
+    // A symbolic link is followed: its target is replaced, the link kept.
+    let link = dir.join("link.json");
+    std::os::unix::fs::symlink("shot.json", &link)?;
+    std::fs::write(&shot, "the previous rendering\n")?;
+    let out = Command::new(bin)
+        .args(["render", "--json", "--out", link.to_str().unwrap(), &snap])
+        .output()?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
+    assert_eq!(std::fs::read(&shot)?, full.stdout);
+
+    // A device is written in place, as before: nothing can sit beside it.
+    let out = Command::new(bin)
+        .args(["render", "--json", "--out", "/dev/null", &snap])
+        .output()?;
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

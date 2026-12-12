@@ -118,8 +118,9 @@ input. A text-format input larger than 1 GiB is refused, since no screen in
 that format is that large; JSON has no size limit. --out writes to PATH
 instead of stdout; `--out -` is standard output, and a file named `-` is
 still `./-`.
---out creates nothing when the render fails — unlike a shell redirect,
-which truncates the file before termlens runs. Every option that takes a
+--out creates nothing when the render fails, and a write that fails
+leaves a file already at PATH as it was — unlike a shell redirect, which
+truncates the file before termlens runs. Every option that takes a
 value also accepts it attached with `=`, as in --out=screen.svg.
 
 Exit code 0: the screen was rendered. Exit code 2: render itself could not
@@ -1380,27 +1381,104 @@ fn render(args: &[String]) -> ExitCode {
             _ => writeln!(out, "{}", screen.with_styles()),
         }
     };
-    // The file is created here, after the screen parsed, and not before
+    // The file is written here, after the screen parsed, and not before
     // (#313): `termlens render … > out.svg` truncates out.svg in the shell
     // before the process runs, so a failing render leaves an empty file
     // behind. --out cannot, because nothing is opened until the screen is
-    // read. `--out -` is stdout, the same stream every other `-` operand
-    // already is (#469). Treating it as a filename wrote `./-` and printed
-    // nothing.
+    // read, and a write that fails leaves the file as it was. `--out -` is
+    // stdout, the same stream every other `-` operand already is (#469).
+    // Treating it as a filename wrote `./-` and printed nothing.
     match out_path {
         Some(STDIN) | None => emit(write),
-        Some(path) => {
-            let written = std::fs::File::create(path).and_then(|file| {
-                let mut file = io::BufWriter::new(file);
-                write(&mut file)?;
-                file.flush()
-            });
-            match written {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => fail(&format!("{path}: {e}")),
-            }
+        Some(path) => match write_out(Path::new(path), &write) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&format!("{path}: {e}")),
+        },
+    }
+}
+
+/// Write a rendering to `path` so that a write that fails, for a full disk
+/// or a file size limit, leaves what was at `path` as it was: into a new
+/// file beside it, renamed over it once whole. Truncating `path` first left
+/// the start of the new rendering in place of the old one, which `--help`
+/// promises `--out` does not do.
+///
+/// Where nothing can be put beside `path`, it is written in place, as it
+/// always was: a device or a pipe (`/dev/stdout`, a process substitution)
+/// holds nothing a failed write could spoil, a directory that refuses a new
+/// file may still let an existing one be rewritten, and Windows refuses a
+/// rename onto a reserved name (`NUL`). A symbolic link is followed, so its
+/// target is replaced and the link kept, and an existing file keeps its
+/// permissions. One that may not be written is refused, as opening it to
+/// truncate refused it, rather than replaced.
+fn write_out(path: &Path, write: &dyn Fn(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
+    let in_place = || -> io::Result<()> {
+        let mut file = io::BufWriter::new(std::fs::File::create(path)?);
+        write(&mut file)?;
+        file.flush()
+    };
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => match std::fs::canonicalize(path) {
+            Ok(target) => target,
+            Err(_) => return in_place(),
+        },
+        _ => path.to_path_buf(),
+    };
+    let existing = match std::fs::metadata(&target) {
+        Ok(meta) if meta.is_file() => {
+            // The permission check opening it to truncate made.
+            std::fs::OpenOptions::new().write(true).open(&target)?;
+            Some(meta.permissions())
+        }
+        Ok(_) => return in_place(),
+        Err(_) => None,
+    };
+    let Some((temp, file)) = temp_beside(&target) else {
+        return in_place();
+    };
+    let written = (|| -> io::Result<std::fs::File> {
+        let mut out = io::BufWriter::new(file);
+        write(&mut out)?;
+        let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
+        if let Some(permissions) = existing {
+            file.set_permissions(permissions)?;
+        }
+        // A full disk can show only when the data reaches it.
+        file.sync_all()?;
+        Ok(file)
+    })();
+    // Closed before the rename, which Windows refuses for an open file.
+    let renamed = written.map(drop).map(|()| std::fs::rename(&temp, &target));
+    match renamed {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => {
+            let _ = std::fs::remove_file(&temp);
+            in_place()
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(e)
         }
     }
+}
+
+/// A new file beside `target`, hidden and named after it and this process,
+/// or `None` where the directory takes no new file.
+fn temp_beside(target: &Path) -> Option<(std::path::PathBuf, std::fs::File)> {
+    let name = target.file_name()?.to_string_lossy();
+    let dir = target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    (0..16).find_map(|n| {
+        let temp = dir.join(format!(".{name}.termlens-{}-{n}.tmp", std::process::id()));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .ok()
+            .map(|file| (temp, file))
+    })
 }
 
 // --------------------------------------------------------------------- inspect

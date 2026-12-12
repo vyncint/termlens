@@ -69,6 +69,14 @@ reads that marker.
   what overlapping spans mean: the later span's style replaces the
   earlier one's for the cells they share, so `0: 0-1 bold; 1 italic`
   reads column 1 as italic only. The reader is unchanged. (#PR)
+- `termlens render --out PATH` leaves a file already at PATH as it was
+  when the write fails, as `--help` and the CLI README promise. It
+  truncated PATH and then wrote, so a full disk or a file size limit left
+  the start of the new rendering where the old one had been. It now
+  writes a file beside PATH and renames it over PATH once whole, keeping
+  an existing file's permissions and replacing a symbolic link's target,
+  not the link. A device or a pipe (`/dev/stdout`), or a directory that
+  takes no new file, is written in place as before. (#PR)
 
 ## [0.11.12] - 2026-12-06
 
