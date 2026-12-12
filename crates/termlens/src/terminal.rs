@@ -1497,6 +1497,27 @@ struct EmuState {
     /// When the reader may next compare the whole picture for the
     /// stillness wait: see [`Watch`].
     whole_after: Option<Instant>,
+    /// The last read, by number (`reads`), if it completed a DEC 2026
+    /// update and ended inside the next: the application was repainting
+    /// without a pause. `None` when it ended otherwise.
+    repainting: Option<u64>,
+}
+
+/// Whether a stillness wait ready to settle may settle inside a DEC 2026
+/// update that repaints the still picture, found so in `read` (see
+/// `EmuState::repainting_still`): only once a later read than the first
+/// one a ready look found has repainted it too, so that the application is
+/// seen to go on repainting after the wait was ready. An update it leaves
+/// open after such frames, never ending it, looks exactly like the next of
+/// them until no read follows, and is waited for (#899).
+fn repainting_went_on(first: &mut Option<u64>, read: u64) -> bool {
+    match *first {
+        Some(seen) => read > seen,
+        None => {
+            *first = Some(read);
+            false
+        }
+    }
 }
 
 /// A stillness wait's watch over the picture between its looks (#899).
@@ -1608,6 +1629,7 @@ impl EmuState {
             reads: 0,
             watch: Watch::Off,
             whole_after: None,
+            repainting: None,
         }
     }
 
@@ -1985,6 +2007,24 @@ impl EmuState {
             let ended = Instant::now();
             self.whole_after = Some(ended + (ended - began) * WATCH_SPACING);
         }
+    }
+
+    /// The read, by number, that left the stream inside a DEC 2026 update
+    /// the application began as it repainted `last`, the picture a
+    /// stillness wait found still, without a pause: the last read completed
+    /// a frame and ended inside the next update, a frame has completed
+    /// since the picture last changed (`frames_before` is the count then),
+    /// and the last frame showed `last`. Inside an update a terminal shows
+    /// the last frame, so that picture is on display. `None` otherwise.
+    fn repainting_still(&self, last: &Screen, frames_before: u64) -> Option<u64> {
+        let read = self.repainting?;
+        (self.emu_panic.is_none()
+            && self.frames_seen > frames_before
+            && self
+                .frames
+                .back()
+                .is_some_and(|(_, frame)| frame.same_picture(last)))
+        .then_some(read)
     }
 
     /// The stillness wait is over: stop comparing, and drop the copy.
@@ -3301,6 +3341,7 @@ fn reader_loop(
                 // batched into the same write as the probe must not
                 // read as the application having moved past it.
                 state.reads += 1;
+                let frames_before = state.frames_seen;
                 let mut replies: Vec<Vec<u8>> = Vec::new();
                 let mut offset = 0;
                 // At least how many frames the rest of the read completes
@@ -3408,7 +3449,11 @@ fn reader_loop(
                     // stillness wait watching (#899). Inside an open update
                     // a terminal shows the last frame, compared where it
                     // completed.
-                    if !state.emu.in_sync_update() {
+                    if state.emu.in_sync_update() {
+                        state.repainting =
+                            (state.frames_seen > frames_before).then_some(state.reads);
+                    } else {
+                        state.repainting = None;
                         state.watch_picture();
                     }
                 }));
@@ -5436,6 +5481,16 @@ impl Terminal {
     /// and **no synchronized update left open**, and return the screen
     /// that held still. EOF counts as still (nothing more can arrive).
     ///
+    /// One kind of update does not hold the wait: one begun in the last
+    /// read, which completed a frame of the picture that held still, once a
+    /// later read than the first such the wait found has done the same. An application that repaints one picture in DEC 2026
+    /// updates without a pause is inside one at almost every read, and
+    /// inside an update a terminal shows the last frame, so waiting for the
+    /// stream to be found between two timed out on a picture that never
+    /// changed. The screen returned shows the last frame's picture. An
+    /// update left open, never ended or drawn across several reads, is
+    /// waited for as before: no later read completes a frame.
+    ///
     /// The difference from [`wait_idle`](Self::wait_idle) is what resets
     /// the clock: bytes there, *changes* here. An application that rings
     /// the bell, rewrites a cell with the glyph already in it, or answers
@@ -5516,6 +5571,11 @@ impl Terminal {
         // see `watch_from_here`.
         let mut unwatched = true;
         let mut since = guard.last_activity;
+        // The frames completed when the picture last changed, and the first
+        // read since that a look ready to settle found repainting it: see
+        // `repainting_went_on`.
+        let mut frames_before = guard.frames_seen;
+        let mut repainting_first = None;
         let mut seen_generation = guard.generation;
         // When the last snapshot ended and what it cost, so that a costly
         // one puts the next off as `wait_until` puts off its evaluations
@@ -5554,6 +5614,8 @@ impl Terminal {
                 taken = Some((Instant::now(), began.elapsed()));
                 if moved || !now.same_picture(&last) {
                     since = guard.last_activity;
+                    frames_before = guard.frames_seen;
+                    repainting_first = None;
                     owed.clear();
                 }
                 // Always the newest observation, so the screen handed back
@@ -5575,13 +5637,28 @@ impl Terminal {
             // are not waited for: output that never pauses always has some
             // held, and output that changes no cell, a bell rung in a loop,
             // must still settle.
-            if put_off.is_none()
+            //
+            // Outside an update the stream must not have ended inside a
+            // sequence or a character. Inside one that repaints the still
+            // picture it may: what the update has drawn is not on display.
+            // There a look owes the held bytes and notes the read at once,
+            // so that the next look can settle on both.
+            let between_updates =
+                !guard.emu.mid_sequence() && !guard.utf8_pending && !guard.emu.in_sync_update();
+            let settled = put_off.is_none()
                 && held >= quiet
-                && !guard.emu.mid_sequence()
-                && !guard.utf8_pending
-                && !guard.emu.in_sync_update()
-                && self.shared.input_settled(&mut owed)
-            {
+                && if between_updates {
+                    self.shared.input_settled(&mut owed)
+                } else {
+                    guard.emu.in_sync_update()
+                        && guard
+                            .repainting_still(&last, frames_before)
+                            .is_some_and(|read| {
+                                let went_on = repainting_went_on(&mut repainting_first, read);
+                                self.shared.input_settled(&mut owed) && went_on
+                            })
+                };
+            if settled {
                 watch.end(&mut guard);
                 return Ok(last);
             }

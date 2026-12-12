@@ -162,6 +162,34 @@ fn wait_stable_does_not_settle_inside_an_open_synchronized_update() -> termlens:
     Ok(())
 }
 
+/// The same frame repainted without a pause, each time in its own DEC 2026
+/// update, the cursor hidden: nothing on display ever changes, so the wait
+/// settles on it. It settled only where it found the stream between two
+/// updates, and in this output it never is: each write ends one update and
+/// begins and draws the next, so a read that ends where a write does ends
+/// inside an update, and so does every full one, as 45 bytes divides the
+/// 4095 a full read takes on Linux. The wait timed out in every run,
+/// saying the application was inside an unfinished update. Inside an
+/// update a terminal shows the last frame, so an update begun in the read
+/// that ended the last, while the frames go on repainting the picture that
+/// held still, is no reason to wait. The test above still holds: an update
+/// the application leaves open is waited for.
+#[test]
+fn wait_stable_settles_on_one_frame_repainted_without_a_pause() -> termlens::Result<()> {
+    let mut t = emit(&[
+        "--raw",
+        r"\e[?25l\e[?2026h\e[1;1Hhello world    \e[2;1Hgo",
+        "--loop",
+        "--raw",
+        r"\e[?2026l\e[?2026h\e[1;1Hhello world    \e[2;1Hgo",
+    ])?;
+    t.wait_until(|s| s.row_text(1).starts_with("go"))?;
+    let screen = t.wait_stable_for(Duration::from_millis(100), Duration::from_secs(5))?;
+    assert_eq!(screen.row_text(0).trim_end(), "hello world", "{screen}");
+    assert_eq!(screen.row_text(1).trim_end(), "go", "{screen}");
+    Ok(())
+}
+
 /// A terminal that went quiet inside an escape sequence, or a character,
 /// the application never finished is neither idle nor settled, and the
 /// timeout says why (#772). Both waits refused rightly, then said only

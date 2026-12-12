@@ -204,6 +204,17 @@ reads that marker.
   the grid had changed since the last: at 1000x1000 in a debug build a
   `resize` took 605 ms and a `record` 588 ms, and they now take 0.14 ms
   and 4 µs. (#PR)
+- `wait_stable`, `snapshot_after` and `assert_screen_snapshot!` settle on
+  an application that repaints one picture in DEC 2026 updates without a
+  pause. Such output is inside an update at almost every read, and the
+  wait settled only where it found the stream between two, so it timed out
+  saying the application was inside an unfinished update, at 80x24 in a
+  debug build in every run measured. Inside an update a terminal shows the
+  last frame, so an update begun in the last read, which completed a frame
+  of the picture that held still, no longer holds the wait once a later
+  read has done the same, and the screen returned shows that frame's
+  picture. An update left open, never ended or drawn across several reads,
+  is waited for as before. (#PR)
 
 ## [0.11.12] - 2026-12-06
 

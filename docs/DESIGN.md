@@ -506,7 +506,19 @@ screen dump** — a CI log alone answers "what was the app showing?".
 - `wait_stable(quiet)` — resolves when the **picture** has not changed for
   `quiet` — no cell, cursor or size differs between snapshots — under the
   same mid-sequence and open-update conditions as `wait_idle`, and returns
-  the screen that held still. What resets the clock is the difference:
+  the screen that held still. One kind of update does not hold it: one
+  begun in the last read, which completed a frame of the picture that held
+  still, once a later read than the first such the wait found has done the
+  same. An application repainting one picture in updates without a pause
+  is inside one at almost every read end, and the wait, which settled only
+  where it found the stream between two, timed out on it; inside an update
+  a terminal shows the last frame, and the screen returned shows that
+  frame's picture. An update left open, never ended or drawn across
+  several reads, holds it as before: no later read completes a frame. The
+  later read is what tells the two apart: without it, an update left open
+  after a run of frames, begun in the read that ended the last, settled a
+  300x300 wait in one run of five. What resets the clock is the
+  difference:
   bytes for `wait_idle`, changes here. A bell, a cell rewritten with the
   glyph already in it, a query answered — output that changes nothing —
   keeps `wait_idle` from ever seeing silence and is invisible here.
@@ -616,7 +628,7 @@ matching a way of waiting:
 | you waited with | use |
 |---|---|
 | `wait_frame` | the `Screen` it returns — the matched frame, complete by construction |
-| `wait_until` | `wait_idle` or `wait_stable` after it (neither settles while an update is open), then `screen()` |
+| `wait_until` | `wait_idle` or `wait_stable` after it (neither settles while an update is open, but for `wait_stable` inside one begun as a frame of the still picture ended: use the `Screen` it returns), then `screen()` |
 | `snapshot_after` | the `Screen` it returns — predicate, then stillness, in one call |
 | neither | a predicate naming the last thing the app paints, so its truth implies the repaint finished |
 
