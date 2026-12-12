@@ -387,6 +387,15 @@ fn a_send_to_an_application_that_never_reads_returns_by_its_deadline() -> termle
     match outcome {
         // ConPTY took everything: the write never had to give up.
         Ok(()) => {}
+        // ConPTY was still taking bytes in, from a program that never
+        // reads: 803,840 of them in a 1 s deadline when the writer first
+        // wrote 1 KiB at a time. There that says nothing about the
+        // program, and the error must not say it is reading, slowly.
+        Err(Error::Write { what, .. }) if what.contains("still going in") => assert!(
+            what.contains("does not tell an application reading slowly from one that stopped")
+                && !what.contains("is reading its input"),
+            "{what}"
+        ),
         Err(Error::Write { what, .. }) => assert!(what.contains("not reading its input"), "{what}"),
         Err(other) => panic!("a send that cannot be written fails as Error::Write: {other}"),
     }

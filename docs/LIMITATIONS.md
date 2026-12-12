@@ -419,7 +419,10 @@ CHANGELOG entry.
   inside (ConPTY keeps the unfinished sequence to itself, so `wait_idle`
   and `wait_stable` see a terminal that is simply quiet); a timeout's count
   of the input a program left unread (ConPTY keeps typed input on its own
-  side of the pipe); and bytes that are not UTF-8 (Rust's console stdio
+  side of the pipe); whether a send that ran out of time went to a program
+  reading slowly or to one that stopped (ConPTY takes input in whether or
+  not the program reads it, so the error says only that the input was
+  still going in); and bytes that are not UTF-8 (Rust's console stdio
   refuses to write them). The
   tests for each are `#[cfg_attr(windows, ignore = "…")]` with
   the reason in the attribute; the probe that measured all of this is

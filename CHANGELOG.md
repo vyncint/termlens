@@ -198,7 +198,10 @@ reads that marker.
   looked exactly like one that had stopped. It now writes 1 KiB at a
   time, and a send that gives up while the application is still taking
   bytes in says it "is reading its input more slowly than the deadline
-  allows", with how many of its bytes were written. (#907)
+  allows", with how many of its bytes were written. On Windows, where
+  ConPTY takes input in whether or not the application reads it, such a
+  send says only that the input was still going in, and how much went.
+  (#907)
 - `record()` and `resize()` no longer build a snapshot of the whole grid
   to read its size. Each built one under the lock the reader needs, when
   the grid had changed since the last: at 1000x1000 in a debug build a

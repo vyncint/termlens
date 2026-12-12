@@ -162,7 +162,10 @@ written in one piece said nothing until all of it was in, so one to an
 application reading slowly failed blaming it for not reading at all. A
 send that gives up while the writer still got further in the last quarter
 of the wait says the application reads more slowly than the deadline
-allows, and how many of its bytes were written.
+allows, and how many of its bytes were written. Not on Windows: ConPTY
+takes input in whether or not the application reads it (a program that
+never read took 800 KB in a second), so there the send says only that the
+input was still going in, and how much went.
 
 The thread writes through a duplicate of the master, so that the PTY
 layer's own writer can stay with the terminal and close under the

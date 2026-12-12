@@ -3269,6 +3269,33 @@ fn writer_loop(
     }
 }
 
+/// What a send that gave up at its deadline says when its bytes were still
+/// going in: `written` of `total` in `waited`. On Unix a terminal's input
+/// queue, once full, takes bytes in only as the application reads them, so
+/// bytes still going in mean the application is reading, slowly. ConPTY
+/// reads its input pipe whether or not the application reads (#149): a
+/// program that never read took 800 KB in a second there. So on Windows
+/// the same observation says nothing about the application, and the
+/// message does not claim it is reading.
+fn still_going_in(written: usize, total: usize, waited: Duration) -> String {
+    if cfg!(windows) {
+        format!(
+            "the input was still going in when the deadline came — {written} of {total} \
+             bytes were written in {waited:?}; ConPTY takes input in whether or not the \
+             application reads it, so this does not tell an application reading slowly \
+             from one that stopped; what was not written stays queued and is written on \
+             in order"
+        )
+    } else {
+        format!(
+            "the application is reading its input more slowly than the deadline allows — \
+             {written} of {total} bytes were written in {waited:?}, and it was still taking \
+             them in; what was not written stays queued and reaches the application as it \
+             reads"
+        )
+    }
+}
+
 /// Write `bytes` [`WRITE_CHUNK`] at a time, then flush, telling `progress`
 /// after each piece how many are written in all and how many that piece
 /// held.
@@ -3789,7 +3816,9 @@ impl Terminal {
     /// released the terminal, or it stopped reading its input, or reads it
     /// more slowly than the deadline allows, and the write gave up at the
     /// terminal's deadline rather than blocking forever; the error says
-    /// which, and for a slow reader how many bytes went. A
+    /// which, and for a slow reader how many bytes went (on Windows, where
+    /// ConPTY takes input in whether or not the application reads it, only
+    /// that the input was still going in, and how much went). A
     /// write still blocked when the child releases the terminal fails then,
     /// naming the exit, rather than at the deadline. The error embeds the
     /// screen, so a CI log shows what the application was displaying when
@@ -4653,13 +4682,10 @@ impl Terminal {
                 if busy()
                     && progressed.is_some_and(|at| at.elapsed() <= (waited / 4).max(ACK_FLOOR)) =>
             {
-                Err(format!(
-                    "the application is reading its input more slowly than the deadline \
-                     allows — {} of {} bytes were written in {waited:?}, and it was still \
-                     taking them in; what was not written stays queued and reaches the \
-                     application as it reads",
+                Err(still_going_in(
                     written.load(Ordering::Relaxed),
-                    bytes.len()
+                    bytes.len(),
+                    waited,
                 ))
             }
             Err(mpsc::RecvTimeoutError::Timeout) if busy() => Err(format!(
