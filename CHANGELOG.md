@@ -199,6 +199,11 @@ reads that marker.
   time, and a send that gives up while the application is still taking
   bytes in says it "is reading its input more slowly than the deadline
   allows", with how many of its bytes were written. (#PR)
+- `record()` and `resize()` no longer build a snapshot of the whole grid
+  to read its size. Each built one under the lock the reader needs, when
+  the grid had changed since the last: at 1000x1000 in a debug build a
+  `resize` took 605 ms and a `record` 588 ms, and they now take 0.14 ms
+  and 4 µs. (#PR)
 
 ## [0.11.12] - 2026-12-06
 

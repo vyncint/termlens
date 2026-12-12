@@ -1900,6 +1900,21 @@ impl EmuState {
         screen
     }
 
+    /// The grid's size as `(cols, rows)`, as a snapshot reports it, without
+    /// building one: a snapshot copies every cell, and `record` and `resize`
+    /// built one under this lock to read two numbers, 600 ms at 1000x1000
+    /// in a debug build. Once the emulator has panicked it is never called
+    /// again (#211), and the size is the frozen screen's.
+    fn size(&self) -> (u16, u16) {
+        if self.emu_panic.is_some() {
+            if let Some((_, screen)) = &self.snapshot_cache {
+                return screen.size();
+            }
+        }
+        let (rows, cols) = self.emu.size();
+        (cols, rows)
+    }
+
     /// Build a snapshot and stamp on the state the emulator does not own.
     ///
     /// After the emulator has panicked this returns the last screen taken
@@ -3673,7 +3688,7 @@ impl Terminal {
             .map(|since_epoch| since_epoch.as_secs());
         let (term, size) = self.shared.mutate(|shared| {
             shared.recorders.push(Arc::clone(&state));
-            (shared.term_name.clone(), shared.snapshot().size())
+            (shared.term_name.clone(), shared.size())
         });
         Recorder {
             state,
@@ -5935,7 +5950,7 @@ impl Terminal {
             if let Some(failure) = state.emulator_failure() {
                 return Err(failure);
             }
-            let (old_cols, old_rows) = state.snapshot().size();
+            let (old_cols, old_rows) = state.size();
             // A resize to the size the grid already has is a true no-op, and
             // it has to be one: TIOCSWINSZ raises SIGWINCH only when a
             // dimension actually changes, so the application is never told
@@ -7222,6 +7237,38 @@ mod tests {
         fn set_size(&mut self, rows: u16, cols: u16) {
             self.inner.set_size(rows, cols);
         }
+    }
+
+    /// `record` and `resize` read the grid's size without building a
+    /// snapshot of it. Each built one under the lock the reader needs, to
+    /// read two numbers: 600 ms at 1000x1000 in a debug build. A snapshot
+    /// is cached until the grid changes, and a resize changes it, so the
+    /// second resize and the recorder after it each found no snapshot to
+    /// reuse and built one.
+    #[cfg(unix)]
+    #[test]
+    fn record_and_resize_build_no_snapshot_to_read_the_size() -> crate::Result<()> {
+        use std::time::Duration;
+
+        let snapshots = counting_next_spawn();
+        let mut t = crate::Terminal::builder()
+            .size(40, 10)
+            .timeout(Duration::from_secs(10))
+            .args(["-c", "stty -echo; printf ready; exec sleep 60"])
+            .spawn("sh")?;
+        t.wait_until(|s| s.contains("ready"))?;
+        let before = snapshots.load(Ordering::SeqCst);
+        t.resize(50, 12)?;
+        t.resize(60, 14)?;
+        let recorder = t.record();
+        assert_eq!(
+            snapshots.load(Ordering::SeqCst),
+            before,
+            "a snapshot was built to read the size"
+        );
+        drop(recorder);
+        assert_eq!(t.screen().size(), (60, 14));
+        Ok(())
     }
 
     /// The next spawn on this thread counts the snapshots taken of its
