@@ -318,7 +318,9 @@ impl Vt100Emulator {
     /// that every row it pushed out was blank. The cap is on the scroll,
     /// not on the line feeds, which first walk the cursor down to the
     /// margin: capped there, an image taller than the screen scrolled it by
-    /// that walk too little (#765).
+    /// that walk too little (#765). The rows a sixel image scrolls in are
+    /// filled with the colours in force, as xterm fills them; kitty's are
+    /// left default, as kitty leaves them.
     ///
     /// Past the bottom margin of a scroll region, kitty does not leave the
     /// cursor on the margin, as line feeds do: `screen_handle_graphics_command`
@@ -350,6 +352,22 @@ impl Vt100Emulator {
                 bytes.extend_from_slice(format!("\x1b[{}C", x - u32::from(col)).as_bytes());
             }
             _ => {}
+        }
+        if across.is_none() && self.colours_in_force() {
+            // xterm scrolls a sixel image's rows in with `xtermScroll`
+            // (graphics_sixel.c 329 and 855), which fills them with the
+            // colours in force, as a line feed's scroll is filled (#818);
+            // they were left default. kitty clears the rows its image
+            // scrolls in to the default (`INDEX_UP`), as vt100 leaves them.
+            for _ in 0..down {
+                let scrolls = self.scrolls_at_line_feed();
+                self.feed(b"\n");
+                if scrolls {
+                    let bottom = self.tracker.bottom_margin();
+                    self.fill_rows(bottom, bottom);
+                }
+            }
+            return;
         }
         self.feed(&bytes);
         // Where kitty leaves it, clamped to the screen: the line feeds above
@@ -6191,6 +6209,40 @@ mod tests {
             (image.id(), image.chunks(), image.at()),
             (Some(5), 2, (0, 0))
         );
+    }
+
+    /// The rows a sixel image scrolls in are filled with the colours in
+    /// force, as xterm's `xtermScroll` fills them (graphics_sixel.c 329
+    /// and 855) and as a line feed's scroll is filled (#818): they were
+    /// left default. kitty's are left default, as kitty clears them. On
+    /// 10x6 with 10x20 cells, a 45-pixel sixel from the bottom row scrolls
+    /// two rows in; in a region, the region's bottom row. Whole and split
+    /// at every byte.
+    #[test]
+    fn the_rows_a_sixel_image_scrolls_in_take_the_colours_in_force() {
+        let sixel = "\x1bP0;1q\"1;1;10;45#1~~~~-~~~~\x1b\\X";
+        let kitty = "\x1b_Ga=T,f=24,s=1,v=1,c=1,r=3;AAAA\x1b\\X";
+        for (support, image, place, styles) in [
+            (
+                Graphics::Sixel,
+                sixel,
+                "\x1b[6;1H",
+                "4: 0-9 bg=4\n5: 0-9 bg=4",
+            ),
+            (
+                Graphics::Sixel,
+                sixel,
+                "\x1b[2;4r\x1b[4;1H",
+                "2: 0-9 bg=4\n3: 0-9 bg=4",
+            ),
+            (Graphics::Kitty, kitty, "\x1b[6;1H", "5: 1 bg=4"),
+        ] {
+            let stream = format!("{place}\x1b[44m{image}\x1b[0m");
+            let emu = graphics_emu_bytewise(support, 6, 10, stream.as_bytes());
+            let text = emu.snapshot().with_styles().to_string();
+            let styles_block = text.split("\n\nstyles:\n").nth(1).unwrap();
+            assert_eq!(styles_block.trim_end(), styles, "{support:?} {place:?}");
+        }
     }
 
     #[test]

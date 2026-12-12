@@ -82,6 +82,13 @@ reads that marker.
   application sets, xterm's default: reset, set and reset. It answered
   `0`, not recognized, for all of them. A test that expected
   `^[[20;0$y` should expect `^[[20;2$y`, and so on. (#PR)
+- The rows a sixel image scrolls in are filled with the colours in
+  force, as xterm fills them and as a line feed's scroll has been filled
+  since #818. They were left in the default colours: after `CSI 44 m`,
+  a sixel three rows tall drawn on the bottom row left the two rows it
+  scrolled in default. A kitty image's rows stay default, as kitty
+  leaves them. A test that expected default rows there should expect
+  the colours in force. (#PR)
 
 ## [0.11.12] - 2026-12-06
 
