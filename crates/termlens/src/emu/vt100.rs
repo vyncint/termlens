@@ -2567,10 +2567,10 @@ impl Emulator for Vt100Emulator {
         super::lookahead::frame_ends_ahead(bytes)
     }
 
-    fn keep_picture(&mut self) {
+    fn keep_picture(&mut self, whole: bool) {
         self.kept = Some(Picture::keep(
             self.parser.screen(),
-            self.shadow.screen(),
+            whole.then(|| self.shadow.screen()),
             size(self.parser.screen()),
             self.picture_cursor(),
             &self.hot_rows,
@@ -2583,14 +2583,15 @@ impl Emulator for Vt100Emulator {
     }
 
     fn picture_changed(&mut self, whole: bool) -> bool {
-        let Some(kept) = &self.kept else {
+        let cursor = self.picture_cursor();
+        let Some(kept) = &mut self.kept else {
             return false;
         };
         let change = kept.differs(
             self.parser.screen(),
             self.shadow.screen(),
             size(self.parser.screen()),
-            self.picture_cursor(),
+            cursor,
             whole,
         );
         if let Some(Change::Row(row)) = change {

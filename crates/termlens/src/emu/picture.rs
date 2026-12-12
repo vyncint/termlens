@@ -6,7 +6,7 @@
 //! still. A snapshot converts every cell, far too costly to take at every
 //! read, and so is reading the grid a cell at a time: vt100 finds each
 //! cell's row by walking its scrollback. What it reads fast is a whole
-//! row at a time, in its own rendering of the row. So a look keeps every
+//! row at a time, in its own rendering of the row. So the copy holds every
 //! row of the grid and of the shadow in that rendering, and comparing
 //! renders the live rows again, stopping at the first that differs. A row
 //! renders from its cells alone (wrapping is left out), so a picture that
@@ -18,6 +18,18 @@
 //! in `terminal.rs`). At every read it compares the size, the cursor and
 //! a few rows kept cell by cell: the cursor's row, where an application
 //! that animates usually draws, and the last rows a change was found in.
+//!
+//! A look that found the picture still copies every row as well, since
+//! whole comparisons will follow. One that found it changing keeps only
+//! what the cheap comparison reads, and every row is rendered for the copy
+//! at the first whole comparison after it, if the cheap one has found
+//! nothing by then: output that changes at every read, a paint, is found
+//! changed by the cheap one first, and rendering the whole grid at each
+//! look for nothing slowed a settle through the largest paint by a fifth.
+//! A change the cheap comparison cannot see, made before that first whole
+//! one, becomes part of the copy: a look finds it if it stays, as it
+//! would have, and one undone before then is missed, as one undone
+//! between any two whole comparisons is.
 //!
 //! It reads what `Screen::same_picture` compares: the cells of the grid
 //! on display (text, width and style; the second column of a wide
@@ -47,9 +59,9 @@ pub(super) struct Picture {
     size: (u16, u16),
     /// `(row, col, visible)`, as a snapshot reports it.
     cursor: (u16, u16, bool),
-    /// Each row of the grid, then of the shadow, as [`rendered`] renders it.
-    primary: Vec<String>,
-    shadow: Vec<String>,
+    /// Each row of the grid, then of the shadow, as [`rendered`] renders it:
+    /// `None` until the first whole comparison renders them.
+    whole: Option<(Vec<String>, Vec<String>)>,
     /// Rows of the grid kept cell by cell, to compare at every read.
     rows: Vec<(u16, Vec<Option<Cell>>)>,
 }
@@ -94,11 +106,13 @@ fn first_different(screen: &Screen, kept: &[String]) -> Option<u16> {
 }
 
 impl Picture {
-    /// Copy the picture on display, with `watched` rows, in-range ones,
-    /// kept cell by cell besides the cursor's.
+    /// Copy the size, the cursor and the cursor's row of the picture on
+    /// display, with `watched` rows, in-range ones, kept cell by cell
+    /// besides the cursor's. Every row too, given the `shadow`; without
+    /// it, every row is copied by the first whole [`differs`](Self::differs).
     pub(super) fn keep(
         primary: &Screen,
-        shadow: &Screen,
+        shadow: Option<&Screen>,
         size: (u16, u16),
         cursor: (u16, u16, bool),
         watched: &[u16],
@@ -113,8 +127,7 @@ impl Picture {
         Self {
             size,
             cursor,
-            primary: rendered(primary).collect(),
-            shadow: rendered(shadow).collect(),
+            whole: shadow.map(|shadow| (rendered(primary).collect(), rendered(shadow).collect())),
             rows: kept
                 .into_iter()
                 .map(|row| (row, row_cells(primary, row, cols)))
@@ -124,9 +137,11 @@ impl Picture {
 
     /// Where the picture on display differs from this one, if it does:
     /// the size, the cursor and the rows kept cell by cell, and with
-    /// `whole` every row, up to the first that differs.
+    /// `whole` every row, up to the first that differs. The first `whole`
+    /// that finds none of those different copies every row instead, and
+    /// finds no difference.
     pub(super) fn differs(
-        &self,
+        &mut self,
         primary: &Screen,
         shadow: &Screen,
         size: (u16, u16),
@@ -146,8 +161,12 @@ impl Picture {
         if !whole {
             return None;
         }
-        first_different(primary, &self.primary)
-            .or_else(|| first_different(shadow, &self.shadow))
+        let Some((kept_primary, kept_shadow)) = &self.whole else {
+            self.whole = Some((rendered(primary).collect(), rendered(shadow).collect()));
+            return None;
+        };
+        first_different(primary, kept_primary)
+            .or_else(|| first_different(shadow, kept_shadow))
             .map(Change::Row)
     }
 }
@@ -169,11 +188,39 @@ mod tests {
         emu
     }
 
+    /// Keep a copy of every row, as a look that found the picture still
+    /// does.
+    fn keep(emu: &mut Vt100Emulator) {
+        emu.keep_picture(true);
+    }
+
+    /// A look that found the picture changing copies the cheap
+    /// comparison's part of it, and every row only at the first whole
+    /// comparison: a change outside the cursor's row made before then is
+    /// part of the copy, found once it is undone.
+    #[test]
+    fn every_row_is_copied_at_the_first_whole_comparison() {
+        let mut emu = emu_with(b"\x1b[?25l\x1b[Hone\x1b[3;1Hthree\x1b[3;1H");
+        emu.keep_picture(false);
+        feed(&mut emu, b"\x1b[HONE\x1b[3;1H");
+        assert!(!emu.picture_changed(true), "copied with the change");
+        assert!(!emu.picture_changed(true), "the copy holds it");
+        feed(&mut emu, b"\x1b[Hone\x1b[3;1H");
+        assert!(emu.picture_changed(true), "undone, against the copy");
+
+        // A change the cheap comparison finds is found at the first whole
+        // one too, before any row is copied.
+        let mut emu = emu_with(b"\x1b[?25l\x1b[Hone\x1b[3;1Hthree\x1b[3;1H");
+        emu.keep_picture(false);
+        feed(&mut emu, b"\x1b[3;1HTHREE\x1b[3;1H");
+        assert!(emu.picture_changed(true), "the cursor's row");
+    }
+
     #[test]
     fn with_no_copy_kept_nothing_has_changed() {
         let mut emu = emu_with(b"one");
         assert!(!emu.picture_changed(true));
-        emu.keep_picture();
+        keep(&mut emu);
         feed(&mut emu, b" two");
         assert!(emu.picture_changed(true));
         emu.forget_picture();
@@ -183,7 +230,7 @@ mod tests {
     #[test]
     fn an_identical_repaint_is_no_change_and_a_change_shows_until_undone() {
         let mut emu = emu_with(b"\x1b[Hhello \xe4\xb8\xad");
-        emu.keep_picture();
+        keep(&mut emu);
         feed(&mut emu, b"\x1b[Hhello \xe4\xb8\xad");
         assert!(!emu.picture_changed(true), "the same text over itself");
         feed(&mut emu, b"\x1b[HJello \xe4\xb8\xad");
@@ -203,7 +250,7 @@ mod tests {
             "\x1b[2;1H\x1b[44m\x1b[K\x1b[m",
         ] {
             let mut emu = emu_with(b"\x1b[HX\x1b[2;1H");
-            emu.keep_picture();
+            keep(&mut emu);
             feed(&mut emu, change.as_bytes());
             assert!(emu.picture_changed(true), "{change:?}");
         }
@@ -212,12 +259,12 @@ mod tests {
     #[test]
     fn the_cursor_counts_only_while_it_is_shown() {
         let mut emu = emu_with(b"\x1b[?25lx");
-        emu.keep_picture();
+        keep(&mut emu);
         feed(&mut emu, b"\x1b[3;5H");
         assert!(!emu.picture_changed(true), "a hidden cursor moved");
         feed(&mut emu, b"\x1b[?25h");
         assert!(emu.picture_changed(true), "the cursor shown");
-        emu.keep_picture();
+        keep(&mut emu);
         feed(&mut emu, b"\x1b[3;6H");
         assert!(emu.picture_changed(true), "a shown cursor moved");
     }
@@ -227,23 +274,23 @@ mod tests {
     #[test]
     fn the_cheap_comparison_watches_the_cursor_row_and_learns_others() {
         let mut emu = emu_with(b"\x1b[?25l\x1b[Hone\x1b[3;1Hthree\x1b[3;1H");
-        emu.keep_picture();
+        keep(&mut emu);
         feed(&mut emu, b"\x1b[3;1HTHREE\x1b[3;1H");
         assert!(emu.picture_changed(false), "the cursor's row");
 
         let mut emu = emu_with(b"\x1b[?25l\x1b[Hone\x1b[3;1Hthree\x1b[3;1H");
-        emu.keep_picture();
+        keep(&mut emu);
         feed(&mut emu, b"\x1b[HONE\x1b[3;1H");
         assert!(
             !emu.picture_changed(false),
             "another row is not watched yet"
         );
         assert!(emu.picture_changed(true), "the whole picture");
-        emu.keep_picture();
+        keep(&mut emu);
         feed(&mut emu, b"\x1b[Hone\x1b[3;1H");
         assert!(emu.picture_changed(false), "the row found is watched now");
         emu.forget_picture();
-        emu.keep_picture();
+        keep(&mut emu);
         feed(&mut emu, b"\x1b[HONE\x1b[3;1H");
         assert!(!emu.picture_changed(false), "forgotten with the copy");
     }
@@ -251,7 +298,7 @@ mod tests {
     #[test]
     fn a_new_size_is_a_change() {
         let mut emu = emu_with(b"x");
-        emu.keep_picture();
+        keep(&mut emu);
         emu.set_size(5, 12);
         assert!(emu.picture_changed(true));
     }
@@ -317,7 +364,7 @@ mod tests {
             feed(&mut emu, stream(8).as_bytes());
             for _ in 0..4 {
                 let before = emu.snapshot();
-                emu.keep_picture();
+                keep(&mut emu);
                 let more = stream(3);
                 feed(&mut emu, more.as_bytes());
                 let after = emu.snapshot();

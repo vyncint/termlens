@@ -1981,10 +1981,14 @@ impl EmuState {
     /// A stillness wait is about to let the reader run again: keep the
     /// picture it last looked at, unchanged since as the wait held the
     /// lock, and watch for another until it looks again. Kept only then,
-    /// so a wait that settles on its first look keeps nothing.
-    fn watch_from_here(&mut self) {
+    /// so a wait that settles on its first look keeps nothing. Every row is
+    /// copied at once when the look found the picture `still`; when it
+    /// found it changing, the cheap comparison usually finds the next
+    /// change before any whole one, and every row is copied only at the
+    /// first whole one (see `emu/picture.rs`).
+    fn watch_from_here(&mut self, still: bool) {
         if self.emu_panic.is_none() {
-            self.emu.keep_picture();
+            self.emu.keep_picture(still);
             self.watch = Watch::Armed;
         }
     }
@@ -5594,9 +5598,11 @@ impl Terminal {
         // counts, exactly as silence before a `wait_idle` does.
         let began = Instant::now();
         let mut last = guard.snapshot();
-        // A look whose picture the reader has not been set to watch yet:
-        // see `watch_from_here`.
+        // A look whose picture the reader has not been set to watch yet,
+        // and whether that look found the picture still: see
+        // `watch_from_here`.
         let mut unwatched = true;
+        let mut still = true;
         let mut since = guard.last_activity;
         // The frames completed when the picture last changed, and the first
         // read since that a look ready to settle found repainting it: see
@@ -5639,7 +5645,8 @@ impl Terminal {
                 let moved = guard.moved();
                 unwatched = true;
                 taken = Some((Instant::now(), began.elapsed()));
-                if moved || !now.same_picture(&last) {
+                still = !moved && now.same_picture(&last);
+                if !still {
                     since = guard.last_activity;
                     frames_before = guard.frames_seen;
                     repainting_first = None;
@@ -5739,7 +5746,7 @@ impl Terminal {
             .min(deadline - now)
             .max(Duration::from_millis(1));
             if std::mem::take(&mut unwatched) {
-                guard.watch_from_here();
+                guard.watch_from_here(still);
             }
             guard = self.shared.wait_timeout(guard, sleep);
         }
@@ -6951,7 +6958,7 @@ mod tests {
         fn updates_begun(&self) -> u64 {
             0
         }
-        fn keep_picture(&mut self) {}
+        fn keep_picture(&mut self, _whole: bool) {}
         fn forget_picture(&mut self) {}
         fn picture_changed(&mut self, _whole: bool) -> bool {
             false
@@ -7036,9 +7043,9 @@ mod tests {
             self.called();
             self.inner.frame_ends_ahead(bytes)
         }
-        fn keep_picture(&mut self) {
+        fn keep_picture(&mut self, whole: bool) {
             self.called();
-            self.inner.keep_picture();
+            self.inner.keep_picture(whole);
         }
         fn forget_picture(&mut self) {
             self.called();
@@ -7317,8 +7324,8 @@ mod tests {
         fn frame_ends_ahead(&self, bytes: &[u8]) -> u64 {
             self.inner.frame_ends_ahead(bytes)
         }
-        fn keep_picture(&mut self) {
-            self.inner.keep_picture();
+        fn keep_picture(&mut self, whole: bool) {
+            self.inner.keep_picture(whole);
         }
         fn forget_picture(&mut self) {
             self.inner.forget_picture();

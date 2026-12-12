@@ -552,7 +552,12 @@ screen dump** — a CI log alone answers "what was the app showing?".
   cell by cell, the cursor's row and the last rows a change was found
   in. The whole picture, up to the first row that differs, is compared
   only once three times what the last whole comparison cost has passed,
-  so comparing takes at most a quarter of the reader's time. Compared at
+  so comparing takes at most a quarter of the reader's time. A look that
+  found the picture changing copies every row only at the first whole
+  comparison after it, if the cheap one has found nothing by then: in
+  output that changes at every read, a paint, the cheap comparison finds
+  the next change first, and copying the whole grid at every look slowed
+  a settle through a 1000x1000 paint by a fifth. Compared at
   every read, a 300x300 grid in a debug build slowed the reader until
   its reads of output that never pauses were all full, all one length,
   and all ended inside the same escape sequence, so the wait never found
