@@ -30,7 +30,7 @@ reads that marker.
   under its quantifier. `regex::escape` of decomposed text still matches
   the composed text on screen, and a flag given inline still applies. A
   test that expected 0.11.12's match of such a pattern should expect the
-  match the pattern makes on the row as written, as in 0.11.11. (#PR)
+  match the pattern makes on the row as written, as in 0.11.11. (#904)
 - A sixel colour definition xterm refuses drops the byte that ends it, as
   xterm's data error does, and a definition with more than five
   parameters, or one left empty, is refused. `#1;2;150;0;0~~~` paints two
@@ -43,12 +43,12 @@ reads that marker.
   that moves the cursor past the image skips the dropped byte too, so a
   `-` dropped that way ends no band. A test that expected the column
   after a refused definition, or the colour of a six-parameter one,
-  should expect neither. (#PR)
+  should expect neither. (#904)
 - `to_html` draws no underline or strikethrough under a concealed run,
   as `to_svg` draws none and xterm, which draws a concealed cell with the
   background as its foreground, shows none: the run was blanks with a
   `text-decoration` line under them. A test that expected
-  `text-decoration` on a concealed span should expect none. (#PR)
+  `text-decoration` on a concealed span should expect none. (#904)
 - `termlens diff` and `termlens render` keep a screen's last row when it
   reads like an `inspect` trailer (`--- exited: exit code 0 ---`) but is
   one of the rows the header declares. They dropped it as the trailer a
@@ -57,7 +57,7 @@ reads that marker.
   terminal, `diff` called two screens that differ only in that row the
   same (exit 0), and `render` drew the row blank. A trailer past the
   declared rows, where 0.10 printed it, is still dropped. A script that
-  expected `diff` to exit 0 on such a pair should expect 1. (#PR)
+  expected `diff` to exit 0 on such a pair should expect 1. (#904)
 
 ### Fixed
 
@@ -68,7 +68,7 @@ reads that marker.
   some (#849) and then said any other line was an error. They also say
   what overlapping spans mean: the later span's style replaces the
   earlier one's for the cells they share, so `0: 0-1 bold; 1 italic`
-  reads column 1 as italic only. The reader is unchanged. (#PR)
+  reads column 1 as italic only. The reader is unchanged. (#904)
 - `termlens render --out PATH` leaves a file already at PATH as it was
   when the write fails, as `--help` and the CLI README promise. It
   truncated PATH and then wrote, so a full disk or a file size limit left
@@ -76,18 +76,18 @@ reads that marker.
   writes a file beside PATH and renames it over PATH once whole, keeping
   an existing file's permissions and replacing a symbolic link's target,
   not the link. A device or a pipe (`/dev/stdout`), or a directory that
-  takes no new file, is written in place as before. (#PR)
+  takes no new file, is written in place as before. (#904)
 - The report action's summary says a relative artifact directory went
   unsearched whenever one is given, as its README says, not only when
   nothing at all was found (#712). A failing run that left a `.snap.new`,
   found from the workspace root, and screens in a crate's relative
   `TERMLENS_ARTIFACT_DIR` showed the one and said nothing of the others
-  but the step's warning. (#PR)
+  but the step's warning. (#904)
 - STABILITY.md's list of the methods whose `regex::Regex` parameter
   follows `regex`'s major version names `wait_until_matches_for`, which
   takes one as `wait_until_matches` does; the list ends "and nothing else
   is delegated", so by its letter that parameter was termlens's own
-  promise. A test now holds the list to the library's signatures. (#PR)
+  promise. A test now holds the list to the library's signatures. (#904)
 
 ## [0.11.12] - 2026-12-06
 
