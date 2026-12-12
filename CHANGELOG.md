@@ -31,6 +31,19 @@ reads that marker.
   the composed text on screen, and a flag given inline still applies. A
   test that expected 0.11.12's match of such a pattern should expect the
   match the pattern makes on the row as written, as in 0.11.11. (#PR)
+- A sixel colour definition xterm refuses drops the byte that ends it, as
+  xterm's data error does, and a definition with more than five
+  parameters, or one left empty, is refused. `#1;2;150;0;0~~~` paints two
+  columns, not three; `#1;2;100;0;0;7` no longer redefines register 1;
+  and a `#` that ends a refused definition selects nothing, so the
+  digits after it are stray and the register the refused one named
+  paints. Whitespace inside the parameters is skipped, as xterm skips it,
+  and an HLS definition out of range (hue over 360) is refused like any
+  other rather than failing the decode with `Unsupported`. The height
+  that moves the cursor past the image skips the dropped byte too, so a
+  `-` dropped that way ends no band. A test that expected the column
+  after a refused definition, or the colour of a six-parameter one,
+  should expect neither. (#PR)
 
 ## [0.11.12] - 2026-12-06
 

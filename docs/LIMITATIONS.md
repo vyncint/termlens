@@ -230,7 +230,11 @@ CHANGELOG entry.
   0.11.11 did not record `P2`, and its sixels decode as `P2 = 0`. Every
   pixel, painted or filled, decodes in its register's colour as the data
   leaves it, as xterm draws it: a register redefined after painting
-  recolours what it painted.
+  recolours what it painted. A colour definition xterm refuses (other
+  than five parameters, one left empty, a component out of range, or a
+  colour space other than HLS and RGB) leaves the register as it was and
+  drops the byte that ended it, as xterm does; one in HLS that xterm
+  accepts is reported unsupported rather than converted.
 - **The cursor moves past an image as the declared terminal moves it**,
   and only as far as the escape says. A `Graphics::Kitty` terminal moves
   it for a placement whose size in cells is known: from `c=` and `r=`, or
