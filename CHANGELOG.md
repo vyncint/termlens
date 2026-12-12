@@ -70,6 +70,11 @@ reads that marker.
   xterm, which decodes UTF-8 first and ignores a C1 control that came
   from it, draws nothing until the `ESC \`. A test that expected that
   text on the grid should expect none. (#PR)
+- A dynamic-colour string with an empty parameter among its questions,
+  `OSC 10;?;` or `OSC 10;;?`, is no longer listed by `unsupported()`.
+  It was answered and listed (#833 exempted only a list of `?`), where an
+  empty parameter sets nothing, in xterm as in termlens. A test that
+  expected the entry should expect none. (#PR)
 
 ## [0.11.12] - 2026-12-06
 

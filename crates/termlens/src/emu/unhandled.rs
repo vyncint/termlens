@@ -657,12 +657,16 @@ impl Callbacks for Unhandled {
         self.icon_name = false;
         let colour_query = match params.first() {
             // The dynamic colours, 10 to 19, when every parameter after the
-            // code asks for one: the responder answers 10 and 11 and names
-            // the rest, as `seq.rs` reads the list (#691, #833). A
+            // code asks for one or is empty: the responder answers 10 and 11
+            // and names the rest, as `seq.rs` reads the list (#691, #833),
+            // and an empty one sets nothing, in xterm's
+            // `ChangeColorsRequest` (misc.c 3685-3694) as here, but moves
+            // the next to the colour after: `10;;?` asks for 11. Only `?`
+            // counted, so `10;?;` and `10;;?` were answered and listed. A
             // parameter that sets a colour is honoured by nobody, and keeps
             // the string here.
             Some(&[b'1', b'0'..=b'9']) => {
-                params.len() >= 2 && params[1..].iter().all(|p| *p == b"?")
+                params.len() >= 2 && params[1..].iter().all(|p| *p == b"?" || p.is_empty())
             }
             Some(&b"4") => cut.map_or_else(
                 || matches!(params.last(), Some(&b"?")),
@@ -992,6 +996,13 @@ mod tests {
             (&b"\x1b]10;?;?\x07"[..], Vec::<&str>::new()),
             (&b"\x1b]17;?\x07"[..], Vec::<&str>::new()),
             (&b"\x1b]13;?;?;?\x07"[..], Vec::<&str>::new()),
+            // An empty parameter sets nothing, in xterm as here, and moves
+            // the next to the colour after: `10;;?` asks for 11. These were
+            // answered and listed.
+            (&b"\x1b]10;?;\x07"[..], Vec::<&str>::new()),
+            (&b"\x1b]10;;?\x07"[..], Vec::<&str>::new()),
+            (&b"\x1b]10;;\x07"[..], Vec::<&str>::new()),
+            (&b"\x1b]10;;#ff0000\x07"[..], vec!["^[]10;;#ff0000"]),
             // xterm reads these as a set and a query, one colour each. The
             // responder answers the query, and the set, honoured by
             // nobody, keeps the string in the record.
