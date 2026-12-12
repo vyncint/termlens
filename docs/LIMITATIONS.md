@@ -119,7 +119,8 @@ CHANGELOG entry.
   in the last column, xterm keeps the cursor on that column with the wrap
   pending. `CUU`, `CUD`, `VPA`, `CUB`, `BS`, `ICH`, `DCH`, `RI`, a line
   feed and the erases cancel the wrap and work from that column, and
-  `HT`, `CHT` and a resize keep it, here as there (#809, #814). The
+  `HT`, `CHT` and a resize keep it, here as there (#809, #814), as do
+  `HTS` and `TBC`, which set and clear the stop at that column. The
   backend holds a pending wrap only as the column past the last, so five
   cases differ from xterm. `CBT` lands on its stop with no wrap pending,
   where xterm keeps the wrap pending there and the next character starts

@@ -219,6 +219,8 @@ impl TabStops {
 
     /// `HTS`: a stop at `col`. Out-of-range columns are dropped rather than
     /// clamped — clamping would set a stop the application did not ask for.
+    /// The emulator hands over the last column for a cursor pending wrap,
+    /// which is where xterm's cursor is then.
     fn set(&mut self, col: u16) {
         if let Some(stop) = self.stops.get_mut(usize::from(col)) {
             *stop = true;

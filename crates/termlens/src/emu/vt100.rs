@@ -429,10 +429,7 @@ impl Vt100Emulator {
     /// nothing and only moves the cursor.
     fn apply_tabs(&mut self, op: TabOp, before: &[u8], last: &[u8]) {
         self.feed_staged(before);
-        // The *raw* column, not the clamped one a snapshot reports: `HTS`
-        // at the right margin is dropped by `TabStops::set`, on purpose —
-        // clamping it would set a stop the application never asked for,
-        // and that stop outlives the wrap once the grid is widened.
+        // vt100's raw column, which is past the last one at a pending wrap.
         let screen = self.parser.screen();
         let (col, cols) = (screen.cursor_position().1, size(screen).1);
         // At a pending wrap xterm's cursor is on the last column with the
@@ -452,11 +449,12 @@ impl Vt100Emulator {
             }
             return;
         }
-        let col = if matches!(op, TabOp::Back(_)) {
-            col.min(cols - 1)
-        } else {
-            col
-        };
+        // `HTS` and `TBC` act on the cursor's column, which at a pending
+        // wrap is the last one in xterm (`TabSet` and `TabClear` of
+        // `cur_col`, charproc.c 5456 and 4301). Given vt100's column past
+        // it, they set or cleared no stop, so a stop set there was missing
+        // once the grid was widened, and one cleared there was kept.
+        let col = col.min(cols - 1);
         let target = self.tracker.tab_op(op, col);
         self.feed_staged(last);
         if let Some(target) = target {
@@ -6505,6 +6503,30 @@ mod tests {
         // … and the columns the grid did not have get the default pattern.
         feed_all(&mut emu, b"\x1b[25G\t");
         assert_eq!(emu.snapshot().cursor().1, 32);
+    }
+
+    /// `HTS` and `TBC` at a pending wrap act on the last column, where
+    /// xterm's cursor is (`TabSet` and `TabClear` of `cur_col`, charproc.c
+    /// 5456 and 4301). Handed the column past it, they set and cleared
+    /// nothing, which showed once the grid was widened: on ten columns,
+    /// `abcdefghij` `ESC H` then a resize to twenty put the second tab at
+    /// 16, where xterm stops at 9. Either leaves the wrap pending.
+    #[test]
+    fn hts_and_tbc_at_a_pending_wrap_act_on_the_last_column() {
+        let mut emu = emu_with_size(4, 10, b"abcdefghij\x1bH");
+        emu.set_size(4, 20);
+        feed_all(&mut emu, b"\r\t\t");
+        assert_eq!(emu.snapshot().cursor().1, 9);
+        for clear in [&b"\x1b[g"[..], b"\x1b[0g"] {
+            let mut emu = emu_with_size(4, 9, &[&b"abcdefghi"[..], clear].concat());
+            emu.set_size(4, 20);
+            feed_all(&mut emu, b"\r\t");
+            assert_eq!(emu.snapshot().cursor().1, 16, "{clear:?}");
+        }
+        for op in [&b"\x1bH"[..], b"\x1b[g", b"\x1b[3g"] {
+            let s = emu_with_size(2, 5, &[&b"abcde"[..], op, b"X"].concat()).snapshot();
+            assert_eq!(s.text(), "abcde\nX", "{op:?}");
+        }
     }
 
     /// The rewrite is fed to both parsers, so the attribute shadow moves

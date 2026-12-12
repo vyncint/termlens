@@ -42,6 +42,12 @@ reads that marker.
   reverse blank before the `X`, where xterm shows a default one. A test
   that expected the character's attributes there should expect the
   colours in force. (#PR)
+- `HTS` (`ESC H`) and `TBC` (`CSI g`, `CSI 0 g`) at a pending wrap set
+  and clear the tab stop at the last column, where xterm's cursor is.
+  They set and cleared no stop there, which showed once the grid was
+  widened: on ten columns, `abcdefghij` `ESC H` and a resize to twenty
+  put the second tab at column 16, where xterm stops at 9. A test that
+  expected the old stops should expect the last column's. (#PR)
 
 ## [0.11.12] - 2026-12-06
 
