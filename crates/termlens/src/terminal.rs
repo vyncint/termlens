@@ -3133,6 +3133,9 @@ fn reader_loop(
                 state.reads += 1;
                 let mut replies: Vec<Vec<u8>> = Vec::new();
                 let mut offset = 0;
+                // At least how many frames the rest of the read completes
+                // after the next frame end, once a frame end has asked.
+                let mut ahead: Option<u64> = None;
                 // The emulation is a dependency running on a thread whose
                 // panics propagate nowhere, so it is caught here and turned
                 // into a fact about the terminal that every wait can report
@@ -3159,23 +3162,43 @@ fn reader_loop(
                                         state.stale_frame = Some(state.frames_seen);
                                     }
                                 }
+                                // A frame the ring evicts before this read
+                                // ends is one no wait can be offered, since
+                                // waits look between reads: with
+                                // FRAME_HISTORY more still to complete in
+                                // it, this one's snapshot, a whole-grid copy
+                                // under the lock, is not built. A recorder
+                                // keeps every frame, so with one attached
+                                // each is built. A flood of updates on a
+                                // large grid held the lock for seconds a read
+                                // (#900).
+                                let later = if state.recorders.is_empty() {
+                                    *ahead.get_or_insert_with(|| {
+                                        state.emu.frame_ends_ahead(&chunk[offset..])
+                                    })
+                                } else {
+                                    0
+                                };
+                                ahead = ahead.map(|later| later.saturating_sub(1));
                                 // Through `build_snapshot`, so a retained
                                 // frame carries the repaint count like every
                                 // other snapshot. Taking it straight from the
                                 // emulator left `Screen::repaints()` at zero
                                 // on exactly the screens `wait_frame` hands
                                 // back — the ones most likely to be asked.
-                                let frame = state.build_snapshot();
-                                if state.frames.len() == FRAME_HISTORY {
-                                    state.frames.pop_front();
+                                if later < FRAME_HISTORY as u64 {
+                                    let frame = state.build_snapshot();
+                                    if state.frames.len() == FRAME_HISTORY {
+                                        state.frames.pop_front();
+                                    }
+                                    for recorder in &state.recorders {
+                                        recorder
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner)
+                                            .push(frame.clone());
+                                    }
+                                    state.frames.push_back((state.frames_seen, frame));
                                 }
-                                for recorder in &state.recorders {
-                                    recorder
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner)
-                                        .push(frame.clone());
-                                }
-                                state.frames.push_back((state.frames_seen, frame));
                                 // Timings outlive the frame ring: a
                                 // performance line is held over a run, not
                                 // over the last eight repaints.
@@ -6664,6 +6687,10 @@ mod tests {
             self.called();
             self.inner.updates_begun()
         }
+        fn frame_ends_ahead(&self, bytes: &[u8]) -> u64 {
+            self.called();
+            self.inner.frame_ends_ahead(bytes)
+        }
         fn printed(&self) -> u64 {
             self.called();
             self.inner.printed()
@@ -6893,6 +6920,132 @@ mod tests {
                 }
             }
             assert_eq!(late_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// vt100, counting the snapshots taken of it.
+    #[cfg(unix)]
+    struct CountingEmulator {
+        inner: Box<dyn Emulator>,
+        snapshots: Arc<AtomicUsize>,
+    }
+
+    #[cfg(unix)]
+    impl Emulator for CountingEmulator {
+        fn process(&mut self, bytes: &[u8]) -> Processed {
+            self.inner.process(bytes)
+        }
+        fn snapshot(&self) -> Screen {
+            self.snapshots.fetch_add(1, Ordering::SeqCst);
+            self.inner.snapshot()
+        }
+        fn reported_position(&self) -> (u16, u16) {
+            self.inner.reported_position()
+        }
+        fn size(&self) -> (u16, u16) {
+            self.inner.size()
+        }
+        fn mid_sequence(&self) -> bool {
+            self.inner.mid_sequence()
+        }
+        fn open_sequence(&self) -> Option<String> {
+            self.inner.open_sequence()
+        }
+        fn in_sync_update(&self) -> bool {
+            self.inner.in_sync_update()
+        }
+        fn updates_begun(&self) -> u64 {
+            self.inner.updates_begun()
+        }
+        fn frame_ends_ahead(&self, bytes: &[u8]) -> u64 {
+            self.inner.frame_ends_ahead(bytes)
+        }
+        fn printed(&self) -> u64 {
+            self.inner.printed()
+        }
+        fn input_modes(&self) -> InputModes {
+            self.inner.input_modes()
+        }
+        fn mode_state(&self, mode: u32) -> ModeState {
+            self.inner.mode_state(mode)
+        }
+        fn ansi_mode_state(&self, mode: u32) -> ModeState {
+            self.inner.ansi_mode_state(mode)
+        }
+        fn set_size(&mut self, rows: u16, cols: u16) {
+            self.inner.set_size(rows, cols);
+        }
+    }
+
+    /// The next spawn on this thread counts the snapshots taken of its
+    /// emulator here.
+    #[cfg(unix)]
+    fn counting_next_spawn() -> Arc<AtomicUsize> {
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&snapshots);
+        super::WRAP_EMULATOR.with(|wrap| {
+            *wrap.borrow_mut() = Some(Box::new(move |inner| {
+                Box::new(CountingEmulator {
+                    inner,
+                    snapshots: count,
+                })
+            }));
+        });
+        snapshots
+    }
+
+    /// The snapshot of a frame the ring evicts before the read that
+    /// completed it ends is not built (#900): a read holding hundreds of
+    /// frames built a whole-grid snapshot of each under the state lock, and
+    /// on a large grid held it for seconds. The newest frames are still
+    /// offered, in order, and a recorder still gets every frame.
+    #[cfg(unix)]
+    #[test]
+    fn frames_a_read_evicts_build_no_snapshot() {
+        use std::time::Duration;
+
+        const FRAMES: usize = 300;
+        // One printf: the format is applied to each argument, so the
+        // frames come in as few reads as the shell flushes them in.
+        let script = format!(
+            "read line; printf '\\033[?2026h\\033[Hframe %d.\\033[?2026l' $(seq 1 {FRAMES}); read line"
+        );
+        for record in [false, true] {
+            let snapshots = counting_next_spawn();
+            let mut t = crate::Terminal::builder()
+                .size(40, 6)
+                .args(["-c", &script])
+                .spawn("sh")
+                .expect("spawns");
+            let recorder = record.then(|| t.record());
+            t.send_str("go\r").expect("the child is reading");
+            t.wait_until_for(|s| s.repaints() == FRAMES as u64, Duration::from_secs(10))
+                .expect("every frame completed");
+            let taken = snapshots.load(Ordering::SeqCst);
+            if record {
+                assert!(
+                    taken >= FRAMES,
+                    "{taken} snapshots for {FRAMES} recorded frames"
+                );
+                let recording = recorder.expect("recording").stop().expect("stops");
+                assert_eq!(recording.len(), FRAMES);
+            } else {
+                assert!(
+                    taken < FRAMES / 3,
+                    "{taken} snapshots for {FRAMES} frames, most of them evicted at once"
+                );
+            }
+            // The newest frames are kept, oldest first.
+            let newest = format!("frame {}.", FRAMES - super::FRAME_HISTORY + 1);
+            let frame = t
+                .wait_frame_for(|s| s.contains("frame"), Duration::from_secs(10))
+                .expect("the ring holds frames");
+            assert!(frame.contains(&newest), "{frame}");
+            assert_eq!(frame.repaints(), (FRAMES - super::FRAME_HISTORY + 1) as u64);
+            let last = format!("frame {FRAMES}.");
+            t.wait_frame_for(|s| s.contains(&last), Duration::from_secs(10))
+                .expect("the last frame is offered");
+            t.send_str("x\r").expect("the child is reading");
         }
     }
 

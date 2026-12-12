@@ -169,6 +169,16 @@ reads that marker.
   saying the application had not repainted since the resize. Updates
   are now told apart by number, and only the frame of the one open at
   the resize is skipped. (#PR)
+- A flood of DEC 2026 updates no longer holds the state lock for
+  seconds a read on a large grid. The reader built a whole-grid snapshot
+  at every frame end, under the lock every wait and `screen()` need,
+  for a ring that keeps the newest eight: a read holding a hundred
+  frames at 300x300 in a debug build held it for about four seconds.
+  It now counts the frames still ahead in the read and builds no
+  snapshot of a frame the ring drops before the read ends, which no
+  wait could be offered; with a recorder attached it still builds
+  every one. `screen()` during such a flood waited 4.4 s at the median
+  and now waits 0.37 s. (#900)
 
 ## [0.11.12] - 2026-12-06
 

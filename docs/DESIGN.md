@@ -466,7 +466,13 @@ screen dump** — a CI log alone answers "what was the app showing?".
   repaint — and leaves the cursor where it was.
 
   Honest caveat: a burst longer than the retention bound drops its
-  oldest frames. A frame is one *completed* update — an End that closes a
+  oldest frames. A frame the ring drops before the read that completed it
+  ends is never offered, since waits look between reads, so its snapshot
+  is not built: the reader counts the frames still ahead in the read, and
+  a flood of updates on a large grid costs the newest eight snapshots a
+  read rather than one per frame, under the lock every wait needs (#900).
+  A recorder keeps every frame, so with one attached each is built. A
+  frame is one *completed* update — an End that closes a
   Begin we saw, so the `?2026l` in a defensive mode-reset string is not a
   repaint, and a Begin inside an open update is no new one, as kitty
   takes it for a no-op, so a frame's span and count run from its first

@@ -2543,6 +2543,15 @@ impl Emulator for Vt100Emulator {
         self.updates_begun
     }
 
+    fn frame_ends_ahead(&self, bytes: &[u8]) -> u64 {
+        // The scan starts where a frame end leaves the tracker: in ground,
+        // with no update open.
+        if self.tracker.mid_sequence() || self.tracker.in_sync_update() {
+            return 0;
+        }
+        super::lookahead::frame_ends_ahead(bytes)
+    }
+
     fn printed(&self) -> u64 {
         self.tracker.printed_count()
     }

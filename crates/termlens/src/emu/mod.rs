@@ -7,6 +7,7 @@
 //! attribute shadow in `shadow.rs` that recovers the three SGR attributes
 //! vt100 drops.
 
+mod lookahead;
 mod seq;
 mod shadow;
 mod unhandled;
@@ -166,6 +167,16 @@ pub(crate) trait Emulator: Send {
     /// and end another, so whether an update is open at two readings does
     /// not say it is the same one (#836).
     fn updates_begun(&self) -> u64;
+
+    /// At least how many DEC 2026 frames feeding `bytes` would complete,
+    /// read without feeding them. Asked where processing stopped at a frame
+    /// end, about the rest of the read, so the reader can skip the
+    /// snapshots of frames its ring evicts before the read ends (#900).
+    /// Zero is always a right answer; more than the frames completed never
+    /// is.
+    fn frame_ends_ahead(&self, _bytes: &[u8]) -> u64 {
+        0
+    }
 
     /// How many printable characters the stream has written to the grid,
     /// ever: never reset, so two readings tell whether anything was drawn
