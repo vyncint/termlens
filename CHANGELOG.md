@@ -17,6 +17,21 @@ reads that marker.
 
 ## [Unreleased]
 
+### Changed
+
+- The `regex` methods fold only a pattern's runs of literal characters to
+  NFC, so a quantifier keeps the character it applies to. 0.11.12 folded
+  the pattern's whole text, which turned `cafe\u{301}?` ("cafe", then an
+  optional U+0301) into `caf\u{e9}?` ("caf", then an optional `\u{e9}`):
+  on a row reading `cafe menu` it matched `caf` and `mask_matches` left
+  the `e`, and `cafe\u{301}? menu` matched nothing. A class that lists a
+  base and a mark (`[e\u{301}]`) is a class of two characters again,
+  and a lone literal that NFC writes as two characters stays one atom
+  under its quantifier. `regex::escape` of decomposed text still matches
+  the composed text on screen, and a flag given inline still applies. A
+  test that expected 0.11.12's match of such a pattern should expect the
+  match the pattern makes on the row as written, as in 0.11.11. (#PR)
+
 ## [0.11.12] - 2026-12-06
 
 ### Changed

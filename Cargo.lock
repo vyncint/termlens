@@ -1527,6 +1527,7 @@ dependencies = [
  "miniz_oxide",
  "portable-pty",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
