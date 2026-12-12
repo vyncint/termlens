@@ -44,6 +44,11 @@ reads that marker.
   `-` dropped that way ends no band. A test that expected the column
   after a refused definition, or the colour of a six-parameter one,
   should expect neither. (#PR)
+- `to_html` draws no underline or strikethrough under a concealed run,
+  as `to_svg` draws none and xterm, which draws a concealed cell with the
+  background as its foreground, shows none: the run was blanks with a
+  `text-decoration` line under them. A test that expected
+  `text-decoration` on a concealed span should expect none. (#PR)
 
 ## [0.11.12] - 2026-12-06
 
