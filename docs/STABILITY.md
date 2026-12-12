@@ -209,8 +209,8 @@ nothing else is delegated:
 - the `termlens::insta` re-export and what `assert_screen_snapshot!`
   expands to follow **`insta`**'s versioning;
 - the `regex::Regex` parameter type of `matches`, `find_match`,
-  `find_all_matches`, `mask_matches` and `wait_until_matches` follows
-  **`regex`**'s major version;
+  `find_all_matches`, `mask_matches`, `wait_until_matches` and
+  `wait_until_matches_for` follows **`regex`**'s major version;
 - the `Serialize`/`Deserialize` impls follow **`serde`** 1.x. The JSON
   *shape* does not: it is termlens's, format-numbered above.
 

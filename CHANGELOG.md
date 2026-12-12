@@ -83,6 +83,11 @@ reads that marker.
   found from the workspace root, and screens in a crate's relative
   `TERMLENS_ARTIFACT_DIR` showed the one and said nothing of the others
   but the step's warning. (#PR)
+- STABILITY.md's list of the methods whose `regex::Regex` parameter
+  follows `regex`'s major version names `wait_until_matches_for`, which
+  takes one as `wait_until_matches` does; the list ends "and nothing else
+  is delegated", so by its letter that parameter was termlens's own
+  promise. A test now holds the list to the library's signatures. (#PR)
 
 ## [0.11.12] - 2026-12-06
 
