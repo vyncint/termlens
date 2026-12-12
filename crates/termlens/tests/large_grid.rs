@@ -195,42 +195,58 @@ fn a_screen_that_never_holds_still_never_settles_however_costly_its_snapshot(
 
 /// A picture shown and taken back between two looks is a change, however
 /// costly a snapshot of the grid (#899). The application draws `B` over
-/// `A`, asks where the cursor is, and on the answer draws `A` back and
-/// pauses. The answer is built once the reader has applied `B`, so `B` is
-/// on display at the end of a read every time, and gone a moment later. A
-/// wait that judged stillness from its own snapshots saw `B` only when one
-/// fell in that moment, and on this grid, where they are spaced by their
-/// cost, it settled on `A`: on every try, without the fix. A pause of the
-/// application longer than `quiet` is real stillness, so one settle on a
-/// loaded machine proves nothing: each try must time out or settle, and
-/// one must time out.
+/// `A` and asks where the cursor is; on the answer it draws `A` back and
+/// asks again, `A_ROUND_TRIPS` times in all, then draws `B` again. Each
+/// answer is built once the reader has applied what came before the
+/// question, so `B` is on display at the end of a read every time, and
+/// gone one round trip later, while `A` stays for several. A wait that
+/// judged stillness from its own snapshots saw `B` only when one fell in
+/// that round trip, and on this grid, where they are spaced by their cost,
+/// it settled on `A`, on every try, without the fix.
+///
+/// The questions change no cell, so `A` is held still for those round
+/// trips, never for a timer. The first version paused 30 ms on `A`, and on
+/// macOS runners that pause took 60 to 200 ms, a cycle measured by a bell
+/// rung with each `A`: `A` held still there for longer than `quiet`, the
+/// wait rightly settled on it, and the test failed in half the stress
+/// runs. A pause of the application longer than `quiet` is real stillness,
+/// so one settle on a loaded machine proves nothing: each try must time
+/// out or settle, and one must time out.
 #[test]
 fn a_picture_taken_back_between_two_looks_is_a_change_however_costly_its_snapshot(
 ) -> termlens::Result<()> {
+    /// The questions asked with `A` on display, each answered before the
+    /// next: `A` stays this many round trips to `B`'s one.
+    const A_ROUND_TRIPS: usize = 3;
     let _turn = one_at_a_time();
     let n = 300;
     let quiet = Duration::from_millis(100);
+    // Each answer, `ESC [ 1 ; 2 R`, is six bytes: the cursor is past the
+    // one character drawn at the top left.
+    let mut args = vec![
+        "--raw-mode",
+        "--raw",
+        r"\e[?25l\e[1;1HA",
+        "--loop",
+        "--raw",
+        r"\e[1;1HB\e[6n",
+        "--skip",
+        "6",
+        "--raw",
+        r"\e[1;1HA\e[6n",
+        "--skip",
+        "6",
+    ];
+    for _ in 1..A_ROUND_TRIPS {
+        args.extend(["--raw", r"\e[6n", "--skip", "6"]);
+    }
     let mut settled = Vec::new();
     for _ in 0..3 {
         let mut t = common::spawn_emit(
             termlens::Terminal::builder()
                 .size(n, n)
                 .timeout(Duration::from_secs(60)),
-            &[
-                "--raw-mode",
-                "--raw",
-                r"\e[?25l\e[1;1HA",
-                "--loop",
-                // The answer, `ESC [ 1 ; 2 R`, is six bytes.
-                "--raw",
-                r"\e[1;1HB\e[6n",
-                "--skip",
-                "6",
-                "--raw",
-                r"\e[1;1HA",
-                "--sleep",
-                "30ms",
-            ],
+            &args,
         )?;
         t.wait_until(|s| !s.row_text(0).trim_end().is_empty())?;
         match t.wait_stable_for(quiet, Duration::from_secs(2)) {
