@@ -39,9 +39,12 @@ reads that marker.
   character first, both halves, in the colours in force, as xterm's
   `WriteText` does. The first half was left a blank in the character's
   own attributes, so `CSI 7 m` `東` `CSI 0 m` `CSI 2 G` `X` showed a
-  reverse blank before the `X`, where xterm shows a default one. A test
-  that expected the character's attributes there should expect the
-  colours in force. (#PR)
+  reverse blank before the `X`, where xterm shows a default one. Only the
+  first character after a control or a sequence can land on a second
+  half. A character drawn over a first half, at the start of a run or in
+  the middle of one, still strands the second half in the attributes in
+  force (LIMITATIONS). A test that expected the wide character's
+  attributes on its first half should expect the colours in force. (#PR)
 - `HTS` (`ESC H`) and `TBC` (`CSI g`, `CSI 0 g`) at a pending wrap set
   and clear the tab stop at the last column, where xterm's cursor is.
   They set and cleared no stop there, which showed once the grid was

@@ -166,6 +166,18 @@ CHANGELOG entry.
   written inside an escape sequence, which both parsers are still
   reading. Telling the wrap that scrolls would mean reading the cursor
   after every character drawn while a colour is in force.
+- **A wide character's stranded half keeps the attributes in force.** A
+  character drawn on a wide character's second half erases the whole
+  character in the colours in force, as xterm does; only the first
+  character after a control or a sequence can land there. But a character
+  drawn over a wide character's first half, at the start of a run of text
+  or in the middle of one, strands the second half, and so does a wide
+  character whose right half lands on another's first half. The stranded
+  half keeps all the attributes in force, where xterm keeps only the
+  colours. It shows in the styles only, never in the text: `東京`, `CR`,
+  `CSI 7 m`, `abc` gives `0: 0-3 reverse`, where xterm gives
+  `0: 0-2 reverse`. Catching it would mean reading the grid before every
+  character drawn.
 - **Tab stops are the application's to set.** `HTS` (`ESC H`), `TBC`
   (`CSI g`, `CSI 3 g`), `CHT` (`CSI I`) and `CBT` (`CSI Z`) all work, and a
   plain `\t` honours whatever stops are set rather than a fixed eight.
