@@ -80,7 +80,8 @@ reads that marker.
   (1, 5, 7, 10, 11, 13 to 19), `2`, reset, for CRM (3), and for KAM (2),
   SRM (12) and LNM (20) the state termlens carries out whatever the
   application sets, xterm's default: reset, set and reset. It answered
-  `0`, not recognized, for all of them. A test that expected
+  `0`, not recognized, for all of them, and the 0.11.12 entry for #830
+  claimed wrongly that this was how xterm answers. A test that expected
   `^[[20;0$y` should expect `^[[20;2$y`, and so on. (#PR)
 - The rows a sixel image scrolls in are filled with the colours in
   force, as xterm fills them and as a line feed's scroll has been filled
