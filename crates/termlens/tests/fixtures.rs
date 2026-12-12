@@ -117,7 +117,18 @@ fn resize_reaches_the_child_as_sigwinch() -> termlens::Result<()> {
 /// clears the screen before each draw and draws that line last, so no
 /// screen part way through the repaint holds it either: only the old
 /// screen and the whole repaint do.
+///
+/// Not on Windows: ConPTY repaints the screen itself after a resize, with
+/// the text from before it, so the old `press q to quit` can arrive as
+/// output drawn after the resize, ahead of the program's own repaint
+/// (runs 47640938956 and 48938044664: a 100x30 screen still reading
+/// `size: 80x24`). This predicate names text the old layout has too, which
+/// LIMITATIONS tells a Windows test not to do.
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY repaints the screen itself after a resize, so the old text can arrive as drawn output ahead of the program's repaint and satisfy the predicate (runs 47640938956, 48938044664)"
+)]
 fn resize_and_wait_passes_on_the_repaint_not_on_the_old_screen() -> termlens::Result<()> {
     let mut t = spawn_fixture("resize-echo")?;
     t.wait_until(|s| s.contains("size: 80x24") && s.contains("press q to quit"))?;
