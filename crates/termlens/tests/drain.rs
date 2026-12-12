@@ -203,6 +203,54 @@ fn a_send_that_gives_up_at_the_deadline_is_still_delivered() -> termlens::Result
     Ok(())
 }
 
+/// A send to an application that reads, slowly, fails at the deadline
+/// saying so and how far it got. The writer wrote a send in one piece, and
+/// a write into a PTY says nothing until all of it is in, so an application
+/// still taking bytes in at the deadline looked exactly like one that had
+/// stopped: the send said "the application is not reading its input". The
+/// application here takes 1000 bytes every 20 ms, so 200,000 bytes need
+/// four seconds at the least, and the send has two.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY buffers typed input on its own side, so a full queue is not reached the same way (#149)"
+)]
+fn a_send_to_an_application_reading_slowly_says_how_far_it_got() -> termlens::Result<()> {
+    const N: usize = 200_000;
+    let mut t = common::spawn_emit(
+        Terminal::builder().timeout(Duration::from_secs(2)),
+        &[
+            "--raw-mode",
+            "ready",
+            "--loop",
+            "--skip",
+            "1000",
+            "--sleep",
+            "20ms",
+        ],
+    )?;
+    t.wait_until_for(|s| s.contains("ready"), Duration::from_secs(10))?;
+    match t.send_str(&"x".repeat(N)) {
+        Err(Error::Write { what, .. }) => {
+            assert!(
+                what.contains(
+                    "the application is reading its input more slowly than the deadline allows"
+                ),
+                "{what}"
+            );
+            let written: usize = what
+                .split(&format!(" of {N} bytes were written"))
+                .next()
+                .and_then(|head| head.rsplit(' ').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("no count of the bytes written: {what}"));
+            assert!((1000..N).contains(&written), "{written} of {N}: {what}");
+        }
+        other => panic!("the application cannot take it all in time: {other:?}"),
+    }
+    Ok(())
+}
+
 /// A send blocked on a full input queue ends when the application exits,
 /// and says so (#770). The write was waited for in one piece, and Linux
 /// does not wake a master write when the other side closes, so the send
@@ -339,6 +387,15 @@ fn a_send_to_an_application_that_never_reads_returns_by_its_deadline() -> termle
     match outcome {
         // ConPTY took everything: the write never had to give up.
         Ok(()) => {}
+        // ConPTY was still taking bytes in, from a program that never
+        // reads: 803,840 of them in a 1 s deadline when the writer first
+        // wrote 1 KiB at a time. There that says nothing about the
+        // program, and the error must not say it is reading, slowly.
+        Err(Error::Write { what, .. }) if what.contains("still going in") => assert!(
+            what.contains("does not tell an application reading slowly from one that stopped")
+                && !what.contains("is reading its input"),
+            "{what}"
+        ),
         Err(Error::Write { what, .. }) => assert!(what.contains("not reading its input"), "{what}"),
         Err(other) => panic!("a send that cannot be written fails as Error::Write: {other}"),
     }

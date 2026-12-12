@@ -156,7 +156,16 @@ terminal looked at between them, because nothing else ends a write the
 application exits under: Linux leaves a master write asleep when the other
 side closes. Such a send fails as the terminal closes and names the exit,
 rather than blaming a program that is gone for not reading (#770). How much
-of it went is not said, since a blocked `write(2)` reports no count.
+of it went is not said, since a blocked `write(2)` reports no count. For
+that reason the writer hands `write(2)` at most 1 KiB at a time: a send
+written in one piece said nothing until all of it was in, so one to an
+application reading slowly failed blaming it for not reading at all. A
+send that gives up while the writer still got further in the last quarter
+of the wait says the application reads more slowly than the deadline
+allows, and how many of its bytes were written. Not on Windows: ConPTY
+takes input in whether or not the application reads it (a program that
+never read took 800 KB in a second), so there the send says only that the
+input was still going in, and how much went.
 
 The thread writes through a duplicate of the master, so that the PTY
 layer's own writer can stay with the terminal and close under the
@@ -466,7 +475,13 @@ screen dump** — a CI log alone answers "what was the app showing?".
   repaint — and leaves the cursor where it was.
 
   Honest caveat: a burst longer than the retention bound drops its
-  oldest frames. A frame is one *completed* update — an End that closes a
+  oldest frames. A frame the ring drops before the read that completed it
+  ends is never offered, since waits look between reads, so its snapshot
+  is not built: the reader counts the frames still ahead in the read, and
+  a flood of updates on a large grid costs the newest eight snapshots a
+  read rather than one per frame, under the lock every wait needs (#900).
+  A recorder keeps every frame, so with one attached each is built. A
+  frame is one *completed* update — an End that closes a
   Begin we saw, so the `?2026l` in a defensive mode-reset string is not a
   repaint, and a Begin inside an open update is no new one, as kitty
   takes it for a no-op, so a frame's span and count run from its first
@@ -494,7 +509,19 @@ screen dump** — a CI log alone answers "what was the app showing?".
 - `wait_stable(quiet)` — resolves when the **picture** has not changed for
   `quiet` — no cell, cursor or size differs between snapshots — under the
   same mid-sequence and open-update conditions as `wait_idle`, and returns
-  the screen that held still. What resets the clock is the difference:
+  the screen that held still. One kind of update does not hold it: one
+  begun in the last read, which completed a frame of the picture that held
+  still, once a later read than the first such the wait found has done the
+  same. An application repainting one picture in updates without a pause
+  is inside one at almost every read end, and the wait, which settled only
+  where it found the stream between two, timed out on it; inside an update
+  a terminal shows the last frame, and the screen returned shows that
+  frame's picture. An update left open, never ended or drawn across
+  several reads, holds it as before: no later read completes a frame. The
+  later read is what tells the two apart: without it, an update left open
+  after a run of frames, begun in the read that ended the last, settled a
+  300x300 wait in one run of five. What resets the clock is the
+  difference:
   bytes for `wait_idle`, changes here. A bell, a cell rewritten with the
   glyph already in it, a query answered — output that changes nothing —
   keeps `wait_idle` from ever seeing silence and is invisible here.
@@ -512,10 +539,31 @@ screen dump** — a CI log alone answers "what was the app showing?".
   still settle. `wait_idle` does not count as silent while the reader
   holds any. Snapshots are spaced as `wait_until`'s evaluations are, once
   one costs 5 ms or more, so a paint of a large grid can be waited
-  through. Stillness is read off the snapshots alone, so a picture that
-  changes and changes back between two of them reads as still, the
-  likelier the further apart they are: on a paced grid an application
-  that never holds still can settle (LIMITATIONS, #899).
+  through. Between two snapshots the reader watches for change (#899):
+  each look keeps a copy of the picture, every row as vt100 renders it
+  and a few rows cell by cell, and at the end of every read outside an
+  open synchronized update the reader compares the live picture with it.
+  A difference marks the next look changed even when that look finds the
+  picture as it was, so a picture that changes and changes back between
+  snapshots no longer reads as still, while a repaint of the same picture
+  compares equal and settles. A row renders from its own cells, without
+  the wrap carried from the row above, so an unchanged picture never
+  compares different. Every read compares the size, the cursor, and,
+  cell by cell, the cursor's row and the last rows a change was found
+  in. The whole picture, up to the first row that differs, is compared
+  only once three times what the last whole comparison cost has passed,
+  so comparing takes at most a quarter of the reader's time. A look that
+  found the picture changing copies every row only at the first whole
+  comparison after it, if the cheap one has found nothing by then: in
+  output that changes at every read, a paint, the cheap comparison finds
+  the next change first, and copying the whole grid at every look slowed
+  a settle through a 1000x1000 paint by a fifth. Compared at
+  every read, a 300x300 grid in a debug build slowed the reader until
+  its reads of output that never pauses were all full, all one length,
+  and all ended inside the same escape sequence, so the wait never found
+  the stream outside one. A change made and undone within one read, or away from the rows
+  compared at every read and between two whole comparisons, is not seen
+  (LIMITATIONS).
 - `snapshot_after(pred)` — `wait_until(pred)`, then `wait_stable` with a
   fixed 100ms window, returning the settled screen: rules 1–3 below as one
   call, for the common case of "wait for the app to show X, then snapshot
@@ -588,7 +636,7 @@ matching a way of waiting:
 | you waited with | use |
 |---|---|
 | `wait_frame` | the `Screen` it returns — the matched frame, complete by construction |
-| `wait_until` | `wait_idle` or `wait_stable` after it (neither settles while an update is open), then `screen()` |
+| `wait_until` | `wait_idle` or `wait_stable` after it (neither settles while an update is open, but for `wait_stable` inside one begun as a frame of the still picture ended: use the `Screen` it returns), then `screen()` |
 | `snapshot_after` | the `Screen` it returns — predicate, then stillness, in one call |
 | neither | a predicate naming the last thing the app paints, so its truth implies the repaint finished |
 

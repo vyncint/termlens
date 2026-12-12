@@ -268,6 +268,11 @@ impl AttrShadow {
         self.parser.screen().cell(row, col)
     }
 
+    /// The shadow's screen, for a copy of the picture (`emu/picture.rs`).
+    pub(super) fn screen(&self) -> &::vt100::Screen {
+        self.parser.screen()
+    }
+
     /// Text of the shadow grid, for the correspondence check in `snapshot`.
     /// Not gated on `debug_assertions`: `debug_assert_eq!` still type-checks
     /// (and compiles) its arguments in release, where the branch is then

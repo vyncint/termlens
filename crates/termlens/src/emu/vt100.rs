@@ -7,6 +7,7 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::picture::{Change, Picture, HOT_ROWS};
 use super::seq::{Motion, SeqEvent, SeqTracker, SyncEdge, TabOp};
 use super::shadow::{AttrShadow, ColorNormalizer};
 use super::unhandled::{CutOsc, Unhandled};
@@ -33,6 +34,15 @@ pub(crate) struct Vt100Emulator {
     /// When the current synchronized update began, stamped at the byte that
     /// opened it. `None` outside a frame.
     frame_started: Option<Instant>,
+    /// How many synchronized updates the stream has begun, ever: see
+    /// [`Emulator::updates_begun`].
+    updates_begun: u64,
+    /// The picture a stillness wait last looked at: see
+    /// [`Emulator::keep_picture`].
+    kept: Option<Picture>,
+    /// The rows a difference from it was last found in, newest first, at
+    /// most [`HOT_ROWS`]: kept cell by cell with each copy.
+    hot_rows: Vec<u16>,
     /// Rows that have scrolled off the top, oldest first, as text.
     ///
     /// Materialized here — once per read that scrolled — rather than in
@@ -165,6 +175,19 @@ enum ImageStep {
 }
 
 impl Vt100Emulator {
+    /// Open a frame at the byte that began its update: its clock starts,
+    /// and it is counted, so the update it belongs to has a number.
+    fn begin_frame(&mut self) {
+        self.frame_started = Some(Instant::now());
+        self.updates_begun += 1;
+    }
+
+    /// The cursor as a snapshot reports it: `(row, col, visible)`.
+    fn picture_cursor(&self) -> (u16, u16, bool) {
+        let (row, col) = self.cursor_position();
+        (row, col, !self.parser.screen().hide_cursor())
+    }
+
     /// Close out the frame that just ended: how long it ran between the
     /// application's own markers, and how much it drew.
     fn close_frame(&mut self) -> FrameSpan {
@@ -203,6 +226,9 @@ impl Vt100Emulator {
             colors: ColorNormalizer::new(),
             scrollback_len,
             frame_started: None,
+            updates_begun: 0,
+            kept: None,
+            hot_rows: Vec::new(),
             history: RowLog::default(),
             captured: 0,
             history_reset: false,
@@ -2199,7 +2225,7 @@ impl Emulator for Vt100Emulator {
                     }
                     match sync {
                         Some(SyncEdge::Begin) => {
-                            self.frame_started = Some(Instant::now());
+                            self.begin_frame();
                             None
                         }
                         Some(SyncEdge::End) => Some(Stop::FrameComplete(self.close_frame())),
@@ -2352,7 +2378,7 @@ impl Emulator for Vt100Emulator {
                     // rather than when the read arrived: a read can carry a
                     // whole burst, and stamping per chunk would fold PTY
                     // scheduling into the measurement.
-                    self.frame_started = Some(Instant::now());
+                    self.begin_frame();
                     None
                 }
             };
@@ -2526,6 +2552,54 @@ impl Emulator for Vt100Emulator {
 
     fn in_sync_update(&self) -> bool {
         self.tracker.in_sync_update()
+    }
+
+    fn updates_begun(&self) -> u64 {
+        self.updates_begun
+    }
+
+    fn frame_ends_ahead(&self, bytes: &[u8]) -> u64 {
+        // The scan starts where a frame end leaves the tracker: in ground,
+        // with no update open.
+        if self.tracker.mid_sequence() || self.tracker.in_sync_update() {
+            return 0;
+        }
+        super::lookahead::frame_ends_ahead(bytes)
+    }
+
+    fn keep_picture(&mut self, whole: bool) {
+        self.kept = Some(Picture::keep(
+            self.parser.screen(),
+            whole.then(|| self.shadow.screen()),
+            size(self.parser.screen()),
+            self.picture_cursor(),
+            &self.hot_rows,
+        ));
+    }
+
+    fn forget_picture(&mut self) {
+        self.kept = None;
+        self.hot_rows.clear();
+    }
+
+    fn picture_changed(&mut self, whole: bool) -> bool {
+        let cursor = self.picture_cursor();
+        let Some(kept) = &mut self.kept else {
+            return false;
+        };
+        let change = kept.differs(
+            self.parser.screen(),
+            self.shadow.screen(),
+            size(self.parser.screen()),
+            cursor,
+            whole,
+        );
+        if let Some(Change::Row(row)) = change {
+            self.hot_rows.retain(|&hot| hot != row);
+            self.hot_rows.insert(0, row);
+            self.hot_rows.truncate(HOT_ROWS);
+        }
+        change.is_some()
     }
 
     fn printed(&self) -> u64 {

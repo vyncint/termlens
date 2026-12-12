@@ -7,6 +7,8 @@
 //! attribute shadow in `shadow.rs` that recovers the three SGR attributes
 //! vt100 drops.
 
+mod lookahead;
+mod picture;
 mod seq;
 mod shadow;
 mod unhandled;
@@ -155,6 +157,57 @@ pub(crate) trait Emulator: Send {
     /// True while the stream is inside a DEC 2026 synchronized update —
     /// the app has begun a repaint and not finished it.
     fn in_sync_update(&self) -> bool;
+
+    /// How many DEC 2026 synchronized updates the stream has begun, ever:
+    /// never reset, so the update open at one reading and the one a later
+    /// frame end closes can be told apart. A Begin inside an open update
+    /// begins none. Read after a frame-end stop, it is the number of the
+    /// update that just ended, since processing stops at its End.
+    ///
+    /// One `process` call can close an update with a hard reset and begin
+    /// and end another, so whether an update is open at two readings does
+    /// not say it is the same one (#836).
+    fn updates_begun(&self) -> u64;
+
+    /// At least how many DEC 2026 frames feeding `bytes` would complete,
+    /// read without feeding them. Asked where processing stopped at a frame
+    /// end, about the rest of the read, so the reader can skip the
+    /// snapshots of frames its ring evicts before the read ends (#900).
+    /// Zero is always a right answer; more than the frames completed never
+    /// is.
+    fn frame_ends_ahead(&self, _bytes: &[u8]) -> u64 {
+        0
+    }
+
+    /// Keep a copy of the picture on display now, what
+    /// `Screen::same_picture` compares (every cell's text, width and style,
+    /// the cursor and the size), for
+    /// [`picture_changed`](Self::picture_changed) to compare the live one
+    /// with (#899). Replaces the copy kept before. A stillness wait keeps
+    /// one of the picture each look found, when it goes on waiting: far
+    /// cheaper than the snapshot it took there. With `whole` every row is
+    /// copied here; without it, only what the cheap comparison reads, and
+    /// every row by the first whole
+    /// [`picture_changed`](Self::picture_changed).
+    fn keep_picture(&mut self, whole: bool);
+
+    /// Drop the copy [`keep_picture`](Self::keep_picture) kept, and forget
+    /// where changes were found.
+    fn forget_picture(&mut self);
+
+    /// Whether the picture on display differs from the kept copy, as
+    /// `same_picture` would find a snapshot of each: a hidden cursor's
+    /// position is no difference. False with no copy kept.
+    ///
+    /// Without `whole`, only the size, the cursor and a few rows are
+    /// compared, cheaply: the cursor's row when the copy was kept, and the
+    /// last rows a difference was found in, which later copies watch too.
+    /// With it, every row is, up to the first that differs, which costs
+    /// about what copying every row does when none does. After a
+    /// [`keep_picture`](Self::keep_picture) without `whole`, the first one
+    /// that the cheap comparison finds nothing in copies every row instead,
+    /// and finds no change.
+    fn picture_changed(&mut self, whole: bool) -> bool;
 
     /// How many printable characters the stream has written to the grid,
     /// ever: never reset, so two readings tell whether anything was drawn

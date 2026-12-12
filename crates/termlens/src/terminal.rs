@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -245,7 +245,17 @@ struct WriteRequest {
     /// wrote, so a send the application read at last cleared the budget of
     /// replies still queued behind it (#704).
     reply_bytes: usize,
+    /// How many of `bytes` the writer has written so far, for a send that
+    /// gives up to say. `None` for replies, which nobody waits on.
+    written: Option<Arc<AtomicUsize>>,
 }
+
+/// The most the writer hands `write(2)` at once. A write into a PTY
+/// reports nothing until all of it is in, so a send to an application
+/// reading slowly looked exactly like one to an application not reading at
+/// all: blocked, whatever it had taken in. Written a piece at a time, it
+/// shows how far it got, and when it last got further.
+const WRITE_CHUNK: usize = 1024;
 
 /// The least time a send waits for the writer to acknowledge its bytes,
 /// whatever the terminal's deadline.
@@ -1400,10 +1410,14 @@ struct EmuState {
     snapshot_cache: Option<(u64, Screen)>,
     /// Completed synchronized updates (DEC 2026) observed so far.
     frames_seen: u64,
-    /// A DEC 2026 update was open when the last resize landed and has
-    /// neither completed nor been abandoned since. It was begun at the old
-    /// size, so its frame is not the repaint that answers the resize (#836).
-    open_at_resize: bool,
+    /// The number ([`Emulator::updates_begun`]) of the DEC 2026 update that
+    /// was open when the last resize landed, while it has neither completed
+    /// nor been abandoned since. It was begun at the old size, so its frame
+    /// is not the repaint that answers the resize (#836). Kept as a number,
+    /// not a flag: a hard reset can close it and a new update begin and end
+    /// inside one `process` call, and only the number tells that frame from
+    /// the old update's.
+    open_at_resize: Option<u64>,
     /// The index of the frame that completed the update open at the last
     /// resize, once it has: `wait_frame` steps past it while no frame has
     /// been returned since that resize. Cleared by every resize.
@@ -1477,6 +1491,90 @@ struct EmuState {
     /// that it can be read without calling into an emulator that may since
     /// have panicked.
     printed: u64,
+    /// What a stillness wait in progress has seen of the picture since its
+    /// last look: see [`Watch`].
+    watch: Watch,
+    /// When the reader may next compare the whole picture for the
+    /// stillness wait: see [`Watch`].
+    whole_after: Option<Instant>,
+    /// The last read, by number (`reads`), if it completed a DEC 2026
+    /// update and ended inside the next: the application was repainting
+    /// without a pause. `None` when it ended otherwise.
+    repainting: Option<u64>,
+}
+
+/// Whether a stillness wait ready to settle may settle inside a DEC 2026
+/// update that repaints the still picture, found so in `read` (see
+/// `EmuState::repainting_still`): only once a later read than the first
+/// one a ready look found has repainted it too, so that the application is
+/// seen to go on repainting after the wait was ready. An update it leaves
+/// open after such frames, never ending it, looks exactly like the next of
+/// them until no read follows, and is waited for (#899).
+fn repainting_went_on(first: &mut Option<u64>, read: u64) -> bool {
+    match *first {
+        Some(seen) => read > seen,
+        None => {
+            *first = Some(read);
+            false
+        }
+    }
+}
+
+/// A stillness wait's watch over the picture between its looks (#899).
+///
+/// A look is a snapshot, too costly to take at every read, so `wait_stable`
+/// judged stillness from its looks alone, and a picture that changed and
+/// changed back between two of them read as still. While a wait is armed,
+/// the reader compares the picture on display with the one the last look
+/// kept ([`Emulator::keep_picture`]) wherever a read leaves a picture on
+/// display, and a difference there is a change the next look counts even
+/// if it finds the picture as it was. An identical repaint compares equal
+/// everywhere and still settles.
+///
+/// At every such read only the size, the cursor and a few rows are
+/// compared; the whole picture is, as a costly look is put off (#854),
+/// only once [`WATCH_SPACING`] times what the last whole comparison cost
+/// has passed. On a grid where one costs more than a read, comparing it
+/// at every read slowed the reader until it fell behind output that never
+/// pauses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Watch {
+    /// No stillness wait is in progress; nothing is compared.
+    Off,
+    /// The picture on display has been the one the last look kept at every
+    /// read end compared since that look.
+    Armed,
+    /// A read end since the last look showed another picture. Nothing more
+    /// is compared until the next look.
+    Moved,
+}
+
+/// How far apart, in multiples of its cost, the reader's whole comparisons
+/// for a stillness wait come: they take at most a quarter of its time.
+const WATCH_SPACING: u32 = 3;
+
+/// Ends a stillness wait's [`Watch`] when the wait does, under the lock it
+/// already holds; on an unwind, which leaves it unended, by taking the
+/// lock when dropped. Left armed, the reader would go on comparing every
+/// read with a picture nobody looks at.
+struct WatchEnd {
+    shared: Arc<Monitor<EmuState>>,
+    ended: bool,
+}
+
+impl WatchEnd {
+    fn end(&mut self, state: &mut EmuState) {
+        state.unwatch();
+        self.ended = true;
+    }
+}
+
+impl Drop for WatchEnd {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.shared.lock().unwatch();
+        }
+    }
 }
 
 impl EmuState {
@@ -1511,7 +1609,7 @@ impl EmuState {
             // spawned with is exactly that.
             snapshot_cache: Some((0, emu_snapshot)),
             frames_seen: 0,
-            open_at_resize: false,
+            open_at_resize: None,
             stale_frame: None,
             frames: VecDeque::with_capacity(FRAME_HISTORY),
             timings: VecDeque::new(),
@@ -1529,6 +1627,9 @@ impl EmuState {
             replies_dropped: 0,
             replies_pending,
             reads: 0,
+            watch: Watch::Off,
+            whole_after: None,
+            repainting: None,
         }
     }
 
@@ -1821,6 +1922,21 @@ impl EmuState {
         screen
     }
 
+    /// The grid's size as `(cols, rows)`, as a snapshot reports it, without
+    /// building one: a snapshot copies every cell, and `record` and `resize`
+    /// built one under this lock to read two numbers, 600 ms at 1000x1000
+    /// in a debug build. Once the emulator has panicked it is never called
+    /// again (#211), and the size is the frozen screen's.
+    fn size(&self) -> (u16, u16) {
+        if self.emu_panic.is_some() {
+            if let Some((_, screen)) = &self.snapshot_cache {
+                return screen.size();
+            }
+        }
+        let (rows, cols) = self.emu.size();
+        (cols, rows)
+    }
+
     /// Build a snapshot and stamp on the state the emulator does not own.
     ///
     /// After the emulator has panicked this returns the last screen taken
@@ -1854,6 +1970,76 @@ impl EmuState {
     /// anything this decides.
     fn in_open_update(&self) -> bool {
         self.emu_panic.is_none() && self.emu.in_sync_update()
+    }
+
+    /// Whether a read end since a stillness wait last kept the picture
+    /// showed another (#899).
+    fn moved(&self) -> bool {
+        self.watch == Watch::Moved
+    }
+
+    /// A stillness wait is about to let the reader run again: keep the
+    /// picture it last looked at, unchanged since as the wait held the
+    /// lock, and watch for another until it looks again. Kept only then,
+    /// so a wait that settles on its first look keeps nothing. Every row is
+    /// copied at once when the look found the picture `still`; when it
+    /// found it changing, the cheap comparison usually finds the next
+    /// change before any whole one, and every row is copied only at the
+    /// first whole one (see `emu/picture.rs`).
+    fn watch_from_here(&mut self, still: bool) {
+        if self.emu_panic.is_none() {
+            self.emu.keep_picture(still);
+            self.watch = Watch::Armed;
+        }
+    }
+
+    /// The reader left a picture on display: while a stillness wait
+    /// watches, note whether it differs from the one its last look kept.
+    /// Compared only until the first difference, the whole picture no
+    /// sooner than [`WATCH_SPACING`] allows, and never after the emulator
+    /// panicked, which is called no more.
+    fn watch_picture(&mut self) {
+        if self.watch != Watch::Armed || self.emu_panic.is_some() {
+            return;
+        }
+        let began = Instant::now();
+        let whole = self.whole_after.is_none_or(|after| began >= after);
+        if self.emu.picture_changed(whole) {
+            self.watch = Watch::Moved;
+        }
+        if whole {
+            let ended = Instant::now();
+            self.whole_after = Some(ended + (ended - began) * WATCH_SPACING);
+        }
+    }
+
+    /// The read, by number, that left the stream inside a DEC 2026 update
+    /// the application began as it repainted `last`, the picture a
+    /// stillness wait found still, without a pause: the last read completed
+    /// a frame and ended inside the next update, a frame has completed
+    /// since the picture last changed (`frames_before` is the count then),
+    /// and the last frame showed `last`. Inside an update a terminal shows
+    /// the last frame, so that picture is on display. `None` otherwise.
+    fn repainting_still(&self, last: &Screen, frames_before: u64) -> Option<u64> {
+        let read = self.repainting?;
+        (self.emu_panic.is_none()
+            && self.frames_seen > frames_before
+            && self
+                .frames
+                .back()
+                .is_some_and(|(_, frame)| frame.same_picture(last)))
+        .then_some(read)
+    }
+
+    /// The stillness wait is over: stop comparing, and drop the copy.
+    fn unwatch(&mut self) {
+        if self.watch != Watch::Off {
+            self.watch = Watch::Off;
+            self.whole_after = None;
+            if self.emu_panic.is_none() {
+                self.emu.forget_picture();
+            }
+        }
     }
 
     fn emulator_failure(&self) -> Option<Error> {
@@ -2565,6 +2751,9 @@ impl TerminalBuilder {
         // Whether the writer thread is inside `write(2)` right now, so a send
         // that gives up can tell a blocked write from one not yet begun.
         let writer_busy = Arc::new(AtomicBool::new(false));
+        // How many bytes the writer thread has written, ever, so a send that
+        // gives up can tell whether the application is still taking them.
+        let writer_written = Arc::new(AtomicU64::new(0));
         // Reply bytes waiting for the writer, so the drain can refuse on a
         // memory bound instead of on a queue-slot count.
         let queued_bytes = Arc::new(AtomicUsize::new(0));
@@ -2629,9 +2818,12 @@ impl TerminalBuilder {
         let written = Arc::clone(&replies_pending);
         let drained = Arc::clone(&queued_bytes);
         let busy = Arc::clone(&writer_busy);
+        let ever = Arc::clone(&writer_written);
         thread::Builder::new()
             .name("termlens-pty-writer".into())
-            .spawn(move || writer_loop(&mut pty_writer, &write_rx, &written, &drained, &busy))
+            .spawn(move || {
+                writer_loop(&mut pty_writer, &write_rx, &written, &drained, &busy, &ever);
+            })
             .map_err(Error::Io)?;
 
         let reader_shared = Arc::clone(&shared);
@@ -2664,6 +2856,7 @@ impl TerminalBuilder {
             writer,
             write_tx,
             writer_busy,
+            writer_written,
             shared,
             default_timeout: self.timeout,
             exit_status: None,
@@ -3028,26 +3221,34 @@ fn writer_loop(
     pending: &AtomicUsize,
     queued_bytes: &AtomicUsize,
     busy: &AtomicBool,
+    written_ever: &AtomicU64,
 ) {
     while let Ok(request) = requests.recv() {
-        // Take everything already queued behind this one and write it as a
-        // single `write(2)`. One syscall per burst instead of one per entry
-        // is what keeps the writer from becoming the bottleneck the reader
-        // outruns.
+        // Take everything already queued behind this one and write it as
+        // one burst. A write per burst instead of one per entry is what
+        // keeps the writer from becoming the bottleneck the reader outruns;
+        // a burst past `WRITE_CHUNK` goes in pieces of that size.
+        let mut sends = vec![(0, request.bytes.len(), request.written)];
         let mut bytes = request.bytes;
         let mut acks: Vec<_> = request.ack.into_iter().collect();
         let mut replies = request.replies;
         let mut reply_bytes = request.reply_bytes;
         while let Ok(next) = requests.try_recv() {
+            sends.push((bytes.len(), next.bytes.len(), next.written));
             bytes.extend_from_slice(&next.bytes);
             acks.extend(next.ack);
             replies += next.replies;
             reply_bytes += next.reply_bytes;
         }
         busy.store(true, Ordering::Relaxed);
-        let result = pty_writer
-            .write_all(&bytes)
-            .and_then(|()| pty_writer.flush());
+        let result = write_in_chunks(pty_writer, &bytes, |done, chunk| {
+            written_ever.fetch_add(chunk as u64, Ordering::Relaxed);
+            for (start, len, written) in &sends {
+                if let Some(written) = written {
+                    written.store(done.saturating_sub(*start).min(*len), Ordering::Relaxed);
+                }
+            }
+        });
         busy.store(false, Ordering::Relaxed);
         // Only after the bytes are actually out: while this write is
         // blocked, those replies are undelivered, and that is precisely what
@@ -3070,6 +3271,50 @@ fn writer_loop(
             break; // terminal gone; nothing left to write
         }
     }
+}
+
+/// What a send that gave up at its deadline says when its bytes were still
+/// going in: `written` of `total` in `waited`. On Unix a terminal's input
+/// queue, once full, takes bytes in only as the application reads them, so
+/// bytes still going in mean the application is reading, slowly. ConPTY
+/// reads its input pipe whether or not the application reads (#149): a
+/// program that never read took 800 KB in a second there. So on Windows
+/// the same observation says nothing about the application, and the
+/// message does not claim it is reading.
+fn still_going_in(written: usize, total: usize, waited: Duration) -> String {
+    if cfg!(windows) {
+        format!(
+            "the input was still going in when the deadline came — {written} of {total} \
+             bytes were written in {waited:?}; ConPTY takes input in whether or not the \
+             application reads it, so this does not tell an application reading slowly \
+             from one that stopped; what was not written stays queued and is written on \
+             in order"
+        )
+    } else {
+        format!(
+            "the application is reading its input more slowly than the deadline allows — \
+             {written} of {total} bytes were written in {waited:?}, and it was still taking \
+             them in; what was not written stays queued and reaches the application as it \
+             reads"
+        )
+    }
+}
+
+/// Write `bytes` [`WRITE_CHUNK`] at a time, then flush, telling `progress`
+/// after each piece how many are written in all and how many that piece
+/// held.
+fn write_in_chunks(
+    pty_writer: &mut dyn Write,
+    bytes: &[u8],
+    mut progress: impl FnMut(usize, usize),
+) -> io::Result<()> {
+    let mut done = 0;
+    for chunk in bytes.chunks(WRITE_CHUNK) {
+        pty_writer.write_all(chunk)?;
+        done += chunk.len();
+        progress(done, chunk.len());
+    }
+    pty_writer.flush()
 }
 
 /// Drain the PTY into the emulator until EOF, handing query replies to the
@@ -3127,8 +3372,12 @@ fn reader_loop(
                 // batched into the same write as the probe must not
                 // read as the application having moved past it.
                 state.reads += 1;
+                let frames_before = state.frames_seen;
                 let mut replies: Vec<Vec<u8>> = Vec::new();
                 let mut offset = 0;
+                // At least how many frames the rest of the read completes
+                // after the next frame end, once a frame end has asked.
+                let mut ahead: Option<u64> = None;
                 // The emulation is a dependency running on a thread whose
                 // panics propagate nowhere, so it is caught here and turned
                 // into a fact about the terminal that every wait can report
@@ -3148,27 +3397,53 @@ fn reader_loop(
                                 state.frames_seen += 1;
                                 // The update open at the resize ended here,
                                 // and every later one began after it (#836).
-                                if state.open_at_resize {
-                                    state.open_at_resize = false;
-                                    state.stale_frame = Some(state.frames_seen);
+                                // Processing stops at the End, so the update
+                                // that just ended is the last one begun.
+                                if let Some(open) = state.open_at_resize.take() {
+                                    if state.emu.updates_begun() == open {
+                                        state.stale_frame = Some(state.frames_seen);
+                                    }
                                 }
+                                // A frame the ring evicts before this read
+                                // ends is one no wait can be offered, since
+                                // waits look between reads: with
+                                // FRAME_HISTORY more still to complete in
+                                // it, this one's snapshot, a whole-grid copy
+                                // under the lock, is not built. A recorder
+                                // keeps every frame, so with one attached
+                                // each is built. A flood of updates on a
+                                // large grid held the lock for seconds a read
+                                // (#900).
+                                let later = if state.recorders.is_empty() {
+                                    *ahead.get_or_insert_with(|| {
+                                        state.emu.frame_ends_ahead(&chunk[offset..])
+                                    })
+                                } else {
+                                    0
+                                };
+                                ahead = ahead.map(|later| later.saturating_sub(1));
                                 // Through `build_snapshot`, so a retained
                                 // frame carries the repaint count like every
                                 // other snapshot. Taking it straight from the
                                 // emulator left `Screen::repaints()` at zero
                                 // on exactly the screens `wait_frame` hands
                                 // back — the ones most likely to be asked.
-                                let frame = state.build_snapshot();
-                                if state.frames.len() == FRAME_HISTORY {
-                                    state.frames.pop_front();
+                                if later < FRAME_HISTORY as u64 {
+                                    let frame = state.build_snapshot();
+                                    if state.frames.len() == FRAME_HISTORY {
+                                        state.frames.pop_front();
+                                    }
+                                    for recorder in &state.recorders {
+                                        recorder
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner)
+                                            .push(frame.clone());
+                                    }
+                                    state.frames.push_back((state.frames_seen, frame));
+                                    // A frame is a picture on display, so a
+                                    // stillness wait compares it too (#899).
+                                    state.watch_picture();
                                 }
-                                for recorder in &state.recorders {
-                                    recorder
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner)
-                                        .push(frame.clone());
-                                }
-                                state.frames.push_back((state.frames_seen, frame));
                                 // Timings outlive the frame ring: a
                                 // performance line is held over a run, not
                                 // over the last eight repaints.
@@ -3191,13 +3466,26 @@ fn reader_loop(
                         // Closed without a frame, by a hard reset: the next
                         // frame was begun after the resize and is offered
                         // (#836). Processing stops at each frame's End, so
-                        // an update that ended above was handled there, and
-                        // one closed and another begun inside this call is
-                        // the one case read as still open: it costs that
-                        // frame, never offers a stale one.
-                        if state.open_at_resize && !state.emu.in_sync_update() {
-                            state.open_at_resize = false;
+                        // an update that ended above was handled there. One
+                        // closed and another begun inside this call leaves
+                        // an update open, but a later-numbered one, which
+                        // is offered like any begun after the resize.
+                        if let Some(open) = state.open_at_resize {
+                            if !state.emu.in_sync_update() || state.emu.updates_begun() != open {
+                                state.open_at_resize = None;
+                            }
                         }
+                    }
+                    // The picture this read leaves on display, for a
+                    // stillness wait watching (#899). Inside an open update
+                    // a terminal shows the last frame, compared where it
+                    // completed.
+                    if state.emu.in_sync_update() {
+                        state.repainting =
+                            (state.frames_seen > frames_before).then_some(state.reads);
+                    } else {
+                        state.repainting = None;
+                        state.watch_picture();
                     }
                 }));
                 if let Err(payload) = processing {
@@ -3277,6 +3565,7 @@ fn queue_replies(
         ack: None, // fire and forget: never wait
         replies: count,
         reply_bytes: size,
+        written: None,
     };
     if tx.send(request).is_err() {
         pending.fetch_sub(count, Ordering::Relaxed);
@@ -3348,6 +3637,8 @@ pub struct Terminal {
     write_tx: mpsc::Sender<WriteRequest>,
     /// Set by the writer thread while it is inside `write(2)`.
     writer_busy: Arc<AtomicBool>,
+    /// How many bytes the writer thread has written, ever.
+    writer_written: Arc<AtomicU64>,
     shared: Arc<Monitor<EmuState>>,
     default_timeout: Duration,
     exit_status: Option<ExitStatus>,
@@ -3473,7 +3764,7 @@ impl Terminal {
             .map(|since_epoch| since_epoch.as_secs());
         let (term, size) = self.shared.mutate(|shared| {
             shared.recorders.push(Arc::clone(&state));
-            (shared.term_name.clone(), shared.snapshot().size())
+            (shared.term_name.clone(), shared.size())
         });
         Recorder {
             state,
@@ -3526,8 +3817,12 @@ impl Terminal {
     /// # Errors
     ///
     /// [`Error::Write`] when the bytes cannot be handed to the child — it
-    /// released the terminal, or it stopped reading its input and the write
-    /// gave up at the terminal's deadline rather than blocking forever. A
+    /// released the terminal, or it stopped reading its input, or reads it
+    /// more slowly than the deadline allows, and the write gave up at the
+    /// terminal's deadline rather than blocking forever; the error says
+    /// which, and for a slow reader how many bytes went (on Windows, where
+    /// ConPTY takes input in whether or not the application reads it, only
+    /// that the input was still going in, and how much went). A
     /// write still blocked when the child releases the terminal fails then,
     /// naming the exit, rather than at the deadline. The error embeds the
     /// screen, so a CI log shows what the application was displaying when
@@ -4295,12 +4590,14 @@ impl Terminal {
     /// the six-hour CI job `docs/DESIGN.md` §2 exists to prevent.
     fn write_within_deadline(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let written = Arc::new(AtomicUsize::new(0));
         let request = WriteRequest {
             bytes: bytes.to_vec(),
             ack: Some(ack_tx),
             // Typed input, not a reply: it reports through `ack`.
             replies: 0,
             reply_bytes: 0,
+            written: Some(Arc::clone(&written)),
         };
         // The queue is unbounded, so handing off cannot block and there is
         // no full-queue case to retry. The deadline that matters is the
@@ -4312,6 +4609,11 @@ impl Terminal {
         let mut waited = self.default_timeout.max(ACK_FLOOR);
         let mut deadline = deadline_after(waited);
         let mut floor_given = false;
+        // When the writer was last seen to get further, this send's bytes
+        // or those ahead of it: what tells an application reading slowly
+        // from one that stopped.
+        let mut seen_written = self.writer_written.load(Ordering::Relaxed);
+        let mut progressed: Option<Instant> = None;
         // Waited for in slices, with the terminal looked at between them. An
         // application that exits while the write is blocked leaves nothing to
         // end it: Linux does not wake a master write when the other side
@@ -4322,6 +4624,11 @@ impl Terminal {
             match ack_rx.recv_timeout(left.min(POLL_CAP)) {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 outcome => break outcome,
+            }
+            let now_written = self.writer_written.load(Ordering::Relaxed);
+            if now_written != seen_written {
+                seen_written = now_written;
+                progressed = Some(Instant::now());
             }
             if self.terminal_closed() {
                 // The write may have finished in the meantime: then the
@@ -4372,7 +4679,19 @@ impl Terminal {
             // thread, which no portable call can interrupt, and the rest of
             // it follows once the application reads again (#590). A full
             // buffer is claimed only while a write is seen blocked, this one
-            // or one ahead of it (#632).
+            // or one ahead of it (#632), and not reading only when the writer
+            // got no further for the last quarter of the wait: an
+            // application still taking bytes in is reading, if slowly.
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if busy()
+                    && progressed.is_some_and(|at| at.elapsed() <= (waited / 4).max(ACK_FLOOR)) =>
+            {
+                Err(still_going_in(
+                    written.load(Ordering::Relaxed),
+                    bytes.len(),
+                    waited,
+                ))
+            }
             Err(mpsc::RecvTimeoutError::Timeout) if busy() => Err(format!(
                 "the application is not reading its input, and the PTY buffer is \
                  full — a write into it was still blocked after {waited:?}; what was not \
@@ -4843,7 +5162,7 @@ impl Terminal {
                     let mut guard = self.shared.lock();
                     let screen = guard.snapshot();
                     let open = guard.in_open_update();
-                    let open_at_resize = after_resize && guard.open_at_resize;
+                    let open_at_resize = after_resize && guard.open_at_resize.is_some();
                     (
                         guard.frames_seen,
                         screen,
@@ -5145,9 +5464,9 @@ impl Terminal {
     /// finished, not proof — so an application that emits DEC 2026
     /// synchronized updates should prefer [`wait_frame`](Self::wait_frame),
     /// whose frames are complete by construction; and an application that
-    /// keeps painting *different* content times out here saying so, unless
-    /// its pictures come round again between two snapshots, which can
-    /// settle it ([`wait_stable`](Self::wait_stable) says when).
+    /// keeps painting *different* content times out here saying so, even
+    /// when its pictures come round again between two snapshots
+    /// ([`wait_stable`](Self::wait_stable) says what is still not seen).
     ///
     /// Both halves run under the deadline (builder `timeout`), each on its
     /// own, so a predicate that takes most of it does not starve the
@@ -5192,6 +5511,17 @@ impl Terminal {
     /// and **no synchronized update left open**, and return the screen
     /// that held still. EOF counts as still (nothing more can arrive).
     ///
+    /// One kind of update does not hold the wait: one begun in the last
+    /// read, which completed a frame of the picture that held still, once a
+    /// later read than the first such the wait found has done the same.
+    /// An application that repaints one picture in DEC 2026 updates without
+    /// a pause is inside one at almost every read, and inside an update a
+    /// terminal shows the last frame, so waiting for the stream to be found
+    /// between two timed out on a picture that never changed. The screen
+    /// returned shows the last frame's picture. An update left open, never
+    /// ended or drawn across several reads, is waited for as before: no
+    /// later read completes a frame.
+    ///
     /// The difference from [`wait_idle`](Self::wait_idle) is what resets
     /// the clock: bytes there, *changes* here. An application that rings
     /// the bell, rewrites a cell with the glyph already in it, or answers
@@ -5220,12 +5550,15 @@ impl Terminal {
     /// evaluations, so a paint of the whole grid can be waited through
     /// (#854).
     ///
-    /// Stillness is read off the snapshots alone, so a picture that changes
-    /// and changes back between two of them reads as still: two pictures
-    /// drawn in turn, or a spinner whose cycle comes round by the next
-    /// snapshot. The further apart they are, the likelier that is, so on a
-    /// paced grid an application that never holds still can settle here
-    /// (`docs/LIMITATIONS.md`, #899).
+    /// Between two snapshots the reader watches the picture too: it
+    /// compares the picture each read leaves with the one the last snapshot
+    /// showed, and a difference is a change even when the next snapshot
+    /// finds the picture as it was. So two pictures drawn in turn, or a
+    /// spinner whose cycle comes round by the next snapshot, do not read as
+    /// still (#899). Not seen: a change made and undone within one read,
+    /// and on a large grid, where the whole picture is compared only now
+    /// and then, one away from the cursor's row that is undone before the
+    /// next such comparison (`docs/LIMITATIONS.md`).
     ///
     /// # Errors
     ///
@@ -5252,6 +5585,12 @@ impl Terminal {
 
     fn wait_stable_deadline(&mut self, quiet: Duration, timeout: Duration) -> Result<Screen> {
         let deadline = deadline_after(timeout);
+        // Ahead of the lock guard, so that on an unwind it is dropped after
+        // the guard and can take the lock itself.
+        let mut watch = WatchEnd {
+            shared: Arc::clone(&self.shared),
+            ended: false,
+        };
         let mut guard = self.shared.lock();
         // The picture as last observed, and since when it has looked so.
         // Bytes are the only thing that can change the grid, so the last
@@ -5259,7 +5598,17 @@ impl Terminal {
         // counts, exactly as silence before a `wait_idle` does.
         let began = Instant::now();
         let mut last = guard.snapshot();
+        // A look whose picture the reader has not been set to watch yet,
+        // and whether that look found the picture still: see
+        // `watch_from_here`.
+        let mut unwatched = true;
+        let mut still = true;
         let mut since = guard.last_activity;
+        // The frames completed when the picture last changed, and the first
+        // read since that a look ready to settle found repainting it: see
+        // `repainting_went_on`.
+        let mut frames_before = guard.frames_seen;
+        let mut repainting_first = None;
         let mut seen_generation = guard.generation;
         // When the last snapshot ended and what it cost, so that a costly
         // one puts the next off as `wait_until` puts off its evaluations
@@ -5274,6 +5623,7 @@ impl Terminal {
             // Ahead of the EOF shortcut: a grid that stopped changing
             // because the emulator died has not settled.
             if let Some(failure) = guard.emulator_failure() {
+                watch.end(&mut guard);
                 return Err(failure);
             }
             let changed = guard.generation != seen_generation;
@@ -5289,9 +5639,17 @@ impl Terminal {
                 seen_generation = guard.generation;
                 let began = Instant::now();
                 let now = guard.snapshot();
+                // Another picture at a read end since the last look is a
+                // change, even when this look finds the picture that one
+                // did: it changed and changed back in between (#899).
+                let moved = guard.moved();
+                unwatched = true;
                 taken = Some((Instant::now(), began.elapsed()));
-                if !now.same_picture(&last) {
+                still = !moved && now.same_picture(&last);
+                if !still {
                     since = guard.last_activity;
+                    frames_before = guard.frames_seen;
+                    repainting_first = None;
                     owed.clear();
                 }
                 // Always the newest observation, so the screen handed back
@@ -5299,6 +5657,7 @@ impl Terminal {
                 last = now;
             }
             if guard.eof {
+                watch.end(&mut guard);
                 return Ok(last);
             }
             let held = since.elapsed();
@@ -5312,13 +5671,29 @@ impl Terminal {
             // are not waited for: output that never pauses always has some
             // held, and output that changes no cell, a bell rung in a loop,
             // must still settle.
-            if put_off.is_none()
+            //
+            // Outside an update the stream must not have ended inside a
+            // sequence or a character. Inside one that repaints the still
+            // picture it may: what the update has drawn is not on display.
+            // There a look owes the held bytes and notes the read at once,
+            // so that the next look can settle on both.
+            let between_updates =
+                !guard.emu.mid_sequence() && !guard.utf8_pending && !guard.emu.in_sync_update();
+            let settled = put_off.is_none()
                 && held >= quiet
-                && !guard.emu.mid_sequence()
-                && !guard.utf8_pending
-                && !guard.emu.in_sync_update()
-                && self.shared.input_settled(&mut owed)
-            {
+                && if between_updates {
+                    self.shared.input_settled(&mut owed)
+                } else {
+                    guard.emu.in_sync_update()
+                        && guard
+                            .repainting_still(&last, frames_before)
+                            .is_some_and(|read| {
+                                let went_on = repainting_went_on(&mut repainting_first, read);
+                                self.shared.input_settled(&mut owed) && went_on
+                            })
+                };
+            if settled {
+                watch.end(&mut guard);
                 return Ok(last);
             }
 
@@ -5334,6 +5709,7 @@ impl Terminal {
                 };
                 let screen = guard.snapshot();
                 let query = guard.query_note();
+                watch.end(&mut guard);
                 drop(guard);
                 let note = format!("{query}{}{}", self.unread_note(), history_note(&screen));
                 let waiting_for = if stuck_mid_frame {
@@ -5369,6 +5745,9 @@ impl Terminal {
             }
             .min(deadline - now)
             .max(Duration::from_millis(1));
+            if std::mem::take(&mut unwatched) {
+                guard.watch_from_here(still);
+            }
             guard = self.shared.wait_timeout(guard, sleep);
         }
     }
@@ -5682,7 +6061,7 @@ impl Terminal {
             if let Some(failure) = state.emulator_failure() {
                 return Err(failure);
             }
-            let (old_cols, old_rows) = state.snapshot().size();
+            let (old_cols, old_rows) = state.size();
             // A resize to the size the grid already has is a true no-op, and
             // it has to be one: TIOCSWINSZ raises SIGWINCH only when a
             // dimension actually changes, so the application is never told
@@ -5706,8 +6085,10 @@ impl Terminal {
             // offered either. The application finishes such a frame before
             // it handles SIGWINCH (#836). Its index is unknown until it
             // ends, and it may never end (RIS closes it with no frame), so
-            // the reader marks it rather than the cursor counting it here.
-            state.open_at_resize = state.in_open_update();
+            // the reader marks it rather than the cursor counting it here,
+            // by its number, since another may begin and end in the read
+            // that closes it.
+            state.open_at_resize = state.in_open_update().then(|| state.emu.updates_begun());
             state.stale_frame = None;
             // Built, not stored: the screen an emulator panic freezes is the
             // last one a test took (#775), and no test has taken this one.
@@ -6574,6 +6955,14 @@ mod tests {
         fn in_sync_update(&self) -> bool {
             false
         }
+        fn updates_begun(&self) -> u64 {
+            0
+        }
+        fn keep_picture(&mut self, _whole: bool) {}
+        fn forget_picture(&mut self) {}
+        fn picture_changed(&mut self, _whole: bool) -> bool {
+            false
+        }
         fn printed(&self) -> u64 {
             0
         }
@@ -6645,6 +7034,26 @@ mod tests {
         fn in_sync_update(&self) -> bool {
             self.called();
             self.inner.in_sync_update()
+        }
+        fn updates_begun(&self) -> u64 {
+            self.called();
+            self.inner.updates_begun()
+        }
+        fn frame_ends_ahead(&self, bytes: &[u8]) -> u64 {
+            self.called();
+            self.inner.frame_ends_ahead(bytes)
+        }
+        fn keep_picture(&mut self, whole: bool) {
+            self.called();
+            self.inner.keep_picture(whole);
+        }
+        fn forget_picture(&mut self) {
+            self.called();
+            self.inner.forget_picture();
+        }
+        fn picture_changed(&mut self, whole: bool) -> bool {
+            self.called();
+            self.inner.picture_changed(whole)
         }
         fn printed(&self) -> u64 {
             self.called();
@@ -6875,6 +7284,173 @@ mod tests {
                 }
             }
             assert_eq!(late_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// vt100, counting the snapshots taken of it.
+    #[cfg(unix)]
+    struct CountingEmulator {
+        inner: Box<dyn Emulator>,
+        snapshots: Arc<AtomicUsize>,
+    }
+
+    #[cfg(unix)]
+    impl Emulator for CountingEmulator {
+        fn process(&mut self, bytes: &[u8]) -> Processed {
+            self.inner.process(bytes)
+        }
+        fn snapshot(&self) -> Screen {
+            self.snapshots.fetch_add(1, Ordering::SeqCst);
+            self.inner.snapshot()
+        }
+        fn reported_position(&self) -> (u16, u16) {
+            self.inner.reported_position()
+        }
+        fn size(&self) -> (u16, u16) {
+            self.inner.size()
+        }
+        fn mid_sequence(&self) -> bool {
+            self.inner.mid_sequence()
+        }
+        fn open_sequence(&self) -> Option<String> {
+            self.inner.open_sequence()
+        }
+        fn in_sync_update(&self) -> bool {
+            self.inner.in_sync_update()
+        }
+        fn updates_begun(&self) -> u64 {
+            self.inner.updates_begun()
+        }
+        fn frame_ends_ahead(&self, bytes: &[u8]) -> u64 {
+            self.inner.frame_ends_ahead(bytes)
+        }
+        fn keep_picture(&mut self, whole: bool) {
+            self.inner.keep_picture(whole);
+        }
+        fn forget_picture(&mut self) {
+            self.inner.forget_picture();
+        }
+        fn picture_changed(&mut self, whole: bool) -> bool {
+            self.inner.picture_changed(whole)
+        }
+        fn printed(&self) -> u64 {
+            self.inner.printed()
+        }
+        fn input_modes(&self) -> InputModes {
+            self.inner.input_modes()
+        }
+        fn mode_state(&self, mode: u32) -> ModeState {
+            self.inner.mode_state(mode)
+        }
+        fn ansi_mode_state(&self, mode: u32) -> ModeState {
+            self.inner.ansi_mode_state(mode)
+        }
+        fn set_size(&mut self, rows: u16, cols: u16) {
+            self.inner.set_size(rows, cols);
+        }
+    }
+
+    /// `record` and `resize` read the grid's size without building a
+    /// snapshot of it. Each built one under the lock the reader needs, to
+    /// read two numbers: 600 ms at 1000x1000 in a debug build. A snapshot
+    /// is cached until the grid changes, and a resize changes it, so the
+    /// second resize and the recorder after it each found no snapshot to
+    /// reuse and built one.
+    #[cfg(unix)]
+    #[test]
+    fn record_and_resize_build_no_snapshot_to_read_the_size() -> crate::Result<()> {
+        use std::time::Duration;
+
+        let snapshots = counting_next_spawn();
+        let mut t = crate::Terminal::builder()
+            .size(40, 10)
+            .timeout(Duration::from_secs(10))
+            .args(["-c", "stty -echo; printf ready; exec sleep 60"])
+            .spawn("sh")?;
+        t.wait_until(|s| s.contains("ready"))?;
+        let before = snapshots.load(Ordering::SeqCst);
+        t.resize(50, 12)?;
+        t.resize(60, 14)?;
+        let recorder = t.record();
+        assert_eq!(
+            snapshots.load(Ordering::SeqCst),
+            before,
+            "a snapshot was built to read the size"
+        );
+        drop(recorder);
+        assert_eq!(t.screen().size(), (60, 14));
+        Ok(())
+    }
+
+    /// The next spawn on this thread counts the snapshots taken of its
+    /// emulator here.
+    #[cfg(unix)]
+    fn counting_next_spawn() -> Arc<AtomicUsize> {
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&snapshots);
+        super::WRAP_EMULATOR.with(|wrap| {
+            *wrap.borrow_mut() = Some(Box::new(move |inner| {
+                Box::new(CountingEmulator {
+                    inner,
+                    snapshots: count,
+                })
+            }));
+        });
+        snapshots
+    }
+
+    /// The snapshot of a frame the ring evicts before the read that
+    /// completed it ends is not built (#900): a read holding hundreds of
+    /// frames built a whole-grid snapshot of each under the state lock, and
+    /// on a large grid held it for seconds. The newest frames are still
+    /// offered, in order, and a recorder still gets every frame.
+    #[cfg(unix)]
+    #[test]
+    fn frames_a_read_evicts_build_no_snapshot() {
+        use std::time::Duration;
+
+        const FRAMES: usize = 300;
+        // One printf: the format is applied to each argument, so the
+        // frames come in as few reads as the shell flushes them in.
+        let script = format!(
+            "read line; printf '\\033[?2026h\\033[Hframe %d.\\033[?2026l' $(seq 1 {FRAMES}); read line"
+        );
+        for record in [false, true] {
+            let snapshots = counting_next_spawn();
+            let mut t = crate::Terminal::builder()
+                .size(40, 6)
+                .args(["-c", &script])
+                .spawn("sh")
+                .expect("spawns");
+            let recorder = record.then(|| t.record());
+            t.send_str("go\r").expect("the child is reading");
+            t.wait_until_for(|s| s.repaints() == FRAMES as u64, Duration::from_secs(10))
+                .expect("every frame completed");
+            let taken = snapshots.load(Ordering::SeqCst);
+            if record {
+                assert!(
+                    taken >= FRAMES,
+                    "{taken} snapshots for {FRAMES} recorded frames"
+                );
+                let recording = recorder.expect("recording").stop().expect("stops");
+                assert_eq!(recording.len(), FRAMES);
+            } else {
+                assert!(
+                    taken < FRAMES / 3,
+                    "{taken} snapshots for {FRAMES} frames, most of them evicted at once"
+                );
+            }
+            // The newest frames are kept, oldest first.
+            let newest = format!("frame {}.", FRAMES - super::FRAME_HISTORY + 1);
+            let frame = t
+                .wait_frame_for(|s| s.contains("frame"), Duration::from_secs(10))
+                .expect("the ring holds frames");
+            assert!(frame.contains(&newest), "{frame}");
+            assert_eq!(frame.repaints(), (FRAMES - super::FRAME_HISTORY + 1) as u64);
+            let last = format!("frame {FRAMES}.");
+            t.wait_frame_for(|s| s.contains(&last), Duration::from_secs(10))
+                .expect("the last frame is offered");
+            t.send_str("x\r").expect("the child is reading");
         }
     }
 
@@ -7147,15 +7723,39 @@ mod tests {
         reader.join().expect("the reader ends at EOF");
     }
 
-    /// A writer that takes a write only when the test lets it, as a PTY
+    /// A writer that finishes a burst only when the test lets it, as a PTY
     /// takes none while its application is not reading, and reports the
-    /// size of each write as it begins.
+    /// size of each burst as it is flushed. The writer flushes once a
+    /// burst, after the pieces it writes it in.
     struct GatedWriter {
+        began: std::sync::mpsc::Sender<usize>,
+        release: std::sync::mpsc::Receiver<()>,
+        burst: usize,
+    }
+
+    impl std::io::Write for GatedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.burst += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            let _ = self.began.send(std::mem::take(&mut self.burst));
+            self.release
+                .recv()
+                .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+            Ok(())
+        }
+    }
+
+    /// A writer that takes each piece only when the test lets it, and
+    /// reports its size as it begins: an application reading slowly.
+    struct SteppedWriter {
         began: std::sync::mpsc::Sender<usize>,
         release: std::sync::mpsc::Receiver<()>,
     }
 
-    impl std::io::Write for GatedWriter {
+    impl std::io::Write for SteppedWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             let _ = self.began.send(buf.len());
             self.release
@@ -7167,6 +7767,84 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A burst goes out a piece at a time, and each send in it learns how
+    /// much of it is written as each piece goes, so that one that gives up
+    /// can say how far it got. A single `write(2)` of the burst said
+    /// nothing until all of it was in, and an application reading slowly
+    /// read as one not reading at all.
+    #[test]
+    fn a_burst_is_written_a_piece_at_a_time_and_each_send_sees_its_progress() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use super::{writer_loop, WriteRequest, WRITE_CHUNK};
+
+        const WATCHDOG: Duration = Duration::from_secs(30);
+        let (tx, rx) = mpsc::channel::<WriteRequest>();
+        let (began_tx, began) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let ever = Arc::new(AtomicU64::new(0));
+        let writer = {
+            let ever = Arc::clone(&ever);
+            std::thread::spawn(move || {
+                let mut pty = SteppedWriter {
+                    began: began_tx,
+                    release: release_rx,
+                };
+                let none = AtomicUsize::new(0);
+                writer_loop(
+                    &mut pty,
+                    &rx,
+                    &none,
+                    &AtomicUsize::new(0),
+                    &AtomicBool::new(false),
+                    &ever,
+                );
+            })
+        };
+        let send = |bytes: usize| {
+            let written = Arc::new(AtomicUsize::new(0));
+            let request = WriteRequest {
+                bytes: vec![b'x'; bytes],
+                ack: None,
+                replies: 0,
+                reply_bytes: 0,
+                written: Some(Arc::clone(&written)),
+            };
+            (request, written)
+        };
+        // The first piece of a first send blocks; two more sends queue
+        // behind it and go out together, as one burst.
+        let (first, first_written) = send(10);
+        tx.send(first).expect("the writer is running");
+        assert_eq!(began.recv_timeout(WATCHDOG), Ok(10));
+        let (second, second_written) = send(WRITE_CHUNK / 2);
+        let (third, third_written) = send(2 * WRITE_CHUNK);
+        tx.send(second).expect("the writer is running");
+        tx.send(third).expect("the writer is running");
+        release.send(()).expect("the writer is running");
+        // Each piece begins only once the one before is counted.
+        assert_eq!(began.recv_timeout(WATCHDOG), Ok(WRITE_CHUNK));
+        assert_eq!(first_written.load(Ordering::Relaxed), 10);
+        assert_eq!(ever.load(Ordering::Relaxed), 10);
+        release.send(()).expect("the writer is running");
+        assert_eq!(began.recv_timeout(WATCHDOG), Ok(WRITE_CHUNK));
+        assert_eq!(second_written.load(Ordering::Relaxed), WRITE_CHUNK / 2);
+        assert_eq!(third_written.load(Ordering::Relaxed), WRITE_CHUNK / 2);
+        release.send(()).expect("the writer is running");
+        assert_eq!(began.recv_timeout(WATCHDOG), Ok(WRITE_CHUNK / 2));
+        assert_eq!(third_written.load(Ordering::Relaxed), 3 * WRITE_CHUNK / 2);
+        release.send(()).expect("the writer is running");
+        drop(tx);
+        writer
+            .join()
+            .expect("the writer ends when its queue closes");
+        assert_eq!(third_written.load(Ordering::Relaxed), 2 * WRITE_CHUNK);
+        let total = 10 + WRITE_CHUNK / 2 + 2 * WRITE_CHUNK;
+        assert_eq!(ever.load(Ordering::Relaxed), total as u64);
     }
 
     /// Replies queued behind a blocked send stay on the reply budget until
@@ -7201,8 +7879,16 @@ mod tests {
                 let mut pty = GatedWriter {
                     began: began_tx,
                     release: release_rx,
+                    burst: 0,
                 };
-                writer_loop(&mut pty, &rx, &pending, &queued, &AtomicBool::new(false));
+                writer_loop(
+                    &mut pty,
+                    &rx,
+                    &pending,
+                    &queued,
+                    &AtomicBool::new(false),
+                    &std::sync::atomic::AtomicU64::new(0),
+                );
             })
         };
         let typed = |bytes: usize| {
@@ -7212,6 +7898,7 @@ mod tests {
                 ack: Some(ack),
                 replies: 0,
                 reply_bytes: 0,
+                written: None,
             };
             (request, acked)
         };

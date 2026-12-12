@@ -132,6 +132,18 @@ reads that marker.
   scrolled in default. A kitty image's rows stay default, as kitty
   leaves them. A test that expected default rows there should expect
   the colours in force. (#905)
+- `wait_stable`, `snapshot_after` and `assert_screen_snapshot!` no
+  longer settle on a picture that changes and changes back between two
+  of their snapshots. They judged stillness from the snapshots alone,
+  spaced by their cost on a large grid, so a spinner drawing a frame
+  every 20 ms settled at 300x300 in a debug build in every run measured,
+  and two pictures drawn in turn could settle at any size. While one
+  waits, the reader now compares the picture each read leaves with the
+  one the wait last looked at, and a difference counts as a change; a
+  repaint of the same picture still settles. A wait that settled on such
+  a screen now times out saying the screen did not hold still: wait on
+  what the application shows with `wait_until`, or on frames with
+  `wait_frame`. (#899)
 
 ### Fixed
 
@@ -162,6 +174,50 @@ reads that marker.
   takes one as `wait_until_matches` does; the list ends "and nothing else
   is delegated", so by its letter that parameter was termlens's own
   promise. A test now holds the list to the library's signatures. (#904)
+- `wait_frame` after a `resize` offers the application's repaint when a
+  hard reset that closes the update open at the resize arrives in the
+  same read as the next update. The reader took the frame that update
+  ended for the old update's and stepped past it, so the wait timed out
+  saying the application had not repainted since the resize. Updates
+  are now told apart by number, and only the frame of the one open at
+  the resize is skipped. (#907)
+- A flood of DEC 2026 updates no longer holds the state lock for
+  seconds a read on a large grid. The reader built a whole-grid snapshot
+  at every frame end, under the lock every wait and `screen()` need,
+  for a ring that keeps the newest eight: a read holding a hundred
+  frames at 300x300 in a debug build held it for about four seconds.
+  It now counts the frames still ahead in the read and builds no
+  snapshot of a frame the ring drops before the read ends, which no
+  wait could be offered; with a recorder attached it still builds
+  every one. `screen()` during such a flood waited 4.4 s at the median
+  and now waits 0.37 s. (#900)
+- A send to an application that reads its input, slowly, no longer
+  fails saying the application "is not reading its input". The writer
+  handed a send to `write(2)` in one piece, which says nothing until all
+  of it is in, so an application still taking bytes in at the deadline
+  looked exactly like one that had stopped. It now writes 1 KiB at a
+  time, and a send that gives up while the application is still taking
+  bytes in says it "is reading its input more slowly than the deadline
+  allows", with how many of its bytes were written. On Windows, where
+  ConPTY takes input in whether or not the application reads it, such a
+  send says only that the input was still going in, and how much went.
+  (#907)
+- `record()` and `resize()` no longer build a snapshot of the whole grid
+  to read its size. Each built one under the lock the reader needs, when
+  the grid had changed since the last: at 1000x1000 in a debug build a
+  `resize` took 605 ms and a `record` 588 ms, and they now take 0.14 ms
+  and 4 µs. (#907)
+- `wait_stable`, `snapshot_after` and `assert_screen_snapshot!` settle on
+  an application that repaints one picture in DEC 2026 updates without a
+  pause. Such output is inside an update at almost every read, and the
+  wait settled only where it found the stream between two, so it timed out
+  saying the application was inside an unfinished update, at 80x24 in a
+  debug build in every run measured. Inside an update a terminal shows the
+  last frame, so an update begun in the last read, which completed a frame
+  of the picture that held still, no longer holds the wait once a later
+  read has done the same, and the screen returned shows that frame's
+  picture. An update left open, never ended or drawn across several reads,
+  is waited for as before. (#907)
 
 ## [0.11.12] - 2026-12-06
 
