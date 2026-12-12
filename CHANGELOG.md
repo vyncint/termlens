@@ -77,6 +77,12 @@ reads that marker.
   an existing file's permissions and replacing a symbolic link's target,
   not the link. A device or a pipe (`/dev/stdout`), or a directory that
   takes no new file, is written in place as before. (#PR)
+- The report action's summary says a relative artifact directory went
+  unsearched whenever one is given, as its README says, not only when
+  nothing at all was found (#712). A failing run that left a `.snap.new`,
+  found from the workspace root, and screens in a crate's relative
+  `TERMLENS_ARTIFACT_DIR` showed the one and said nothing of the others
+  but the step's warning. (#PR)
 
 ## [0.11.12] - 2026-12-06
 
