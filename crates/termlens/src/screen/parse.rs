@@ -24,15 +24,38 @@ impl Screen {
     /// [`with_styles`](Self::with_styles) write: the `size:`/`cursor:`
     /// header, the grid one row per line with trailing blanks stripped
     /// (missing trailing rows and columns are blank), and optionally a blank
-    /// line, `styles:` and its span lines (or `(none)`). It also reads a few
-    /// shapes they never write, each into the screen its canonical form
-    /// gives: a `+` before a number in the header, one space or none before
-    /// `cursor:`, a row's spans split over several lines, blank lines
-    /// between span lines, `(none)` after spans, a one-column range written
-    /// `0-0`, a token repeated or out of order, and a span with no token
-    /// (the default style). Any other line is an [`Error::Parse`] naming
-    /// it. A file that parses is therefore not proof that termlens wrote
-    /// it; rendering it back gives the canonical form.
+    /// line, `styles:` and its span lines (or `(none)`). The reader is
+    /// looser than the writer, and reads each of these shapes they never
+    /// write into the screen its canonical form gives:
+    ///
+    /// - **Whitespace.** Lines may end in `\r\n`. In the header any
+    ///   whitespace, or none, may stand between the size and `cursor:`,
+    ///   after `cursor:` and at the end of the line. Any number of blank or
+    ///   whitespace-only lines may stand before `styles:`, or none, and
+    ///   between span lines; `styles:` and a span line may end in
+    ///   whitespace, and a span line may start with it, have it before its
+    ///   `:`, and have any run of it between a span's tokens and before or
+    ///   after the `; ` that separates two spans.
+    /// - **Numbers.** The size, the cursor, a span's row and columns and a
+    ///   colour index are read as Rust reads an unsigned integer, so a `+`
+    ///   sign and leading zeros are accepted (`+0`, `007`); a hex colour
+    ///   may be upper case.
+    /// - **Spans.** A row's spans may be split over several lines and the
+    ///   rows given in any order, `(none)` may stand among them, a
+    ///   one-column range may be written `0-0`, a token may be repeated or
+    ///   out of order, and a span may have no token (the default style).
+    ///
+    /// Spans are applied in the order they are read, and each sets the
+    /// whole style of the cells it covers. Where two cover the same cell the
+    /// later one's style replaces the earlier one's rather than adding to
+    /// it: `0: 0-1 bold; 1 italic` makes column 1 italic and not bold, and
+    /// a span with no token resets its cells. The rest is fixed: the header
+    /// starts `size: `, a span line's row is followed by `: ` and its spans
+    /// are separated by `; `, and an unknown token, a malformed number or
+    /// colour, a span past the grid, or text after the grid that is not a
+    /// `styles:` block is an [`Error::Parse`] naming its line. A file that
+    /// parses is therefore not proof that termlens wrote it; rendering it
+    /// back gives the canonical form.
     ///
     /// **The header's row count decides where the grid ends**, so a grid may
     /// contain the words `styles:` or `(none)` as ordinary content. The one
@@ -554,6 +577,52 @@ mod tests {
                 "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n0: 0",
                 "size: 4x1  cursor: 0,0\nhi",
             ),
+            // Whitespace: `\r\n` line ends, any or none around the header's
+            // parts, blank or whitespace-only lines before `styles:` (or
+            // none), and loose spacing in a span line.
+            (
+                "size: 4x1  cursor: 0,0\r\nhi\r\n\r\nstyles:\r\n0: 0 bold",
+                "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n0: 0 bold",
+            ),
+            ("size: 4x1\tcursor: 0,0 \nhi", "size: 4x1  cursor: 0,0\nhi"),
+            ("size:   4x1   cursor:0,0\nhi", "size: 4x1  cursor: 0,0\nhi"),
+            (
+                "size: 4x1  cursor: hidden \nhi",
+                "size: 4x1  cursor: hidden\nhi",
+            ),
+            (
+                "size: 4x1  cursor: 0,0\nhi\nstyles: \n0: 0 bold",
+                "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n0: 0 bold",
+            ),
+            (
+                "size: 4x1  cursor: 0,0\nhi\n \t\n\nstyles:\n \n  0 :  0\tbold ;  1 italic ",
+                "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n0: 0 bold; 1 italic",
+            ),
+            // Numbers as Rust reads an unsigned integer, and an upper-case
+            // hex colour.
+            (
+                "size: 04x01  cursor: 00,+1\nhi",
+                "size: 4x1  cursor: 0,1\nhi",
+            ),
+            (
+                "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n+00: 00-+1 fg=+01 bg=#FFAA00",
+                "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n0: 0-1 fg=1 bg=#ffaa00",
+            ),
+            // Rows in any order.
+            (
+                "size: 4x2  cursor: 0,0\nhi\nho\n\nstyles:\n1: 0 bold\n0: 0 italic",
+                "size: 4x2  cursor: 0,0\nhi\nho\n\nstyles:\n0: 0 italic\n1: 0 bold",
+            ),
+            // Overlapping spans: the later one's style replaces the earlier
+            // one's, and a span with no token resets its cells.
+            (
+                "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n0: 0-1 bold; 1 italic",
+                "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n0: 0 bold; 1 italic",
+            ),
+            (
+                "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n0: 0-1 bold\n0: 1",
+                "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n0: 0 bold",
+            ),
         ] {
             let screen = Screen::parse(written).unwrap_or_else(|e| panic!("{written:?}: {e}"));
             let expected = Screen::parse(canonical).unwrap();
@@ -561,6 +630,28 @@ mod tests {
             assert_eq!(
                 screen.with_styles().to_string(),
                 expected.with_styles().to_string(),
+                "{written:?}"
+            );
+        }
+    }
+
+    /// The frame the looser shapes hang on is fixed, as the rustdoc says:
+    /// `size: ` with its space, `: ` after a span's row, `; ` between
+    /// spans, and `styles:` at the start of its line.
+    #[test]
+    fn the_reader_keeps_the_formats_frame() {
+        for written in [
+            "size:4x1  cursor: 0,0\nhi",
+            "size:\t4x1  cursor: 0,0\nhi",
+            "size: 4x1  cursor: 0, 0\nhi",
+            "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n0:\t0 bold",
+            "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n0: 0 bold;1 italic",
+            "size: 4x1  cursor: 0,0\nhi\n\n  styles:\n0: 0 bold",
+            "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n0: 0 fg=-1",
+            "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n0: 0 Bold",
+        ] {
+            assert!(
+                matches!(Screen::parse(written), Err(Error::Parse(_))),
                 "{written:?}"
             );
         }

@@ -1050,14 +1050,34 @@ from the one the macro targets.
 
 `Screen::parse` (0.10.0) is the reader for everything above: it accepts
 what `Display` and `with_styles` write — the header, the grid, and
-optionally the blank line, `styles:` and its spans — and a few shapes they
-never write, each read as its canonical form: a `+` before a number in the
-header, one space or none before `cursor:`, a row's spans split over
-several lines or with blank lines between them, `(none)` after spans, a
-range written `0-0`, a token repeated or out of order, and a span with no
-token. Every other line is an `Error::Parse` naming it. The tolerances stay
-because STABILITY promises that a file any release from 0.10.1 wrote parses
-in every later one, and a hand-edited snapshot may hold any of them. The `termlens` CLI is built on it: `diff` and
+optionally the blank line, `styles:` and its spans — and shapes they never
+write, each read as its canonical form (its rustdoc lists them):
+
+- **whitespace** — `\r\n` line ends; any whitespace, or none, between the
+  header's size and `cursor:`, after `cursor:` and at the end of the
+  header; any number of blank or whitespace-only lines before `styles:`,
+  or none, and between span lines; whitespace at the end of `styles:` and
+  of a span line, at the start of a span line, before its `:`, between a
+  span's tokens, and around the `; ` between spans;
+- **numbers** — the size, the cursor, a span's row and columns and a
+  colour index are read as Rust reads an unsigned integer, so a `+` sign
+  and leading zeros are accepted, and a hex colour may be upper case;
+- **spans** — a row's spans split over several lines, rows in any order,
+  `(none)` among them, a range written `0-0`, a token repeated or out of
+  order, and a span with no token.
+
+Spans apply in the order they are read, each setting the whole style of
+the cells it covers, so where two overlap the later one's style replaces
+the earlier one's rather than adding to it (`0: 0-1 bold; 1 italic` reads
+column 1 as italic, not bold and italic), and a span with no token resets
+its cells. What stays fixed is the frame: the header starts `size: `, a
+span line's row is followed by `: ` and its spans are separated by `; `,
+and an unknown token, a malformed number or colour, a span past the grid,
+or text after the grid that is not a `styles:` block is an `Error::Parse`
+naming its line. The tolerances stay because STABILITY promises that a
+file any release from 0.10.1 wrote parses in every later one, and a
+hand-edited snapshot may hold any of them; refusing one now could stop
+such a file reading. The `termlens` CLI is built on it: `diff` and
 `render` take saved screens, so a snapshot outlives the test run that
 produced it.
 
@@ -1107,8 +1127,8 @@ compares `==`.
 
 The format proper begins at the `size:` header and ends with the grid or
 the `styles:` block. `Screen::parse` accepts that, with the tolerances
-listed under "Reading it back" — every other line is an `Error::Parse`
-naming it. termlens itself writes two things
+listed under "Reading it back"; anything else is an `Error::Parse`
+naming its line. termlens itself writes two things
 *around* a screen, and its own reader, the `termlens` CLI, skips both:
 
 - **Above:** the insta header, `---` / `source: …` / `---`, which a `.snap`

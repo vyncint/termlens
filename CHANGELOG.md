@@ -50,6 +50,17 @@ reads that marker.
   `text-decoration` line under them. A test that expected
   `text-decoration` on a concealed span should expect none. (#PR)
 
+### Fixed
+
+- `Screen::parse`'s rustdoc and DESIGN §3 describe every shape the reader
+  accepts beyond what termlens writes: `\r\n` line ends, loose
+  whitespace in the header and the span lines, a `+` or leading zeros on
+  any number, an upper-case hex colour, rows in any order. They listed
+  some (#849) and then said any other line was an error. They also say
+  what overlapping spans mean: the later span's style replaces the
+  earlier one's for the cells they share, so `0: 0-1 bold; 1 italic`
+  reads column 1 as italic only. The reader is unchanged. (#PR)
+
 ## [0.11.12] - 2026-12-06
 
 ### Changed
