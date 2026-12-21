@@ -53,11 +53,12 @@
 //! too, or vt100's fixed eight and these stops would disagree the moment an
 //! application set one.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::MouseEncoding;
 use crate::graphics::{
-    GraphicsBuilder, GraphicsCounts, GraphicsPayload, KittyControl, Placement, SixelMeter,
+    GraphicsBuilder, GraphicsCounts, GraphicsPayload, KittyControl, Placement, SixelMeter, HISTORY,
 };
 use crate::screen::{Clipboard, Link, MouseMode, MouseModes};
 
@@ -737,10 +738,106 @@ pub(crate) enum KittyLoad {
     /// Sent to a load whose image kitty had already removed: kitty answers
     /// `EILSEQ` ("More payload loading refers to non-existent image").
     Gone,
-    /// Started a load declaring more than 10000 pixels a side, which kitty
-    /// refuses before loading anything: it answers `EINVAL` ("Image too
-    /// large, width or height greater than 10000") (#841).
+    /// Started a load that kitty refuses on the escape alone, before it
+    /// loads anything: it answers `EINVAL`, and says why.
+    Refused(KittyRefusal),
+}
+
+/// Why kitty refuses to start a load, where the escape alone decides it
+/// (`graphics.c`, 0.49.2), in the order kitty looks.
+///
+/// Asked only where a command starts a new image (`init_img` in
+/// `handle_add_command`), never of the next chunk of a load in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KittyRefusal {
+    /// More than 10000 pixels a side, in any format (#841).
     TooLarge,
+    /// Raw pixels (`f=24`, `f=32`, no `f=`) of which `s=` and `v=` do not
+    /// give both sides (#940).
+    NoSize,
+    /// A PNG declaring a file (`S=`) of more than 400 MB.
+    LargeFile,
+    /// Any other `f=` (#940).
+    Format(u32),
+}
+
+impl KittyRefusal {
+    /// kitty's `MAX_IMAGE_DIMENSION` and `MAX_DATA_SZ`.
+    const MAX_DIMENSION: u32 = 10_000;
+    const MAX_DATA: u32 = 400_000_000;
+
+    fn of(control: &KittyControl) -> Option<Self> {
+        let value = |key: u8| control.number(key).unwrap_or(0);
+        let (width, height) = (value(b's'), value(b'v'));
+        if width.max(height) > Self::MAX_DIMENSION {
+            return Some(Self::TooLarge);
+        }
+        // `initialize_load_data`, for which 0 is no `f=`.
+        match value(b'f') {
+            0 | 24 | 32 if width == 0 || height == 0 => Some(Self::NoSize),
+            0 | 24 | 32 => None,
+            100 => (value(b'S') > Self::MAX_DATA).then_some(Self::LargeFile),
+            format => Some(Self::Format(format)),
+        }
+    }
+
+    /// The error kitty answers with, its code first.
+    pub(crate) fn error(self) -> String {
+        let what = match self {
+            Self::TooLarge => "Image too large, width or height greater than 10000",
+            Self::NoSize => "Zero width/height not allowed",
+            Self::LargeFile => "PNG data size too large",
+            Self::Format(format) => return format!("EINVAL:Unknown image format: {format}"),
+        };
+        format!("EINVAL:{what}")
+    }
+}
+
+/// The images for which kitty has started a load that has not ended well,
+/// so that a placement of one shows nothing: "Put command refers to image
+/// […] that could not load its data" (`handle_put_command`, #940).
+///
+/// The start alone frees whatever the image with that id showed before
+/// (`free_image_resources`), so the id has nothing until a load of it is
+/// complete, whether the one that failed was refused, dropped or is still
+/// open. A number (`I=`) keeps its older images: each load makes a new one,
+/// which `a=p,I=` finds first until the next load of any kind trims it
+/// (`remove_images(self, add_trim_predicate, 0)`).
+#[derive(Debug, Default)]
+struct Unloaded {
+    /// The ids, by when their loads started. At most [`HISTORY`], as in the
+    /// payload log: a placement of one that has left it is taken to succeed.
+    ids: VecDeque<u32>,
+    /// The number of the last load, 0 once it is complete or for none.
+    number: u32,
+}
+
+impl Unloaded {
+    /// A load starts, for an image with this id or this number, 0 for none.
+    fn start(&mut self, id: u32, number: u32) {
+        self.end(id, number);
+        if id != 0 && number == 0 {
+            if self.ids.len() == HISTORY {
+                self.ids.pop_front();
+            }
+            self.ids.push_back(id);
+        }
+        self.number = if id == 0 { number } else { 0 };
+    }
+
+    /// The load is complete. With both an id and a number it was none:
+    /// kitty refuses such a command before its loader sees it.
+    fn end(&mut self, id: u32, number: u32) {
+        if number == 0 {
+            self.ids.retain(|&kept| kept != id);
+        }
+        self.number = 0;
+    }
+
+    /// Whether a placement naming this image finds no data to show.
+    fn has(&self, id: u32, number: u32) -> bool {
+        self.ids.contains(&id) || (number != 0 && self.number == number)
+    }
 }
 
 /// What a kitty escape arriving in the middle of a chunked upload does to
@@ -790,20 +887,6 @@ fn more(control: &KittyControl) -> bool {
     control.number(b'm').is_some_and(|more| more != 0)
 }
 
-/// kitty's `MAX_IMAGE_DIMENSION` (`graphics.c`, 0.49.2).
-const KITTY_MAX_DIMENSION: u32 = 10_000;
-
-/// Whether a command starting a load declares an image kitty refuses
-/// before loading anything: "Image too large, width or height greater than
-/// 10000" (`handle_add_command`, `graphics.c:953`), checked only where it
-/// starts a new image (`init_img`), never on the next chunk of a load in
-/// progress (#841).
-fn too_large(control: &KittyControl) -> bool {
-    b"sv"
-        .iter()
-        .any(|&key| control.number(key).unwrap_or(0) > KITTY_MAX_DIMENSION)
-}
-
 /// The reply kitty owes a transmission or a placement, which termlens does
 /// not send (#680).
 ///
@@ -847,10 +930,16 @@ impl KittyAsk {
         })
     }
 
+    /// An error of kitty's about this command, which goes to the image it
+    /// names, and which only `q=2` silences.
+    fn errs(&self) -> bool {
+        (self.id || self.number) && self.quiet < 2
+    }
+
     /// kitty's refusal of a command naming both an image id and an image
     /// number, sent at once — on the escape itself, before any load.
     fn refused(&self) -> bool {
-        self.id && self.number && self.quiet < 2
+        self.id && self.number && self.errs()
     }
 
     /// The `OK` kitty sends once the data has loaded. `quiet` is the last
@@ -1083,6 +1172,8 @@ pub(crate) struct SeqTracker {
     /// once its last chunk arrives (#680). Read only while `building` is in
     /// progress, and set by every escape that starts it.
     upload_ask: Option<KittyAsk>,
+    /// The images whose load kitty started and has not completed.
+    unloaded: Unloaded,
     /// How many payload bytes may be kept for inspection. Counting is
     /// unaffected by it; only the data is dropped.
     capture: usize,
@@ -1295,6 +1386,7 @@ impl SeqTracker {
             building: GraphicsBuilder::default(),
             orphaned_load: false,
             upload_ask: None,
+            unloaded: Unloaded::default(),
             capture,
             frame_printable: 0,
             printed_count: 0,
@@ -2750,12 +2842,16 @@ impl SeqTracker {
                                 self.dcs_body_full,
                                 self.capture,
                             );
-                            let completed = beside.finish_placed();
-                            if let Some((payload, _)) = &completed {
+                            let mut completed = beside.finish_placed();
+                            let nothing = self.places_nothing(&keys);
+                            if let Some((payload, placement)) = &mut completed {
                                 self.counts.record(payload);
+                                placement.moves &= !nothing;
                             }
                             let unanswered = KittyAsk::of(&keys, self.seq_printable())
-                                .filter(|ask| ask.refused() || ask.answered(0))
+                                .filter(|ask| {
+                                    ask.refused() || ask.answered(0) || (nothing && ask.errs())
+                                })
                                 .map(|ask| ask.shape);
                             return kitty_completed(completed, unanswered);
                         }
@@ -2774,15 +2870,26 @@ impl SeqTracker {
                     if let Some(ask) = ask.as_ref().filter(|ask| ask.refused()) {
                         unanswered = Some(ask.shape.clone());
                     }
-                    // A transmission starting a load kitty refuses as too
-                    // large is no image (#841). kitty's error goes to the
-                    // command that started its *previous* load, since
-                    // `start_command` is set only past the check, so what
-                    // it says is not this escape's to name. The refusal of
-                    // `i=` with `I=` comes first in kitty, and is named.
-                    if matches!(keys.flag(b'a'), None | Some(b't' | b'T')) && too_large(&keys) {
-                        self.counts.bytes += self.dcs_data_len;
-                        return kitty_completed(None, unanswered);
+                    if matches!(keys.flag(b'a'), None | Some(b't' | b'T')) {
+                        let refusal = KittyRefusal::of(&keys);
+                        // The size limit is checked before kitty lets go of
+                        // the image that id had.
+                        if refusal != Some(KittyRefusal::TooLarge) {
+                            let value = |key: u8| keys.number(key).unwrap_or(0);
+                            self.unloaded.start(value(b'i'), value(b'I'));
+                        }
+                        // Refused, it is no image. kitty's errors go to
+                        // `start_command`, set only past the size limit: for
+                        // that one, to the command that started its
+                        // *previous* load, so what it says is not this
+                        // escape's to name (#841). The others are (#940).
+                        if let Some(refusal) = refusal {
+                            if refusal != KittyRefusal::TooLarge {
+                                unanswered = ask.filter(KittyAsk::errs).map(|ask| ask.shape);
+                            }
+                            self.counts.bytes += self.dcs_data_len;
+                            return kitty_completed(None, unanswered);
+                        }
                     }
                     self.upload_ask = ask.filter(|ask| !ask.refused());
                 } else if let Some(ask) = self.upload_ask.as_mut() {
@@ -2805,12 +2912,17 @@ impl SeqTracker {
                     return kitty_completed(None, unanswered);
                 }
                 let quiet = keys.number(b'q').unwrap_or(0);
-                if let Some(ask) = self.upload_ask.take().filter(|ask| ask.answered(quiet)) {
+                let nothing = self.places_nothing(&keys);
+                if let Some(ask) = self
+                    .upload_ask
+                    .take()
+                    .filter(|ask| ask.answered(quiet) || (nothing && ask.errs()))
+                {
                     unanswered = Some(ask.shape);
                 }
-                let completed = self.building.finish_placed();
-                if let Some((payload, _)) = &completed {
-                    self.counts.record(payload);
+                let mut completed = self.finish_building();
+                if let Some((_, placement)) = &mut completed {
+                    placement.moves &= !nothing;
                 }
                 return kitty_completed(completed, unanswered);
             }
@@ -2928,8 +3040,8 @@ impl SeqTracker {
     ///
     /// - from a file or shared memory (`t=` other than `d`), it starts a
     ///   load of its own, and the upload in progress is dropped;
-    /// - starting a load of its own, it is refused if it declares more than
-    ///   10000 pixels a side (`EINVAL`), and nothing is loaded;
+    /// - starting a load of its own, it is refused where the escape alone
+    ///   decides it (`EINVAL`, see `KittyRefusal`), and nothing is loaded;
     /// - with the data in the escape and an upload in progress, it *is* the
     ///   upload's next chunk: its data is appended, and without `m=1` it is
     ///   the last one, so the upload's image is complete — and placed, for
@@ -2949,13 +3061,16 @@ impl SeqTracker {
         if nonzero(id) && !nonzero(number) {
             let direct = keys.flag(b't').is_none_or(|medium| medium == b'd');
             let more = more(keys);
-            // `handle_add_command` drops any load and then refuses an image
-            // over 10000 pixels a side, where the query starts a load
-            // rather than joining one (#841).
+            // `handle_add_command` drops any load and then refuses what the
+            // escape alone decides, where the query starts a load rather
+            // than joining one (#841, #940).
             let joins = direct && (self.orphaned_load || self.building.in_progress());
-            if !joins && too_large(keys) {
+            // The trim after every query takes the image of an open load,
+            // so a number names the one before it again.
+            self.unloaded.number = 0;
+            if let Some(refusal) = KittyRefusal::of(keys).filter(|_| !joins) {
                 self.abandon_upload();
-                load = KittyLoad::TooLarge;
+                load = KittyLoad::Refused(refusal);
             } else if !direct {
                 self.abandon_upload();
             } else if self.orphaned_load {
@@ -2971,7 +3086,7 @@ impl SeqTracker {
                         self.capture,
                     );
                     if !more {
-                        completed = self.building.finish_placed();
+                        completed = self.finish_building();
                     }
                 }
                 if more {
@@ -2991,11 +3106,28 @@ impl SeqTracker {
         };
         match completed {
             Some((payload, placement)) => {
-                self.counts.record(&payload);
                 SeqEvent::GraphicsQuery(Box::new(payload), placement, query)
             }
             None => SeqEvent::Query(query),
         }
+    }
+
+    /// Complete the kitty payload being built, and count it.
+    fn finish_building(&mut self) -> Option<(GraphicsPayload, Placement)> {
+        let (payload, placement) = self.building.finish_placed()?;
+        self.counts.record(&payload);
+        if payload.action().carries_image() {
+            let id = payload.id().unwrap_or(0);
+            self.unloaded.end(id, placement.number);
+        }
+        Some((payload, placement))
+    }
+
+    /// Whether this is a placement of an image kitty holds no data for,
+    /// which it refuses (#940): see `Unloaded`.
+    fn places_nothing(&self, keys: &KittyControl) -> bool {
+        let value = |key: u8| keys.number(key).unwrap_or(0);
+        keys.flag(b'a') == Some(b'p') && self.unloaded.has(value(b'i'), value(b'I'))
     }
 
     /// The image data inside the captured body: for kitty everything after
@@ -3705,7 +3837,7 @@ mod tests {
         assert_eq!((decrqss.kitty, decrqss.sixel), (0, 0), "DECRQSS");
 
         // Two of each accumulate.
-        let both = fed(b"\x1b_Ga=T;AA\x1b\\\x1bPq~\x1b\\\x1b_Ga=T;BB\x1b\\");
+        let both = fed(b"\x1b_Ga=T,s=1,v=1;AA\x1b\\\x1bPq~\x1b\\\x1b_Ga=T,s=1,v=1;BB\x1b\\");
         assert_eq!((both.graphics().kitty, both.graphics().sixel), (2, 1));
     }
 
@@ -3849,27 +3981,24 @@ mod tests {
     /// image before sending any other graphics related escape codes" (its
     /// "Remote client" section). termlens drops the upload on either, so the
     /// chunk that would have been its last is a transmission of its own,
-    /// with none of the upload's facts, and nothing is owed a reply for it
-    /// (#680). kitty 0.49 does otherwise, and neither is a promise: it
-    /// ignores the sixel and completes the upload, and after a reset it
-    /// refuses the chunk (`EILSEQ`). Pinned so a change is a decision.
+    /// with none of the upload's facts: it names no size, and is refused for
+    /// that (#940). Nothing is owed a reply for it (#680). kitty 0.49 does
+    /// otherwise, and neither is a promise: it ignores the sixel and
+    /// completes the upload, and after a reset it refuses the chunk for
+    /// another reason (`EILSEQ`). Pinned so a change is a decision.
     #[test]
     fn the_last_chunk_after_a_sixel_or_reset_is_no_part_of_the_upload() {
         let last: &[u8] = b"\x1b_Gm=0;BBBB\x1b\\";
         for between in [RED_SIXEL, b"\x1bc"] {
             let shown = String::from_utf8_lossy(between);
             let (seen, queries, tracker) = kitty_events(&[UPLOAD_OF_5, between, last].concat());
-            let kitty: Vec<_> = seen
-                .iter()
-                .filter(|payload| payload.protocol() == GraphicsProtocol::Kitty)
-                .collect();
-            assert_eq!(kitty.len(), 1, "{shown}: {seen:?}");
-            assert_eq!(kitty[0].id(), None, "{shown}: not the upload's: {seen:?}");
-            assert_eq!(kitty[0].size(), None, "{shown}: {seen:?}");
-            assert_eq!(kitty[0].chunks(), 1, "{shown}: {seen:?}");
-            assert_eq!(kitty[0].data(), Some(&b"BBBB"[..]), "{shown}");
+            assert!(
+                seen.iter()
+                    .all(|payload| payload.protocol() == GraphicsProtocol::Sixel),
+                "{shown}: {seen:?}"
+            );
             assert_eq!(queries, [], "{shown}: the upload's reply is not owed");
-            assert_eq!(tracker.graphics().kitty, 1, "{shown}");
+            assert_eq!(tracker.graphics().kitty, 0, "{shown}");
         }
     }
 
@@ -3918,7 +4047,10 @@ mod tests {
             "^[_GI=3,a=t,f=24,s=1,v=1;",
         );
         // A file transmission: kitty would read the file and say.
-        named_as(b"\x1b_Gi=7,t=f;L3RtcC94\x1b\\", "^[_Gi=7,t=f;L3RtcC94^[\\");
+        named_as(
+            b"\x1b_Gi=7,t=f,f=100;L3RtcC94\x1b\\",
+            "^[_Gi=7,t=f,f=100;L3RtcC9",
+        );
         // A placement.
         named_as(b"\x1b_Ga=p,i=7\x1b\\", "^[_Ga=p,i=7^[\\");
         // Quiet: `q=1` silences the `OK`, `q=2` everything.
@@ -4017,9 +4149,9 @@ mod tests {
     /// reads it (`if (bufsz < 2) return;`), so a lone `G` is no kitty
     /// escape: no image, and an upload in progress goes on to its real last
     /// chunk. It was counted as a kitty transmission of one byte, and in an
-    /// upload taken as its last chunk, which made the real last chunk a
-    /// second image (#768). Two bytes reach kitty's parser: `G;` is a chunk
-    /// with no keys, and ends the upload.
+    /// upload taken as its last chunk, so the image lost the real one
+    /// (#768). Two bytes reach kitty's parser: `G;` is a chunk with no keys,
+    /// and ends the upload.
     #[test]
     fn a_lone_g_apc_is_no_kitty_escape() {
         let lone: &[u8] = b"\x1b_G\x1b\\";
@@ -4033,9 +4165,10 @@ mod tests {
         assert_eq!(seen[0].data(), Some(&b"AAAACCCC"[..]));
         assert_eq!(tracker.graphics().kitty, 1);
         let (seen, _, tracker) = kitty_events(&[UPLOAD_OF_5, b"\x1b_G;\x1b\\", last].concat());
-        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen.len(), 1, "{seen:?}");
         assert_eq!(seen[0].chunks(), 2);
-        assert_eq!(tracker.graphics().kitty, 2);
+        assert_eq!(seen[0].data(), Some(&b"AAAA"[..]));
+        assert_eq!(tracker.graphics().kitty, 1);
     }
 
     /// A control block naming every key a transmission and its placement
@@ -4099,19 +4232,20 @@ mod tests {
     /// what the old head did to `r=1000`; and one past it is not read.
     #[test]
     fn a_kitty_control_block_is_cut_where_kitty_stops_reading() {
-        // `Ga=t,`, then `pad` bytes of pairs kitty accepts, then `key`.
+        // `Ga=t,f=100,`, then `pad` bytes of pairs kitty accepts, then
+        // `key`.
         let id_after = |pad: usize, key: &str| {
             let full = pad / 5 - 1;
             let last = "1".repeat(pad - 5 * full - 3);
             let wire = format!(
-                "\x1b_Ga=t,{}z={last},{key};AAAA\x1b\\",
+                "\x1b_Ga=t,f=100,{}z={last},{key};AAAA\x1b\\",
                 "z=-1,".repeat(full)
             );
             let seen = payloads(wire.as_bytes());
             assert_eq!(seen.len(), 1, "{pad} bytes, then {key}");
             seen[0].id()
         };
-        let room = KITTY_CONTROL_MAX - "Ga=t,".len();
+        let room = KITTY_CONTROL_MAX - "Ga=t,f=100,".len();
         assert_eq!(id_after(room - 3, "i=9"), Some(9), "ends on the bound");
         assert_eq!(id_after(room - 3, "i=91"), None, "not read as `i=9`");
         assert_eq!(id_after(room - 2, "i=9"), None, "cut after its `=`");
@@ -4164,7 +4298,7 @@ mod tests {
         assert_eq!(seen[0].id(), Some(5), "the upload's own keys: {seen:?}");
         assert_eq!(seen[0].data(), Some(&b"AAAABBBB"[..]));
 
-        let file: &[u8] = b"\x1b_Ga=t,t=f,i=8;L3RtcC94\x1b\\";
+        let file: &[u8] = b"\x1b_Ga=t,t=f,f=100,i=8;L3RtcC94\x1b\\";
         let seen = payloads(&[UPLOAD_OF_5, file].concat());
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert_eq!(seen[0].id(), Some(8), "its own image: {seen:?}");
@@ -4269,13 +4403,13 @@ mod tests {
         }
     }
 
-    /// What kitty's parser accepts goes ahead: a block with no keys, a
+    /// What kitty's parser accepts goes ahead: a block with no action, a
     /// trailing `,` with no `;` after it, the largest value, the signed
     /// keys, leading zeros, and the largest image kitty loads (#841).
     #[test]
     fn an_escape_kittys_parser_accepts_goes_ahead() {
         for escape in [
-            &b"\x1b_G;AAAA\x1b\\"[..],
+            &b"\x1b_Gs=1,v=1;AAAA\x1b\\"[..],
             b"\x1b_Ga=T,f=24,s=1,v=1,\x1b\\",
             b"\x1b_Ga=T,f=24,s=1,v=1,i=4294967295,z=-2147483648,H=7,V=-0;AAAA\x1b\\",
             b"\x1b_Ga=T,f=24,s=1,v=1,i=0000000009,o=z,t=d;AAAA\x1b\\",
@@ -4301,7 +4435,7 @@ mod tests {
             let query = format!("\x1b_Ga=q,i=31,f=24,{keys};AAAA\x1b\\");
             assert_eq!(
                 loads(&queries_of(query.as_bytes())),
-                [(Some(31), KittyLoad::TooLarge)],
+                [(Some(31), KittyLoad::Refused(KittyRefusal::TooLarge))],
                 "{keys}"
             );
             // A query from a file starts a load of its own, mid-upload too,
@@ -4309,7 +4443,10 @@ mod tests {
             let file = format!("\x1b_Ga=q,i=31,t=f,{keys};L3RtcC94\x1b\\");
             let wire = [UPLOAD_OF_5, file.as_bytes(), b"\x1b_Gm=0;CCCC\x1b\\"].concat();
             let (seen, queries, _) = kitty_events(&wire);
-            assert_eq!(loads(&queries[..1]), [(Some(31), KittyLoad::TooLarge)]);
+            assert_eq!(
+                loads(&queries[..1]),
+                [(Some(31), KittyLoad::Refused(KittyRefusal::TooLarge))]
+            );
             assert_ne!(
                 seen.first().and_then(GraphicsPayload::id),
                 Some(5),
@@ -4332,6 +4469,85 @@ mod tests {
         assert_eq!(loads(&queries), [(Some(31), KittyLoad::Loaded)]);
     }
 
+    /// The rest of what kitty refuses on the escape alone, in
+    /// `initialize_load_data` (#940): raw pixels without both sides, a
+    /// format it does not know, and a PNG file of over 400 MB. The
+    /// transmission is no image and the query gets the error; both were
+    /// taken to load. Unlike the size limit's, these errors go to the
+    /// command itself, so a transmission that names an image is named as
+    /// unanswered, unless `q=2` silenced it.
+    #[test]
+    fn a_kitty_load_without_a_size_or_a_known_format_is_refused() {
+        use KittyRefusal::{Format, LargeFile, NoSize};
+        for (keys, refusal) in [
+            ("f=24", NoSize),
+            ("f=32,s=1", NoSize),
+            ("f=24,s=0,v=1", NoSize),
+            // No `f=`, or 0, is `f=32`.
+            ("v=1", NoSize),
+            ("f=0", NoSize),
+            ("f=99,s=1,v=1", Format(99)),
+            ("f=1", Format(1)),
+            ("f=100,S=400000001", LargeFile),
+        ] {
+            let escape = |control: &str| format!("\x1b_G{control},{keys};AAAA\x1b\\").into_bytes();
+            // Whole, and as an upload whose later chunks name nothing.
+            let last: &[u8] = b"\x1b_Gm=0;BBBB\x1b\\";
+            for wire in [escape("a=T"), [&escape("a=T,m=1")[..], last].concat()] {
+                let (seen, queries, tracker) = kitty_events(&wire);
+                assert!(seen.is_empty() && queries.is_empty(), "{keys}: {seen:?}");
+                assert_eq!(tracker.graphics().kitty, 0, "{keys}");
+            }
+            assert_eq!(
+                fed(&escape("a=T")).graphics().bytes,
+                wire_cost(&[&escape("a=T")]),
+                "{keys}: it crossed the wire"
+            );
+            let named = |control: &str| kitty_events(&escape(control)).1.len();
+            assert_eq!(named("i=5"), 1, "{keys}");
+            assert_eq!(named("I=5,q=1"), 1, "{keys}");
+            assert_eq!(named("i=5,q=2"), 0, "{keys}");
+            assert_eq!(
+                loads(&queries_of(&escape("a=q,i=31"))),
+                [(Some(31), KittyLoad::Refused(refusal))],
+                "{keys}"
+            );
+            // The next chunk of a load in progress is not asked.
+            let (seen, queries, _) = kitty_events(&[UPLOAD_OF_5, &escape("a=q,i=31")].concat());
+            assert_eq!(seen.len(), 1, "{keys}: {seen:?}");
+            assert_eq!(loads(&queries), [(Some(31), KittyLoad::Loaded)], "{keys}");
+        }
+        // The size limit comes first, and a PNG brings its own size.
+        let query = b"\x1b_Ga=q,i=31,f=99,s=20000;AAAA\x1b\\";
+        assert_eq!(
+            loads(&queries_of(query)),
+            [(Some(31), KittyLoad::Refused(KittyRefusal::TooLarge))]
+        );
+        for keys in ["f=100", "f=100,S=400000000", "f=0,s=1,v=1", "s=1,v=1"] {
+            let wire = format!("\x1b_Ga=T,{keys};AAAA\x1b\\");
+            assert_eq!(fed(wire.as_bytes()).graphics().kitty, 1, "{keys}");
+        }
+    }
+
+    /// The ids whose load has not ended well are bounded as the payload log
+    /// is, and the oldest is given up first (#940).
+    #[test]
+    fn the_ids_of_unloaded_images_are_bounded() {
+        let mut unloaded = Unloaded::default();
+        for id in 1..=HISTORY as u32 + 1 {
+            unloaded.start(id, 0);
+        }
+        assert_eq!(unloaded.ids.len(), HISTORY);
+        assert!(!unloaded.has(1, 0) && unloaded.has(2, 0));
+        // Starting one again moves it to the end rather than adding it.
+        unloaded.start(2, 0);
+        unloaded.start(9000, 0);
+        assert_eq!(unloaded.ids.len(), HISTORY);
+        assert!(!unloaded.has(3, 0) && unloaded.has(2, 0));
+        unloaded.end(2, 0);
+        assert!(!unloaded.has(2, 0));
+    }
+
     /// With `m=1`, kitty loads the query's data and then, as after every
     /// query, trims each image whose data is not loaded yet
     /// (`remove_images(self, add_trim_predicate, 0)`) — the very image being
@@ -4341,7 +4557,7 @@ mod tests {
     /// nothing answers the query.
     #[test]
     fn a_kitty_query_with_m_1_leaves_kittys_loader_on_a_removed_image() {
-        let query: &[u8] = b"\x1b_Ga=q,i=31,m=1;BBBB\x1b\\";
+        let query: &[u8] = b"\x1b_Ga=q,i=31,s=1,v=1,m=1;BBBB\x1b\\";
         let last: &[u8] = b"\x1b_Gm=0;CCCC\x1b\\";
         let (seen, queries, tracker) = kitty_events(&[UPLOAD_OF_5, query, last].concat());
         assert!(seen.is_empty(), "{seen:?}");
@@ -4372,7 +4588,7 @@ mod tests {
     /// a placement leaves it as it is (#672).
     #[test]
     fn kittys_loader_on_a_removed_image_refuses_the_next_chunk_whatever_it_is() {
-        let orphan: &[u8] = b"\x1b_Ga=q,i=31,m=1;AAAA\x1b\\";
+        let orphan: &[u8] = b"\x1b_Ga=q,i=31,s=1,v=1,m=1;AAAA\x1b\\";
         let fresh: &[u8] = b"\x1b_Ga=T,f=24,s=1,v=1,i=9;QUJD\x1b\\";
         let (seen, _, tracker) = kitty_events(&[orphan, fresh].concat());
         assert!(seen.is_empty(), "refused: {seen:?}");
@@ -4386,7 +4602,7 @@ mod tests {
             &[
                 orphan,
                 b"\x1b_Ga=q,i=32;BBBB\x1b\\",
-                b"\x1b_Ga=q,i=33;CCCC\x1b\\",
+                b"\x1b_Ga=q,i=33,s=1,v=1;CCCC\x1b\\",
             ]
             .concat(),
         );
@@ -4402,7 +4618,7 @@ mod tests {
         // Whether the fresh transmission is an image after each of these.
         for (between, cleared) in [
             (&b"\x1b_Ga=d,d=I,i=4\x1b\\"[..], true),
-            (b"\x1b_Ga=t,t=f,i=8;L3RtcC94\x1b\\", true),
+            (b"\x1b_Ga=t,t=f,f=100,i=8;L3RtcC94\x1b\\", true),
             (b"\x1b_Ga=p,i=4\x1b\\", false),
         ] {
             let seen = payloads(&[orphan, between, fresh].concat());
@@ -4422,7 +4638,7 @@ mod tests {
     fn a_kitty_query_from_a_file_mid_upload_drops_the_upload() {
         let wire = [
             UPLOAD_OF_5,
-            b"\x1b_Ga=q,i=31,t=f;L3RtcC94\x1b\\",
+            b"\x1b_Ga=q,i=31,t=f,f=100;L3RtcC94\x1b\\",
             b"\x1b_Gm=0;CCCC\x1b\\",
         ]
         .concat();
@@ -4577,7 +4793,7 @@ mod tests {
     fn a_kitty_transmission_is_not_treated_as_a_query() {
         let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
         let mut events = Vec::new();
-        for &b in b"\x1b_Gf=24,a=T;QUJD\x1b\\" {
+        for &b in b"\x1b_Gf=24,s=1,v=1,a=T;QUJD\x1b\\" {
             events.push(t.step(b));
         }
         assert!(

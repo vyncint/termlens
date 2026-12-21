@@ -268,8 +268,10 @@ CHANGELOG entry.
   by number (`I=`) alone, of the newest transmission with that number. A
   PNG (`f=100`) or an image whose transmission has left the payload log,
   placed without `c=` and `r=`, or a placement that names neither an id
-  nor a number, does not move it. Whether kitty would have loaded the
-  image at all is not knowable here, so a placement is taken to succeed.
+  nor a number, does not move it. Nor does one of an image for which kitty
+  has no data: its last upload was refused for what its keys declare, was
+  dropped, or is still open. Whether kitty could load the data it did get
+  is not knowable here, so any other placement is taken to succeed.
   Past the bottom of a scroll region the protocol leaves the cursor's
   position open ("undefined, and up to implementations"), and termlens
   follows kitty 0.49: the region scrolls by as many rows as the image's
@@ -320,7 +322,8 @@ CHANGELOG entry.
   by a sixel or a hard reset is undefined — "the client **must** finish
   sending all chunks for a single image before sending any other graphics
   related escape codes" — and termlens drops it: the chunks still to come
-  are a transmission of their own, and no reply to the upload is named.
+  are a transmission of their own, refused for naming no size, and no
+  reply to the upload is named.
   kitty 0.49 ignores the sixel and goes on with the upload, and after a
   reset its loader still names the image the reset removed, so it refuses
   the next transmission that carries its data. And chunks that break the protocol's rule that every chunk but
@@ -331,11 +334,15 @@ CHANGELOG entry.
   (#843), and an escape that parser refuses is no command: an unknown key
   (`e=`, kitty 0.50's feature query, among them), a flag value outside its
   set, a value with no digits or past `u32`, or anything but `,` or `;`
-  after a value (#841). So is a transmission or a query declaring more than
-  10000 pixels a side; the query gets kitty's `EINVAL`, but the
-  transmission's error, which kitty addresses to the command that started
-  its previous load, is not named. An animation frame (`a=f`) over that
-  size is not refused.
+  after a value (#841). A transmission or a query that kitty refuses for
+  what its keys declare is no image either, and the query gets kitty's
+  `EINVAL`: more than 10000 pixels a side; raw pixels (`f=24`, `f=32` or no
+  `f=`) with `s=` or `v=` missing or 0; an `f=` other than 24, 32 and 100;
+  and a PNG with an `S=` over 400,000,000 (#841, #940). Such a transmission
+  is named like one kitty would answer `OK`, unless `q=2` silenced the
+  error. Only one over 10000 pixels is not, since kitty addresses that
+  error to the command that started its previous load. An animation frame
+  (`a=f`) is refused for none of these.
 - **Hyperlinks are captured, not attributed to cells.** `links()` reports
   every `OSC 8` span with its target, its `id`, and the text it wrapped, so
   "did it link the right place?" is assertable — but a `Cell` does not carry

@@ -5850,6 +5850,9 @@ mod tests {
             "a=T,f=24,s=1,v=1,c=3,r=2,i=4294967296",
             "a=T,f=24,s=20000,v=1,c=3,r=2",
             "a=T,f=24,s=1,v=1,c=3,r=2,e=T",
+            // The parser takes these two, and the loader refuses them (#940).
+            "a=T,f=24,c=3,r=2",
+            "a=T,f=99,s=1,v=1,c=3,r=2",
         ] {
             let wire = format!("\x1b_G{control};AAAA\x1b\\X");
             let emu = graphics_emu_bytewise(Graphics::Kitty, 5, 20, wire.as_bytes());
@@ -6339,6 +6342,70 @@ mod tests {
                 "{keys}"
             );
         }
+    }
+
+    /// A placement of an image for which kitty holds no data shows nothing
+    /// ("that could not load its data", `handle_put_command`), so it moves
+    /// nothing, `c=` and `r=` given or not (#940). The start of a load is
+    /// what lets go of the image that id had, so it holds none while an
+    /// upload is open, nor after one that was refused or dropped. The size
+    /// limit is checked before, and leaves the older image. Each placement
+    /// was sized from the image sent first, 3x2 cells.
+    #[test]
+    fn a_kitty_placement_of_an_image_without_data_does_not_move() {
+        const FIRST: &str = "\x1b_Ga=t,NAME,f=24,s=30,v=40;AAAA\x1b\\";
+        const OPEN: &str = "\x1b_Ga=t,NAME,f=24,s=30,v=40,m=1;AAAA\x1b\\";
+        const LAST: &str = "\x1b_Gm=0;AAAA\x1b\\";
+        const NO_SIZE: &str = "\x1b_Ga=t,NAME,f=24;AAAA\x1b\\";
+        const FORMAT: &str = "\x1b_Ga=t,NAME,f=99,s=1,v=1;AAAA\x1b\\";
+        const TOO_LARGE: &str = "\x1b_Ga=t,NAME,f=24,s=20000,v=1;AAAA\x1b\\";
+        const OTHER: &str = "\x1b_Ga=t,i=8,f=24,s=1,v=1;AAAA\x1b\\";
+        const DELETE: &str = "\x1b_Ga=d,d=i,i=8\x1b\\";
+        const QUERY: &str = "\x1b_Ga=q,i=31,s=1,v=1;AAAA\x1b\\";
+        const MORE: &str = "\x1b_Ga=q,i=31,s=1,v=1,m=1;AAAA\x1b\\";
+        let place = |name: &str, sent: &[&str], keys: &str| {
+            let wire = format!("{}\x1b_Ga=p,NAME{keys}\x1b\\", sent.concat());
+            x_after(&wire.replace("NAME", name))
+        };
+        let (moved, stays) = (Some((1, 3)), Some((0, 0)));
+        for (sent, by_id, by_number) in [
+            (&[FIRST][..], moved, moved),
+            (&[FIRST, NO_SIZE], stays, stays),
+            (&[FIRST, FORMAT], stays, stays),
+            (&[FIRST, TOO_LARGE], moved, moved),
+            (&[FIRST, OPEN], stays, stays),
+            (&[FIRST, OPEN, LAST], moved, moved),
+            (&[FIRST, NO_SIZE, FIRST], moved, moved),
+            // An upload dropped by a delete, and one whose image a query
+            // with `m=1` made kitty remove.
+            (&[FIRST, OPEN, DELETE], stays, stays),
+            (&[FIRST, OPEN, MORE], stays, moved),
+            // One that a query completed.
+            (&[FIRST, OPEN, QUERY], moved, moved),
+            // The next load of any kind trims an image without data: by
+            // number, the one before it is then the newest again.
+            (&[FIRST, NO_SIZE, OTHER], stays, moved),
+            (&[FIRST, NO_SIZE, QUERY], stays, moved),
+        ] {
+            assert_eq!(place("i=7", sent, ""), by_id, "{sent:?}");
+            assert_eq!(place("I=7", sent, ""), by_number, "{sent:?}");
+        }
+        // Nor does it where no image came before, `c=` and `r=` given.
+        for name in ["i=7", "I=7"] {
+            for sent in [NO_SIZE, FORMAT, OPEN] {
+                assert_eq!(place(name, &[sent], ",c=2,r=3"), stays, "{name} {sent}");
+            }
+            assert_eq!(place(name, &[TOO_LARGE], ",c=2,r=3"), Some((2, 2)));
+        }
+        // Another image is as it was.
+        assert_eq!(
+            x_after(&format!(
+                "{}{}\x1b_Ga=p,i=7\x1b\\",
+                FIRST.replace("NAME", "i=7"),
+                NO_SIZE.replace("NAME", "i=9")
+            )),
+            moved
+        );
     }
 
     /// A delete that frees an image makes kitty forget it, and a later

@@ -192,7 +192,7 @@ fn a_kitty_transmission_does_not_pollute_the_timeout() -> termlens::Result<()> {
         Terminal::builder()
             .size(40, 4)
             .timeout(Duration::from_secs(30)),
-        &["--raw", r"\e_Gf=24,a=T;QUJD\e\\", "MARK", "--wait"],
+        &["--raw", r"\e_Gf=24,s=1,v=1,a=T;QUJD\e\\", "MARK", "--wait"],
     )?;
     t.wait_until(|s| s.contains("MARK"))?;
     let err = t

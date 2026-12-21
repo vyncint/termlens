@@ -1141,6 +1141,7 @@ pub(crate) struct Placement {
     /// to, and neither a Unicode-placeholder placement (a nonzero `U=`) nor
     /// one relative to another image (a nonzero `P=`) moves it. kitty reads
     /// both by value, so `P=0` and `U=0` name no parent and no placeholder.
+    /// Nor does an `a=p` of an image kitty holds no data for (#940).
     pub(crate) moves: bool,
     /// sixel: how far down the image goes.
     pub(crate) sixel: SixelExtent,

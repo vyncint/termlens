@@ -173,6 +173,19 @@ reads that marker.
   drawn from below the scroll region scrolled nothing, where xterm scrolls
   the region and goes on inside it. A test that reads the screen, the
   history or the cursor after such an image should expect xterm's. (#929)
+- A kitty image that kitty refuses for what its keys declare is refused
+  here too: raw pixels (`f=24`, `f=32` or no `f=`) with `s=` or `v=`
+  missing or 0, a format other than 24, 32 and 100, and a PNG with an `S=`
+  over 400 MB. A query for one was answered `OK`, and a transmission was
+  counted, kept as a payload and placed. Now the query gets kitty's error,
+  `EINVAL:Zero width/height not allowed` for the first, and the
+  transmission is no image and moves nothing; one that names an image is
+  named in the next timeout, as kitty would answer it. A placement
+  (`a=p`) of an image whose last upload was refused so, was dropped, or is
+  still open moves nothing either, as kitty has no data to show. A test
+  that expected `OK` for a probe without a size, such as `a=q,i=31`, or an
+  image from such a transmission, should expect the error and no image, or
+  have the application declare what it sends. (#940)
 
 ### Fixed
 
