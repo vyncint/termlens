@@ -265,10 +265,13 @@ CHANGELOG entry.
   it for a placement whose size in cells is known: from `c=` and `r=`, or
   from the pixel size and `cell_size()` — for `a=p`, the pixel size of the
   newest transmission of that image id, or, for one that names its image
-  by number (`I=`) alone, of the newest transmission with that number. A
-  PNG (`f=100`) or an image whose transmission has left the payload log,
-  placed without `c=` and `r=`, or a placement that names neither an id
-  nor a number, does not move it. Nor does one of an image for which kitty
+  by number (`I=`) alone, of the newest transmission with that number.
+  The pixel size is what `s=` and `v=` say, for a PNG (`f=100`) too. kitty
+  reads a PNG's size from the file instead, so where the two differ the
+  cursor is not where kitty leaves it. A PNG sent without both, or an
+  image whose transmission has left the payload log, does not move it when
+  placed without `c=` and `r=`, and neither does a placement that names
+  neither an id nor a number. Nor does one of an image for which kitty
   has no data: its last upload was refused for what its keys declare, was
   dropped, or is still open. Whether kitty could load the data it did get
   is not knowable here, so any other placement is taken to succeed.

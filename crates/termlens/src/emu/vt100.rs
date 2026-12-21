@@ -6217,6 +6217,34 @@ mod tests {
         assert_eq!(x_at(&emu), Some((0, 0)));
     }
 
+    /// A PNG is sized by `s=` and `v=` like any other image, though kitty
+    /// takes its size from the file and ignores both (`inflate_png`): right
+    /// where they match it, and no size at all without them (#968). This
+    /// file is 30x60 pixels, 3x3 cells.
+    #[test]
+    fn a_kitty_png_is_sized_by_its_keys_and_not_by_its_file() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAB4AAAA8AQAAAABZLzcyAAAADUlEQVR42mNg\
+                           GAXEAgABLAAB2NTUPgAAAABJRU5ErkJggg==";
+        for (keys, at) in [
+            ("", (0, 0)),
+            (",s=30,v=60", (2, 3)),
+            // One side is no size.
+            (",s=30", (0, 0)),
+            // kitty moves to (2, 3) after this one too.
+            (",s=10,v=20", (0, 1)),
+            // Pinned in cells, it needs no size.
+            (",c=2,r=4", (3, 2)),
+        ] {
+            let placed = x_after(&format!("\x1b_Ga=T,f=100{keys};{PNG}\x1b\\"));
+            assert_eq!(placed, Some(at), "a=T{keys}");
+        }
+        for (keys, at) in [("", (0, 0)), (",s=30,v=60", (2, 3))] {
+            let sent = format!("\x1b_Ga=t,i=7,f=100{keys};{PNG}\x1b\\");
+            let placed = x_after(&format!("{sent}\x1b_Ga=p,i=7\x1b\\"));
+            assert_eq!(placed, Some(at), "a=p after a=t{keys}");
+        }
+    }
+
     #[test]
     fn a_kitty_placement_takes_its_size_from_the_newest_transmission_of_the_id() {
         // An id sent as 20x40 RGB and then again as a PNG: the image kitty

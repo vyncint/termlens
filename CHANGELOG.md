@@ -272,6 +272,11 @@ reads that marker.
   before the screen and counted from below them, so for an insta snapshot
   the line was too small by the length of its header, four lines as a
   rule, in the text format and in JSON alike. (#941)
+- `docs/LIMITATIONS.md` says how the cursor moves after a kitty PNG
+  (`f=100`) placed without `c=` and `r=`: by the size `s=` and `v=` give,
+  and not at all without them. It said such a PNG never moves the cursor.
+  kitty reads the size from the file, so the two agree only where the keys
+  match it. (#968)
 
 ## [0.11.12] - 2026-12-06
 
