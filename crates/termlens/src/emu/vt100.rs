@@ -1085,7 +1085,17 @@ impl Vt100Emulator {
     /// Draw `glyph` `count` times at the cursor, as `REP` does, in the
     /// attributes in force: both parsers are fed the run, so the shadow
     /// carries them as well.
+    ///
+    /// `REP` repeats what was printed just before it, so the cursor stands
+    /// on a wide character's second half only when a control inside the
+    /// sequence moved it there. The first repeat then erases the character
+    /// it splits, as any character drawn there does (#930).
     fn draw_repeated(&mut self, glyph: char, count: u16) {
+        if self.tracker.split_check_due() {
+            if let Some(width) = crate::width::char_columns(glyph) {
+                self.erase_split_wide(width);
+            }
+        }
         let mut one = [0; 4];
         let run = glyph.encode_utf8(&mut one).repeat(usize::from(count));
         self.feed(run.as_bytes());
@@ -1743,6 +1753,41 @@ fn pushed_past_margin(screen: &::vt100::Screen, row: u16, at: u16, n: u16) -> Op
     .then(|| out - 1)
 }
 
+/// The first halves of the wide characters an erase splits: the one whose
+/// second half is the first cell it clears of the cursor's row, and the one
+/// whose first half is the last. The erase is the `ECH`, `EL` or `ED` that
+/// ends on `b` with the parameter `ps`, from the cursor at `(row, col)`,
+/// which starts from the last column when a wrap is pending. xterm's
+/// `ClearRight` and `ClearLeft` find both with `DamagedCurCells` and clear
+/// the halves the erase does not reach (util.c 2271-2342); vt100's
+/// `Row::erase` blanks them in the attributes they had (#930). An erase of
+/// whole rows splits nothing.
+fn split_by_erase(
+    screen: &::vt100::Screen,
+    row: u16,
+    col: u16,
+    b: u8,
+    ps: u16,
+) -> [Option<u16>; 2] {
+    let (_, cols) = size(screen);
+    let at = col.min(cols - 1);
+    let (first, last) = match (b, ps) {
+        (b'X', count) => (at, at + count.clamp(1, cols - at) - 1),
+        (_, 0) => (at, cols - 1),
+        (_, 1) => (0, at),
+        _ => return [None; 2],
+    };
+    let second_half = |col| {
+        screen
+            .cell(row, col)
+            .is_some_and(::vt100::Cell::is_wide_continuation)
+    };
+    [
+        first.checked_sub(1).filter(|_| second_half(first)),
+        second_half(last + 1).then_some(last),
+    ]
+}
+
 /// What ends a CSI the emulator carries out itself in place of its final
 /// byte: [`REP_IGNORED`], which vte ignores, so neither parser acts on the
 /// sequence and the record lists nothing.
@@ -2350,17 +2395,33 @@ impl Emulator for Vt100Emulator {
                     // it, in the attributes in force. An erase that reached
                     // the cell already leaves nothing to change. Both
                     // parsers are fed, so the shadow keeps the same shape.
+                    //
+                    // The wide characters it splits are read before it too,
+                    // and erased whole after it.
                     self.feed_staged(&bytes[fed..i]);
+                    let erase = self.tracker.erase_written(byte);
                     let screen = self.parser.screen();
-                    let pending = screen.cursor_position().1 >= size(screen).1;
+                    let (row, col) = screen.cursor_position();
+                    let (_, cols) = size(screen);
+                    let split = match erase {
+                        Some(ps) if self.tracker.wide_printed() => {
+                            split_by_erase(screen, row, col, byte, ps)
+                        }
+                        _ => [None; 2],
+                    };
                     self.feed_staged(&bytes[i..=i]);
                     fed = i + 1;
-                    if pending {
-                        let (_, cols) = size(self.parser.screen());
+                    if col >= cols {
                         self.feed(format!("\x1b[{cols}G\x1b[X").as_bytes());
                     }
-                    if let Some(erase) = self.tracker.erase_written_plain(byte) {
-                        self.erase_in_colours(&erase);
+                    if let Some(ps) = erase {
+                        self.erase_in_colours(&format!("\x1b[{ps}{}", char::from(byte)));
+                    }
+                    if split != [None; 2] {
+                        for first in split.into_iter().flatten() {
+                            self.erase_wide(first);
+                        }
+                        self.feed(format!("\x1b[{}G", col.min(cols - 1) + 1).as_bytes());
                     }
                     None
                 }
@@ -3426,6 +3487,78 @@ mod tests {
         ] {
             let stream = format!("{stream}\x1b[0m");
             assert_eq!(styles_of(rows, 12, &stream), styles, "{stream:?}");
+        }
+    }
+
+    /// An erase that starts or ends in the middle of a wide character
+    /// clears the half it does not reach too, in the colours in force, as
+    /// xterm's `ClearRight` and `ClearLeft` do (`DamagedCurCells` and
+    /// `ClearInLine2`, util.c). vt100 blanked that half in the character's
+    /// own attributes, or in the default ones, and the erase's second pass
+    /// put it right in neither (#930). On a row of four wide characters in
+    /// reverse, one case per row of the issue's table, then the private
+    /// forms, more than colours in force, and carriers of the shadow's.
+    #[test]
+    fn an_erase_that_splits_a_wide_character_clears_both_halves() {
+        const ROW: &str = "\x1b[7m\u{6771}\u{6771}\u{6771}\u{6771}\x1b[0m\x1b[44m";
+        for (erase, styles, col) in [
+            ("\x1b[2G\x1b[X", "0: 0-1 bg=4; 2-7 reverse", 1),
+            ("\x1b[H\x1b[X", "0: 0-1 bg=4; 2-7 reverse", 0),
+            ("\x1b[2G\x1b[2X", "0: 0-3 bg=4; 4-7 reverse", 1),
+            ("\x1b[2G\x1b[4X", "0: 0-5 bg=4; 6-7 reverse", 1),
+            ("\x1b[2G\x1b[99X", "0: 0-7 bg=4", 1),
+            ("\x1b[2G\x1b[K", "0: 0-7 bg=4", 1),
+            ("\x1b[2G\x1b[J", "0: 0-7 bg=4\n1: 0-7 bg=4", 1),
+            ("\x1b[3G\x1b[1K", "0: 0-3 bg=4; 4-7 reverse", 2),
+            ("\x1b[3G\x1b[1J", "0: 0-3 bg=4; 4-7 reverse", 2),
+            ("\x1b[8G\x1b[X", "0: 0-5 reverse; 6-7 bg=4", 7),
+            ("\x1b[X", "0: 0-5 reverse; 6-7 bg=4", 7),
+            ("\x1b[K", "0: 0-5 reverse; 6-7 bg=4", 7),
+            ("\x1b[2G\x1b[?K", "0: 0-7 bg=4", 1),
+            ("\x1b[2G\x1b[?J", "0: 0-7 bg=4\n1: 0-7 bg=4", 1),
+            ("\x1b[3G\x1b[?1K", "0: 0-3 bg=4; 4-7 reverse", 2),
+            ("\x1b[3G\x1b[?1J", "0: 0-3 bg=4; 4-7 reverse", 2),
+            // The colours alone, whatever else is in force.
+            ("\x1b[7;1;5;9m\x1b[2G\x1b[2X", "0: 0-3 bg=4; 4-7 reverse", 1),
+            // Whole characters are cleared as before.
+            ("\x1b[3G\x1b[2X", "0: 0-1 reverse; 2-3 bg=4; 4-7 reverse", 2),
+            ("\x1b[4G\x1b[1K", "0: 0-3 bg=4; 4-7 reverse", 3),
+        ] {
+            let stream = format!("{ROW}{erase}\x1b[0m");
+            assert_eq!(styles_of(2, 8, &stream), styles, "{erase:?}");
+            let s = emu_with_size(2, 8, stream.as_bytes()).snapshot();
+            assert_eq!(s.cursor(), (0, col, true), "{erase:?}: {s}");
+        }
+        assert_eq!(
+            styles_of(2, 8, "\x1b[5;9m\u{6771}\u{6771}\x1b[0m\x1b[2G\x1b[2X"),
+            "(none)"
+        );
+        // Nothing beside the character is touched.
+        let s = emu_with_size(2, 8, "a\u{6771}b\u{6771}c\x1b[3G\x1b[3X".as_bytes()).snapshot();
+        assert_eq!(s.text(), "a     c\n", "{s}");
+    }
+
+    /// `REP` with a control inside it, which moves the cursor in passing,
+    /// may draw on the second half of a wide character, and then erases
+    /// the character first, as any character drawn there does (#930). A
+    /// repeat that wraps instead leaves it (#911).
+    #[test]
+    fn a_repeat_drawn_on_a_second_half_erases_the_wide_character() {
+        let stream = "\x1b[7m\u{6771}\x1b[0m\x1b[3GX\x1b[\x08\x08b";
+        assert_eq!(styles_of(2, 8, stream), "(none)");
+        let s = emu_with_size(2, 8, stream.as_bytes()).snapshot();
+        assert_eq!(s.text(), " XX\n", "{s}");
+        // A tab inside it puts the cursor on the last column: a wide
+        // character does not fit there, and a narrow one is drawn.
+        for (stream, text) in [
+            (
+                "abcdef\u{6771}\r\u{4eac}\x1b[\tb",
+                "\u{4eac}cdef\u{6771}\n\u{4eac}",
+            ),
+            ("abcdef\u{6771}\rx\x1b[\tb", "xbcdef x\n"),
+        ] {
+            let s = emu_with_size(2, 8, stream.as_bytes()).snapshot();
+            assert_eq!(s.text(), text, "{stream:?}: {s}");
         }
     }
 

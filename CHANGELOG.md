@@ -148,6 +148,16 @@ reads that marker.
   a screen now times out saying the screen did not hold still: wait on
   what the application shows with `wait_until`, or on frames with
   `wait_frame`. (#899)
+- An erase (`ECH`, `EL` or `ED`, and the private `CSI ? K` and
+  `CSI ? J`) that starts or ends in the middle of a wide character clears
+  the character's other half too, in the colours in force, as xterm's
+  does. That half was left a blank in the character's own attributes, or
+  in the default colours: on eight columns, `CSI 7 m` `東東東東`
+  `CSI 0 m` `CSI 44 m` `CSI 2 G` `CSI K` left a reverse blank in the first
+  column of a blue row. A `REP` whose first repeat is drawn on a second
+  half erases the character first too. A test that expected the
+  character's attributes, or the default colours, on the half beside an
+  erase should expect the colours in force. (#930)
 
 ### Fixed
 

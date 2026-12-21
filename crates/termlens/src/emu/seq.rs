@@ -1641,9 +1641,10 @@ impl SeqTracker {
         self.sync_update
     }
 
-    /// The erase the CSI that just ended on `b` is to vt100, written plain
-    /// (`CSI Ps J`, `CSI Ps K` or `CSI Ps X`), so that the emulator can
-    /// carry it out again in other attributes (#817). Read right after the
+    /// The parameter of the erase the CSI that just ended on `b` is to
+    /// vt100, whose plain form is `CSI Ps J`, `CSI Ps K` or `CSI Ps X`, so
+    /// that the emulator can carry it out again in other attributes (#817)
+    /// and find the wide characters it splits (#930). Read right after the
     /// step that returned [`SeqEvent::Erased`], while the scanner still
     /// holds the sequence; the next `CSI` resets it.
     ///
@@ -1651,7 +1652,7 @@ impl SeqTracker {
     /// intermediate, or a private marker other than DECSED's and DECSEL's
     /// `?`, which vt100 carries out as `ED` and `EL`. The parameter is the
     /// first, as vt100 reads it, and saturates where vte's does.
-    pub(crate) fn erase_written_plain(&self, b: u8) -> Option<String> {
+    pub(crate) fn erase_written(&self, b: u8) -> Option<u16> {
         let plain = match self.csi_collected {
             [0, 0] => matches!(b, b'J' | b'K' | b'X'),
             [b'?', 0] => matches!(b, b'J' | b'K'),
@@ -1660,12 +1661,11 @@ impl SeqTracker {
         if !plain || self.state != State::Ground {
             return None;
         }
-        let ps = if self.csi_param_count == 0 {
+        Some(if self.csi_param_count == 0 {
             0
         } else {
             u16::try_from(self.csi_first_param).unwrap_or(u16::MAX)
-        };
-        Some(format!("\x1b[{ps}{}", char::from(b)))
+        })
     }
 
     /// The count of the `IL`, `DL`, `SU` or `SD` that just
@@ -1673,9 +1673,8 @@ impl SeqTracker {
     /// saturating where vte's does), for the emulator to fill what it
     /// brought in (#818). Read right after the step that returned
     /// [`SeqEvent::Shifted`] or [`SeqEvent::LinesMoved`], as
-    /// [`erase_written_plain`](Self::erase_written_plain) is. `None` for a
-    /// shape vt100 carries out as no edit: one with an intermediate or a
-    /// private marker.
+    /// [`erase_written`](Self::erase_written) is. `None` for a shape vt100
+    /// carries out as no edit: one with an intermediate or a private marker.
     pub(crate) fn shift_written(&self, b: u8) -> Option<u16> {
         if self.csi_collected != [0, 0]
             || self.state != State::Ground
@@ -3129,6 +3128,12 @@ impl SeqTracker {
     pub(crate) fn split_check_due(&mut self) -> bool {
         self.split_check &= self.wide_printed;
         self.split_check
+    }
+
+    /// Whether a character two columns wide, or the selector that widens
+    /// one, has ever been printed: until one has, no edit splits one.
+    pub(crate) fn wide_printed(&self) -> bool {
+        self.wide_printed
     }
 
     /// The character about to be drawn has been looked at: see
