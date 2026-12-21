@@ -184,6 +184,16 @@ reads that marker.
   and any other with a 5 or a 2 right after the 58, was lost with the rest
   of its SGR. A test that expected the missing style, or the attribute
   that was not asked for, should expect the style xterm shows. (#956)
+- A query is read by its first parameter, whatever follows it, as xterm
+  reads it: `CSI 6;1 n`, `CSI ? 6;1 n`, `CSI 5;1 n`, `CSI ? 25;1 $ p`,
+  `CSI 4;1 $ p`, `CSI 18;1 t` and the pixel reports `14 t` and `16 t` got
+  no reply. `CSI 14;2 t`, which asks for the whole window's size, is still
+  a query of its own. The ones termlens does not answer, `CSI > 0;1 q`
+  (XTVERSION) and the other window reports among them, are named in the
+  next timeout and no longer listed by `unsupported()`. And `CSI 2;1 SP q`
+  sets the cursor's style. A test that expected no reply, or such a query
+  in `unsupported()`, should expect what the query gives with its first
+  parameter alone. (#957)
 
 ### Fixed
 

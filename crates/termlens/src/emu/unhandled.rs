@@ -590,14 +590,7 @@ impl Callbacks for Unhandled {
             // ones it names in a timeout — `seq.rs`'s own predicate.
             // Everything else in the family, the title stack included,
             // nobody honoured.
-            (None, None, 't') => {
-                let second = params.get(1).and_then(|p| p.first()).copied();
-                super::seq::is_window_report(
-                    params.len(),
-                    first.map_or(0, u32::from),
-                    second.map_or(0, u32::from),
-                )
-            }
+            (None, None, 't') => super::seq::is_window_report(first.map_or(0, u32::from)),
             // Insert mode is the one ANSI mode honoured, so a list is
             // handled only when it names nothing else: `CSI 4;20 h` sets
             // LNM too, which nobody models, and checking the first
@@ -612,13 +605,14 @@ impl Callbacks for Unhandled {
             (Some(b'?'), None, 'u' | 'S') => true,
             // The prefixed queries `seq.rs` answers or names, in the shapes
             // it claims them in: DECXCPR (`CSI ? 6 n`, answered) and every
-            // other `CSI ? Ps n` or `CSI = Ps n`, DA3 (`CSI = c`, by its
-            // first parameter as DA1, #807), and XTVERSION (`CSI > q`, whose
-            // only parameter is 0). These were listed here while the
-            // responder handled them (#691).
+            // other `CSI ? Ps n` or `CSI = Ps n`, DA3 (`CSI = c`) and
+            // XTVERSION (`CSI > q`), both by a first parameter of 0 as DA1
+            // (#807, #957). These were listed here while the responder
+            // handled them (#691).
             (Some(b'?' | b'='), None, 'n') => true,
-            (Some(b'='), None, 'c') => matches!(first, None | Some(0)),
-            (Some(b'>'), None, 'q') => params == [&[0][..]],
+            (Some(b'='), None, 'c') | (Some(b'>'), None, 'q') => {
+                matches!(first, None | Some(0))
+            }
             // The private modes the tracker keeps, beside the ones vt100
             // carries out itself; any other private mode vt100 declined is
             // one nobody honoured.
@@ -815,8 +809,9 @@ mod tests {
         assert!(shapes(b"\x1b[14t\x1b[16t\x1b[18t").is_empty());
         // Named in the timeout note by `seq.rs`, so not unsupported here.
         assert!(shapes(b"\x1b[11t\x1b[13t\x1b[19t\x1b[20t\x1b[21t").is_empty());
-        // Multi-parameter forms the responder does not claim.
-        assert_eq!(shapes(b"\x1b[18;0t"), ["^[[18;0t"]);
+        // By the first parameter, as the responder claims them (#957).
+        assert!(shapes(b"\x1b[18;0t\x1b[11;1;2t").is_empty());
+        assert_eq!(shapes(b"\x1b[1;18t"), ["^[[1;18t"]);
         // The screen's pixel size and the `; 2` reports, named since #692.
         assert!(shapes(b"\x1b[15t\x1b[14;2t\x1b[13;2t").is_empty());
     }

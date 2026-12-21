@@ -931,24 +931,21 @@ fn kitty_completed(
     }
 }
 
-/// Whether `CSI Ps ; Ps t` with `count` parameters, the first two `first`
-/// and `second`, is one of xterm's window reports: a question, whose
-/// reply the responder gives (`14`, `16` and `18`, alone) or names in a
-/// timeout. Every report ctlseqs documents: the window state (11), its
-/// position (13) and pixel size (14), each also with `; 2`, the screen's
-/// size in pixels (15), the cell size (16), the text area's and the
-/// screen's size in characters (18, 19) and the icon label and title (20,
-/// 21). `15` and the `; 2` forms were missing, so a program blocked on one
-/// was never named (#692).
+/// Whether `CSI Ps ; … t` with `first` as its first parameter is one of
+/// xterm's window reports: a question, whose reply the responder gives
+/// (`14`, `16` and `18`) or names in a timeout. Every report ctlseqs
+/// documents: the window state (11), its position (13) and pixel size (14),
+/// each also with `; 2`, the screen's size in pixels (15), the cell size
+/// (16), the text area's and the screen's size in characters (18, 19) and
+/// the icon label and title (20, 21). `15` and the `; 2` forms were
+/// missing, so a program blocked on one was never named (#692). xterm goes
+/// by the first parameter (`window_ops`, charproc.c), and so does this:
+/// `CSI 18;1 t` was neither answered nor named (#957).
 ///
 /// `unhandled.rs` reads this too, so what is named here is never also
 /// listed in `Screen::unsupported`.
-pub(super) fn is_window_report(count: usize, first: u32, second: u32) -> bool {
-    match count {
-        1 => matches!(first, 11 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 21),
-        2 => matches!(first, 13 | 14) && second == 2,
-        _ => false,
-    }
+pub(super) fn is_window_report(first: u32) -> bool {
+    matches!(first, 11 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 21)
 }
 
 /// Render a captured escape sequence printably (`ESC` becomes `^[`).
@@ -2293,21 +2290,20 @@ impl SeqTracker {
             self.end_csi_param();
         }
         let params_empty = self.csi_param_count == 0;
-        let (count, first) = (self.csi_param_count, self.csi_first_param);
-        let single = move |v: u32| count == 1 && first == v;
+        // What xterm reads a request by, whatever follows it (#957): 0 when
+        // it is empty or there is none.
+        let first = self.csi_first_param;
 
         // DECRQM (`CSI ? n $ p`) and DECRQSS-adjacent `$`-intermediate
         // requests. Handled before the plain-CSI table below, which
         // assumes no intermediate.
         if self.csi_intermediate == b'$' {
-            return match (self.csi_prefix, b) {
-                (b'?', b'p') if self.csi_param_count == 1 => {
-                    SeqEvent::Query(Query::RequestMode(self.csi_first_param))
-                }
-                // The ANSI form, which needs the `$` alone, as xterm's
-                // table does (#830).
-                (0, b'p') if self.csi_param_count == 1 && self.csi_collected == [b'$', 0] => {
-                    SeqEvent::Query(Query::RequestAnsiMode(self.csi_first_param))
+            return match (self.csi_collected, b) {
+                // Both forms need the `$` alone, as xterm's tables do, and
+                // a parameter to ask about (#830).
+                ([b'?', b'$'], b'p') if !params_empty => SeqEvent::Query(Query::RequestMode(first)),
+                ([b'$', 0], b'p') if !params_empty => {
+                    SeqEvent::Query(Query::RequestAnsiMode(first))
                 }
                 // Mode *reports*, and requests of another shape, which we
                 // cannot answer.
@@ -2345,17 +2341,12 @@ impl SeqTracker {
         // the plain-CSI table below, which assumes no intermediate — exactly
         // as they were kept out by `csi_invalid` before `SP` was accepted.
         if self.csi_intermediate == b' ' {
-            if b == b'q' && self.csi_collected == [b' ', 0] && self.csi_param_count <= 1 {
+            if b == b'q' && self.csi_collected == [b' ', 0] {
                 // An omitted parameter means 0. Values above 6 are undefined
                 // and xterm ignores them; so do we, leaving the last style
                 // the application actually asked for rather than inventing
                 // one it did not.
-                let ps = if self.csi_param_count == 0 {
-                    0
-                } else {
-                    self.csi_first_param
-                };
-                if let Ok(style @ 0..=6) = u8::try_from(ps) {
+                if let Ok(style @ 0..=6) = u8::try_from(first) {
                     self.cursor_style = Some(style);
                 }
             }
@@ -2592,26 +2583,27 @@ impl SeqTracker {
         }
 
         // Queries. Classification only — answering policy lives upstream.
+        // Each is read by its first parameter, whatever follows, as xterm
+        // reads it: `GetParam(0)` for the status requests, the device
+        // attributes and XTVERSION (`CASE_CPR`, `CASE_DA1`, `CASE_DA2`,
+        // `CASE_REPORT_VERSION`) and `zero_if_default(0)` for the window
+        // reports. Taken only alone, `CSI 0;1 c` and `CSI 6;1 n` got no
+        // reply here, and xterm answers them (#807, #957).
         let query = match (self.csi_prefix, b) {
-            (0, b'n') if single(6) => Some(Query::CursorPosition { private: false }),
-            (b'?', b'n') if single(6) => Some(Query::CursorPosition { private: true }),
-            (0, b'n') if single(5) => Some(Query::OperatingStatus),
-            // The device attributes by their first parameter alone, 0 or
-            // none, whatever follows: xterm's `GetParam(0) <= 0` in
-            // `CASE_DA1` and `CASE_DA2` (charproc.c 4098 and 4224). Taken
-            // only alone, `CSI 0;1 c` got no reply here, and xterm answers
-            // it (#807).
+            (0, b'n') if first == 6 => Some(Query::CursorPosition { private: false }),
+            (b'?', b'n') if first == 6 => Some(Query::CursorPosition { private: true }),
+            (0, b'n') if first == 5 => Some(Query::OperatingStatus),
             (0, b'c') if first == 0 => Some(Query::PrimaryDa),
             (b'>', b'c') if first == 0 => Some(Query::SecondaryDa),
-            (b'>', b'q') if params_empty || single(0) => {
-                Some(Query::Unanswerable(self.seq_printable()))
-            }
-            (0, b't') if single(18) => Some(Query::TextAreaSize),
+            // XTVERSION.
+            (b'>', b'q') if first == 0 => Some(Query::Unanswerable(self.seq_printable())),
+            (0, b't') if first == 18 => Some(Query::TextAreaSize),
             // Pixel geometry. Arithmetic, not rendering: answering claims
             // nothing the emulator cannot do, and DA1 goes on declining
-            // graphics either way.
-            (0, b't') if single(14) => Some(Query::WindowSizePixels),
-            (0, b't') if single(16) => Some(Query::CellSizePixels),
+            // graphics either way. The size of the text area alone: with a
+            // second parameter of 2, `14` asks for the whole window's.
+            (0, b't') if first == 14 && self.csi_second_param != 2 => Some(Query::WindowSizePixels),
+            (0, b't') if first == 16 => Some(Query::CellSizePixels),
             // Questions we can recognize but not answer: the DSR family,
             // and DA3. Not `CSI > Ps n`, which is XTMODKEYS's "disable", a
             // setting with no reply (#692).
@@ -2635,17 +2627,9 @@ impl SeqTracker {
                 // terminal, but the probe itself is still unanswered.
                 Some(Query::Unanswerable(self.seq_printable()))
             }
-            // The other window reports; `14`, `16` and `18` alone are
-            // classified above.
-            (0, b't')
-                if is_window_report(
-                    usize::from(self.csi_param_count),
-                    self.csi_first_param,
-                    self.csi_second_param,
-                ) =>
-            {
-                Some(Query::Unanswerable(self.seq_printable()))
-            }
+            // The other window reports; `14`, `16` and `18` are classified
+            // above.
+            (0, b't') if is_window_report(first) => Some(Query::Unanswerable(self.seq_printable())),
             _ => None,
         };
         query.map_or(SeqEvent::None, SeqEvent::Query)
@@ -4966,10 +4950,12 @@ mod tests {
         // would report one the application never asked for.
         assert_eq!(fed(b"\x1b[5 q\x1b[7 q").cursor_style(), Some(5));
         assert_eq!(fed(b"\x1b[7 q").cursor_style(), None);
-        // A private prefix or a second parameter makes it a different
-        // sequence, not a DECSCUSR with extra decoration.
+        // A private prefix makes it a different sequence, not a DECSCUSR
+        // with extra decoration. A second parameter does not: xterm reads
+        // the first alone (`GetParam(0)`, #957).
         assert_eq!(fed(b"\x1b[?5 q").cursor_style(), None);
-        assert_eq!(fed(b"\x1b[5;2 q").cursor_style(), None);
+        assert_eq!(fed(b"\x1b[5;2 q").cursor_style(), Some(5));
+        assert_eq!(fed(b"\x1b[5 q\x1b[;2 q").cursor_style(), Some(0));
         // A parameter after the `SP` makes it nothing at all: vte ignores
         // the sequence, and xterm's `CSI SP` table sends the digit to
         // `CASE_CSI_IGNORE`.
@@ -6149,8 +6135,45 @@ mod tests {
         let q = queries_of(b"\x1b]12;?\x07"); // cursor color
         assert_eq!(q, vec![Query::Unanswerable("^[]12;?^G".into())]);
         // Any CSI …n is a DSR-family status request by definition.
-        let q = queries_of(b"\x1b[6;1n");
-        assert_eq!(q, vec![Query::Unanswerable("^[[6;1n".into())]);
+        let q = queries_of(b"\x1b[7;1n");
+        assert_eq!(q, vec![Query::Unanswerable("^[[7;1n".into())]);
+    }
+
+    /// xterm reads a request by its first parameter and ignores the rest:
+    /// `GetParam(0)` for the status requests and XTVERSION, `params[0]` for
+    /// DECRQM (`do_dec_rqm`, misc.c 5466) and `zero_if_default(0)` for the
+    /// window reports. Taken only alone, `CSI 6;1 n` got no reply (#957).
+    /// The pixel size is the one that reads a second: with a 2 it asks for
+    /// the whole window's.
+    #[test]
+    fn a_request_is_read_by_its_first_parameter() {
+        let named = |shape: &str| Query::Unanswerable(shape.into());
+        for (wire, query) in [
+            (&b"\x1b[6;1n"[..], Query::CursorPosition { private: false }),
+            (b"\x1b[?6;1n", Query::CursorPosition { private: true }),
+            (b"\x1b[5;1n", Query::OperatingStatus),
+            (b"\x1b[5;;9n", Query::OperatingStatus),
+            (b"\x1b[?25;1$p", Query::RequestMode(25)),
+            (b"\x1b[4;1$p", Query::RequestAnsiMode(4)),
+            (b"\x1b[18;1t", Query::TextAreaSize),
+            (b"\x1b[16;1;2t", Query::CellSizePixels),
+            (b"\x1b[14;1t", Query::WindowSizePixels),
+            (b"\x1b[14;0;2t", Query::WindowSizePixels),
+            (b"\x1b[14;2t", named("^[[14;2t")),
+            (b"\x1b[14;2;1t", named("^[[14;2;1t")),
+            (b"\x1b[11;2t", named("^[[11;2t")),
+            (b"\x1b[>0;1q", named("^[[>0;1q")),
+            (b"\x1b[>;1q", named("^[[>;1q")),
+        ] {
+            assert_eq!(queries_of(wire), vec![query], "{}", printable(wire));
+        }
+        // Another first parameter, whatever follows it, and another
+        // sequence: `CSI ? 25 SP $ p` is nothing xterm answers.
+        for wire in [&b"\x1b[>1;0q"[..], b"\x1b[;18t", b"\x1b[8;18t"] {
+            assert_eq!(queries_of(wire), vec![], "{}", printable(wire));
+        }
+        assert_eq!(queries_of(b"\x1b[;6n"), vec![named("^[[;6n")]);
+        assert_eq!(queries_of(b"\x1b[?25 $p"), vec![named("^[[?25 $p")]);
     }
 
     /// `CSI > Ps n` is XTMODKEYS's "disable", a setting with no reply,
@@ -6182,9 +6205,8 @@ mod tests {
                 printable(wire)
             );
         }
-        // Not reports: a resize, the title stack, and a second parameter
-        // xterm gives no meaning to.
-        for wire in [&b"\x1b[8;24;80t"[..], b"\x1b[22;0t", b"\x1b[11;2t"] {
+        // Not reports: a resize and the title stack.
+        for wire in [&b"\x1b[8;24;80t"[..], b"\x1b[22;0t"] {
             assert_eq!(queries_of(wire), Vec::<Query>::new(), "{}", printable(wire));
         }
     }

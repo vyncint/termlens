@@ -296,6 +296,32 @@ fn text_area_size_reports_the_real_grid() -> termlens::Result<()> {
     Ok(())
 }
 
+/// xterm reads a request by its first parameter and ignores the rest, and
+/// so does the responder: each of these got no reply (#957).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn a_request_with_a_parameter_too_many_is_answered() -> termlens::Result<()> {
+    let mut t = probe(&[
+        "--raw-mode",
+        "abc",
+        "--raw",
+        r"\e[6;1n\e[?6;1n\e[5;1n\e[?25;1$p\e[18;1t",
+        // ESC[1;4R  ESC[?1;4R  ESC[0n  ESC[?25;1$y  ESC[8;24;80t:
+        // 6 + 7 + 4 + 9 + 10 = 36 bytes.
+        "\ngot:",
+        "--read",
+        "36",
+        "--wait",
+    ])?;
+    t.wait_until(|s| s.contains("got:E[1;4RE[?1;4RE[0nE[?25;1$yE[8;24;80t"))?;
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 #[test]
 fn unanswerable_queries_turn_timeouts_into_diagnoses() {
     // CSI 14 t (pixel size) is recognized as a question termlens cannot

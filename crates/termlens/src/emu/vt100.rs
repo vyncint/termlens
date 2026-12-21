@@ -5807,6 +5807,11 @@ mod tests {
             ("\x1b[14;t", "Query(WindowSizePixels)"),
             ("\x1b[>;q", "Query(Unanswerable(\"^[[>;q\"))"),
             ("\x1b[6;n", "Query(CursorPosition { private: false })"),
+            // A second parameter written out is ignored as an empty one is
+            // (#957), where this one was not answered and not named.
+            ("\x1b[18;1t", "Query(TextAreaSize)"),
+            ("\x1b[>0;1q", "Query(Unanswerable(\"^[[>0;1q\"))"),
+            ("\x1b[?25;1$p", "Query(RequestMode(25))"),
             // Not a CSI at all: what it leaves the record must not hide the
             // sequence after it.
             (
@@ -5834,10 +5839,9 @@ mod tests {
                 );
             }
         }
-        // A second parameter written out is no query the responder takes,
-        // and stays listed.
-        let s = emu_with(b"\x1b[18;0t").snapshot();
-        assert_eq!(s.unsupported(), ["^[[18;0t"]);
+        // A window operation that is no report stays listed.
+        let s = emu_with(b"\x1b[1;0t").snapshot();
+        assert_eq!(s.unsupported(), ["^[[1;0t"]);
     }
 
     /// vte hands an omitted parameter on as 0, and an entry listed it as a
@@ -6030,6 +6034,12 @@ mod tests {
         let s = emu_with(b"\x1b[c\x1b[0c\x1b[>0c\x1b[0g\x1b[3g\x1b[2 q").snapshot();
         assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
         assert_eq!(s.cursor_shape(), crate::CursorShape::Block);
+        // DECSCUSR by its first parameter, whatever follows, as xterm reads
+        // it (`GetParam(0)`, #957).
+        let s = emu_with(b"\x1b[2;1 q").snapshot();
+        assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+        assert_eq!(s.cursor_shape(), crate::CursorShape::Block);
+        assert_eq!(s.cursor_blink(), Some(false));
     }
 
     #[test]
