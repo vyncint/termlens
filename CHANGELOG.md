@@ -163,6 +163,16 @@ reads that marker.
   `~????` decodes to 1x6, not 5x6. A test that expected the old
   `GraphicsPayload::size()`, decoded size or row should expect xterm's.
   (#961)
+- A sixel that reaches the bottom margin scrolls the screen as far as
+  xterm scrolls it. xterm makes room twice: at each `-` in the data for
+  one text row more than the image covers by then, and at the end for the
+  image's last row. termlens knew only the second, and most images printed
+  at the bottom of a screen need a row more: under `Graphics::Sixel` with
+  `cell_size(10, 20)`, one of 60 pixels drawn from the bottom row scrolls
+  3 rows, not 2, and the text goes on a row above the bottom one. An image
+  drawn from below the scroll region scrolled nothing, where xterm scrolls
+  the region and goes on inside it. A test that reads the screen, the
+  history or the cursor after such an image should expect xterm's. (#929)
 
 ### Fixed
 
@@ -920,7 +930,8 @@ reads that marker.
   walk: under `Graphics::Kitty` with `cell_size(10, 20)`, 24 numbered rows
   on a 20x24 screen and the cursor on row 2, `a=T,c=1,r=30` left `L03` on
   row 0 and 3 rows of history where kitty leaves `L08` and 8, and a 600 px
-  sixel under `Graphics::Sixel` did the same where xterm scrolls 8. The
+  sixel under `Graphics::Sixel` did the same. (xterm scrolls that one by 9
+  rows, not by the 8 this entry named and this release scrolls: #929.) The
   cursor lands where it did. A test that reads the screen or the history
   after such an image should expect it scrolled by the whole overshoot, up
   to a screenful. (#765)

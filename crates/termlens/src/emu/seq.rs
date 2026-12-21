@@ -4464,7 +4464,7 @@ mod tests {
             }
             let (payload, placement) = seen.expect("a payload");
             assert_eq!(payload.size(), Some((8, 45)), "capture {capture}");
-            assert_eq!(placement.height, 45, "capture {capture}");
+            assert_eq!(placement.sixel.height, 45, "capture {capture}");
             assert_eq!(
                 payload.data().is_some(),
                 capture == crate::graphics::DEFAULT_CAPTURE,

@@ -1142,9 +1142,8 @@ pub(crate) struct Placement {
     /// one relative to another image (a nonzero `P=`) moves it. kitty reads
     /// both by value, so `P=0` and `U=0` name no parent and no placeholder.
     pub(crate) moves: bool,
-    /// sixel: the image's height in pixels as xterm measures it, the larger
-    /// of the raster attributes' and the painted rows'.
-    pub(crate) height: u32,
+    /// sixel: how far down the image goes.
+    pub(crate) sixel: SixelExtent,
     /// kitty's `a=d`: the image ids, first to last, whose images the delete
     /// frees, so that a later `a=p` of one is not sized from an image kitty
     /// has forgotten (#672). `None` for every other escape, and for a delete
@@ -1154,6 +1153,20 @@ pub(crate) struct Placement {
     /// none. A transmission creates a new image under it, and a placement
     /// that gives no `i=` places the newest image sent with it (#696).
     pub(crate) number: u32,
+}
+
+/// How far down a sixel image goes, which is what moves the cursor past it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SixelExtent {
+    /// The image's height in pixels as xterm measures it, the larger of the
+    /// raster attributes' and the painted rows'.
+    pub(crate) height: u32,
+    /// The height at the last `-`, in pixels, and no further down than the
+    /// band which that ended.
+    pub(crate) fed: u32,
+    /// How many `-` the data holds. xterm makes room for the image at each
+    /// (#929).
+    pub(crate) feeds: u32,
 }
 
 /// A payload under construction, owned by the sequence tracker: kitty splits
@@ -1250,7 +1263,7 @@ impl GraphicsBuilder {
                 cell_x: value(b'X'),
                 cell_y: value(b'Y'),
                 moves: value(b'C') != 1 && value(b'U') == 0 && value(b'P') == 0,
-                height: 0,
+                sixel: SixelExtent::default(),
                 forgets: None,
                 number: value(b'I'),
             };
@@ -1280,7 +1293,7 @@ impl GraphicsBuilder {
         self.format = GraphicsFormat::Sixel;
         self.size = meter.declared();
         self.background_select = meter.background_select();
-        self.placement.height = meter.height();
+        self.placement.sixel = meter.extent;
     }
 
     /// [`sixel`](Self::sixel) and one [`chunk`](Self::chunk) of `data`,
@@ -1579,11 +1592,8 @@ pub(crate) struct SixelMeter {
     /// takes them wherever they stand and never makes the image smaller.
     /// 0 for a side none has named.
     declared: (u32, u32),
-    /// The top row of the band being painted, in pixels.
-    band: u32,
-    /// The image's height so far: the declared one, or down to the lowest
-    /// pixel painted where that is further.
-    height: u32,
+    /// How far down the image goes so far.
+    extent: SixelExtent,
     /// Which header parameter is arriving, counted by `;`: index 1 is `P2`.
     parameter: u8,
     /// Set by a byte other than a digit inside a parameter — a sub-parameter
@@ -1631,19 +1641,24 @@ impl SixelMeter {
     /// Take one byte of the stream.
     pub(crate) fn feed(&mut self, byte: u8) {
         let step = self.parser.feed(byte);
+        let extent = &mut self.extent;
         if let Some(SixelRecord::Raster { width, height }) = step.record {
             self.declared.0 = self.declared.0.max(width);
             self.declared.1 = self.declared.1.max(height);
-            self.height = self.height.max(height);
+            extent.height = extent.height.max(height);
         }
         match step.command {
             // A sixel's bits are its band's rows, the lowest bit the top
             // one, and one with no bit set paints nothing.
             Some(SixelCommand::Sixel { bits, .. }) if bits != 0 => {
-                let lowest = self.band.saturating_add(bits.ilog2() + 1);
-                self.height = self.height.max(lowest);
+                let band = extent.feeds.saturating_mul(6);
+                let lowest = band.saturating_add(bits.ilog2() + 1);
+                extent.height = extent.height.max(lowest);
             }
-            Some(SixelCommand::NextBand) => self.band = self.band.saturating_add(6),
+            Some(SixelCommand::NextBand) => {
+                extent.feeds = extent.feeds.saturating_add(1);
+                extent.fed = extent.height.min(extent.feeds.saturating_mul(6));
+            }
             _ => {}
         }
     }
@@ -1652,11 +1667,6 @@ impl SixelMeter {
     pub(crate) fn declared(&self) -> Option<(u32, u32)> {
         let (width, height) = self.declared;
         (width > 0 && height > 0).then_some(self.declared)
-    }
-
-    /// The image's height in pixels, as xterm measures it.
-    pub(crate) fn height(&self) -> u32 {
-        self.height
     }
 }
 
@@ -1968,7 +1978,7 @@ mod tests {
                 cell_x: 4,
                 cell_y: 5,
                 moves: true,
-                height: 0,
+                sixel: SixelExtent::default(),
                 forgets: None,
                 number: 9,
             }
@@ -2242,20 +2252,23 @@ mod tests {
     /// character's bits are its band's six rows, the low bit the top one.
     #[test]
     fn a_sixel_is_as_tall_as_the_lowest_pixel_it_paints() {
-        assert_eq!(SixelMeter::over(b"#0~~~~").height(), 6);
-        assert_eq!(SixelMeter::over(b"#0~-~-@").height(), 13);
+        assert_eq!(SixelMeter::over(b"#0~~~~").extent.height, 6);
+        assert_eq!(SixelMeter::over(b"#0~-~-@").extent.height, 13);
         // `?` paints nothing; colour and raster parameters are not sixels.
-        assert_eq!(SixelMeter::over(b"#0;2;100;0;0??-??").height(), 0);
+        assert_eq!(SixelMeter::over(b"#0;2;100;0;0??-??").extent.height, 0);
         // As tall as the raster attributes say, where they say more.
-        assert_eq!(SixelMeter::over(b"\"1;1;4;45#0;2;100;0;0??").height(), 45);
-        assert_eq!(SixelMeter::over(b"\"1;1;4;3#0~-@").height(), 7);
+        assert_eq!(
+            SixelMeter::over(b"\"1;1;4;45#0;2;100;0;0??").extent.height,
+            45
+        );
+        assert_eq!(SixelMeter::over(b"\"1;1;4;3#0~-@").extent.height, 7);
         // Measured from the data as it arrives, so past the capture bound
         // too.
         let mut builder = GraphicsBuilder::default();
         builder.sixel_chunk(8, b"\"1;1;4;45#0~-~", true, 0);
         let (payload, placement) = builder.finish_placed().expect("a payload");
         assert_eq!(payload.data(), None, "dropped by the bound");
-        assert_eq!(placement.height, 45);
+        assert_eq!(placement.sixel.height, 45);
     }
 
     /// The byte that ends a colour definition xterm refuses is dropped, so
@@ -2272,7 +2285,7 @@ mod tests {
             (b"~-#1;2;0;0;100#2~", 12),
         ] {
             assert_eq!(
-                SixelMeter::over(data).height(),
+                SixelMeter::over(data).extent.height,
                 height,
                 "{}",
                 String::from_utf8_lossy(data)

@@ -1053,9 +1053,13 @@ Rules:
    `C=1`, a nonzero `U=` or a nonzero `P=` says otherwise; xterm, with sixel scrolling on as it
    is by default, puts it on the image's last text row and leaves the
    column. A terminal declared without the protocol ignores the escape and
-   moves nothing, which is the default. The cursor is moved with line feeds
-   and a cursor-forward fed to the grid, so a scroll it causes reaches
-   history like any other. Past a scroll region's bottom margin, where line
+   moves nothing, which is the default. The cursor is moved with sequences
+   fed to the grid, so a scroll it causes reaches history like any other:
+   line feeds and a cursor-forward for kitty, `SU` and `VPA` for sixel,
+   where line feeds down to the image's last row would scroll too little.
+   xterm scrolls at each `-` in the data for the row after the image so far,
+   and at the end for the image's last (#929), so the meter that measures
+   the stream counts them. Past a scroll region's bottom margin, where line
    feeds stop on the margin, kitty leaves the cursor below it, on the
    image's last row (#697): a `VPA` fed after the line feeds puts it there,
    vt100 taking that row as absolute whatever the margins say.

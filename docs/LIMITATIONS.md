@@ -280,14 +280,20 @@ CHANGELOG entry.
   region then too, and termlens moves the cursor as line feeds would there,
   scrolling nothing. A
   `Graphics::Sixel` terminal with a `cell_size()` moves it to the image's
-  last text row, as xterm does with sixel scrolling on. No image scrolls
+  last text row, and scrolls as xterm does with sixel scrolling on: at each
+  `-` in the data until there is room for one text row more than the image
+  covers by then, and at the end until there is room for its last row. So
+  most images drawn at the bottom of the screen leave the row under them
+  free, and the text goes on a row above the bottom margin. A cursor below
+  the scroll region scrolls the region by the same rules and ends inside
+  it. An image that declares no height and paints nothing moves nothing,
+  where xterm moves the cursor up a row. No image scrolls
   the screen further than its height, which is kitty's cap: xterm goes on
   scrolling under a sixel that ends more than a screen below the bottom
   margin, pushing the blank rows under it into history. Sixel display mode
-  (`CSI ? 80 h`), xterm's extra scroll for a trailing `-` on the bottom row,
-  and its sixel-scrolls-right mode (`CSI ? 8452 h`) are not modelled. A
-  `Graphics::None` terminal, the default, moves nothing: it ignores both
-  escapes.
+  (`CSI ? 80 h`) and xterm's sixel-scrolls-right mode (`CSI ? 8452 h`) are
+  not modelled. A `Graphics::None` terminal, the default, moves nothing: it
+  ignores both escapes.
 - **The kitty capture follows kitty's `graphics.c` (0.49) only as far as the
   escapes decide it.** A delete frees an image here only by id — `d=I`, or
   `d=R` over a range of ids, without `p=` — so an `a=p` after one is not
