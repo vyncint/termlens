@@ -1531,7 +1531,9 @@ impl Screen {
     #[must_use]
     pub fn full_text(&self) -> String {
         let mut out = self.scrollback_text();
-        if !out.is_empty() {
+        // Ask for rows, not for text: one blank history row has empty text
+        // and still needs its line break (#964).
+        if self.scrollback_rows() != 0 {
             out.push('\n');
         }
         out.push_str(&self.text());

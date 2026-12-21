@@ -4361,6 +4361,27 @@ mod tests {
     }
 
     #[test]
+    fn full_text_keeps_a_history_of_blank_rows() {
+        // The line break between history and screen was written only when
+        // the history's text was non-empty, so one blank scrolled-off row
+        // (empty text, but a row all the same) vanished from `full_text`
+        // while one row of text, or two blank ones, did not (#964).
+        for (stream, rows, expected) in [
+            (&b"\r\nb\r\nc\r\nd"[..], 1, "\nb\nc\nd"),
+            (b"a\r\nb\r\nc\r\nd", 1, "a\nb\nc\nd"),
+            (b"\r\n\r\nb\r\nc\r\nd", 2, "\n\nb\nc\nd"),
+        ] {
+            let mut emu = Vt100Emulator::new(3, 8, 100, crate::graphics::DEFAULT_CAPTURE, false);
+            feed_all(&mut emu, stream);
+            let s = emu.snapshot();
+            assert_eq!(s.scrollback_rows(), rows, "{stream:?}");
+            assert_eq!(s.text(), "b\nc\nd", "{stream:?}");
+            assert_eq!(s.full_text(), expected, "{stream:?}");
+            assert_eq!(s.full_text().split('\n').count(), 3 + rows, "{stream:?}");
+        }
+    }
+
+    #[test]
     fn history_is_bounded_and_drops_its_oldest_rows() {
         // Ten rows, each ending in a newline, on a 4-row screen: seven
         // scroll off (row1..row7) and the cap of 3 keeps the newest three.

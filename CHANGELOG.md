@@ -147,6 +147,10 @@ reads that marker.
 
 ### Fixed
 
+- `Screen::full_text` keeps a history that is exactly one blank row. It
+  wrote the line break after the history only when the history's text was
+  non-empty, so one blank scrolled-off row was dropped and `full_text`
+  returned `b\nc\nd` where it should return `\nb\nc\nd`. (#964)
 - `Screen::parse`'s rustdoc and DESIGN §3 describe every shape the reader
   accepts beyond what termlens writes: `\r\n` line ends, loose
   whitespace in the header and the span lines, a `+` or leading zeros on
