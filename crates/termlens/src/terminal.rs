@@ -23,7 +23,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtyPair, PtySize};
 
-use crate::emu::{Emulator, InputModes, KittyLoad, MouseEncoding, Query, Stop, Vt100Emulator};
+use crate::emu::{
+    Emulator, InputModes, KittyLoad, MouseEncoding, Query, Stop, Vt100Emulator, TERMCAP_NAMES_MAX,
+};
 use crate::error::{Error, Result};
 use crate::keys::Input;
 use crate::keys::{mouse_legacy, mouse_sgr, mouse_urxvt, mouse_utf8};
@@ -1868,13 +1870,22 @@ impl EmuState {
                 let value = self.emu.ansi_mode_state(*mode).report_value();
                 format!("\x1b[{mode};{value}$y").into_bytes()
             }
-            Query::RequestTermcap { names, shape } => {
+            Query::RequestTermcap { names, cut, shape } => {
                 // The mode as of this query: processing stops at each query,
                 // so a DECCKM ahead of it in the same read is applied and
                 // one after it is not, as for DECRPM above.
                 let application_cursor = self.emu.input_modes().application_cursor;
                 match termcap_reply(names, &self.term_name, application_cursor) {
-                    Some(reply) => reply,
+                    Some(reply) => {
+                        if *cut {
+                            // The names past the bound get no reply, and an
+                            // application may wait for the last one's.
+                            self.note_unanswered(format!(
+                                "{shape}… (the names past {TERMCAP_NAMES_MAX} bytes)"
+                            ));
+                        }
+                        reply
+                    }
                     None => {
                         // Nothing in the request was even readable as a hex
                         // name, so there is no cap to answer or decline.

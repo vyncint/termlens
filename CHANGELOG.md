@@ -285,6 +285,12 @@ reads that marker.
   read has done the same, and the screen returned shows that frame's
   picture. An update left open, never ended or drawn across several reads,
   is waited for as before. (#907)
+- An `XTGETTCAP` request longer than 128 bytes, about twenty names, gets a
+  reply for every name in it. The names after the first 128 bytes got
+  none, and the one the cut fell in was answered as its first half, a
+  name nobody had asked for. A program that waited for the last reply
+  hung, and the timeout did not say why. A request is now read up to 4096
+  bytes, and the timeout names a longer one. (#932)
 
 ## [0.11.12] - 2026-12-06
 

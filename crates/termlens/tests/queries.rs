@@ -1162,6 +1162,82 @@ fn xtgettcap_answers_what_it_knows_and_declines_the_rest() -> termlens::Result<(
     Ok(())
 }
 
+/// A request for many capabilities is answered name by name, however long
+/// it is: the names came out of the first 128 bytes, so the ones after them
+/// got no reply, `kf17` was answered as `kf`, which nobody had asked for,
+/// and the timeout said nothing of it (#932).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn xtgettcap_answers_every_name_of_a_long_request() -> termlens::Result<()> {
+    let names: Vec<String> = std::iter::once("Co".to_owned())
+        .chain((1..=20).map(|n| format!("kf{n}")))
+        .map(|name| name.bytes().map(|b| format!("{b:02x}")).collect())
+        .collect();
+    assert_eq!(names.len(), 21);
+    // One reply a name: `Co` is 256, and no function key is known.
+    let replies: String = names
+        .iter()
+        .map(|name| match name.as_str() {
+            "436f" => format!(r"EP1+r{name}=323536E\"),
+            _ => format!(r"EP0+r{name}E\"),
+        })
+        .collect();
+    let mut t = common::spawn_emit(
+        Terminal::builder()
+            .size(400, 3)
+            .timeout(Duration::from_secs(10)),
+        &[
+            "--raw-mode",
+            "--raw",
+            &format!(r"\eP+q{}\e\\", names.join(";")),
+            "--read-quiet",
+            &replies.len().to_string(),
+            " DONE",
+            "--wait",
+        ],
+    )?;
+    t.wait_until(|s| s.contains("DONE"))?;
+    assert_eq!(t.screen().row_text(0).trim_end(), format!("{replies} DONE"));
+
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// The names of an XTGETTCAP request are kept up to a bound. Past it the
+/// whole ones are answered, and a program that waits for the rest is told
+/// about by the timeout, which names the request as cut (#932).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn a_cut_xtgettcap_request_is_named_in_the_timeout() {
+    // `Co` and one name of 5,000 digits. The reply to `Co` is 18 bytes, and
+    // the program waits for one more.
+    let request = format!(r"\eP+q436f;{}\e\\", "6b".repeat(2500));
+    let mut t = alive_then_blocked(
+        Terminal::builder()
+            .size(80, 6)
+            .timeout(Duration::from_millis(500)),
+        &["--raw-mode", "--raw", &request, "--read-hex", "19"],
+    );
+    let msg = expire_until_named(&["^[P+q436f;", "4096 bytes"], || {
+        t.wait_until(|s| s.contains("never"))
+            .unwrap_err()
+            .to_string()
+    });
+    assert!(
+        msg.contains("(^[P+q436f;6b6b6b6b6b6b6b6… (the names past 4096 bytes))"),
+        "the cut request is not named in: {msg}"
+    );
+    assert!(msg.contains("this is the cause"), "no diagnosis in: {msg}");
+    // Drop kills the blocked child.
+}
+
 /// `TN` reports whatever `TERM` the child was actually given, so an
 /// application cannot get two different answers to "which terminal is this?".
 /// Set twice, the later value is the one the child gets, and so the one `TN`

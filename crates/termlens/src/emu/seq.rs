@@ -75,6 +75,13 @@ pub(super) const OSC_CAPTURE_MAX: usize = 64 * 1024;
 /// the stream that never ends one.
 const KITTY_CONTROL_MAX: usize = 256 * 1024;
 
+/// How much of an XTGETTCAP request's list of names is kept: about 580
+/// names of three letters, each in hex and followed by a `;`. xterm reads
+/// the whole string, whatever its length; the bound is there for the stream
+/// that never ends one, and for the replies, one a name and most of them
+/// longer than it.
+pub(crate) const TERMCAP_NAMES_MAX: usize = 4096;
+
 /// How many `OSC 8` spans to keep, oldest evicted.
 ///
 /// Bounded rather than unbounded because a TUI redraws: an application that
@@ -760,6 +767,10 @@ pub(crate) enum Query {
     RequestTermcap {
         /// Hex-encoded names, `;`-separated, as the application wrote them.
         names: String,
+        /// The list was longer than [`TERMCAP_NAMES_MAX`], and `names` are
+        /// the whole ones before it: the timeout names the request for the
+        /// rest (#932).
+        cut: bool,
         /// Printable rendering, for the timeout note when unanswered.
         shape: String,
     },
@@ -1239,13 +1250,16 @@ pub(crate) struct SeqTracker {
     /// without keeping the payload.
     dcs_data_len: u64,
     /// The opening bytes of a DCS-class payload: enough to tell a kitty
-    /// escape by its `G`, and for an XTGETTCAP name list, whose hex names
-    /// run about six bytes each. A longer list truncates, and the names
-    /// that survive are still answered — a partial answer beats none, and
-    /// the ones we drop get no reply, which is what an application already
-    /// has to handle.
+    /// escape by its `G`.
     dcs_head: [u8; 128],
     dcs_head_len: u8,
+    /// An XTGETTCAP request's names, everything after the `q` of its
+    /// header. Kept apart from the 128-byte head, which lost the names past
+    /// it and had the one it cut in two answered as its own first half
+    /// (#932). Bounded by [`TERMCAP_NAMES_MAX`], and `termcap_cut` says
+    /// that the list went on.
+    termcap_names: Vec<u8>,
+    termcap_cut: bool,
     /// A kitty escape's control block: the `G` and the `key=value` pairs
     /// after it, up to the first `;`. Kept apart from the 128-byte head,
     /// which cut a long block short: a value that straddled byte 127 was
@@ -1376,6 +1390,8 @@ impl SeqTracker {
             dcs_data_len: 0,
             dcs_head: [0; 128],
             dcs_head_len: 0,
+            termcap_names: Vec::new(),
+            termcap_cut: false,
             kitty_control: Vec::new(),
             kitty_control_open: false,
             kitty_payload: false,
@@ -2097,6 +2113,8 @@ impl SeqTracker {
         self.dcs_intermediate = 0;
         self.dcs_data_len = 0;
         self.dcs_head_len = 0;
+        self.termcap_names.clear();
+        self.termcap_cut = false;
         self.kitty_control.clear();
         self.kitty_control_open = introducer == b'_';
         self.kitty_payload = false;
@@ -2898,18 +2916,12 @@ impl SeqTracker {
             };
         }
         // XTGETTCAP (`ESC P + q <hex names> ST`). The names are needed to
-        // answer, so they come out of the header capture rather than the
-        // 24-byte diagnostic buffer.
+        // answer, so they have a buffer of their own rather than the 24-byte
+        // diagnostic one.
         if self.dcs_introducer == b'P' && self.dcs_intermediate == b'+' && self.dcs_final == b'q' {
-            let head = &self.dcs_head[..usize::from(self.dcs_head_len)];
-            // `head` starts at `+`; the names follow the `q`.
-            let names = head
-                .iter()
-                .position(|&b| b == b'q')
-                .map(|at| String::from_utf8_lossy(&head[at + 1..]).into_owned())
-                .unwrap_or_default();
             return SeqEvent::Query(Query::RequestTermcap {
-                names,
+                names: String::from_utf8_lossy(&self.termcap_names).into_owned(),
+                cut: self.termcap_cut,
                 shape: self.seq_printable(),
             });
         }
@@ -3101,6 +3113,24 @@ impl SeqTracker {
         }
     }
 
+    /// Take one byte of an XTGETTCAP request's names. A name the bound cuts
+    /// in two is dropped whole: its first half is another name, one the
+    /// application did not ask for.
+    fn push_termcap_name(&mut self, b: u8) {
+        if self.termcap_cut {
+            return;
+        }
+        if self.termcap_names.len() < TERMCAP_NAMES_MAX {
+            self.termcap_names.push(b);
+            return;
+        }
+        if b != b';' {
+            let whole = self.termcap_names.iter().rposition(|&b| b == b';');
+            self.termcap_names.truncate(whole.unwrap_or(0));
+        }
+        self.termcap_cut = true;
+    }
+
     /// Consume one byte of a DCS-class string: header first, then payload.
     fn push_dcs(&mut self, b: u8) {
         // Every byte between the introducer and the terminator, for both
@@ -3108,10 +3138,15 @@ impl SeqTracker {
         // are a handful of bytes against an image's thousands, and counting
         // them uniformly is easier to reason about than two rules.
         self.dcs_data_len += 1;
-        // A sixel's data: everything after the `q` that closes a header with
-        // no intermediate — which is the test the terminator applies too.
-        if self.dcs_introducer == b'P' && self.dcs_final == b'q' && self.dcs_intermediate == 0 {
-            self.sixel_meter.feed(b);
+        // What follows the `q` that closes a header: a sixel's data where
+        // there is no intermediate, and an XTGETTCAP request's names after a
+        // `+` — which are the tests the terminator applies too.
+        if self.dcs_introducer == b'P' && self.dcs_final == b'q' {
+            match self.dcs_intermediate {
+                0 => self.sixel_meter.feed(b),
+                b'+' => self.push_termcap_name(b),
+                _ => {}
+            }
         }
         if self.dcs_introducer != b'_' && self.dcs_final == 0 {
             match b {
@@ -3132,7 +3167,7 @@ impl SeqTracker {
         }
         self.push_kitty_control(b);
         // The body is what a decoder needs and the head is not: 128 bytes
-        // holds a name list, never an image. Bounded, and the flag says
+        // never hold an image. Bounded, and the flag says
         // which of the two this is, so a truncated payload is reported as
         // uncaptured rather than decoded into a plausible wrong picture.
         if self.dcs_body.len() < self.capture {
@@ -5033,9 +5068,10 @@ mod tests {
     fn hostile_input_cannot_panic_or_grow_a_buffer_past_its_bound() {
         let capture = crate::graphics::DEFAULT_CAPTURE;
         let mut tracker = SeqTracker::new(capture, TEST_ROWS, TEST_COLS);
-        // (links, label, osc, dcs_body, kitty_control) high-water marks.
-        type Peak = (usize, usize, usize, usize, usize);
-        let mut peak: Peak = (0, 0, 0, 0, 0);
+        // (links, label, osc, dcs_body, kitty_control, termcap_names)
+        // high-water marks.
+        type Peak = (usize, usize, usize, usize, usize, usize);
+        let mut peak: Peak = (0, 0, 0, 0, 0, 0);
 
         fn observe(t: &SeqTracker, capture: usize, peak: &mut Peak) {
             assert!(t.links.len() <= LINK_HISTORY, "link log overran");
@@ -5048,11 +5084,16 @@ mod tests {
                 t.kitty_control.len() <= KITTY_CONTROL_MAX,
                 "kitty control block overran"
             );
+            assert!(
+                t.termcap_names.len() <= TERMCAP_NAMES_MAX,
+                "XTGETTCAP names overran"
+            );
             peak.0 = peak.0.max(t.links.len());
             peak.1 = peak.1.max(t.link_label.len());
             peak.2 = peak.2.max(t.osc_buf.len());
             peak.3 = peak.3.max(t.dcs_body.len());
             peak.4 = peak.4.max(t.kitty_control.len());
+            peak.5 = peak.5.max(t.termcap_names.len());
         }
 
         // Phase 1 — the panic net. xorshift64: a few lines, no dependency,
@@ -5104,6 +5145,14 @@ mod tests {
             &mut peak,
         );
         feed(b"\x1b\\", &mut tracker, &mut peak);
+        // (e) one XTGETTCAP request that never ends.
+        feed(b"\x1bP+q", &mut tracker, &mut peak);
+        feed(
+            &b"6b6631;".repeat(TERMCAP_NAMES_MAX / 7 * 2),
+            &mut tracker,
+            &mut peak,
+        );
+        feed(b"\x1b\\", &mut tracker, &mut peak);
 
         // The corpus must actually have reached each bound, or every check
         // above was inert.
@@ -5113,6 +5162,10 @@ mod tests {
         assert_eq!(
             peak.4, KITTY_CONTROL_MAX,
             "the kitty control bound was never reached"
+        );
+        assert_eq!(
+            peak.5, TERMCAP_NAMES_MAX,
+            "the XTGETTCAP bound was never reached"
         );
 
         // And the accessors stay total on whatever state that left behind.
@@ -6091,9 +6144,59 @@ mod tests {
             q,
             vec![Query::RequestTermcap {
                 names: "544e;636f6c6f7273".into(),
+                cut: false,
                 shape: "^[P+q544e;636f6c6f7273^[\\".into(),
             }]
         );
+    }
+
+    /// The names used to come out of the first 128 bytes of the string: the
+    /// ones after that were lost, and the one the cut fell in was answered
+    /// as its own first half (#932). They are kept up to
+    /// [`TERMCAP_NAMES_MAX`]; past it the whole ones are, and the request is
+    /// marked cut.
+    #[test]
+    fn a_long_xtgettcap_request_keeps_its_whole_names() {
+        let read = |names: &str| match &queries_of(format!("\x1bP+q{names}\x1b\\").as_bytes())[..] {
+            [Query::RequestTermcap { names, cut, .. }] => (names.clone(), *cut),
+            other => panic!("not one XTGETTCAP: {other:?}"),
+        };
+        let mut names = String::from("436f");
+        for n in 1..=20 {
+            let hex: String = format!("kf{n}")
+                .bytes()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            names.push(';');
+            names.push_str(&hex);
+        }
+        assert_eq!(names.len(), 166, "past the 128-byte head");
+        assert_eq!(read(&names), (names.clone(), false));
+
+        let whole = "6b6631;".repeat(584) + "6b663131";
+        assert_eq!(whole.len(), TERMCAP_NAMES_MAX);
+        assert_eq!(read(&whole), (whole.clone(), false), "at the bound");
+        assert_eq!(
+            read(&format!("{whole}31;436f")),
+            (whole[..TERMCAP_NAMES_MAX - 9].to_owned(), true),
+            "the name the bound cuts in two is dropped"
+        );
+        assert_eq!(
+            read(&format!("{whole};436f")),
+            (whole.clone(), true),
+            "the name that ends at the bound is whole"
+        );
+        assert_eq!(
+            read(&"6b".repeat(TERMCAP_NAMES_MAX)),
+            (String::new(), true),
+            "one name past the bound on its own"
+        );
+        // Nothing of one request is left for the next.
+        let stream = format!("\x1bP+q{whole}31\x1b\\\x1bP+q544e\x1b\\");
+        assert!(matches!(
+            &queries_of(stream.as_bytes())[..],
+            [_, Query::RequestTermcap { names, cut: false, .. }] if names == "544e"
+        ));
     }
 
     #[test]

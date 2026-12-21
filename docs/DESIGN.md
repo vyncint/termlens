@@ -275,7 +275,10 @@ termcap name (`kcuu1` and `ku`, `kend` and `@7`), as `colors`/`Co` and
 `name`/`TN` are. Anything else gets
 the explicit "unsupported" reply, which is the half that matters: a
 capability we guessed at would be believed, while a refusal lets the
-application decide instead of wait.
+application decide instead of wait. One request may ask for many names,
+and each gets a reply of its own. They are read up to 4096 bytes, more
+than 500 names; past that the whole ones are answered and the next timeout
+names the request, since the rest get no reply (#932).
 
 Whatever remains unanswered (DECRQSS, the `CSI t` reports other than the
 text-area and pixel sizes, …) is recorded, and the next wait timeout names
