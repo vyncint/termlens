@@ -225,6 +225,11 @@ reads that marker.
   read has done the same, and the screen returned shows that frame's
   picture. An update left open, never ended or drawn across several reads,
   is waited for as before. (#907)
+- `termlens render` and `diff` name the file's own line when a saved
+  screen does not parse. They dropped an insta header and blank lines
+  before the screen and counted from below them, so for an insta snapshot
+  the line was too small by the length of its header, four lines as a
+  rule, in the text format and in JSON alike. (#941)
 
 ## [0.11.12] - 2026-12-06
 

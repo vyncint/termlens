@@ -365,11 +365,37 @@ fn read(source: Source<'_>, limit: usize) -> Result<Screen, String> {
         Cow::Borrowed(text)
     };
     let body = strip_insta_header(&text).trim_start_matches('\n');
+    let above = lines(text[..text.len() - body.len()].as_bytes());
     if body.trim_start().starts_with('{') {
-        return serde_json::from_str(body)
-            .map_err(|e| format!("{name}: not a termlens Screen: {e}"));
+        return parse_json(name, above, body.as_bytes());
     }
-    Screen::parse(strip_inspect_trailer(body)).map_err(|e| format!("{name}: {e}"))
+    Screen::parse(strip_inspect_trailer(body))
+        .map_err(|e| format!("{name}: {}", at_line_of_the_file(e, above)))
+}
+
+/// The lines that end in `text`, the part of a file before the screen.
+fn lines(text: &[u8]) -> usize {
+    text.iter().filter(|&&byte| byte == b'\n').count()
+}
+
+/// `Screen::parse`'s error for a screen that `above` lines of its file come
+/// before, with the number of the line that the message begins with counted
+/// from the top of the file (#941). The one message without a number, for a
+/// screen of no lines, stays as it is.
+fn at_line_of_the_file(error: termlens::Error, above: usize) -> termlens::Error {
+    let termlens::Error::Parse(message) = &error else {
+        return error;
+    };
+    let numbered = message
+        .strip_prefix("line ")
+        .and_then(|message| message.split_once(':'))
+        .and_then(|(number, what)| Some((number.parse::<usize>().ok()?, what)));
+    match numbered {
+        Some((number, what)) => {
+            termlens::Error::Parse(format!("line {}:{what}", number.saturating_add(above)))
+        }
+        None => error,
+    }
 }
 
 /// Why an input's bytes are not text.
@@ -594,9 +620,21 @@ fn read_json(
         Encoding::Utf8 | Encoding::Utf32 => Box::new(Utf8Text::new(input)),
         Encoding::Utf16 { big_endian } => Box::new(Utf16Text::new(input, big_endian)),
     };
-    io::copy(&mut text.by_ref().take(skip as u64), &mut io::sink())
+    let mut above = Vec::new();
+    text.by_ref()
+        .take(skip as u64)
+        .read_to_end(&mut above)
         .map_err(|e| format!("{name}: {e}"))?;
-    let document = io::BufReader::with_capacity(HEAD, JsonText::new(text));
+    parse_json(name, lines(&above), JsonText::new(text))
+}
+
+/// Parse a JSON saved screen that `above` lines of its file come before.
+///
+/// The parser is given an empty line for each of them. It skips those and
+/// counts them, so the line that an error names is the file's own (#941).
+fn parse_json(name: &str, above: usize, document: impl Read) -> Result<Screen, String> {
+    let above = io::repeat(b'\n').take(above as u64);
+    let document = io::BufReader::with_capacity(HEAD, above.chain(document));
     serde_json::from_reader(document).map_err(|e| {
         if e.is_io() {
             format!("{name}: {e}")

@@ -642,6 +642,68 @@ fn a_file_that_is_not_a_screen_exits_two_and_names_it() -> termlens::Result<()> 
     Ok(())
 }
 
+/// A screen that does not parse is refused with the line of the file it
+/// fails on, whatever comes before the screen (#941). An insta header and
+/// blank lines were dropped before the count, so for an insta snapshot the
+/// number was too small by the length of its header, and the line it named
+/// was one that reads.
+#[test]
+fn a_parse_error_names_the_line_of_the_file() {
+    let text = "size: 8x2  cursor: 0,0\nhi\n\n\nstyles:\n1: 0 wobble\n";
+    let json = "{\n  \"size\": 1,\n  \"cols\": \"eight\"\n}\n";
+    let header = "---\nsource: tests/ui.rs\nexpression: screen\n---\n";
+    // Past the bytes that are read to tell JSON from the text format.
+    let far = "\n".repeat(70_000);
+    for (above, lines) in [
+        ("", 0),
+        (header, 4),
+        // As insta writes it with `omit_expression`.
+        ("---\nsource: tests/ui.rs\n---\n", 3),
+        (&format!("{header}\n\n"), 6),
+        ("\n\n", 2),
+        (&format!("\u{feff}{header}"), 4),
+        (&far, 70_000),
+    ] {
+        let shown = above.get(..60).unwrap_or(above);
+        for (screen, message) in [
+            (
+                text,
+                format!("saved screen: line {}: unknown style token", lines + 6),
+            ),
+            // The `size:` line itself.
+            (
+                "size 8x2\n",
+                format!("saved screen: line {}: expected `size: ", lines + 1),
+            ),
+            (json, format!(" at line {} column ", lines + 3)),
+        ] {
+            for newline in ["\n", "\r\n"] {
+                let file = format!("{above}{screen}").replace('\n', newline);
+                for args in [
+                    &["render", "--text", "-"][..],
+                    &["diff", &data("before.snap"), "-"],
+                ] {
+                    let out = with_stdin(args, &file);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert_eq!(out.status.code(), Some(2), "{shown:?}: {stderr}");
+                    assert!(
+                        stderr.contains(&message),
+                        "{shown:?}: {message:?}, got {stderr}"
+                    );
+                }
+            }
+        }
+    }
+
+    // No screen at all has no line to name.
+    let out = with_stdin(&["render", "--text", "-"], header);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "termlens: <stdin>: could not parse a saved screen: \
+         empty input; expected a `size: …` header\n"
+    );
+}
+
 /// A flag typed in place of a subcommand is an unknown option, not an
 /// unknown command (#475). `-v` and `--verbose` are the two most likely
 /// wrong guesses at this CLI, and both are flags. `nonesuch` stays a
