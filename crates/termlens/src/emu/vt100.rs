@@ -950,18 +950,25 @@ impl Vt100Emulator {
         self.feed(format!("\x1b[{n}@").as_bytes());
     }
 
-    /// Before a character is drawn with the cursor on the second half of a
-    /// wide character, erase the character, both halves, in the colours in
-    /// force, and put the cursor back. xterm's `WriteText` "fill[s] the
-    /// rest of it with blanks" (`DamagedCurCells` and `ClearInLine`, util.c
-    /// 1563-1572), in the colours alone, as every erase; vt100's
-    /// `text_cleanup` blanked the first half in the character's own
-    /// attributes, so `CSI 7 m` `東` `CSI 0 m` `CSI 2 G` `X` left a reverse
-    /// blank before the `X`. The half the cursor is on is drawn over.
-    fn erase_split_wide(&mut self) {
+    /// Before a character `width` columns wide is drawn with the cursor on
+    /// the second half of a wide character, erase the character, both
+    /// halves, in the colours in force, and put the cursor back. xterm's
+    /// `WriteText` "fill[s] the rest of it with blanks" (`DamagedCurCells`
+    /// and `ClearInLine`, util.c 1563-1572), in the colours alone, as every
+    /// erase; vt100's `text_cleanup` blanked the first half in the
+    /// character's own attributes, so `CSI 7 m` `東` `CSI 0 m` `CSI 2 G` `X`
+    /// left a reverse blank before the `X`. The half the cursor is on is
+    /// drawn over.
+    ///
+    /// A wide character with one column left is not drawn there: xterm's
+    /// `dotext` wraps it before it calls `WriteText`, and vt100 wraps it
+    /// too, so it splits nothing (#911).
+    fn erase_split_wide(&mut self, width: usize) {
         let screen = self.parser.screen();
+        let (_, cols) = size(screen);
         let (row, col) = screen.cursor_position();
         if col == 0
+            || usize::from(col) + width > usize::from(cols)
             || !screen
                 .cell(row, col)
                 .is_some_and(::vt100::Cell::is_wide_continuation)
@@ -1606,6 +1613,23 @@ const ESC_IGNORED: &[u8] = b"[ 0b";
 /// boundary is enough, and no character-set glyph is ever staged from it.
 const VS16_BYTES: &[u8] = "\u{fe0f}".as_bytes();
 
+/// The character `text` starts with, as the bytes it takes and the columns
+/// the grid gives it: none for one that joins the cell before it, or that
+/// the grid does not draw at all, a C1 control. The emulator is handed whole
+/// characters; a byte that is not one takes no column here.
+fn leading_char(text: &[u8]) -> (usize, usize) {
+    if text[0].is_ascii() {
+        return (1, 1);
+    }
+    text[..text.len().min(4)]
+        .utf8_chunks()
+        .next()
+        .and_then(|chunk| chunk.valid().chars().next())
+        .map_or((1, 0), |c| {
+            (c.len_utf8(), crate::width::char_columns(c).unwrap_or(0))
+        })
+}
+
 /// Whether an emoji-presentation selector joining a cell that holds
 /// `contents` makes it two columns wide: vt100's own test, on the contents
 /// it would hold (an empty cell gains a space first). A cell already
@@ -2059,6 +2083,8 @@ impl Emulator for Vt100Emulator {
             // have put the cursor on a wide character's second half, which
             // erases the character it splits first — see
             // `erase_split_wide`. Text drawn in a run never lands on one.
+            // One that takes no column draws nothing there: it is let
+            // through alone, and the next one is asked about (#911).
             if i >= run_until && !self.tracker.mid_sequence() && is_printable(byte) {
                 if bytes[i..].starts_with(VS16_BYTES) {
                     self.feed_staged(&bytes[fed..i]);
@@ -2066,12 +2092,20 @@ impl Emulator for Vt100Emulator {
                     fed = i + VS16_BYTES.len();
                     run_until = fed;
                 } else {
-                    if self.tracker.take_split_check() {
-                        self.feed_staged(&bytes[fed..i]);
-                        fed = i;
-                        self.erase_split_wide();
+                    let mut drawn = true;
+                    if self.tracker.split_check_due() {
+                        let (len, width) = leading_char(&bytes[i..]);
+                        drawn = width > 0;
+                        if drawn {
+                            self.tracker.settle_split_check();
+                            self.feed_staged(&bytes[fed..i]);
+                            fed = i;
+                            self.erase_split_wide(width);
+                        } else {
+                            run_until = i + len;
+                        }
                     }
-                    if self.tracker.insert_mode() {
+                    if drawn && self.tracker.insert_mode() {
                         self.feed_staged(&bytes[fed..i]);
                         fed = i;
                         run_until = i + self.reserve_insert(&bytes[i..]);
@@ -7824,6 +7858,72 @@ mod tests {
                 "{stream:?}: {:?}",
                 s.unsupported()
             );
+        }
+    }
+
+    /// A character that draws nothing where the cursor is, on the second
+    /// half of a wide character, erases nothing. A wide character with one
+    /// column left goes to the next row: xterm's `dotext` finds it wider
+    /// than what is left and wraps before it calls `WriteText`. A
+    /// combining mark, a zero-width character and a soft hyphen join the
+    /// character (`addXtermCombining`), and a C1 control draws nothing.
+    /// Every one of them erased the character (#911). One case per row of
+    /// the issue's table, on 8x2, whole and a character at a time.
+    #[test]
+    fn a_character_that_draws_nothing_on_a_second_half_erases_nothing() {
+        for (stream, text, cursor) in [
+            (
+                "abcdef\u{6771}\x1b[8G\u{4eac}",
+                "abcdef\u{6771}\n\u{4eac}",
+                (1, 2),
+            ),
+            ("\u{6771}\x1b[2G\u{301}", "\u{6771}\u{301}\n", (0, 1)),
+            ("\u{6771}\x1b[2G\u{200b}", "\u{6771}\u{200b}\n", (0, 1)),
+            ("\u{6771}\x1b[2G\u{200d}", "\u{6771}\u{200d}\n", (0, 1)),
+            ("\u{6771}\x1b[2G\u{ad}", "\u{6771}\u{ad}\n", (0, 1)),
+            ("\u{6771}\x1b[2G\u{85}", "\u{6771}\n", (0, 1)),
+            // Insert mode reserves nothing for any of them on this row.
+            (
+                "\u{6771}ab\x1b[4h\x1b[2G\u{301}",
+                "\u{6771}\u{301}ab\n",
+                (0, 1),
+            ),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(2, 8, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert_eq!(s.text(), text, "{stream:?}: {s}");
+            assert_eq!((s.cursor().0, s.cursor().1), cursor, "{stream:?}: {s}");
+        }
+        // The wide character still ends its row, so the row is still
+        // wrapped into the next one.
+        let s = emu_with_size(2, 8, "abcdef\u{6771}\x1b[8G\u{4eac}".as_bytes()).snapshot();
+        assert!(s.row_wrapped(0), "{s}");
+        assert_eq!(s.logical_text(), "abcdef\u{6771}\u{4eac}");
+    }
+
+    /// The next character that is drawn there still erases the wide
+    /// character, with the mark that joined it meanwhile, in insert mode
+    /// too: what draws nothing leaves the question open (#911).
+    #[test]
+    fn a_drawn_character_after_one_that_draws_nothing_still_erases_the_wide_one() {
+        for (stream, text) in [
+            ("\u{6771}ab\x1b[2G\u{301}X", " Xab"),
+            ("\u{6771}ab\x1b[2G\u{200b}\u{301}X", " Xab"),
+            ("\u{6771}ab\x1b[2G\u{85}X", " Xab"),
+            ("\u{6771}ab\x1b[2G\u{fe0f}X", " Xab"),
+            ("\u{6771}ab\x1b[4h\x1b[2G\u{301}X", " X ab"),
+            ("\u{6771}ab\x1b[4h\x1b[2GX", " X ab"),
+            ("\u{6771}\u{6771}\x1b[2G\u{301}\u{4eac}", " \u{4eac}"),
+        ] {
+            let stream = format!("\x1b[7m{stream}");
+            // The blanks take the colours in force, none, and not the
+            // character's own attributes.
+            let (whole, bytewise) = whole_and_bytewise(2, 8, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
+            assert!(!s.cell(0, 0).unwrap().style().reverse, "{stream:?}: {s}");
         }
     }
 

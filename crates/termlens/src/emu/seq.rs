@@ -1236,7 +1236,7 @@ pub(crate) struct SeqTracker {
     /// Whether a byte stepped since the emulator last looked may have put
     /// the cursor on the second half of a wide character, where the next
     /// character drawn must erase the character it splits — see
-    /// [`take_split_check`](Self::take_split_check). Any control or
+    /// [`split_check_due`](Self::split_check_due). Any control or
     /// completed sequence but a carriage return, which leaves the cursor
     /// on column 0, never a second half, and a plain SGR, which moves
     /// nothing. Drawing never leaves the cursor on one: vt100 blanks the
@@ -3120,13 +3120,21 @@ impl SeqTracker {
     /// Whether the cursor may stand on the second half of a wide character
     /// now, so that the character about to be drawn must first erase the
     /// character it splits, as xterm's `WriteText` does (util.c 1563-1572):
-    /// something since the last look may have moved the cursor or the cells
-    /// under it, and a wide character has been printed. The answer is
-    /// cleared by asking.
+    /// something since the last character drawn may have moved the cursor
+    /// or the cells under it, and a wide character has been printed. It
+    /// stays so past a character that draws nothing there, a combining mark
+    /// say, until [`settle_split_check`](Self::settle_split_check) (#911).
     ///
     /// Asked at the first byte of a character, before it is stepped.
-    pub(crate) fn take_split_check(&mut self) -> bool {
-        std::mem::take(&mut self.split_check) && self.wide_printed
+    pub(crate) fn split_check_due(&mut self) -> bool {
+        self.split_check &= self.wide_printed;
+        self.split_check
+    }
+
+    /// The character about to be drawn has been looked at: see
+    /// [`split_check_due`](Self::split_check_due).
+    pub(crate) fn settle_split_check(&mut self) {
+        self.split_check = false;
     }
 
     /// Follow one byte of a character printed in ground: when it completes
