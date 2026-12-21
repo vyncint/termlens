@@ -609,6 +609,11 @@ pub(crate) enum SeqEvent {
     /// tracking to xterm, not `SD`. The emulator hands vt100 a final byte
     /// vte ignores in place of this one, as it does for `REP`.
     Withheld,
+    /// A character above U+00FF arrived inside an escape and ended it,
+    /// with no effect and nothing drawn (#931) — see [`PassingChar`]. vte
+    /// ignores such a character there and goes on with the escape, so the
+    /// emulator ends the escape in both parsers.
+    GivenUp,
     /// `DECSC` (`ESC 7`) completed. vt100 saves the rendition in one slot
     /// for both screens, where xterm keeps a cursor save per screen
     /// (`screen->sc[screen->whichBuf]`, cursor.c 419), so the emulator
@@ -624,6 +629,53 @@ pub(crate) enum SeqEvent {
     /// are fed, the cursor read, and the final byte either fed as it is or
     /// replaced by the motion written out in moves vt100 gets right.
     Motion(Motion),
+}
+
+/// A character that arrives inside an escape, gathered a byte at a time.
+///
+/// xterm's parse tables end at 255, and a character past them that comes
+/// between `ESC` and the final byte takes its parser back to ground
+/// (`doparsing`, charproc.c 3225-3236): the escape is given up, and the
+/// character is not drawn. A combining mark never gets that far: xterm adds
+/// it to the last character drawn before its parser looks at it (3099-3159),
+/// and the escape goes on. One up to U+00FF does not end the escape either,
+/// and vte ignores it there, as it does every byte from 0x80.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PassingChar {
+    bytes: [u8; 4],
+    len: u8,
+}
+
+impl PassingChar {
+    /// Take a byte from 0x80 that arrived inside an escape, and say
+    /// whether the character it completes ends the escape.
+    pub(super) fn ends_escape(&mut self, b: u8) -> bool {
+        if b >= 0xc0 {
+            self.len = 0;
+        }
+        let at = usize::from(self.len);
+        if at < self.bytes.len() {
+            self.bytes[at] = b;
+            self.len += 1;
+        }
+        let gathered = std::str::from_utf8(&self.bytes[..usize::from(self.len)]);
+        let Some(c) = gathered.ok().and_then(|text| text.chars().next()) else {
+            return false;
+        };
+        self.len = 0;
+        // Without a width, but control characters to xterm
+        // (`init_classtab`, charclass.c), which its combining path leaves
+        // to the parser.
+        let formatting = matches!(
+            c,
+            '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+        );
+        c > '\u{ff}' && (formatting || crate::width::char_columns(c) != Some(0))
+    }
 }
 
 /// A terminal query the application issued. The tracker classifies;
@@ -1233,6 +1285,8 @@ pub(crate) struct SeqTracker {
     /// is incomplete.
     rep_partial: [u8; 4],
     rep_partial_len: u8,
+    /// The character arriving inside the escape that is open.
+    passing: PassingChar,
     /// Whether a byte stepped since the emulator last looked may have put
     /// the cursor on the second half of a wide character, where the next
     /// character drawn must erase the character it splits — see
@@ -1332,6 +1386,7 @@ impl SeqTracker {
             rep: None,
             rep_partial: [0; 4],
             rep_partial_len: 0,
+            passing: PassingChar::default(),
             split_check: false,
             wide_printed: false,
         }
@@ -3330,10 +3385,15 @@ impl SeqTracker {
                 // to ground here put the two out of step (#627): in
                 // `ESC CR [6n` the parser answers a CSI the tracker never
                 // saw, and a byte the invoked set redraws was staged as
-                // UTF-8 the parser then swallowed inside the escape.
+                // UTF-8 the parser then swallowed inside the escape. A
+                // character above U+00FF ends it (#931).
                 0x00..=0x1f | 0x7f..=0xff => {
-                    self.execute_in_sequence(b);
-                    State::Esc
+                    if self.execute_in_sequence(b) {
+                        State::Esc
+                    } else {
+                        event = SeqEvent::GivenUp;
+                        State::Ground
+                    }
                 }
                 // RIS (`ESC c`), the hard reset: the terminal returns to its
                 // power-on state, so the cursor is the terminal's default
@@ -3470,10 +3530,15 @@ impl SeqTracker {
                     self.designate(b);
                     State::Ground
                 }
-                // C0 executes and the rest is ignored, as in `Esc` (#627).
+                // C0 executes and the rest is ignored or ends it, as in
+                // `Esc` (#627, #931).
                 _ => {
-                    self.execute_in_sequence(b);
-                    State::EscIntermediate
+                    if self.execute_in_sequence(b) {
+                        State::EscIntermediate
+                    } else {
+                        event = SeqEvent::GivenUp;
+                        State::Ground
+                    }
                 }
             },
             State::Csi => match b {
@@ -3485,10 +3550,14 @@ impl SeqTracker {
                 CAN | SUB => State::Ground,
                 // Executed or ignored in passing, as in `Esc`: vte's CSI
                 // states do the same, so `CSI 6 CR n` is still a question
-                // (#627).
+                // (#627). A character above U+00FF ends it here too (#931).
                 0x00..=0x1f | 0x7f..=0xff => {
-                    self.execute_in_sequence(b);
-                    State::Csi
+                    if self.execute_in_sequence(b) {
+                        State::Csi
+                    } else {
+                        event = SeqEvent::GivenUp;
+                        State::Ground
+                    }
                 }
                 // Parameter/intermediate bytes (and embedded C0 controls).
                 _ => {
@@ -3547,7 +3616,9 @@ impl SeqTracker {
     /// A byte that arrived inside an escape and is not part of it: a C0
     /// control is carried out as in ground state, and anything else (DEL,
     /// 0x80 and up) is ignored. CAN, SUB and ESC never reach here; they end
-    /// or restart the sequence.
+    /// or restart the sequence. Returns whether the escape goes on: a
+    /// character above U+00FF ends it with its last byte — see
+    /// [`PassingChar`].
     ///
     /// Only the tracker's own share of the control is done. `HT` is not
     /// turned into a tab-stop request: the column it moves to would be
@@ -3555,13 +3626,15 @@ impl SeqTracker {
     /// which would abort that escape there and not here. vt100 moves it by
     /// its own fixed stops instead — a divergence confined to a tab inside
     /// an escape, against a desynchronised parser for everything after it.
-    fn execute_in_sequence(&mut self, b: u8) {
+    fn execute_in_sequence(&mut self, b: u8) -> bool {
         match b {
             0x07 => self.bells = self.bells.saturating_add(1),
             0x0e => self.shifted_out = true,
             0x0f => self.shifted_out = false,
+            0x80..=0xff => return !self.passing.ends_escape(b),
             _ => {}
         }
+        true
     }
 
     fn track_utf8(&mut self, b: u8) {

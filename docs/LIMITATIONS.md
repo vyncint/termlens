@@ -182,6 +182,13 @@ CHANGELOG entry.
   `Screen::row_wrapped(0)` is false and `Screen::logical_text` cuts the
   line there, where xterm keeps it whole (#915). Catching either would
   mean reading the grid before every character drawn.
+- **A character up to U+00FF inside an escape sequence is ignored.** One
+  above it, such as an ellipsis, ends the sequence with no effect, as in
+  xterm (#931). But xterm reads one from U+00A0 to U+00FF as the ASCII
+  character 128 below it, so `CSI 3 í` starts italics there (`í` stands for
+  `m`), and here still waits for its final byte. A combining mark leaves the
+  sequence open in both; xterm adds the mark to the character drawn before
+  the sequence, and termlens drops it.
 - **Tab stops are the application's to set.** `HTS` (`ESC H`), `TBC`
   (`CSI g`, `CSI 3 g`), `CHT` (`CSI I`) and `CBT` (`CSI Z`) all work, and a
   plain `\t` honours whatever stops are set rather than a fixed eight.

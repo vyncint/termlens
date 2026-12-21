@@ -22,6 +22,8 @@
 //! the tracker completes; a frame the tracker completes may go uncounted,
 //! which costs a snapshot and nothing else.
 
+use super::seq::PassingChar;
+
 /// The tracker's parse states, with the same transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -57,6 +59,7 @@ pub(super) fn frame_ends_ahead(bytes: &[u8]) -> u64 {
         plain: None,
         digits: 0,
         bang: false,
+        passing: PassingChar::default(),
         ends: 0,
     };
     for &b in bytes {
@@ -78,6 +81,8 @@ struct Scan {
     digits: usize,
     /// It has a `!`, so it may be a soft reset (`DECSTR`).
     bang: bool,
+    /// The character arriving inside the escape that is open.
+    passing: PassingChar,
     ends: u64,
 }
 
@@ -97,6 +102,7 @@ impl Scan {
                 ESC => State::Esc,
                 CAN | SUB => State::Ground,
                 0x30..=0x7e => State::Ground,
+                0x80..=0xff if self.passing.ends_escape(b) => State::Ground,
                 _ => State::EscIntermediate,
             },
             State::Csi => match b {
@@ -106,6 +112,7 @@ impl Scan {
                 }
                 ESC => State::Esc,
                 CAN | SUB => State::Ground,
+                0x80..=0xff if self.passing.ends_escape(b) => State::Ground,
                 // Executed or ignored in passing by the tracker, and not
                 // part of either plain form.
                 0x00..=0x1f | 0x7f..=0xff => {
@@ -159,6 +166,7 @@ impl Scan {
             0x20..=0x2f => State::EscIntermediate,
             ESC => State::Esc,
             CAN | SUB => State::Ground,
+            0x80..=0xff if self.passing.ends_escape(b) => State::Ground,
             0x00..=0x1f | 0x7f..=0xff => State::Esc,
             // RIS ends any open update without a frame.
             b'c' => {
@@ -291,6 +299,13 @@ mod tests {
             "\x1bc",
             "\x1b\rc",
             "\x1b\u{e9}c",
+            "\x1b\u{2026}c",
+            "\x1b(\u{2026}c",
+            "\x1b\u{2026}[?2026h",
+            "\x1b[?2026\u{2026}l",
+            "\x1b[?2026\u{301}l",
+            "\u{2026}",
+            "\u{301}",
             "\x1b(",
             "\x1b(0",
             "\x1b#8",

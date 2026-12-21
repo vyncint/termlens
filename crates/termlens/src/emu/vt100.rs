@@ -2448,6 +2448,17 @@ impl Emulator for Vt100Emulator {
                     fed = i + 1;
                     None
                 }
+                SeqEvent::GivenUp => {
+                    // vte ignores the character that ended the escape and
+                    // would read on for a final byte, so it is handed one:
+                    // an ST ends any escape, for both parsers and for the
+                    // rewriters ahead of them, and the record lists none
+                    // (#931).
+                    self.feed_staged(&bytes[fed..=i]);
+                    self.feed(b"\x1b\\");
+                    fed = i + 1;
+                    None
+                }
                 SeqEvent::Index { next_line } => {
                     // vt100 has no arm for either escape, so it is handed
                     // one vte ignores, and the line feed xterm's
@@ -4077,6 +4088,75 @@ mod tests {
         let s = emu.snapshot();
         assert_eq!(s.bells(), 1);
         assert_eq!(s.row_text(0).trim_end(), "after");
+    }
+
+    /// A character above U+00FF inside an escape ends it, and neither the
+    /// escape nor the character does anything (#931): xterm's parse tables
+    /// end at 255, and `doparsing` (charproc.c 3225) goes back to ground at
+    /// a character past them. termlens took the next letter for the final
+    /// byte: `CSI 1`, `…`, `done` moved the cursor and printed `one`.
+    #[test]
+    fn a_character_above_latin_1_ends_the_escape_it_stands_in() {
+        for (bytes, row) in [
+            ("\x1b[38;5\u{2026}abc", "abc"),
+            ("\x1b[1\u{2026}done", "done"),
+            ("\x1b\u{2026}abc", "abc"),
+            ("\x1b[\u{2026}abc", "abc"),
+            ("\x1b(\u{2026}0q", "0q"),
+            ("\x1b[?25\u{2026}lx", "lx"),
+            ("\x1b[1 \u{2026}qx", "qx"),
+            // In the state vte ignores the rest of a CSI in.
+            ("\x1b[1$2\u{2026}abc", "abc"),
+            // Wide, past the BMP, and what an invalid byte is read as.
+            ("\x1b[1\u{6771}abc", "abc"),
+            ("\x1b[1\u{1f600}abc", "abc"),
+            ("\x1b[1\u{fffd}abc", "abc"),
+            // A formatting character takes no column and ends it too.
+            ("\x1b[1\u{200b}abc", "abc"),
+            // The escape's `ESC` still ends the string before it.
+            ("\x1b]0;t\x1b\u{2026}abc", "abc"),
+        ] {
+            let (whole, split) = whole_and_bytewise(4, 10, 0, bytes.as_bytes());
+            for emu in [&whole, &split] {
+                let s = emu.snapshot();
+                assert_eq!(s.row_text(0).trim_end(), row, "{bytes:?}");
+                let after = u16::try_from(row.len()).unwrap();
+                assert_eq!(s.cursor(), (0, after, true), "{bytes:?}");
+                assert!(s.unsupported().is_empty(), "{bytes:?}");
+            }
+        }
+
+        // The question is never asked, and the next escape is read whole.
+        let mut emu = Vt100Emulator::new(4, 10, 0, crate::graphics::DEFAULT_CAPTURE, false);
+        let bytes = "\x1b[6\u{2026}n\x1b[31mx".as_bytes();
+        assert_eq!(emu.process(bytes).stop, None);
+        let s = emu.snapshot();
+        assert_eq!(s.row_text(0).trim_end(), "nx");
+        assert_eq!(s.cell(0, 1).unwrap().style().fg, Color::Indexed(1));
+    }
+
+    /// What does not end one: a character up to U+00FF, which vte ignores
+    /// there, and a combining mark, which xterm adds to the character before
+    /// the escape without its parser seeing it (charproc.c 3099). Inside a
+    /// string any character is the string's own.
+    #[test]
+    fn a_latin_1_character_or_a_combining_mark_leaves_the_escape_open() {
+        for bytes in ["\x1b[3\u{e9}1mab", "\x1b[3\u{85}1mab", "\x1b[3\u{301}1mab"] {
+            let (whole, split) = whole_and_bytewise(4, 10, 0, bytes.as_bytes());
+            for emu in [&whole, &split] {
+                let s = emu.snapshot();
+                assert_eq!(s.row_text(0).trim_end(), "ab", "{bytes:?}");
+                let red = Color::Indexed(1);
+                assert_eq!(s.cell(0, 0).unwrap().style().fg, red, "{bytes:?}");
+            }
+        }
+        let title = "\x1b]0;disk\u{2026}\x07x\x1b_\u{2026}y\x1b\\z";
+        let (whole, split) = whole_and_bytewise(4, 10, 0, title.as_bytes());
+        for emu in [&whole, &split] {
+            let s = emu.snapshot();
+            assert_eq!(s.title(), "disk\u{2026}");
+            assert_eq!(s.row_text(0).trim_end(), "xz");
+        }
     }
 
     /// A C0 control inside an SGR is executed and the SGR goes on, as vte

@@ -158,6 +158,14 @@ reads that marker.
   half erases the character first too. A test that expected the
   character's attributes, or the default colours, on the half beside an
   erase should expect the colours in force. (#930)
+- A character above U+00FF inside an escape sequence, such as an ellipsis
+  or a CJK character, ends the sequence with no effect, as in xterm. It was
+  ignored there, so the next letter was taken for the sequence's final byte
+  and lost: an application that shortens a coloured string by characters
+  and appends `…` printed `CSI 1`, `…`, `done` as `one`, on the first row.
+  A test that expected the letter to be missing, or the sequence it
+  completed to act, should expect the text after the character whole.
+  (#931)
 
 ### Fixed
 
