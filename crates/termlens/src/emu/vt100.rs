@@ -3424,6 +3424,53 @@ mod tests {
         }
     }
 
+    /// After `38` or `48` xterm reads the next parameter as the colour's
+    /// form. When it is not `5` or `2`, `parse_extended_colors` needs no
+    /// value (`extended_colors_limit`), drops that parameter alone, and the
+    /// SGR goes on after it (#956). vt100 gave up on the rest of the SGR,
+    /// and the shadow took the form for an attribute. The numbers are
+    /// compared as numbers, so `05` is `5`. Whole and split at every byte.
+    #[test]
+    fn a_colour_of_another_form_is_skipped_with_the_form_alone() {
+        for (sgr, styles, listed) in [
+            ("38;1;31", "0: 0 fg=1", true),
+            ("38;3;1", "0: 0 bold", true),
+            ("48;9;4", "0: 0 underline", true),
+            // The form is not carried out either: no reset, no blink. One
+            // left empty is 0, and one that is a colour's code is a form.
+            ("1;9;38;0;4", "0: 0 bold underline strikethrough", true),
+            ("9;48;;1", "0: 0 bold strikethrough", true),
+            ("38;38;5;1", "0: 0 bold blink", true),
+            ("38;25;5;48;8;7", "0: 0 blink reverse", true),
+            ("4;48;9", "0: 0 underline", true),
+            // In other digits, the forms that are read.
+            ("38;05;9;1", "0: 0 fg=9 bold", false),
+            ("038;005;256;1", "0: 0 bold", false),
+            ("48;02;1;2;300;4", "0: 0 underline", false),
+            ("038:02::1:2:3;4", "0: 0 fg=#010203 underline", false),
+            ("48;05:9;1", "0: 0 bg=9 bold", false),
+            // Values that look like a colour's code: `58;5;9` was taken for
+            // an underline colour, and the whole colour was lost.
+            ("38;2;58;5;9", "0: 0 fg=#3a0509", false),
+            ("48;2;1;2;58;5", "0: 0 bg=#01023a blink", false),
+            ("38;5;58;2", "0: 0 fg=58 dim", false),
+            ("38;5;48;1", "0: 0 fg=48 bold", false),
+            // An underline colour, whose values are no attributes.
+            ("58;05;3", "(none)", true),
+            ("058;5;3", "(none)", true),
+            ("58;02;1;5;9;4", "0: 0 underline", true),
+            // xterm has no `58`, and a form it might have is an attribute.
+            ("58;9;4", "0: 0 underline strikethrough", true),
+        ] {
+            let stream = format!("\x1b[{sgr}mX");
+            assert_eq!(styles_of(2, 10, &stream), styles, "{sgr:?}");
+            let s = emu_with(stream.as_bytes()).snapshot();
+            let entry = format!("^[[{sgr}m");
+            let expected = if listed { vec![entry.as_str()] } else { vec![] };
+            assert_eq!(s.unsupported(), &expected[..], "{sgr:?}");
+        }
+    }
+
     #[test]
     fn colon_form_rgb_colours_match_semicolon_form() {
         let emu = emu_with(b"\x1b[38;2;10;20;30mA\x1b[0m\x1b[38:2::10:20:30mB");

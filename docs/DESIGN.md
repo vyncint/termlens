@@ -1463,7 +1463,9 @@ permanently, in a crate whose value is being reviewable, to hold an
 80-line patch. The rewriter's one real trap is that the `5` in `38;5;196`
 selects palette mode rather than blink, so extended-colour parameters are
 stepped over in the semicolon and colon forms and in the mixed one, where
-the form and its values are the next parameter (`38;5:196`); anything
+the form and its values are the next parameter (`38;5:196`), and a form
+that is no colour goes with its `38` or `48`, as xterm drops it
+(`48;9;4` is an underline, #956); anything
 that is not a plain SGR (private prefix, intermediate byte, aborted
 sequence) passes through byte-for-byte, which is what makes "cannot diverge" true rather
 than merely likely. The one byte that moves is a control inside a

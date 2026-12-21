@@ -174,6 +174,16 @@ reads that marker.
   where a read ended. `CSI 2 $ SP q` no longer sets the cursor's style
   either. A test that expected such a sequence to act should expect the
   screen as it was, and the sequence in `unsupported()`. (#958)
+- After an SGR `38` or `48`, a colour form other than `5` or `2` is
+  skipped alone, as in xterm, and the parameters after it apply:
+  `38;1;31` is red, `38;3;1` bold and `48;9;4` underlined. They were lost,
+  and the form itself could set an attribute: `48;9;4` was struck through.
+  A form or a code with a leading zero is read by its value, so `05` is
+  `5` and `058;5;3` is the underline colour `58;5;3` is. And a colour with
+  a 58 in it is no longer taken for an underline colour: `38;2;58;5;9`,
+  and any other with a 5 or a 2 right after the 58, was lost with the rest
+  of its SGR. A test that expected the missing style, or the attribute
+  that was not asked for, should expect the style xterm shows. (#956)
 
 ### Fixed
 

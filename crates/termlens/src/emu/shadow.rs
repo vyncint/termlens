@@ -539,6 +539,14 @@ fn dispatch(
 /// honoured (#579). crossterm writes the semicolon form for
 /// `SetUnderlineColor`.
 ///
+/// A `38` or `48` with another form than `5` or `2` in the next parameter
+/// becomes one parameter with it, `38:1` for `38;1`: xterm takes no colour,
+/// drops the form alone and goes on after it (`extended_colors_limit`, the
+/// values a form needs, is 0), and vt100 gave up on the rest of the SGR
+/// (#956). Codes and forms are compared as numbers, `05` being `5`, and the
+/// values of a colour are passed over with it, so that none is read as a
+/// code of its own: `38;2;58;5;9` is a colour with a 58 in it.
+///
 /// And an extended colour (`38`, `48`, in either form) with an index or a
 /// channel past 255 is dropped. vt100 returns from the whole SGR when a
 /// value does not fit a byte, so every parameter after it was lost: in
@@ -554,10 +562,7 @@ fn normalize_for_grid(seq: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     // The common case, checked without allocating: no form is here.
-    if !params.contains(&b':')
-        && !params.split(|&b| b == b';').any(|group| group == b"58")
-        && !has_wide_colour(params)
-    {
+    if !misread_by_vt100(params) {
         return None;
     }
 
@@ -566,31 +571,23 @@ fn normalize_for_grid(seq: &[u8]) -> Option<Vec<u8>> {
     let mut changed = false;
     let mut next = 0;
     while next < groups.len() {
-        let group = groups[next];
+        let at = next;
+        let group = groups[at];
         next += 1;
-        if group == b"58" {
-            let arguments = match groups.get(next).copied() {
-                Some(b"5") => 2,
-                Some(b"2") => 4,
-                _ => 0,
-            };
-            if arguments > 0 {
-                let end = (next + arguments).min(groups.len());
-                let mut joined = group.to_vec();
-                for argument in &groups[next..end] {
-                    joined.push(b':');
-                    joined.extend_from_slice(argument);
+        let form = groups.get(next).filter(|_| !group.contains(&b':'));
+        match (value(group), form) {
+            // An underline colour and its values, as one parameter.
+            (58, Some(form)) if !form.contains(&b':') => {
+                if let Some(values) = colour_values(form) {
+                    next = (next + 1 + values).min(groups.len());
+                    normalized.push(groups[at..next].join(&b':'));
+                    changed = true;
+                    continue;
                 }
-                normalized.push(joined);
-                next = end;
-                changed = true;
-                continue;
             }
-        }
-        if matches!(group, b"38" | b"48") {
             // The form and its values as the sub-parameters of the next
             // parameter, which xterm reads as one colour with the `38`.
-            if let Some(form) = groups.get(next).filter(|g| g.contains(&b':')) {
+            (38 | 48, Some(form)) if form.contains(&b':') => {
                 next += 1;
                 changed = true;
                 let parts: Vec<&[u8]> = form.split(|&b| b == b':').collect();
@@ -600,29 +597,35 @@ fn normalize_for_grid(seq: &[u8]) -> Option<Vec<u8>> {
                         normalized.extend(values.into_iter().map(<[u8]>::to_vec));
                     }
                     Some(Err(())) => {}
-                    None => normalized.push([group, b":", form].concat()),
+                    None => normalized.push([group, *form].join(&b':')),
                 }
                 continue;
             }
-            let arguments = match groups.get(next).copied() {
-                Some(b"5") => 2,
-                Some(b"2") => 4,
-                _ => 0,
-            };
-            let end = (next + arguments).min(groups.len());
-            if groups[next.min(end)..end]
-                .iter()
-                .skip(1)
-                .any(|v| past_a_byte(v))
-            {
-                next = end;
-                changed = true;
+            (38 | 48, Some(form)) => {
+                next += 1;
+                let Some(values) = colour_values(form) else {
+                    // No colour: xterm drops the form and goes on (#956).
+                    normalized.push([group, *form].join(&b':'));
+                    changed = true;
+                    continue;
+                };
+                let values = &groups[next..(next + values).min(groups.len())];
+                if values.iter().any(|v| past_a_byte(v)) {
+                    next += values.len();
+                    changed = true;
+                    continue;
+                }
+                // One with a sub-parameter is no value, and is looked at as
+                // a parameter of its own.
+                next += values.iter().take_while(|v| !v.contains(&b':')).count();
+                normalized.extend(groups[at..next].iter().map(|g| g.to_vec()));
                 continue;
             }
+            _ => {}
         }
         let parts: Vec<&[u8]> = group.split(|&b| b == b':').collect();
-        let colour = match parts.as_slice() {
-            [b"38" | b"48", _, ..] => sub_parameter_colour(&parts, 1),
+        let colour = match value(group) {
+            38 | 48 => sub_parameter_colour(&parts, 1),
             _ => None,
         };
         match colour {
@@ -668,11 +671,7 @@ fn normalize_for_grid(seq: &[u8]) -> Option<Vec<u8>> {
 /// value is past a byte, which xterm drops the colour for, and `None` that
 /// xterm reads no colour at all: another form, or a value missing.
 fn sub_parameter_colour<'a>(parts: &[&'a [u8]], form: usize) -> Option<Result<Vec<&'a [u8]>, ()>> {
-    let need = match *parts.get(form)? {
-        b"5" => 1,
-        b"2" => 3,
-        _ => return None,
-    };
+    let need = colour_values(parts.get(form)?)?;
     // Sub-parameters after the first of the parameter they are in.
     let have = parts.len() - 1;
     let first = form + 1 + usize::from(have > form + 3);
@@ -693,31 +692,57 @@ fn sub_parameter_colour<'a>(parts: &[&'a [u8]], form: usize) -> Option<Result<Ve
 /// does whatever structural work the original's did.
 const SGR_IGNORED: &[u8] = b"\x1b[ 0m";
 
+/// The value vte would report for a parameter: its first sub-parameter,
+/// with an empty one meaning zero.
+fn value(group: &[u8]) -> u32 {
+    let first = group.split(|&b| b == b':').next().unwrap_or(b"");
+    // Saturating: a parameter longer than u32 is not one we map.
+    first.iter().fold(0u32, |acc, &d| {
+        acc.saturating_mul(10).saturating_add(u32::from(d - b'0'))
+    })
+}
+
+/// How many values follow an extended colour's form: one index after `5`,
+/// and three channels after `2`. `None` for any other, which xterm needs no
+/// value for and reads no colour from (`extended_colors_limit`,
+/// charproc.c 2120).
+fn colour_values(form: &[u8]) -> Option<usize> {
+    match value(form) {
+        5 => Some(1),
+        2 => Some(3),
+        _ => None,
+    }
+}
+
 /// Whether a parameter, digits only, is past what a byte holds: an index
 /// or a channel vt100 gives up on the SGR for. An empty one is 0. One with
 /// a sub-parameter is not a value at all, and is left alone.
-fn past_a_byte(value: &[u8]) -> bool {
-    value.iter().all(u8::is_ascii_digit)
-        && value.iter().fold(0u32, |acc, &d| {
-            acc.saturating_mul(10).saturating_add(u32::from(d - b'0'))
-        }) > u32::from(u8::MAX)
+fn past_a_byte(group: &[u8]) -> bool {
+    !group.contains(&b':') && value(group) > u32::from(u8::MAX)
 }
 
-/// Whether the semicolon form of an extended colour (`38;5;i`,
-/// `48;2;r;g;b`) in `params` has an index or a channel past 255, checked
-/// without allocating.
-fn has_wide_colour(params: &[u8]) -> bool {
+/// Whether [`normalize_for_grid`] may have something to rewrite in
+/// `params`, checked without allocating: a sub-parameter, an underline
+/// colour, or an extended colour of another form or with an index or a
+/// channel past 255.
+fn misread_by_vt100(params: &[u8]) -> bool {
+    if params.contains(&b':') {
+        return true;
+    }
     let mut groups = params.split(|&b| b == b';');
     while let Some(group) = groups.next() {
-        if !matches!(group, b"38" | b"48") {
-            continue;
-        }
-        let arguments = match groups.next() {
-            Some(b"5") => 1,
-            Some(b"2") => 3,
+        match value(group) {
+            58 => return true,
+            38 | 48 => {}
             _ => continue,
+        }
+        let Some(form) = groups.next() else {
+            return false;
         };
-        if groups.by_ref().take(arguments).any(past_a_byte) {
+        let Some(values) = colour_values(form) else {
+            return true;
+        };
+        if groups.by_ref().take(values).any(past_a_byte) {
             return true;
         }
     }
@@ -737,16 +762,6 @@ fn rewrite_sgr(seq: &[u8]) -> Option<Vec<u8>> {
     let params = seq.get(2..seq.len().checked_sub(1)?)?;
     if !params.iter().all(|&b| plain_param(b)) {
         return None;
-    }
-
-    /// The value vte would report for a parameter group: its first
-    /// sub-parameter, with an empty group meaning zero.
-    fn value(group: &[u8]) -> u32 {
-        let first = group.split(|&b| b == b':').next().unwrap_or(b"");
-        // Saturating: a parameter longer than u32 is not one we map.
-        first.iter().fold(0u32, |acc, &d| {
-            acc.saturating_mul(10).saturating_add(u32::from(d - b'0'))
-        })
     }
 
     let groups: Vec<&[u8]> = params.split(|&b| b == b';').collect();
@@ -770,10 +785,14 @@ fn rewrite_sgr(seq: &[u8]) -> Option<Vec<u8>> {
                     // the SGR's own.
                     i += 2;
                 } else {
-                    i += match groups.get(i + 1).map(|g| value(g)) {
-                        Some(2) => 5, // 38;2;r;g;b
-                        Some(5) => 3, // 38;5;n
-                        _ => 1,       // malformed; skip the introducer only
+                    i += match groups.get(i + 1).and_then(|form| colour_values(form)) {
+                        // `38;5;n` or `38;2;r;g;b`
+                        Some(values) => 2 + values,
+                        // No colour. xterm has no `58`, and takes what
+                        // follows one for attributes; after `38` or `48`
+                        // it drops the form too (#956).
+                        None if v == 58 => 1,
+                        None => 2,
                     };
                 }
             }
@@ -1069,13 +1088,50 @@ mod tests {
             &b"\x1b[38;5;255;1m"[..],
             b"\x1b[48;2;255;255;255m",
             b"\x1b[1;5;256m",
-            b"\x1b[38;3;256m",
         ] {
             assert_eq!(
                 normalized(seq),
                 String::from_utf8_lossy(seq).replace('\x1b', "E")
             );
         }
+    }
+
+    /// A form other than `5` or `2` goes with the `38` or `48` before it,
+    /// in one parameter vt100 skips, and the values of a colour that is one
+    /// go with it too, whatever they would be as codes (#956).
+    #[test]
+    fn a_colour_of_another_form_becomes_one_parameter_with_it() {
+        assert_eq!(normalized(b"\x1b[38;1;31m"), "E[38:1;31m");
+        assert_eq!(normalized(b"\x1b[38;3;256m"), "E[38:3;256m");
+        assert_eq!(normalized(b"\x1b[4;48;;1m"), "E[4;48:;1m");
+        assert_eq!(normalized(b"\x1b[38;48;5;1m"), "E[38:48;5;1m");
+        assert_eq!(normalized(b"\x1b[058;05;3;1m"), "E[058:05:3;1m");
+        assert_eq!(normalized(b"\x1b[38;05;256;1m"), "E[1m");
+        assert_eq!(
+            normalized(b"\x1b[38;5;58;5;1;58;5;7m"),
+            "E[38;5;58;5;1;58:5:7m"
+        );
+        for seq in [
+            &b"\x1b[38m"[..],
+            b"\x1b[38;5m",
+            b"\x1b[038;05;9;1m",
+            // Values that would be codes: none is read as one.
+            b"\x1b[38;5;48;1m",
+            b"\x1b[38;5;58;5;3m",
+            b"\x1b[48;2;58;5;9m",
+            b"\x1b[38;2;1;38;4;7m",
+            b"\x1b[38;2;1;2;58;5m",
+        ] {
+            assert_eq!(
+                normalized(seq),
+                String::from_utf8_lossy(seq).replace('\x1b', "E")
+            );
+        }
+        // The shadow passes over the same ones.
+        assert_eq!(shadowed(b"\x1b[48;9;4m"), "E[39m");
+        assert_eq!(shadowed(b"\x1b[38;0;9m"), "E[4m");
+        assert_eq!(shadowed(b"\x1b[58;9m"), "E[4m");
+        assert_eq!(shadowed(b"\x1b[38;5;58;5m"), "E[1m");
     }
 
     #[test]
