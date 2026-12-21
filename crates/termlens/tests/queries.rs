@@ -654,14 +654,15 @@ fn mode_reports_are_truthful() -> termlens::Result<()> {
         "--csi",
         "?2004h",
         // 2004 was just set -> `;1$y`; 1 (DECCKM) is untouched -> `;2$y`;
-        // 12 (cursor blink) is not tracked at all -> `;0$y`.
+        // 12 (cursor blink) is not tracked at all -> `;0$y`; 7 (autowrap)
+        // is always on and cannot be reset -> `;3$y`.
         "--raw",
-        r"\e[?2004$p\e[?1$p\e[?12$p",
-        // The three replies are 11 + 8 + 9 = 28 bytes:
-        // ESC[?2004;1$y  ESC[?1;2$y  ESC[?12;0$y
+        r"\e[?2004$p\e[?1$p\e[?12$p\e[?7l\e[?7$p",
+        // The four replies are 11 + 8 + 9 + 8 = 36 bytes:
+        // ESC[?2004;1$y  ESC[?1;2$y  ESC[?12;0$y  ESC[?7;3$y
         "got:",
         "--read",
-        "28",
+        "36",
         " DONE",
         "--wait",
     ])?;
@@ -670,6 +671,10 @@ fn mode_reports_are_truthful() -> termlens::Result<()> {
     assert!(row.contains("E[?2004;1$y"), "2004 should be set: {row}");
     assert!(row.contains("E[?1;2$y"), "DECCKM should be reset: {row}");
     assert!(row.contains("E[?12;0$y"), "12 is not tracked: {row}");
+    assert!(
+        row.contains("E[?7;3$y"),
+        "autowrap is permanently set: {row}"
+    );
 
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());

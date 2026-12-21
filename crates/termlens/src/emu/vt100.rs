@@ -2766,6 +2766,9 @@ impl Emulator for Vt100Emulator {
             // holds it, and the position report reads (#689). It was "not
             // recognized" though the state was held (#830).
             6 => on(self.tracker.origin_mode()),
+            // Autowrap, which is always on: vt100 has no way to turn it off,
+            // and a `CSI ? 7 l` is listed as unsupported.
+            7 => ModeState::PermanentlySet,
             // Tracked by termlens itself, so the state is exact — which is
             // what the honesty rule requires before answering.
             1004 => on(self.tracker.focus_events()),
@@ -7548,6 +7551,22 @@ mod tests {
         assert_eq!(emu.ansi_mode_state(4), ModeState::Reset);
         feed_all(&mut emu, b"\x1b[?47h\x1b[?6l\x1b[?47l");
         assert_eq!(emu.mode_state(6), ModeState::Reset, "back from `47`");
+    }
+
+    /// Autowrap is always on here and `CSI ? 7 l` cannot turn it off, so
+    /// DECRQM reports it permanently set, 3, before and after one. It was
+    /// "not recognized", though termlens knows the mode (#959).
+    #[test]
+    fn decrqm_reports_autowrap_permanently_set() {
+        let mut emu = emu_with(b"");
+        assert_eq!(emu.mode_state(7), ModeState::PermanentlySet);
+        for set in [&b"\x1b[?7l"[..], b"\x1b[?7h", b"\x1b[?7l\x1b[!p"] {
+            feed_all(&mut emu, set);
+            assert_eq!(emu.mode_state(7).report_value(), 3, "{set:?}");
+        }
+        // The reset did nothing, which is what the 3 says.
+        feed_all(&mut emu, b"0123456789ab");
+        assert_eq!(emu.snapshot().text(), "0123456789\nab\n\n");
     }
 
     /// ANSI-mode DECRQM answers as xterm's `do_ansi_rqm` (misc.c

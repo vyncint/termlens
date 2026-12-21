@@ -97,6 +97,9 @@ pub(crate) enum ModeState {
     /// answers for most of the ANSI modes it does not implement
     /// (`do_ansi_rqm`, misc.c 5408-5454).
     PermanentlyReset,
+    /// The mode is one the terminal has set and cannot reset: autowrap,
+    /// which the backend carries out whatever `CSI ? 7 l` says (#959).
+    PermanentlySet,
     /// Not implemented, or implemented but not tracked precisely enough
     /// to answer honestly. Reported as "not recognized", never guessed:
     /// an application told a mode is reset when it may be set is worse
@@ -110,6 +113,7 @@ impl ModeState {
         match self {
             ModeState::Set => 1,
             ModeState::Reset => 2,
+            ModeState::PermanentlySet => 3,
             ModeState::PermanentlyReset => 4,
             ModeState::NotRecognized => 0,
         }

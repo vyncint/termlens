@@ -194,6 +194,10 @@ reads that marker.
   sets the cursor's style. A test that expected no reply, or such a query
   in `unsupported()`, should expect what the query gives with its first
   parameter alone. (#957)
+- `DECRQM` for autowrap (`CSI ? 7 $ p`) answers `CSI ? 7 ; 3 $ y`,
+  permanently set, whatever the application asked for with `CSI ? 7 l`:
+  termlens always wraps. It answered 0, "not recognized". A test that
+  expected 0 should expect 3. (#959)
 
 ### Fixed
 

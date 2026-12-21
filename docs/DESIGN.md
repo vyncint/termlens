@@ -58,7 +58,8 @@ on a real non-kitty terminal.
 is what lets an application that *probes* before using synchronized
 output turn it on against termlens — so `wait_frame` can work against a
 program nobody modified for us. Every reply is truthful or absent:
-modes whose state the emulator holds exactly report set/reset, and
+modes whose state the emulator holds exactly report set/reset, autowrap,
+which the backend cannot turn off, reports "permanently set" (#959), and
 anything else reports "not recognized" rather than a guess. The ANSI
 form (`CSI Ps $ p`) is answered as xterm's `do_ansi_rqm` answers it,
 where termlens does what xterm does: insert mode, which termlens carries
