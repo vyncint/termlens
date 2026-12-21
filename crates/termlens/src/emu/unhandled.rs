@@ -80,8 +80,8 @@ pub(super) struct Unhandled {
     query: bool,
     /// The intermediates and the final byte of the CSI vt100 reports next,
     /// which it reports without the intermediates, or with another final —
-    /// see [`expect_spaced`](Self::expect_spaced).
-    spaced: Option<([u8; 2], u8)>,
+    /// see [`expect_misread`](Self::expect_misread).
+    misread: Option<([u8; 2], u8)>,
     /// The parameters of the CSI vt100 reports next that the application
     /// wrote nothing in, as bits by position — see
     /// [`expect_omitted`](Self::expect_omitted).
@@ -108,7 +108,7 @@ impl Default for Unhandled {
             icon_name: false,
             cut_osc: None,
             query: false,
-            spaced: None,
+            misread: None,
             omitted: 0,
             written: None,
             #[cfg(test)]
@@ -155,7 +155,7 @@ impl Unhandled {
     /// maybe a read later.
     pub(super) fn settle(&mut self) {
         self.query = false;
-        self.spaced = None;
+        self.misread = None;
         self.omitted = 0;
         self.written = None;
     }
@@ -181,18 +181,19 @@ impl Unhandled {
     /// listed as `^[[2@`, ICH, which the grid does have, and `CSI 1 SP c`
     /// not at all, taken for DA1 (#764). The emulator says so just before
     /// it feeds the final byte, alone, and passes the one the application
-    /// wrote: DECSCUSR with a sub-parameter, which xterm does not take and
-    /// vt100 carries out with no callback, reaches vt100 with a final it
-    /// reports instead (#804).
-    pub(super) fn expect_spaced(&mut self, intermediates: [u8; 2], fin: u8) {
-        self.spaced = Some((intermediates, fin));
+    /// wrote: what vt100 would carry out with no callback, and xterm does
+    /// not, reaches vt100 with a final it reports instead. That is DECSCUSR
+    /// with a sub-parameter (#804), and a private mode or erase with an
+    /// intermediate, whose first is the `?` (#958).
+    pub(super) fn expect_misread(&mut self, intermediates: [u8; 2], fin: u8) {
+        self.misread = Some((intermediates, fin));
     }
 
     /// Tell the record which parameters of the CSI vt100 reports next the
     /// application wrote nothing in, as bits by position. vte hands each
     /// on as 0, and the entry listed `CSI 22 ; t` as `^[[22;0t`, with a 0
     /// nobody wrote (#827). The emulator says so just before it feeds the
-    /// final byte, alone, as for [`expect_spaced`](Self::expect_spaced).
+    /// final byte, alone, as for [`expect_misread`](Self::expect_misread).
     pub(super) fn expect_omitted(&mut self, omitted: u32) {
         self.omitted = omitted;
     }
@@ -266,6 +267,20 @@ impl Unhandled {
         self.seen.push(Arc::from(shape));
         self.shared = self.seen.iter().cloned().collect();
     }
+}
+
+/// A CSI's entry in the order it is written: a private marker (`<`, `=`,
+/// `>`, `?`), which vte hands over with the intermediates, then `params`,
+/// the intermediates and the final byte.
+fn csi_shape(collected: [Option<u8>; 2], params: &str, fin: char) -> String {
+    let private = |b: &u8| (b'<'..=b'?').contains(b);
+    let collected = || collected.into_iter().flatten();
+    let mut shape = String::from("^[[");
+    shape.extend(collected().filter(private).map(char::from));
+    shape.push_str(params);
+    shape.extend(collected().filter(|b| !private(b)).map(char::from));
+    shape.push(fin);
+    shape
 }
 
 /// `params` as they were written: `;` between parameters, `:` between the
@@ -518,7 +533,7 @@ impl Callbacks for Unhandled {
         params: &[&[u16]],
         c: char,
     ) {
-        let spaced = self.spaced.take();
+        let misread = self.misread.take();
         // Read, not taken: vt100 reports a mode list once for each mode
         // it declines, all from one dispatch, and `settle` ends it.
         let omitted = self.omitted;
@@ -526,18 +541,16 @@ impl Callbacks for Unhandled {
             return;
         }
         // None of these is the tracker's, which reads `SP` only for
-        // DECSCUSR and not with a sub-parameter, so each is on record, as
-        // vte collected it and with the final the application wrote.
-        if let Some((intermediates, fin)) = spaced {
-            let mut shape = format!("^[[{}", params_text(params, omitted));
-            shape.extend(
-                intermediates
-                    .into_iter()
-                    .filter(|&b| b != 0)
-                    .map(char::from),
-            );
-            shape.push(char::from(fin));
-            self.record(shape);
+        // DECSCUSR and not with a sub-parameter, and `?` with an
+        // intermediate only for DECRQM, so each is on record, as vte
+        // collected it and with the final the application wrote.
+        if let Some((intermediates, fin)) = misread {
+            let collected = intermediates.map(|b| (b != 0).then_some(b));
+            self.record(csi_shape(
+                collected,
+                &params_text(params, omitted),
+                char::from(fin),
+            ));
             return;
         }
         // vte hands the private marker (`<`, `=`, `>`, `?`) over as the
@@ -627,12 +640,7 @@ impl Callbacks for Unhandled {
             self.record(written.clone());
             return;
         }
-        let mut shape = String::from("^[[");
-        shape.extend(prefix.map(char::from));
-        shape.push_str(&params_text(params, omitted));
-        shape.extend(intermediate.map(char::from));
-        shape.push(c);
-        self.record(shape);
+        self.record(csi_shape([i1, i2], &params_text(params, omitted), c));
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {

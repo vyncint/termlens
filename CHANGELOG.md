@@ -166,6 +166,14 @@ reads that marker.
   A test that expected the letter to be missing, or the sequence it
   completed to act, should expect the text after the character whole.
   (#931)
+- A private mode or erase with an intermediate byte, such as
+  `CSI ? 1049 $ h`, `CSI ? 25 SP l` or `CSI ? 3 SP J`, does nothing and is
+  listed by `unsupported()`. It is another sequence, which xterm ignores;
+  the backend took it for the one without the byte, so it switched
+  screens, hid the cursor or dropped history, and the result depended on
+  where a read ended. `CSI 2 $ SP q` no longer sets the cursor's style
+  either. A test that expected such a sequence to act should expect the
+  screen as it was, and the sequence in `unsupported()`. (#958)
 
 ### Fixed
 

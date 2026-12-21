@@ -1026,8 +1026,8 @@ pub(crate) struct SeqTracker {
     csi_intermediate: u8,
     /// The intermediates of the current CSI as vte collects them — a
     /// private marker that opens it, then the bytes 0x20–0x2F — the first
-    /// two, as many as vte keeps, and 0 for none. vt100 drops them for a
-    /// `SP` first; see [`spaced_csi`](Self::spaced_csi).
+    /// two, as many as vte keeps, and 0 for none. vt100 does not go by
+    /// both; see [`misread_csi`](Self::misread_csi).
     csi_collected: [u8; 2],
     csi_invalid: bool,
     /// The current CSI wrote a sub-parameter (`:`). Only ED reads one —
@@ -1929,14 +1929,19 @@ impl SeqTracker {
     /// every other one to its callback as if it had none — SL
     /// (`CSI 2 SP @`) as ICH (#764) — and DECSCUSR with a sub-parameter,
     /// which xterm does not take and vt100 carries out by its first value,
-    /// with no callback at all (#804). The second is 0 when there is none.
+    /// with no callback at all (#804). And a private mode or erase with an
+    /// intermediate, which is another sequence, one xterm ignores: vt100
+    /// looks at the `?` alone and carried `CSI ? 1049 $ h` out (#958). The
+    /// second is 0 when there is none.
     ///
     /// Consulted **before** the byte is stepped.
-    pub(crate) fn spaced_csi(&self, b: u8) -> Option<[u8; 2]> {
-        (self.state == State::Csi
-            && (0x40..=0x7e).contains(&b)
-            && (b != b'q' || self.csi_colon)
-            && self.csi_collected[0] == b' ')
+    pub(crate) fn misread_csi(&self, b: u8) -> Option<[u8; 2]> {
+        let misread = match self.csi_collected {
+            [b' ', _] => b != b'q' || self.csi_colon,
+            [b'?', second] => second != 0 && matches!(b, b'J' | b'K' | b'h' | b'l'),
+            _ => false,
+        };
+        (misread && self.state == State::Csi && (0x40..=0x7e).contains(&b))
             .then_some(self.csi_collected)
     }
 
@@ -1948,7 +1953,7 @@ impl SeqTracker {
     /// omitted parameter the record already reads as none (`CSI t`).
     ///
     /// Consulted **before** the byte is stepped, as
-    /// [`spaced_csi`](Self::spaced_csi) is.
+    /// [`misread_csi`](Self::misread_csi) is.
     pub(crate) fn omitted_params(&self, b: u8) -> Option<u32> {
         if self.state != State::Csi || !(0x40..=0x7e).contains(&b) || self.csi_param_count == 0 {
             return None;
@@ -2340,7 +2345,7 @@ impl SeqTracker {
         // the plain-CSI table below, which assumes no intermediate — exactly
         // as they were kept out by `csi_invalid` before `SP` was accepted.
         if self.csi_intermediate == b' ' {
-            if b == b'q' && self.csi_prefix == 0 && self.csi_param_count <= 1 {
+            if b == b'q' && self.csi_collected == [b' ', 0] && self.csi_param_count <= 1 {
                 // An omitted parameter means 0. Values above 6 are undefined
                 // and xterm ignores them; so do we, leaving the last style
                 // the application actually asked for rather than inventing

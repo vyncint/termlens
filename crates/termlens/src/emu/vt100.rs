@@ -1609,11 +1609,13 @@ impl Vt100Emulator {
     }
 }
 
-/// The final byte a DECSCUSR with a sub-parameter reaches vt100 with: one
-/// vt100 has no `SP` form of, so that it hands the sequence to its callback
-/// rather than carry it out by its first value, which xterm does not, and
-/// the record, told the real final, lists it (#804).
-const SPACED_STAND_IN: &[u8] = b"p";
+/// The final byte a CSI vt100 would carry out by misreading it reaches it
+/// with: one it has no `SP` and no `?` form of, so that it hands the
+/// sequence to its callback, and the record, told the real final, lists
+/// it. That is a DECSCUSR with a sub-parameter, which vt100 carries out by
+/// its first value and xterm does not (#804), and a private mode or erase
+/// with an intermediate, which it takes for the form without (#958).
+const MISREAD_STAND_IN: &[u8] = b"p";
 
 /// What ends a `REP` in place of its final byte, so that no parser carries
 /// it out: an intermediate, then a parameter byte, which vte takes for a
@@ -2201,7 +2203,7 @@ impl Emulator for Vt100Emulator {
             }
             // Asked before the step, which leaves the sequence, and used
             // after it (#764).
-            let spaced = self.tracker.spaced_csi(byte);
+            let misread = self.tracker.misread_csi(byte);
             let omitted = self.tracker.omitted_params(byte);
             // Asked before the step, because whether this byte is a character
             // at all depends on the state the tracker is in before it — and
@@ -2511,13 +2513,13 @@ impl Emulator for Vt100Emulator {
             // record with a 0 in its place, so the record is told which,
             // between the bytes before the final byte and that byte (#827).
             // The byte goes alone, so what the record was told ends with
-            // it whether or not vt100 reports the CSI: the spaced form and
+            // it whether or not vt100 reports the CSI: the misread form and
             // a query feed it alone below.
             if let Some(omitted) = omitted.filter(|_| fed <= i) {
                 self.feed_staged(&bytes[fed..i]);
                 self.parser.callbacks_mut().expect_omitted(omitted);
                 fed = i;
-                if spaced.is_none() && stop.is_none() {
+                if misread.is_none() && stop.is_none() {
                     self.feed_staged(&bytes[i..=i]);
                     fed = i + 1;
                 }
@@ -2526,16 +2528,17 @@ impl Emulator for Vt100Emulator {
             // without it, so the record is told what vte collected, between
             // the bytes before the final byte and that byte (#764). A query
             // of that shape is the tracker's, below, and never listed. The
-            // one of them vt100 would carry out, DECSCUSR with a
-            // sub-parameter, gets a final it reports instead (#804).
-            if let (Some(intermediates), None) = (spaced, &stop) {
+            // ones vt100 would carry out, DECSCUSR with a sub-parameter
+            // (#804) and a private mode or erase with an intermediate
+            // (#958), get a final it reports instead.
+            if let (Some(intermediates), None) = (misread, &stop) {
                 if fed <= i {
                     self.feed_staged(&bytes[fed..i]);
                     self.parser
                         .callbacks_mut()
-                        .expect_spaced(intermediates, byte);
-                    let fin = if byte == b'q' {
-                        SPACED_STAND_IN
+                        .expect_misread(intermediates, byte);
+                    let fin = if byte == b'q' || intermediates[0] == b'?' {
+                        MISREAD_STAND_IN
                     } else {
                         &bytes[i..=i]
                     };
@@ -5841,6 +5844,8 @@ mod tests {
             ("\x1b[1 c", "^[[1 c"),
             ("\x1b[ @", "^[[ @"),
             ("\x1b[3 !p", "^[[3 !p"),
+            // `$` first: vt100 reports it whole, and it is no DECSCUSR.
+            ("\x1b[2$ q", "^[[2$ q"),
         ] {
             let stream = format!("ab\r{sequence}X");
             for cut in 0..stream.len() {
@@ -5856,6 +5861,11 @@ mod tests {
                 let s = emu.snapshot();
                 assert_eq!(s.unsupported(), [shape], "{sequence:?} cut at {cut}");
                 assert_eq!(s.text(), "Xb\n\n\n", "{sequence:?} cut at {cut}");
+                assert_eq!(
+                    s.cursor_shape(),
+                    crate::CursorShape::Default,
+                    "{sequence:?} cut at {cut}"
+                );
             }
         }
         // DECSCUSR is the tracker's, as before, an undefined style
@@ -5867,6 +5877,66 @@ mod tests {
         // callback then reports; the next one keeps its own shape.
         let s = emu_with(b"\x1b[ 1@\x1b[20h").snapshot();
         assert_eq!(s.unsupported(), ["^[[20h"]);
+    }
+
+    /// An intermediate makes another sequence of a private one: xterm's
+    /// `dec_table` sends `CSI ? 1049 SP` to `CASE_CSI_IGNORE`, and `CSI ?
+    /// 1049 $` to a table where only DECRQM's `p` does anything. vt100
+    /// goes by the first intermediate, the `?`, so it switched screens at
+    /// both, where the tracker, which reads the whole sequence, saw no
+    /// switch, and neither was listed (#958). Each leaves the screen, the
+    /// cursor and the history as they were, and is listed as it was
+    /// written, whole and split at every byte.
+    #[test]
+    fn a_private_mode_or_erase_with_an_intermediate_is_not_carried_out() {
+        let lines = "a\r\nb\r\nc\r\nd";
+        for (sequence, shape) in [
+            ("\x1b[?1049$h", "^[[?1049$h"),
+            ("\x1b[?1049 h", "^[[?1049 h"),
+            ("\x1b[?25$l", "^[[?25$l"),
+            ("\x1b[?3 J", "^[[?3 J"),
+            // Beside the reported ones: the other erase, lists, an
+            // intermediate the tracker has no use for, and two of them, of
+            // which vte keeps one beside the `?`.
+            ("\x1b[?2$J", "^[[?2$J"),
+            ("\x1b[?2!K", "^[[?2!K"),
+            ("\x1b[?1000;2004 h", "^[[?1000;2004 h"),
+            ("\x1b[?47;25\"l", "^[[?47;25\"l"),
+            ("\x1b[?6 $h", "^[[?6 h"),
+        ] {
+            let stream = format!("{lines}{sequence}e");
+            let plain = {
+                let mut emu =
+                    Vt100Emulator::new(3, 10, 100, crate::graphics::DEFAULT_CAPTURE, false);
+                feed_all(&mut emu, format!("{lines}e").as_bytes());
+                emu.snapshot()
+            };
+            assert_eq!(plain.scrollback_text(), "a");
+            for cut in 0..stream.len() {
+                let mut emu =
+                    Vt100Emulator::new(3, 10, 100, crate::graphics::DEFAULT_CAPTURE, false);
+                feed_all(&mut emu, &stream.as_bytes()[..cut]);
+                feed_all(&mut emu, &stream.as_bytes()[cut..]);
+                let s = emu.snapshot();
+                assert_eq!(s.text(), plain.text(), "{sequence:?} cut at {cut}");
+                assert_eq!(s.cursor(), plain.cursor(), "{sequence:?} cut at {cut}");
+                assert_eq!(s.scrollback_text(), "a", "{sequence:?} cut at {cut}");
+                assert!(!s.alternate_screen(), "{sequence:?} cut at {cut}");
+                assert!(!s.bracketed_paste(), "{sequence:?} cut at {cut}");
+                assert_eq!(
+                    s.mouse_mode(),
+                    crate::MouseMode::None,
+                    "{sequence:?} cut at {cut}"
+                );
+                assert_eq!(s.unsupported(), [shape], "{sequence:?} cut at {cut}");
+            }
+        }
+        // The plain forms are carried out as before, and a parameter after
+        // the intermediate still makes the sequence one vte ignores.
+        let s = emu_with(b"\x1b[?1049h\x1b[?25l\x1b[?25$1h").snapshot();
+        assert!(s.alternate_screen());
+        assert_eq!(s.cursor(), (0, 0, false));
+        assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
     }
 
     /// Three sequences termlens does not carry out were listed nowhere
