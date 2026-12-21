@@ -31,19 +31,21 @@ reads that marker.
   the composed text on screen, and a flag given inline still applies. A
   test that expected 0.11.12's match of such a pattern should expect the
   match the pattern makes on the row as written, as in 0.11.11. (#904)
-- A sixel colour definition xterm refuses drops the byte that ends it, as
-  xterm's data error does, and a definition with more than five
-  parameters, or one left empty, is refused. `#1;2;150;0;0~~~` paints two
-  columns, not three; `#1;2;100;0;0;7` no longer redefines register 1;
-  and a `#` that ends a refused definition selects nothing, so the
-  digits after it are stray and the register the refused one named
-  paints. Whitespace inside the parameters is skipped, as xterm skips it,
-  and an HLS definition out of range (hue over 360) is refused like any
-  other rather than failing the decode with `Unsupported`. The height
-  that moves the cursor past the image skips the dropped byte too, so a
-  `-` dropped that way ends no band. A test that expected the column
+- A sixel colour definition xterm refuses drops the byte at which xterm
+  finds the error, as its data error does, and a definition with more than
+  five parameters, or one left empty, is refused. `#1;2;150;0;0~~~` paints
+  two columns, not three; `#1;2;100;0;0;7` and `#1;2;;100;0` no longer
+  redefine register 1; and a `#` that ends a refused definition selects
+  nothing, so the digits after it are stray and the register the refused
+  one named paints. For a parameter left empty the byte dropped is the one
+  right after it, and where that is a `;`, what follows the definition is
+  still carried out. Whitespace inside the parameters is skipped, as xterm
+  skips it, and an HLS definition out of range (hue over 360) is refused
+  like any other rather than failing the decode with `Unsupported`. The
+  height that moves the cursor past the image skips the dropped byte too,
+  so a `-` dropped that way ends no band. A test that expected the column
   after a refused definition, or the colour of a six-parameter one,
-  should expect neither. (#904)
+  should expect neither. (#904, #939)
 - `to_html` draws no underline or strikethrough under a concealed run,
   as `to_svg` draws none and xterm, which draws a concealed cell with the
   background as its foreground, shows none: the run was blanks with a
@@ -144,6 +146,23 @@ reads that marker.
   a screen now times out saying the screen did not hold still: wait on
   what the application shows with `wait_until`, or on frames with
   `wait_frame`. (#899)
+- Sixel data that is wrapped or malformed is read as xterm's parser reads
+  it. White space may stand inside a number: `!5 ~` repeats five times,
+  not once, and `"1;1;10; 45` declares 10x45. A byte after a repeat that
+  is no sixel is dropped, so `!5-~` paints one band, not two. A `#`
+  without a register drops everything up to the next digit. And a colour
+  definition or raster attributes that the string ends in have no effect.
+  A test that expected the old size or colours of such an image, or the
+  row the text went on from, should expect xterm's. (#938)
+- A sixel's raster attributes (`"1;1;width;height`) count wherever they
+  stand, and the larger of each side counts, as in xterm. termlens moved
+  the cursor by the first ones and decoded by the last, so
+  `~"1;1;10;45$` decoded to an image 45 pixels tall and moved the text on
+  as if it were six. An empty or zero side is 1, where the attributes were
+  ignored, and a column with no pixel set does not widen the image:
+  `~????` decodes to 1x6, not 5x6. A test that expected the old
+  `GraphicsPayload::size()`, decoded size or row should expect xterm's.
+  (#961)
 
 ### Fixed
 

@@ -358,10 +358,13 @@ impl GraphicsPayload {
     }
 
     /// The image's size in pixels, as the application *declared* it — kitty
-    /// `s=`/`v=`, or a sixel's raster attributes.
+    /// `s=`/`v=`, or a sixel's raster attributes, as xterm reads them: a side
+    /// that is 0 or left empty is 1, and of several the larger of each side
+    /// counts, wherever in the data they stand.
     ///
-    /// `None` when nothing declared one, which for sixel means the size is
-    /// implicit in the data; `GraphicsPayload::decode` computes it there.
+    /// `None` when nothing declared both sides, which for sixel means the
+    /// size is implicit in the data; `GraphicsPayload::decode` computes it
+    /// there.
     /// A sixel that paints past its declared size decodes to everything it
     /// painted, as xterm draws it, while this stays what was declared.
     #[must_use]
@@ -457,12 +460,7 @@ impl GraphicsPayload {
         let data = self.data.as_deref().ok_or(DecodeError::NotCaptured)?;
         match self.protocol {
             GraphicsProtocol::Kitty => self.decode_kitty(data),
-            // The area the leading raster attributes declare, `size()`:
-            // xterm fills what they set before the first sixel arrives,
-            // and so does Windows Terminal.
-            GraphicsProtocol::Sixel => {
-                decode_sixel(data, self.size.filter(|_| self.background_select != 1))
-            }
+            GraphicsProtocol::Sixel => decode_sixel(data, self.background_select != 1),
         }
     }
 
@@ -626,7 +624,7 @@ impl Bitmap {
     /// the header's choice, its background select (`P2`) (#766). At 1
     /// (`ESC P 0;1;0 q`), every pixel no sixel painted. Otherwise, as in
     /// `ESC P q`, xterm and Windows Terminal first fill the area that the
-    /// raster attributes at the head of the data declare with colour
+    /// raster attributes before the first sixel declare with colour
     /// register 0 — opaque black unless the image redefines it — and only
     /// what no sixel painted outside that area is left. An application
     /// that forgets `P2=1` has its corners drawn, and decoded, black.
@@ -788,21 +786,19 @@ fn decode_chunked_base64(data: &[u8]) -> Option<Vec<u8>> {
 /// Decode a sixel data stream — everything after the `q` that closes the
 /// DCS header — into pixels.
 ///
-/// The format in one paragraph: optional raster attributes
-/// (`"Pan;Pad;Ph;Pv`) declare the size; `#n;2;r;g;b` defines colour register
-/// `n` in percent; `#n` selects it; a byte `?`..`~` paints the six pixels of
-/// the current band whose bits it sets with the selected register;
-/// `!<count>` repeats the next such byte; `$` returns to the left margin
-/// within the band; `-` ends the band. Each pixel takes its register's
-/// colour as the stream ends, not as it is painted (#842). A definition
-/// xterm refuses leaves the register as it was and drops the byte that
-/// ended it, as xterm's data error does.
+/// The format in one paragraph: raster attributes (`"Pan;Pad;Ph;Pv`)
+/// declare the size; `#n;2;r;g;b` defines colour register `n` in percent;
+/// `#n` selects it; a byte `?`..`~` paints the six pixels of the current
+/// band whose bits it sets with the selected register; `!<count>` repeats
+/// the next such byte; `$` returns to the left margin within the band; `-`
+/// ends the band. [`SixelParser`] reads it. Each pixel takes its register's
+/// colour as the stream ends, not as it is painted (#842).
 ///
-/// `background` is the area the header's background select has filled
-/// with colour register 0 before anything is painted, `None` for none
-/// (#766).
+/// With `background`, what the header's background select asks for, the
+/// first sixel finds the size declared until then filled with colour
+/// register 0 (#766).
 #[cfg(feature = "decode")]
-fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, DecodeError> {
+fn decode_sixel(data: &[u8], background: bool) -> Result<Bitmap, DecodeError> {
     /// The VT340's colour map in percent, registers 0 to 15, as vt340test
     /// measured it on the hardware (`colormap/colormap.md`) and xterm seeds
     /// it (`graphics.c`, `case 340`). A sixel that never defines a register
@@ -840,8 +836,9 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
         [percent(r), percent(g), percent(b), 0xff]
     }
 
-    let mut at = 0usize;
-    let mut declared: Option<(u32, u32)> = None;
+    let mut declared = (0, 0);
+    // What was declared when the first sixel arrived.
+    let mut filled = None;
     let mut registers: Vec<[u8; 4]> = (0..256)
         .map(|index| VT340_COLOUR_MAP.get(index).copied().map_or(BLACK, rgb))
         .collect();
@@ -861,43 +858,16 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
     let mut rows: Vec<Vec<Option<u16>>> = Vec::new();
     let mut band_top = 0usize;
     let mut x = 0usize;
-    let mut width_seen = 0usize;
 
-    /// Read a `;`-separated run of decimal parameters.
-    fn params(data: &[u8], at: &mut usize) -> Vec<u32> {
-        let mut out = vec![0u32];
-        while *at < data.len() {
-            match data[*at] {
-                b'0'..=b'9' => {
-                    let last = out.last_mut().expect("seeded with one parameter");
-                    *last = last
-                        .saturating_mul(10)
-                        .saturating_add(u32::from(data[*at] - b'0'));
-                }
-                b';' => out.push(0),
-                _ => break,
+    let mut parser = SixelParser::default();
+    for &byte in data {
+        let step = parser.feed(byte);
+        match step.record {
+            Some(SixelRecord::Raster { width, height }) => {
+                declared = (width.max(declared.0), height.max(declared.1));
             }
-            *at += 1;
-        }
-        out
-    }
-
-    while at < data.len() {
-        match data[at] {
-            b'"' => {
-                at += 1;
-                let raster = params(data, &mut at);
-                if let (Some(&width), Some(&height)) = (raster.get(2), raster.get(3)) {
-                    declared = Some((width, height));
-                }
-            }
-            b'#' => {
-                at += 1;
-                let mut colour = ColourParams::default();
-                while at < data.len() && colour.take(data[at]) {
-                    at += 1;
-                }
-                let index = colour.values[0].unwrap_or(0) as usize;
+            Some(SixelRecord::Select(index)) => {
+                let index = index as usize;
                 if index >= MAX_SIXEL_REGISTERS {
                     return Err(DecodeError::TooLarge(
                         "a sixel colour register index past 65536",
@@ -906,95 +876,27 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
                 if index >= registers.len() {
                     registers.resize(index + 1, BLACK);
                 }
-                // xterm selects the register as its parameter ends, before
-                // it reads a definition, so a refused one still selects it.
                 // Below `MAX_SIXEL_REGISTERS`, refused above, so it fits.
                 current = index as u16;
-                match colour.introducer() {
-                    ColourIntroducer::Select => {}
-                    ColourIntroducer::Rgb(components) => registers[index] = rgb(components),
-                    // Only RGB is defined here, and a guessed conversion
-                    // would put wrong colours into an assertion that reads
-                    // as exact.
-                    ColourIntroducer::Hls => {
-                        return Err(DecodeError::Unsupported("sixel HLS colours"));
-                    }
-                    // The register stays as it was, and the byte that ended
-                    // the definition is dropped: `~` paints nothing, `#`
-                    // selects nothing (#845, #846).
-                    ColourIntroducer::Refused => at = (at + 1).min(data.len()),
-                }
             }
-            b'!' => {
-                at += 1;
-                let counts = params(data, &mut at);
-                // A count of zero, or none, is one: "If the repeat count
-                // is zero or omitted, it is treated as 1" (xterm's
-                // `graphics_sixel.c`). Read as zero, the sixel was neither
-                // painted nor advanced past (#698).
-                let count = counts.first().copied().unwrap_or(0).max(1) as usize;
-                if at < data.len() && (0x3f..=0x7e).contains(&data[at]) {
-                    let bits = data[at] - 0x3f;
-                    at += 1;
-                    paint(
-                        &mut rows,
-                        &mut width_seen,
-                        band_top,
-                        &mut x,
-                        bits,
-                        count,
-                        current,
-                    )?;
-                }
+            Some(SixelRecord::Rgb(components)) => {
+                registers[usize::from(current)] = rgb(components);
             }
-            0x3f..=0x7e => {
-                let bits = data[at] - 0x3f;
-                at += 1;
-                paint(
-                    &mut rows,
-                    &mut width_seen,
-                    band_top,
-                    &mut x,
-                    bits,
-                    1,
-                    current,
-                )?;
-            }
-            b'$' => {
-                at += 1;
-                x = 0;
-            }
-            b'-' => {
-                at += 1;
-                band_top += 6;
-                x = 0;
-            }
-            // Whitespace between records, and anything else the stream
-            // carries that paints nothing.
-            _ => at += 1,
+            // Only RGB is defined here, and a guessed conversion would put
+            // wrong colours into an assertion that reads as exact.
+            Some(SixelRecord::Hls) => return Err(DecodeError::Unsupported("sixel HLS colours")),
+            None => {}
         }
-    }
-
-    fn paint(
-        rows: &mut Vec<Vec<Option<u16>>>,
-        width_seen: &mut usize,
-        band_top: usize,
-        x: &mut usize,
-        bits: u8,
-        count: usize,
-        register: u16,
-    ) -> Result<(), DecodeError> {
-        for _ in 0..count {
-            // Checked every step rather than once against `count`: `!n` gives
-            // a `u32`, and the cursor also carries over from earlier runs in
-            // the same band. Outside the bit loop because `?` sets no bit and
-            // still advances the cursor, so a huge repeat of it would
-            // otherwise spin four billion times painting nothing.
-            if *x >= MAX_DECODED_WIDTH {
-                return Err(DecodeError::TooLarge("a sixel wider than 4096 pixels"));
-            }
-            for bit in 0..6 {
-                if bits & (1 << bit) != 0 {
+        match step.command {
+            Some(SixelCommand::Sixel { bits, count }) => {
+                filled.get_or_insert(declared);
+                let end = x.saturating_add(count as usize);
+                // `?` sets no pixel: it moves on, however far, and an image
+                // is as wide as what is painted in it (#961).
+                if bits != 0 && end > MAX_DECODED_WIDTH {
+                    return Err(DecodeError::TooLarge("a sixel wider than 4096 pixels"));
+                }
+                for bit in (0..6).filter(|bit| bits & (1 << bit) != 0) {
                     let y = band_top + bit;
                     if y >= MAX_DECODED_HEIGHT {
                         return Err(DecodeError::TooLarge("a sixel taller than 4096 pixels"));
@@ -1003,36 +905,31 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
                         rows.resize(y + 1, Vec::new());
                     }
                     let row = &mut rows[y];
-                    if row.len() <= *x {
-                        row.resize(*x + 1, None);
+                    if row.len() < end {
+                        row.resize(end, None);
                     }
-                    row[*x] = Some(register);
+                    row[x..end].fill(Some(current));
                 }
+                x = end;
             }
-            *x += 1;
-            *width_seen = (*width_seen).max(*x);
+            Some(SixelCommand::Return) => x = 0,
+            Some(SixelCommand::NextBand) => {
+                band_top += 6;
+                x = 0;
+            }
+            None => {}
         }
-        Ok(())
     }
 
     // xterm's size: the larger of the declared and the painted extent on
     // each axis. xterm's `graphics_sixel.c` grows the image to the raster
-    // attributes when it reads them, and `set_sixel` grows it again to every
-    // pixel painted past them, so what a sixel paints beyond its declared
-    // size is kept (#638). It was cropped away. The painted extent is past
-    // the last pixel given a colour — a row grows only to the pixel painted
-    // in it, so not to whatever the cursor advanced over without painting —
-    // and is already within the 4096 cap, which `paint` enforces as it goes.
-    let (width, height) = match declared {
-        Some((width, height)) if width > 0 && height > 0 => {
-            let painted_width = rows.iter().map(Vec::len).max().unwrap_or(0);
-            (
-                width.max(painted_width as u32),
-                height.max(rows.len() as u32),
-            )
-        }
-        _ => (width_seen as u32, rows.len() as u32),
-    };
+    // attributes when it reads them, and `set_sixel` grows it to every pixel
+    // painted past them, so what a sixel paints beyond its declared size is
+    // kept (#638). A row grows only to the pixel painted in it, and is
+    // already within the 4096 cap.
+    let painted_width = rows.iter().map(Vec::len).max().unwrap_or(0) as u32;
+    let width = painted_width.max(declared.0);
+    let height = (rows.len() as u32).max(declared.1);
     // The declared raster attributes reach this allocation without the pixel
     // data being touched at all, so a payload declaring 65535x65535 and
     // painting nothing still asks for about 17 GB.
@@ -1044,8 +941,14 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
     // Every pixel through the registers as the image left them. xterm and
     // Windows Terminal fill the background with register 0 itself, not its
     // colour, and draw it through the palette, just as they draw a painted
-    // pixel (#842).
-    let background = background.map(|(width, height)| (width as usize, height as usize));
+    // pixel (#842). Raster attributes that no sixel follows are filled as
+    // Windows Terminal fills them, at the end. xterm's
+    // `init_sixel_background` fills the first row whatever the height, so
+    // also where only a width is declared.
+    let (fill_width, fill_height) = match filled.unwrap_or(declared) {
+        (width, height) if background => (width as usize, height.max(1) as usize),
+        _ => (0, 0),
+    };
     let mut pixels = Vec::with_capacity((width as usize).saturating_mul(height as usize));
     for y in 0..height as usize {
         for x in 0..width as usize {
@@ -1055,12 +958,13 @@ fn decode_sixel(data: &[u8], background: Option<(u32, u32)>) -> Result<Bitmap, D
                     .copied()
                     .flatten()
                     .map(|register| registers[usize::from(register)])
-                    .unwrap_or_else(|| match background {
-                        Some((width, height)) if x < width && y < height => registers[0],
+                    .unwrap_or(if x < fill_width && y < fill_height {
+                        registers[0]
+                    } else {
                         // Untouched: sixel has no alpha, so a pixel never
                         // painted is the terminal's own background showing
                         // through, which is not a colour we may invent.
-                        _ => [0, 0, 0, 0],
+                        [0, 0, 0, 0]
                     }),
             );
         }
@@ -1374,12 +1278,9 @@ impl GraphicsBuilder {
         self.protocol = Some(GraphicsProtocol::Sixel);
         self.action = GraphicsAction::TransmitAndPlace;
         self.format = GraphicsFormat::Sixel;
-        self.size = meter.raster();
+        self.size = meter.declared();
         self.background_select = meter.background_select();
-        // xterm's height: the larger of the raster attributes' and the
-        // painted rows'.
-        let declared = self.size.map_or(0, |(_, height)| height);
-        self.placement.height = declared.max(meter.painted_height());
+        self.placement.height = meter.height();
     }
 
     /// [`sixel`](Self::sixel) and one [`chunk`](Self::chunk) of `data`,
@@ -1462,78 +1363,198 @@ impl GraphicsBuilder {
     }
 }
 
-/// A sixel colour introducer's parameters (`#Pc;Pu;Px;Py;Pz`), read a byte
-/// at a time as xterm's `parse_sixel_char` (`graphics_sixel.c`) reads
-/// them: digits make a parameter, `;` starts the next, whitespace and NUL
-/// are skipped wherever they fall, and a parameter given no digits is
-/// `None`. Six are kept: past five a definition is refused whatever they
-/// hold, so a sixth takes the digits of any after it.
+/// A sixel stream, read a byte at a time as xterm's `parse_sixel_char`
+/// (`graphics_sixel.c`) reads it.
+///
+/// A decode and the [`SixelMeter`] both read through it, so the image and
+/// the row the text goes on from cannot disagree, and what xterm makes of
+/// malformed data is said once (#938, #939, #961):
+///
+/// - White space may stand anywhere, inside a number too.
+/// - A record, a `"` or a `#` with its parameters, takes effect at the byte
+///   after it. One that the stream ends in has none.
+/// - A record xterm refuses has none either, and the byte at which xterm
+///   finds the error is dropped: it paints nothing and ends no band.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SixelParser {
+    state: SixelState,
+    /// The number being read, `None` before its first digit.
+    number: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SixelState {
+    #[default]
+    Ground,
+    /// After `!`.
+    Repeat,
+    /// In parameter `index` of `"Pan;Pad;Ph;Pv`.
+    Raster { index: usize, size: [u32; 2] },
+    /// In parameter `index` of `#Pc;Pu;Px;Py;Pz`, with `values` those after
+    /// the register.
+    Colour { index: usize, values: [u32; 4] },
+}
+
+/// What a byte of the stream completes: first the record before it, which it
+/// ends, then what it says itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SixelStep {
+    record: Option<SixelRecord>,
+    command: Option<SixelCommand>,
+}
+
+// Only a decode reads the colours and the repeat count.
+#[cfg_attr(not(feature = "decode"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ColourParams {
-    values: [Option<u32>; 6],
-    len: usize,
+enum SixelRecord {
+    /// The size raster attributes declare, a side they do not name being 0.
+    Raster { width: u32, height: u32 },
+    /// `#Pc`, alone or before a definition: the register now in use.
+    Select(u32),
+    /// The register in use, defined in RGB, in percent.
+    Rgb([u32; 3]),
+    /// The register in use, defined in HLS.
+    Hls,
 }
 
-impl Default for ColourParams {
-    fn default() -> Self {
-        Self {
-            values: [None; 6],
-            len: 1,
-        }
-    }
+#[cfg_attr(not(feature = "decode"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SixelCommand {
+    /// `?` to `~`: `count` columns of six pixels, the low bit the top one.
+    Sixel { bits: u8, count: u32 },
+    /// `$`, back to the left edge.
+    Return,
+    /// `-`, to the next band.
+    NextBand,
 }
 
-impl ColourParams {
-    /// Take `byte` as part of the parameters, or return false for the byte
-    /// that ends them.
-    fn take(&mut self, byte: u8) -> bool {
+impl SixelParser {
+    fn feed(&mut self, byte: u8) -> SixelStep {
+        let nothing = SixelStep::default();
         match byte {
             b'0'..=b'9' => {
-                let value = &mut self.values[self.len - 1];
-                *value = Some(
-                    value
-                        .unwrap_or(0)
-                        .saturating_mul(10)
-                        .saturating_add(u32::from(byte - b'0')),
-                );
+                let number = self.number.unwrap_or(0).saturating_mul(10);
+                self.number = Some(number.saturating_add(u32::from(byte - b'0')));
+                return nothing;
             }
-            b';' => self.len = (self.len + 1).min(self.values.len()),
-            b'\0' | b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' => {}
-            _ => return false,
+            b'\t'..=b'\r' | b' ' => return nothing,
+            // Skipped like white space, except that it ends a repeat.
+            b'\0' => {
+                if self.state == SixelState::Repeat {
+                    self.state = SixelState::Ground;
+                }
+                return nothing;
+            }
+            _ => {}
         }
-        true
+        let number = self.number.take();
+        let record = match self.state {
+            SixelState::Ground => None,
+            SixelState::Repeat => {
+                self.state = SixelState::Ground;
+                // "If the repeat count is zero or omitted, it is treated as
+                // 1" (#698). Anything but a sixel is dropped, and the
+                // repeat with it.
+                let command = (b'?'..=b'~').contains(&byte).then(|| SixelCommand::Sixel {
+                    bits: byte - b'?',
+                    count: number.unwrap_or(0).max(1),
+                });
+                return SixelStep {
+                    record: None,
+                    command,
+                };
+            }
+            SixelState::Raster { index, mut size } => {
+                match index {
+                    // An empty side is 1, as a zero one is.
+                    2 | 3 => size[index - 2] = number.unwrap_or(0).max(1),
+                    // The pixel's aspect ratio, which xterm draws as 1:1
+                    // whatever it says, and a fifth, which it ignores.
+                    0 | 1 | 4 => {}
+                    _ => return self.refuse(),
+                }
+                if byte == b';' {
+                    let index = index + 1;
+                    self.state = SixelState::Raster { index, size };
+                    return nothing;
+                }
+                let [width, height] = size;
+                Some(SixelRecord::Raster { width, height })
+            }
+            SixelState::Colour { index, mut values } => {
+                let mut record = None;
+                match (index, number) {
+                    // xterm goes on reading the register: everything up to
+                    // its first digit is dropped.
+                    (0, None) => return nothing,
+                    (0, Some(register)) => record = Some(SixelRecord::Select(register)),
+                    (1..=4, Some(value)) => values[index - 1] = value,
+                    // One too many, but xterm finds the error only at the
+                    // byte that ends the list, or at the end of a seventh.
+                    (5, _) => {}
+                    _ => return self.refuse(),
+                }
+                if byte == b';' {
+                    let index = index + 1;
+                    self.state = SixelState::Colour { index, values };
+                    return SixelStep {
+                        record,
+                        command: None,
+                    };
+                }
+                match index {
+                    0 => record,
+                    4 => match definition(values) {
+                        None => return self.refuse(),
+                        defined => defined,
+                    },
+                    _ => return self.refuse(),
+                }
+            }
+        };
+        self.state = SixelState::Ground;
+        let mut command = None;
+        match byte {
+            b'?'..=b'~' => {
+                let bits = byte - b'?';
+                command = Some(SixelCommand::Sixel { bits, count: 1 });
+            }
+            b'$' => command = Some(SixelCommand::Return),
+            b'-' => command = Some(SixelCommand::NextBand),
+            b'!' => self.state = SixelState::Repeat,
+            b'"' => {
+                self.state = SixelState::Raster {
+                    index: 0,
+                    size: [0; 2],
+                };
+            }
+            b'#' => {
+                self.state = SixelState::Colour {
+                    index: 0,
+                    values: [0; 4],
+                };
+            }
+            _ => {}
+        }
+        SixelStep { record, command }
     }
 
-    fn introducer(&self) -> ColourIntroducer {
-        match self.values[..self.len] {
-            [_] => ColourIntroducer::Select,
-            [_, Some(2), Some(r), Some(g), Some(b)] if r <= 100 && g <= 100 && b <= 100 => {
-                ColourIntroducer::Rgb([r, g, b])
-            }
-            [_, Some(1), Some(h), Some(l), Some(s)] if h <= 360 && l <= 100 && s <= 100 => {
-                ColourIntroducer::Hls
-            }
-            _ => ColourIntroducer::Refused,
-        }
+    /// xterm's data error, at this byte: the record is over, without effect.
+    fn refuse(&mut self) -> SixelStep {
+        self.state = SixelState::Ground;
+        SixelStep::default()
     }
 }
 
-/// What xterm makes of a colour introducer once the byte after its
-/// parameters arrives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ColourIntroducer {
-    /// `#Pc` alone selects a register.
-    Select,
-    /// A definition in RGB, in percent.
-    Rgb([u32; 3]),
-    /// A definition in HLS that xterm carries out.
-    Hls,
-    /// Anything else is a data error to xterm: a parameter count other
-    /// than five, one left empty, a component out of range, or a colour
-    /// space other than HLS (1) or RGB (2). It leaves the register as it
-    /// was and returns from the byte that ended the definition without
-    /// carrying that byte out.
-    Refused,
+/// A register's definition, `Pu;Px;Py;Pz`, where xterm carries it out: in
+/// HLS (1) with a hue of at most 360 and the rest at most 100, or in RGB (2)
+/// with all three at most 100.
+fn definition([space, x, y, z]: [u32; 4]) -> Option<SixelRecord> {
+    match space {
+        1 if x <= 360 && y <= 100 && z <= 100 => Some(SixelRecord::Hls),
+        2 if x <= 100 && y <= 100 && z <= 100 => Some(SixelRecord::Rgb([x, y, z])),
+        _ => None,
+    }
 }
 
 /// What the sixel stream says about the image's extent, measured a byte at
@@ -1541,23 +1562,27 @@ enum ColourIntroducer {
 /// keeps of it (#635).
 ///
 /// Two facts, both of which describe the image and neither of which may
-/// depend on how much of it a test chose to keep: the raster attributes
-/// (`"Pan;Pad;Ph;Pv`) that open the stream, which are the payload's
-/// [`size`](GraphicsPayload::size), and the height its sixels paint, which
-/// with the raster's moves the cursor past it. Both used to be read off the
-/// retained data, so a payload past the bound lost its size and stopped
-/// moving the cursor. Fixed-size, so measuring costs the same whatever the
-/// stream's length.
+/// depend on how much of it a test chose to keep: what its raster attributes
+/// (`"Pan;Pad;Ph;Pv`) declare, which is the payload's
+/// [`size`](GraphicsPayload::size), and its height, which moves the cursor
+/// past it. Both used to be read off the retained data, so a payload past
+/// the bound lost its size and stopped moving the cursor. Fixed-size, so
+/// measuring costs the same whatever the stream's length.
 ///
 /// And one fact of the DCS header before the stream: its background select,
 /// `P2`, which decides what a decode fills (#766). Read from the parameter
 /// bytes as they arrive too, so a header of any length is read whole.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct SixelMeter {
-    raster: Raster,
-    /// Bands ended so far (`-`).
+    parser: SixelParser,
+    /// The larger of each side over the raster attributes so far: xterm
+    /// takes them wherever they stand and never makes the image smaller.
+    /// 0 for a side none has named.
+    declared: (u32, u32),
+    /// The top row of the band being painted, in pixels.
     band: u32,
-    /// Down to the lowest pixel set, in pixels.
+    /// The image's height so far: the declared one, or down to the lowest
+    /// pixel painted where that is further.
     height: u32,
     /// Which header parameter is arriving, counted by `;`: index 1 is `P2`.
     parameter: u8,
@@ -1566,32 +1591,6 @@ pub(crate) struct SixelMeter {
     past_number: bool,
     /// The background select, `P2`: 0 where the header leaves it out.
     background_select: u32,
-    /// Inside a colour introducer (`#`), its parameters so far: a byte
-    /// that ends a definition xterm refuses is dropped, and must neither
-    /// paint nor end a band here either.
-    colour: Option<ColourParams>,
-}
-
-/// How far into the leading raster record a [`SixelMeter`] is.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum Raster {
-    /// No raster record yet, and no sixel painted either.
-    #[default]
-    Leading,
-    /// Inside `"…`, at parameter `index`. Only the first four parameters
-    /// mean anything, so only four are kept, however many arrive.
-    Reading { index: usize, values: [u32; 4] },
-    /// The record is over, or a sixel came first and there is none: only a
-    /// leading record describes the whole image, and one appearing after
-    /// pixels have been painted is a different statement.
-    Done(Option<(u32, u32)>),
-}
-
-impl Raster {
-    fn size(values: [u32; 4]) -> Option<(u32, u32)> {
-        let [_, _, width, height] = values;
-        (width > 0 && height > 0).then_some((width, height))
-    }
 }
 
 impl SixelMeter {
@@ -1631,74 +1630,32 @@ impl SixelMeter {
 
     /// Take one byte of the stream.
     pub(crate) fn feed(&mut self, byte: u8) {
-        if let Some(colour) = &mut self.colour {
-            if colour.take(byte) {
-                return;
-            }
-            let refused = colour.introducer() == ColourIntroducer::Refused;
-            self.colour = None;
-            if refused {
-                return;
-            }
+        let step = self.parser.feed(byte);
+        if let Some(SixelRecord::Raster { width, height }) = step.record {
+            self.declared.0 = self.declared.0.max(width);
+            self.declared.1 = self.declared.1.max(height);
+            self.height = self.height.max(height);
         }
-        if byte == b'#' {
-            self.colour = Some(ColourParams::default());
-        }
-        let painted = (0x3f..=0x7e).contains(&byte);
-        self.raster = match self.raster {
-            Raster::Leading if byte == b'"' => Raster::Reading {
-                index: 0,
-                values: [0; 4],
-            },
-            Raster::Leading if painted => Raster::Done(None),
-            Raster::Reading { index, mut values } => match byte {
-                b'0'..=b'9' => {
-                    if let Some(value) = values.get_mut(index) {
-                        *value = value
-                            .saturating_mul(10)
-                            .saturating_add(u32::from(byte - b'0'));
-                    }
-                    Raster::Reading { index, values }
-                }
-                b';' => Raster::Reading {
-                    index: index.saturating_add(1),
-                    values,
-                },
-                _ => Raster::Done(Raster::size(values)),
-            },
-            unchanged => unchanged,
-        };
-        // As xterm's decoder measures it: bands of six rows are separated
-        // by `-`, and each sixel character's bits are its band's rows, the
-        // lowest bit the top one.
-        match byte {
-            b'-' => self.band = self.band.saturating_add(1),
-            _ if painted => {
-                let bits = u32::from(byte - 0x3f);
-                if bits != 0 {
-                    let lowest = self
-                        .band
-                        .saturating_mul(6)
-                        .saturating_add(u32::BITS - bits.leading_zeros());
-                    self.height = self.height.max(lowest);
-                }
+        match step.command {
+            // A sixel's bits are its band's rows, the lowest bit the top
+            // one, and one with no bit set paints nothing.
+            Some(SixelCommand::Sixel { bits, .. }) if bits != 0 => {
+                let lowest = self.band.saturating_add(bits.ilog2() + 1);
+                self.height = self.height.max(lowest);
             }
+            Some(SixelCommand::NextBand) => self.band = self.band.saturating_add(6),
             _ => {}
         }
     }
 
-    /// The size the leading raster attributes declare, if they declare one
-    /// with neither side zero.
-    pub(crate) fn raster(&self) -> Option<(u32, u32)> {
-        match self.raster {
-            Raster::Leading => None,
-            Raster::Reading { values, .. } => Raster::size(values),
-            Raster::Done(size) => size,
-        }
+    /// The size the raster attributes declare, if they declare both sides.
+    pub(crate) fn declared(&self) -> Option<(u32, u32)> {
+        let (width, height) = self.declared;
+        (width > 0 && height > 0).then_some(self.declared)
     }
 
-    /// The height in pixels the sixels paint, down to the lowest pixel set.
-    pub(crate) fn painted_height(&self) -> u32 {
+    /// The image's height in pixels, as xterm measures it.
+    pub(crate) fn height(&self) -> u32 {
         self.height
     }
 }
@@ -2174,32 +2131,38 @@ mod tests {
         );
     }
 
-    /// Only a raster record that opens the stream is the image's size, as
-    /// the retained-data reading had it: one after a painted sixel says
-    /// something else, one cut off by the end of the stream still counts,
-    /// and a zero side declares nothing.
+    /// xterm takes raster attributes wherever they stand and grows the image
+    /// to them, so a payload's size is the larger of each side over all of
+    /// them, an empty or zero side being 1 (#961). They take effect at the
+    /// byte after them, so ones that end the stream declare nothing.
     #[test]
-    fn a_sixel_meter_reads_only_the_leading_raster_record() {
-        assert_eq!(SixelMeter::over(b"\"1;1;18;12#0~").raster(), Some((18, 12)));
-        assert_eq!(
-            SixelMeter::over(b"#0;2;0;0;0\"1;1;4;6~").raster(),
-            Some((4, 6))
-        );
-        assert_eq!(SixelMeter::over(b"~\"1;1;4;6~").raster(), None);
-        assert_eq!(SixelMeter::over(b"\"1;1;4;6").raster(), Some((4, 6)));
-        assert_eq!(SixelMeter::over(b"\"1;1;0;6~").raster(), None);
-        assert_eq!(SixelMeter::over(b"\"1;1;4").raster(), None);
-        assert_eq!(SixelMeter::over(b"#0~~").raster(), None);
-        // Extra parameters are ignored, and kept no more of than four.
-        assert_eq!(
-            SixelMeter::over(b"\"1;1;4;6;9;9;9;9;9;9~").raster(),
-            Some((4, 6))
-        );
-        // Huge numbers saturate rather than overflow.
-        assert_eq!(
-            SixelMeter::over(b"\"1;1;99999999999;6").raster(),
-            Some((u32::MAX, 6))
-        );
+    fn a_sixel_meter_takes_the_larger_side_of_every_raster_record() {
+        for (data, declared) in [
+            (&b"\"1;1;18;12#0~"[..], Some((18, 12))),
+            (b"#0;2;0;0;0\"1;1;4;6~", Some((4, 6))),
+            // After a sixel, and more than one.
+            (b"~\"1;1;4;6~", Some((4, 6))),
+            (b"\"1;1;3;30\"1;1;5;14@", Some((5, 30))),
+            // A side given as 0, or left empty.
+            (b"\"1;1;0;6~", Some((1, 6))),
+            (b"\"1;1;;6~", Some((1, 6))),
+            (b"\"1;1;4;~", Some((4, 1))),
+            // One side alone is no size.
+            (b"\"1;1;4~", None),
+            (b"\"1;1~", None),
+            (b"#0~~", None),
+            // Cut off by the end of the stream.
+            (b"\"1;1;4;6", None),
+            // A fifth parameter is ignored. A sixth is an error to xterm,
+            // and the record has no effect.
+            (b"\"1;1;4;6;9~", Some((4, 6))),
+            (b"\"1;1;4;6;9;9~", None),
+            // Huge numbers saturate rather than overflow.
+            (b"\"1;1;99999999999;6~", Some((u32::MAX, 6))),
+        ] {
+            let shown = String::from_utf8_lossy(data);
+            assert_eq!(SixelMeter::over(data).declared(), declared, "{shown}");
+        }
     }
 
     /// Padding ends a chunk, so it may close any four-byte quantum of the
@@ -2259,6 +2222,13 @@ mod tests {
             .expect("decodes");
         assert_eq!((bitmap.width(), bitmap.height()), (4, 12));
         assert_eq!(bitmap.pixel(3, 11), Some([255, 0, 0, 255]));
+        // Nor does moving on past the cap: only painting there is refused.
+        let bitmap = sixel_payload(b"#1~!4294967295?$~").decode();
+        assert_eq!(bitmap.expect("decodes").width(), 1);
+        assert!(matches!(
+            sixel_payload(b"#1~!4096?~").decode(),
+            Err(DecodeError::TooLarge(_))
+        ));
         // Still under the cap: a painting past 4096 is refused as before.
         let mut builder = GraphicsBuilder::default();
         builder.sixel_chunk(30, b"\"1;1;2;6#0;2;100;0;0!4097~", true, usize::MAX);
@@ -2272,15 +2242,15 @@ mod tests {
     /// character's bits are its band's six rows, the low bit the top one.
     #[test]
     fn a_sixel_is_as_tall_as_the_lowest_pixel_it_paints() {
-        assert_eq!(SixelMeter::over(b"#0~~~~").painted_height(), 6);
-        assert_eq!(SixelMeter::over(b"#0~-~-@").painted_height(), 13);
+        assert_eq!(SixelMeter::over(b"#0~~~~").height(), 6);
+        assert_eq!(SixelMeter::over(b"#0~-~-@").height(), 13);
         // `?` paints nothing; colour and raster parameters are not sixels.
-        assert_eq!(
-            SixelMeter::over(b"\"1;1;4;45#0;2;100;0;0??").painted_height(),
-            0
-        );
-        // The builder takes the larger of the raster's and the painted one,
-        // from the data as it arrives — kept past the capture bound too.
+        assert_eq!(SixelMeter::over(b"#0;2;100;0;0??-??").height(), 0);
+        // As tall as the raster attributes say, where they say more.
+        assert_eq!(SixelMeter::over(b"\"1;1;4;45#0;2;100;0;0??").height(), 45);
+        assert_eq!(SixelMeter::over(b"\"1;1;4;3#0~-@").height(), 7);
+        // Measured from the data as it arrives, so past the capture bound
+        // too.
         let mut builder = GraphicsBuilder::default();
         builder.sixel_chunk(8, b"\"1;1;4;45#0~-~", true, 0);
         let (payload, placement) = builder.finish_placed().expect("a payload");
@@ -2302,7 +2272,7 @@ mod tests {
             (b"~-#1;2;0;0;100#2~", 12),
         ] {
             assert_eq!(
-                SixelMeter::over(data).painted_height(),
+                SixelMeter::over(data).height(),
                 height,
                 "{}",
                 String::from_utf8_lossy(data)
@@ -2839,14 +2809,14 @@ mod tests {
         assert_eq!(bitmap.pixel(0, 1), Some([0, 0, 0, 0]));
     }
 
-    /// The default header's background fills the area the leading raster
-    /// attributes declare — the payload's `size()` — and nothing else, as
-    /// xterm's `init_sixel_background` and Windows Terminal's
-    /// `_fillImageBackground` fill it when the first sixel arrives (#766): a
+    /// The default header's background fills the area the raster attributes
+    /// have declared by the first sixel and nothing else, as xterm's
+    /// `init_sixel_background` and Windows Terminal's
+    /// `_fillImageBackground` fill it when that sixel arrives (#766): a
     /// sixel painted past the area is not filled around, and raster
-    /// attributes after the first sixel, which are no `size()` either, fill
-    /// nothing. Both fill with the register itself and draw it through the
-    /// palette, so the colour is register 0's as the image leaves it. Raster
+    /// attributes after the first sixel grow the image and fill nothing.
+    /// Both fill with the register itself and draw it through the palette,
+    /// so the colour is register 0's as the image leaves it. Raster
     /// attributes with no sixel at all are filled, as Windows Terminal fills
     /// them at the terminator.
     #[cfg(feature = "decode")]
@@ -2857,7 +2827,7 @@ mod tests {
         const CLEAR: [u8; 4] = [0, 0, 0, 0];
         // 2x6 declared. `@` paints the top pixel of column 0, a run on
         // column 4 paints past the area, and register 0 is blue at the end.
-        let bitmap = sixel_payload(b"\"1;1;2;6#1;2;100;0;0@!3?~#0;2;0;0;100")
+        let bitmap = sixel_payload(b"\"1;1;2;6#1;2;100;0;0@!3?~#0;2;0;0;100$")
             .decode()
             .expect("decodes");
         assert_eq!((bitmap.width(), bitmap.height()), (5, 6));
@@ -2866,14 +2836,28 @@ mod tests {
         assert_eq!(bitmap.pixel(1, 5), Some(BLUE), "beside it");
         assert_eq!(bitmap.pixel(2, 0), Some(CLEAR), "past the area");
         assert_eq!(bitmap.pixel(4, 5), Some(RED));
-        // Raster attributes after the first sixel.
-        let payload = sixel_payload(b"#1;2;100;0;0@\"1;1;2;6");
-        assert_eq!(payload.size(), None);
+        // Raster attributes after the first sixel, alone and after others.
+        let payload = sixel_payload(b"#1;2;100;0;0@\"1;1;2;6$");
+        assert_eq!(payload.size(), Some((2, 6)));
         let bitmap = payload.decode().expect("decodes");
         assert_eq!((bitmap.width(), bitmap.height()), (2, 6));
-        assert_eq!(bitmap.pixel(0, 1), Some(CLEAR));
+        assert_eq!(bitmap.colours(), vec![(CLEAR, 11), (RED, 1)]);
+        let bitmap = sixel_payload(b"\"1;1;2;6#1;2;100;0;0@\"1;1;3;8$")
+            .decode()
+            .expect("decodes");
+        assert_eq!((bitmap.width(), bitmap.height()), (3, 8));
+        assert_eq!(bitmap.pixel(1, 5), Some([0, 0, 0, 255]), "in the first");
+        assert_eq!(bitmap.pixel(2, 0), Some(CLEAR), "beside it");
+        assert_eq!(bitmap.pixel(0, 6), Some(CLEAR), "below it");
+        // With no height declared, xterm fills one row.
+        let bitmap = sixel_payload(b"\"1;1;3#1;2;100;0;0~")
+            .decode()
+            .expect("decodes");
+        assert_eq!((bitmap.width(), bitmap.height()), (3, 6));
+        assert_eq!(bitmap.pixel(2, 0), Some([0, 0, 0, 255]));
+        assert_eq!(bitmap.pixel(2, 1), Some(CLEAR));
         // Raster attributes alone: the background, in the VT340's black.
-        let bitmap = sixel_payload(b"\"1;1;2;6").decode().expect("decodes");
+        let bitmap = sixel_payload(b"\"1;1;2;6$").decode().expect("decodes");
         assert_eq!(bitmap.colours(), vec![([0, 0, 0, 255], 12)]);
     }
 
@@ -3291,14 +3275,16 @@ mod tests {
     }
 
     /// A definition xterm refuses is a data error there:
-    /// `parse_sixel_char` returns from the byte that ended it without
-    /// carrying that byte out, so a `~` after it paints nothing and a `#`
-    /// after it selects nothing. A sixth parameter is one too many, an
-    /// empty one is refused, and so is an HLS definition out of range
-    /// (`graphics_sixel.c`).
+    /// `parse_sixel_char` returns from the byte at which it finds the error
+    /// without carrying it out (`graphics_sixel.c`). For a definition with a
+    /// value out of range, or too few or too many of them, that is the byte
+    /// that ends the list, so a `~` after it paints nothing and a `#`
+    /// selects nothing. For an empty parameter, or a seventh, it is the byte
+    /// after that parameter, which may be a `;`: what follows the list is
+    /// then carried out (#939).
     #[cfg(feature = "decode")]
     #[test]
-    fn a_refused_colour_definition_drops_the_byte_that_ends_it() {
+    fn a_refused_colour_definition_drops_the_byte_xterm_finds_the_error_at() {
         const BLUE: [u8; 4] = [0, 0, 255, 255];
         let top = |data: &[u8]| -> Vec<[u8; 4]> {
             let bitmap = sixel_payload(data).decode().expect("decodes");
@@ -3306,19 +3292,27 @@ mod tests {
                 .map(|x| bitmap.pixel(x, 0).unwrap())
                 .collect()
         };
-        for refused in [
-            "#1;2;150;0;0",
-            "#1;2;100;0;0;7",
-            "#1;2;100;0;0;7;8",
-            "#1;2;100;0",
-            "#1;2",
-            "#1;",
-            "#1;2;;100;0",
-            "#1;3;100;0;0",
-            "#1;1;400;50;100",
+        for (refused, columns) in [
+            ("#1;2;150;0;0", 2),
+            ("#1;2;100;0;0;7", 2),
+            ("#1;2;100;0;0;", 2),
+            ("#1;2;100;0;0;7;8", 2),
+            ("#1;2;100;0;0;;", 2),
+            ("#1;2;100;0", 2),
+            ("#1;2", 2),
+            ("#1;", 2),
+            ("#1;2;100;0;", 2),
+            ("#1;3;100;0;0", 2),
+            ("#1;1;400;50;100", 2),
+            // The error is at a `;`.
+            ("#1;;50", 3),
+            ("#1;2;;100;0", 3),
+            ("#1;2;100;;0", 3),
+            ("#1;2;100;0;;7", 3),
+            ("#1;2;100;0;0;7;8;", 3),
         ] {
             let data = format!("#1;2;0;0;100{refused}~~~");
-            assert_eq!(top(data.as_bytes()), [BLUE; 2], "{refused}");
+            assert_eq!(top(data.as_bytes()), vec![BLUE; columns], "{refused}");
         }
         // The `#` that ends one selects nothing: its digits are stray, and
         // register 1, which the refused definition selected, paints.
@@ -3354,7 +3348,7 @@ mod tests {
         // Register 0 paints two columns red and is redefined green; the
         // default background fills the other two columns of the 4x6 raster
         // with it.
-        let background = sixel_under_header(b"0;0", b"\"1;1;4;6#0;2;100;0;0#0!2~#0;2;0;100;0")
+        let background = sixel_under_header(b"0;0", b"\"1;1;4;6#0;2;100;0;0#0!2~#0;2;0;100;0$")
             .decode()
             .expect("decodes");
         assert_eq!(top(background), [GREEN; 4]);

@@ -292,7 +292,7 @@ mod decoded {
         let redefined = top_row(r"\033P0;1q#1;2;100;0;0#1!3~#1;2;0;0;100!3~\033\\")?;
         // Register 0 paints two columns red and is redefined green; P2 = 0 fills
         // the other two columns of the 4x6 raster with it.
-        let background = top_row(r#"\033P0;0q"1;1;4;6#0;2;100;0;0#0!2~#0;2;0;100;0\033\\"#)?;
+        let background = top_row(r#"\033P0;0q"1;1;4;6#0;2;100;0;0#0!2~#0;2;0;100;0$\033\\"#)?;
         assert_eq!((redefined, background), (vec![blue; 6], vec![green; 4]));
         Ok(())
     }

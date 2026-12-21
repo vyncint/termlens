@@ -6056,6 +6056,63 @@ mod tests {
         assert_eq!(screen.find("X"), Some((23, 0)));
     }
 
+    /// A sixel stream is read as xterm's `parse_sixel_char`
+    /// (`graphics_sixel.c`) reads it, malformed data included, and by the
+    /// decode and by what moves the cursor alike (#938, #939, #961). For
+    /// each: the size it decodes to, the size it declares, the top left
+    /// pixel, and the row the text goes on from.
+    #[cfg(feature = "decode")]
+    #[test]
+    fn a_sixel_stream_is_read_as_xterm_reads_it() {
+        // Registers 0, 1 and 2 as the VT340 starts them, and 15, which
+        // paints until the image selects another.
+        const R0: Option<[u8; 4]> = Some([0, 0, 0, 255]);
+        const R1: Option<[u8; 4]> = Some([51, 51, 204, 255]);
+        const R15: Option<[u8; 4]> = Some([204, 204, 204, 255]);
+        for (data, decoded, declared, corner, row) in [
+            // A refused definition drops the byte the error is at, here a
+            // `;`, and leaves the register it selected as it was.
+            ("#1;;50~", (1, 6), None, R1, 0),
+            (r#"#1;;"1;1;4;30~"#, (4, 30), Some((4, 30)), R1, 1),
+            ("#1;2;;100;0!9~", (9, 6), None, R1, 0),
+            ("#1;2;100;0;0;7;8;~~", (2, 6), None, R1, 0),
+            // Without a register, everything up to its first digit goes.
+            ("#;0~", (1, 6), None, R0, 0),
+            ("#~~~", (0, 0), None, None, 0),
+            // White space may stand anywhere, inside a number too.
+            ("!5 ~", (5, 6), None, R15, 0),
+            ("!1\r\n2~", (12, 6), None, R15, 0),
+            (r#""1;1;10; 45~"#, (10, 45), Some((10, 45)), R15, 2),
+            // A repeat drops what follows it that is no sixel, and a NUL
+            // ends one.
+            ("!5-~", (1, 6), None, R15, 0),
+            ("#1!5#2~", (1, 6), None, R1, 0),
+            ("!5\0~", (1, 6), None, R15, 0),
+            // A record takes effect at the byte after it, which the end of
+            // the string is not.
+            ("#1@#1;2;100;0;0", (1, 1), None, R1, 0),
+            (r#"@"1;1;10;45"#, (1, 1), None, R15, 0),
+            // Raster attributes that are not whole, or come late, or twice.
+            (r#""1;1;10~"#, (10, 6), None, R15, 0),
+            (r#""1;1;;45~"#, (1, 45), Some((1, 45)), R15, 2),
+            (r#"~"1;1;10;45$"#, (10, 45), Some((10, 45)), R15, 2),
+            (r#""1;1;3;30"1;1;5;14@"#, (5, 30), Some((5, 30)), R15, 1),
+            (r#""1;1;10;45;0;0~~"#, (1, 6), None, R15, 0),
+            // A column with no pixel set does not widen the image.
+            ("~????", (1, 6), None, R15, 0),
+        ] {
+            let wire = format!("\x1bP0;1q{data}\x1b\\X");
+            let screen = graphics_emu(Graphics::Sixel, 10, 20, wire.as_bytes()).snapshot();
+            let seen = screen.graphics();
+            let payload = &seen.payloads()[0];
+            let image = payload.decode().expect("decodes");
+            assert_eq!((image.width(), image.height()), decoded, "{data:?}");
+            assert_eq!(payload.size(), declared, "{data:?}");
+            assert_eq!(image.pixel(0, 0), corner, "{data:?}");
+            assert_eq!(screen.find("X"), Some((row, 0)), "{data:?}");
+        }
+    }
+
     #[test]
     fn a_kitty_placement_without_cells_is_sized_from_pixels_and_the_cell_size() {
         // A 20x40 image in 10x20 cells: 2x2. `a=p` of it, by id, later.

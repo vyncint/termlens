@@ -244,20 +244,22 @@ CHANGELOG entry.
   test, and a sixel `!n` repeat or a declared `65535x65535` would otherwise
   set the allocation directly. A sixel decodes with the background its
   header selects, as xterm and Windows Terminal draw it: with a background
-  select (`P2`) of 0 or 2, or none (`ESC P q`), the area its leading raster
-  attributes declare is filled with colour register 0 first, so a pixel no
-  sixel painted there decodes as that colour, opaque black unless the image
-  redefines it, and only `P2 = 1` leaves it transparent. A sixel without
+  select (`P2`) of 0 or 2, or none (`ESC P q`), the area declared by the
+  raster attributes before its first sixel is filled with colour register 0
+  first, so a pixel no sixel painted there decodes as that colour, opaque
+  black unless the image redefines it, and only `P2 = 1` leaves it
+  transparent. A sixel without
   raster attributes is filled nowhere, as in xterm, where Windows Terminal
   fills to the edge of the screen. A JSON screen saved by a release before
   0.11.11 did not record `P2`, and its sixels decode as `P2 = 0`. Every
   pixel, painted or filled, decodes in its register's colour as the data
   leaves it, as xterm draws it: a register redefined after painting
-  recolours what it painted. A colour definition xterm refuses (other
-  than five parameters, one left empty, a component out of range, or a
-  colour space other than HLS and RGB) leaves the register as it was and
-  drops the byte that ended it, as xterm does; one in HLS that xterm
-  accepts is reported unsupported rather than converted.
+  recolours what it painted. Malformed data is read as xterm's parser
+  reads it. A colour definition it refuses (other than five parameters,
+  one left empty, a component out of range, or a colour space other than
+  HLS and RGB) leaves the register as it was, and the byte at which xterm
+  finds the error is dropped; one in HLS that xterm accepts is reported
+  unsupported rather than converted.
 - **The cursor moves past an image as the declared terminal moves it**,
   and only as far as the escape says. A `Graphics::Kitty` terminal moves
   it for a placement whose size in cells is known: from `c=` and `r=`, or
