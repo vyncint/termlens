@@ -34,11 +34,21 @@ child.
 **The reader thread** is the linchpin. It drains the PTY *continuously*, not
 just inside `wait_*` calls, so a chatty program can never fill the kernel
 PTY buffer and deadlock, and no output is lost "between" waits. It owns
-nothing but a reader handle and the shared `Monitor<EmuState>` (mutex +
-condvar): every chunk is fed to the emulator under the lock, then waiters
-are notified. On EOF (child exited and released the terminal — reported as
-0-read on macOS, EIO on Linux) it sets the `eof` flag and exits. It is
-never joined: a grandchild holding the PTY open must not hang `Drop`.
+nothing but a duplicate of the master and the shared `Monitor<EmuState>`
+(the state's mutex, and who waits for it): every chunk is fed to the
+emulator under the lock, then waiters are notified. On EOF (child exited and
+released the terminal — reported as 0-read on macOS, EIO on Linux) it sets
+the `eof` flag and exits. It is never joined: nothing it is in the middle of
+may hang `Drop`.
+
+It ends with the terminal too, whoever still has the PTY open. A `read(2)`
+already asleep cannot be ended from outside, so on Unix the thread waits for
+output in `poll(2)` (`select(2)` on macOS) and looks every 50 ms whether the
+terminal was dropped; if so it takes in what is there, 64 KB at most, and
+exits, and the writer thread after it (`output.rs`). It used to sleep in the
+read, and a helper that had left the program's group with `setsid` and kept
+its terminal then kept two threads, two descriptors and the PTY for as long
+as it ran, and a core busy if it wrote on (#917).
 
 ### The reader answers queries
 

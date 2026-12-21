@@ -27,6 +27,9 @@ use crate::emu::{Emulator, InputModes, KittyLoad, MouseEncoding, Query, Stop, Vt
 use crate::error::{Error, Result};
 use crate::keys::Input;
 use crate::keys::{mouse_legacy, mouse_sgr, mouse_urxvt, mouse_utf8};
+#[cfg(unix)]
+use crate::output::Polled;
+use crate::output::{Output, ReadOnly, Waited};
 use crate::screen::{MouseMode, Screen};
 use crate::spawn::{spawn_child, PtyChild};
 use crate::utf8::Utf8Sanitizer;
@@ -349,12 +352,14 @@ impl Drop for LifecycleGuard {
 /// A duplicate of the PTY master owned by a responder thread, closed under
 /// the lifecycle lock wherever the thread drops it.
 ///
-/// The reader and writer threads each hold one, and end on their own after
-/// `Drop` returns — never joined, so a grandchild holding the terminal
-/// cannot hang teardown. Their closes would then fall outside the lock,
-/// and on macOS the last close of a master is the one that revokes the
-/// device; through this, every close of a master is serialized against
-/// every open, whichever comes last (#589).
+/// The reader and writer threads each hold one, and end just after `Drop`
+/// has returned: `Drop` tells the reader to stop, whoever still has the
+/// terminal open (#917), and the writer ends once it has. They are never
+/// joined, so that nothing they are in the middle of can hang teardown.
+/// Their closes would then fall outside the lock, and on macOS the last
+/// close of a master is the one that revokes the device; through this,
+/// every close of a master is serialized against every open, whichever
+/// comes last (#589).
 struct MasterDup<T>(Option<T>);
 
 impl<T> Drop for MasterDup<T> {
@@ -370,6 +375,14 @@ impl<T: Read> Read for MasterDup<T> {
             Some(inner) => inner.read(buf),
             None => Ok(0),
         }
+    }
+}
+
+#[cfg(unix)]
+impl<T: std::os::fd::AsRawFd> std::os::fd::AsRawFd for MasterDup<T> {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        // Only the drop empties it.
+        self.0.as_ref().map_or(-1, T::as_raw_fd)
     }
 }
 
@@ -493,17 +506,18 @@ pub(crate) fn open_pty(size: PtySize) -> Result<(PtyPair, LifecycleGuard)> {
 /// duplicate and the writer thread was handed this writer instead (#771).
 type SharedWriter = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
 
-/// Open a second writer onto the same PTY master, for the responder
-/// thread. `take_writer` may only be called once, so duplicate the
-/// descriptor instead: both refer to the same open file description,
-/// which is what we want — same terminal, independent blocking.
+/// Open the same PTY master once more, for the reader and for the writer
+/// thread. `take_writer` may only be called once, and the PTY layer's reader
+/// can only be read, not waited for, so duplicate the descriptor instead:
+/// all of them refer to the same open file description, which is what we
+/// want — same terminal, independent blocking.
 ///
 /// Close-on-exec, as std makes every descriptor it opens. A plain `dup` was
 /// inherited by every child the test process started while the terminal was
 /// alive, holding the master open in processes that have no business with
 /// it.
 #[cfg(unix)]
-fn dup_writer(master: &dyn portable_pty::MasterPty) -> Option<std::fs::File> {
+fn dup_master(master: &dyn portable_pty::MasterPty) -> Option<std::fs::File> {
     let fd = master.as_raw_fd()?;
     // SAFETY: `fd` is the live master descriptor, owned by the master the
     // caller holds for the whole of this borrow.
@@ -513,7 +527,7 @@ fn dup_writer(master: &dyn portable_pty::MasterPty) -> Option<std::fs::File> {
 }
 
 #[cfg(not(unix))]
-fn dup_writer(_master: &dyn portable_pty::MasterPty) -> Option<std::fs::File> {
+fn dup_master(_master: &dyn portable_pty::MasterPty) -> Option<std::fs::File> {
     None
 }
 
@@ -2734,13 +2748,29 @@ impl TerminalBuilder {
         // buffered at teardown — see docs/DESIGN.md §2 — so the window
         // between child start and first read must be as close to zero as
         // userspace can make it.)
-        let reader: Box<dyn Read + Send> = Box::new(MasterDup(Some(
-            opening
-                .pair()
-                .master
-                .try_clone_reader()
-                .map_err(|e| Error::Pty(format!("cloning PTY reader failed: {e}")))?,
-        )));
+        #[cfg(test)]
+        let no_dup = NO_MASTER_DUP.with(std::cell::Cell::take);
+        #[cfg(not(test))]
+        let no_dup = false;
+        let dup = || {
+            let master = opening.pair().master.as_ref();
+            (!no_dup).then(|| dup_master(master)).flatten()
+        };
+        let dropped = Arc::new(AtomicBool::new(false));
+        let output = match dup() {
+            #[cfg(unix)]
+            Some(master) => {
+                let master = MasterDup(Some(master));
+                Box::new(Polled::new(master, Arc::clone(&dropped))) as Box<dyn Output>
+            }
+            _ => Box::new(ReadOnly(MasterDup(Some(
+                opening
+                    .pair()
+                    .master
+                    .try_clone_reader()
+                    .map_err(|e| Error::Pty(format!("cloning PTY reader failed: {e}")))?,
+            )))),
+        };
         let writer = opening
             .pair()
             .master
@@ -2800,14 +2830,7 @@ impl TerminalBuilder {
         // the PTY layer's writer itself. It used not to be started at all
         // there, and every send and reply was written inline, with no
         // deadline and under one lock (#771).
-        let dup = dup_writer(opening.pair().master.as_ref());
-        #[cfg(test)]
-        let dup = if NO_MASTER_DUP.with(std::cell::Cell::take) {
-            None
-        } else {
-            dup
-        };
-        let (pty_writer, writer): (Box<dyn Write + Send>, _) = match dup {
+        let (pty_writer, writer): (Box<dyn Write + Send>, _) = match dup() {
             Some(dup) => (Box::new(dup), Some(writer)),
             None => (writer, None),
         };
@@ -2834,7 +2857,7 @@ impl TerminalBuilder {
             .name("termlens-pty-reader".into())
             .spawn(move || {
                 reader_loop(
-                    reader,
+                    output,
                     &reader_shared,
                     &reader_tx,
                     &reader_pending,
@@ -2858,6 +2881,7 @@ impl TerminalBuilder {
             writer_busy,
             writer_written,
             shared,
+            dropped,
             default_timeout: self.timeout,
             exit_status: None,
             reaped_elsewhere: false,
@@ -3317,10 +3341,11 @@ fn write_in_chunks(
     pty_writer.flush()
 }
 
-/// Drain the PTY into the emulator until EOF, handing query replies to the
-/// writer thread through `replies_to`. Runs on a dedicated thread.
+/// Drain the PTY into the emulator until EOF, or until the terminal is
+/// dropped, handing query replies to the writer thread through `replies_to`.
+/// Runs on a dedicated thread.
 fn reader_loop(
-    mut reader: Box<dyn Read + Send>,
+    mut output: Box<dyn Output>,
     shared: &Monitor<EmuState>,
     replies_to: &mpsc::Sender<WriteRequest>,
     pending: &AtomicUsize,
@@ -3333,7 +3358,12 @@ fn reader_loop(
     let mut sanitizer = Utf8Sanitizer::default();
     let mut at_eof = false;
     loop {
-        let chunk: Vec<u8> = match reader.read(&mut buf) {
+        let read = match output.wait() {
+            Waited::Ready => output.read(&mut buf),
+            #[cfg(unix)]
+            Waited::Dropped => Ok(0),
+        };
+        let chunk: Vec<u8> = match read {
             Ok(0) => {
                 // Whatever the sanitizer still holds was never completed.
                 at_eof = true;
@@ -3345,8 +3375,7 @@ fn reader_loop(
             }
             Ok(n) => sanitizer.feed(&buf[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            // Linux reports EIO on the master once the child side is gone;
-            // treat any hard error as end-of-stream.
+            // Any hard error is the end of the stream too.
             Err(_) => break,
         };
         let utf8_pending = sanitizer.pending();
@@ -3640,6 +3669,10 @@ pub struct Terminal {
     /// How many bytes the writer thread has written, ever.
     writer_written: Arc<AtomicU64>,
     shared: Arc<Monitor<EmuState>>,
+    /// Set by `Drop`, for the reader thread to end by (#917). Only a
+    /// terminal with a duplicate of its master looks at it: elsewhere the
+    /// close of the pseudo console ends the thread's last read.
+    dropped: Arc<AtomicBool>,
     default_timeout: Duration,
     exit_status: Option<ExitStatus>,
     /// The child was reaped by someone other than termlens, with its status
@@ -6610,13 +6643,14 @@ fn send_signal(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
 /// after it (#628).
 ///
 /// `O_NONBLOCK` belongs to the open file description, which every duplicate
-/// of the master shares, so the EOT and the reader's last read fail with
-/// `EAGAIN` instead of waiting. That alone does not reach a `write(2)` that
-/// is already asleep, the writer thread's, which then held its duplicate,
-/// and with it the PTY, for the life of the process. So the slave is opened
-/// and its input queue flushed: the flush makes room and the close wakes
-/// the sleeping write (on Linux the close alone does, measured), which sees
-/// the flag and returns, and the thread ends and closes its duplicate.
+/// of the master shares, so the EOT fails with `EAGAIN` instead of waiting.
+/// That does not reach a call that is already asleep. The reader is asleep
+/// in `poll(2)`, not in a read, and `Drop` ends it by itself (`Polled`).
+/// The writer thread's `write(2)` is not so easily reached, and held its
+/// duplicate, and with it the PTY, for the life of the process. So the slave
+/// is opened and its input queue flushed: the flush makes room and the close
+/// wakes the sleeping write (on Linux the close alone does, measured), which
+/// sees the flag and returns, and the thread ends and closes its duplicate.
 /// Whoever could have read that input is gone or about to be hung up, and
 /// the EOT now finds room.
 ///
@@ -6730,8 +6764,13 @@ fn unread_input(_master: &dyn portable_pty::MasterPty) -> Option<usize> {
 
 impl Drop for Terminal {
     /// Kill and reap the child. No zombies, even when a test panics before
-    /// `wait_exit`. The reader thread ends on its own at EOF and is never
-    /// joined here — a grandchild holding the PTY open must not hang Drop.
+    /// `wait_exit`. The reader and writer threads end just after, and are
+    /// never joined here.
+    ///
+    /// They end, and close the PTY, whoever still has it open (#917). A
+    /// helper that left the program's group and kept its terminal is then
+    /// hung up on, as by a terminal window that closes: its reads end and
+    /// its writes fail with `EIO`.
     ///
     /// On Unix the whole process group the child leads is stopped: it is
     /// hung up, and whatever in it outlives the hangup is killed, a helper
@@ -6767,6 +6806,9 @@ impl Drop for Terminal {
         if self.exit_status.is_none() && !self.reaped_elsewhere {
             stop_child(&mut self.child, Instant::now() + DROP_REAP_GRACE);
         }
+        // Not before the child has been stopped: on macOS its exit waits
+        // for the reader to take in what it wrote.
+        self.dropped.store(true, Ordering::SeqCst);
         #[cfg(unix)]
         if let Some(master) = &self.master {
             unblock_teardown(master.as_ref());
@@ -6810,7 +6852,8 @@ mod tests {
 
     use super::{
         cells_between, check_mouse_in_grid, check_size, history_note, paced_until, panic_detail,
-        reader_loop, EmuState, Graphics, Monitor, Responder, Scroll, ScrollChord, PACE_FROM,
+        reader_loop, EmuState, Graphics, Monitor, ReadOnly, Responder, Scroll, ScrollChord,
+        PACE_FROM,
     };
     use crate::emu::{Emulator, InputModes, KittyLoad, ModeState, MouseEncoding, Processed, Query};
     use crate::screen::{Cell, Style, TermState};
@@ -7704,7 +7747,7 @@ mod tests {
         let reader_shared = Arc::clone(&shared);
         let reader = std::thread::spawn(move || {
             reader_loop(
-                Box::new(std::io::Cursor::new(b"ready\x1b[6n".to_vec())),
+                Box::new(ReadOnly(std::io::Cursor::new(b"ready\x1b[6n".to_vec()))),
                 &reader_shared,
                 &tx,
                 &AtomicUsize::new(0),
@@ -8174,7 +8217,7 @@ mod tests {
         // (A "thread panicked" line on stderr here is the caught panic, and
         // is expected: the default hook still runs.)
         reader_loop(
-            Box::new(std::io::Cursor::new(b"first\nsecond\n".to_vec())),
+            Box::new(ReadOnly(std::io::Cursor::new(b"first\nsecond\n".to_vec()))),
             &shared,
             &replies,
             &pending,
@@ -8489,7 +8532,7 @@ mod tests {
             use std::sync::atomic::AtomicUsize;
 
             use super::super::{
-                reader_loop, EmuState, Graphics, Monitor, Responder, Vt100Emulator,
+                reader_loop, EmuState, Graphics, Monitor, ReadOnly, Responder, Vt100Emulator,
             };
 
             /// As many one-byte reads as it is given, then end of stream.
@@ -8539,7 +8582,7 @@ mod tests {
             // On this thread, as the reader thread runs it: the duplicate
             // is the loop's, and closes as the loop returns.
             reader_loop(
-                Box::new(MasterDup(Some(Reads(2, Arc::clone(&log))))),
+                Box::new(ReadOnly(MasterDup(Some(Reads(2, Arc::clone(&log)))))),
                 &shared,
                 &replies,
                 &AtomicUsize::new(0),

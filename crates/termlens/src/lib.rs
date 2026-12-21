@@ -113,6 +113,7 @@ mod emu;
 mod error;
 mod graphics;
 mod keys;
+mod output;
 mod screen;
 mod spawn;
 mod terminal;

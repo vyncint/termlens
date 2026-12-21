@@ -144,6 +144,15 @@ reads that marker.
   a screen now times out saying the screen did not hold still: wait on
   what the application shows with `wait_until`, or on frames with
   `wait_frame`. (#899)
+- Dropping a `Terminal` closes its PTY whoever still has it open. A helper
+  that left the program's process group with `setsid`, as the docs tell one
+  that must outlive the terminal to, and kept the terminal as its input or
+  output, kept the dropped terminal's two threads and two descriptors too,
+  for as long as it ran, wherever the application had turned echo off; one
+  that wrote on kept a core busy as well. The PTY is now closed within 50 ms
+  of the drop, as it was with echo on: the helper's reads end and its writes
+  fail with `EIO`. A test whose helper writes to the terminal after the drop
+  should have it write to a file. (#917)
 
 ### Fixed
 

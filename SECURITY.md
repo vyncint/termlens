@@ -12,8 +12,8 @@ What the project does continuously, enforced by required CI on every change:
 
 - **`unsafe` is confined to nine audited blocks, all Unix-only.** Four
   are single lines. `BorrowedFd::borrow_raw` borrows the PTY master's
-  descriptor, which std then duplicates, close-on-exec, into the responder
-  thread's second writer. `access(2)` resolves the program the way the PTY
+  descriptor, which std then duplicates, close-on-exec, for the reader and
+  the writer thread. `access(2)` resolves the program the way the PTY
   layer does. `kill(2)` sits behind `Terminal::signal` and `Drop`'s teardown,
   which signals the child and the process group it leads, and only while
   the child is unreaped (#714), or just after the kernel reaped it during

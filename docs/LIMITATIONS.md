@@ -466,7 +466,9 @@ CHANGELOG entry.
   the kernel has before the drop (SIGCHLD ignored), the group's id may be
   another process's. A helper still running in the group then runs on.
   Stop it before the program exits, or have it leave the group with
-  `setsid` if it is meant to outlive the terminal (#714). A program still
+  `setsid` if it is meant to outlive the terminal (#714). Its terminal does
+  not: the drop closes the PTY, as closing a terminal window does, so what
+  such a helper writes afterwards has to go elsewhere (#917). A program still
   running at the drop is the other case: where SIGCHLD is ignored, the
   drop's hang-up ends it and the kernel reaps it at once, and the group is
   killed all the same, since a member still running keeps the group's id
