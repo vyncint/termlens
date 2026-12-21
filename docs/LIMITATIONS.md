@@ -174,10 +174,14 @@ CHANGELOG entry.
   or in the middle of one, strands the second half, and so does a wide
   character whose right half lands on another's first half. The stranded
   half keeps all the attributes in force, where xterm keeps only the
-  colours. It shows in the styles only, never in the text: `東京`, `CR`,
-  `CSI 7 m`, `abc` gives `0: 0-3 reverse`, where xterm gives
-  `0: 0-2 reverse`. Catching it would mean reading the grid before every
-  character drawn.
+  colours: `東京`, `CR`, `CSI 7 m`, `abc` gives `0: 0-3 reverse`, where
+  xterm gives `0: 0-2 reverse`. The rows read the same but for one case.
+  When the right half of a wide character lands on one that ends a
+  wrapped row, the backend ends the row's soft wrap too: after
+  `abcdef東NEXT` on eight columns and `CSI 1;6 H`, `京`,
+  `Screen::row_wrapped(0)` is false and `Screen::logical_text` cuts the
+  line there, where xterm keeps it whole (#915). Catching either would
+  mean reading the grid before every character drawn.
 - **Tab stops are the application's to set.** `HTS` (`ESC H`), `TBC`
   (`CSI g`, `CSI 3 g`), `CHT` (`CSI I`) and `CBT` (`CSI Z`) all work, and a
   plain `\t` honours whatever stops are set rather than a fixed eight.

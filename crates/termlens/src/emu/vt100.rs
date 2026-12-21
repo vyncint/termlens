@@ -963,6 +963,12 @@ impl Vt100Emulator {
     /// A wide character with one column left is not drawn there: xterm's
     /// `dotext` wraps it before it calls `WriteText`, and vt100 wraps it
     /// too, so it splits nothing (#911).
+    ///
+    /// Nothing here ends the row's soft wrap in xterm, where only the
+    /// erases an application asks for do. vt100 ends it for any erase that
+    /// takes in the last column, so of a character that ends the row the
+    /// first half is drawn over with a space, which leaves no wide
+    /// character, and that one column erased (#915).
     fn erase_split_wide(&mut self, width: usize) {
         let screen = self.parser.screen();
         let (_, cols) = size(screen);
@@ -975,7 +981,12 @@ impl Vt100Emulator {
         {
             return;
         }
-        self.erase_wide(col - 1);
+        if col == cols - 1 {
+            self.feed(format!("\x1b[{col}G \x1b[{col}G").as_bytes());
+            self.in_colours("\x1b[X");
+        } else {
+            self.erase_wide(col - 1);
+        }
         self.feed(format!("\x1b[{}G", col + 1).as_bytes());
     }
 
@@ -7925,6 +7936,45 @@ mod tests {
             assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
             assert!(!s.cell(0, 0).unwrap().style().reverse, "{stream:?}: {s}");
         }
+    }
+
+    /// Drawing over the second half of a wide character that ends its row
+    /// leaves the row wrapped into the next: xterm's `WriteText` blanks the
+    /// character with `ClearInLine`, which never touches the wrap flag.
+    /// vt100 took the erase of the last column for the end of the line, and
+    /// `logical_text` cut the line there (#915). The blank still takes the
+    /// colours in force alone. On 8x3, whole and a character at a time.
+    #[test]
+    fn a_character_over_a_wide_character_that_ends_its_row_keeps_the_soft_wrap() {
+        for (then, logical) in [
+            ("\x1b[1;8HX", "abcdef XNEXT\n"),
+            ("\x1b[1;7HX", "abcdefX NEXT\n"),
+            // What joined the character first goes with it.
+            ("\x1b[1;8H\u{301}X", "abcdef XNEXT\n"),
+            // The `X` that takes the last column leaves a wrap pending, as
+            // any other character there.
+            ("\x1b[1;8HXY", "abcdef XYEXT\n"),
+        ] {
+            let stream = format!("abcdef\u{6771}NEXT{then}");
+            let (whole, bytewise) = whole_and_bytewise(3, 8, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert!(s.row_wrapped(0), "{stream:?}: {s}");
+            assert_eq!(s.logical_text(), logical, "{stream:?}: {s}");
+        }
+        for (sgr, styles) in [
+            ("\x1b[44;7m", "0: 6 bg=4; 7 bg=4 reverse"),
+            ("\x1b[44;5;9m", "0: 6 bg=4; 7 bg=4 blink strikethrough"),
+            ("\x1b[7m", "0: 7 reverse"),
+        ] {
+            let stream = format!("abcdef\u{6771}NEXT{sgr}\x1b[1;8HX\x1b[0m");
+            assert_eq!(styles_of(3, 8, &stream), styles, "{stream:?}");
+        }
+        // Drawn over the first half by the right half of a wide character,
+        // the row's wrap is ended by vt100 itself (LIMITATIONS).
+        let s = emu_with_size(3, 8, "abcdef\u{6771}NEXT\x1b[1;6H\u{4eac}".as_bytes()).snapshot();
+        assert!(!s.row_wrapped(0), "{s}");
+        assert_eq!(s.logical_text(), "abcde\u{4eac}\nNEXT\n", "{s}");
     }
 
     /// The scroll region and origin mode move the cursor as xterm's do
