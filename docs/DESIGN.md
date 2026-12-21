@@ -415,6 +415,19 @@ is deliberately no unbounded wait: a hung TUI in CI must produce a readable
 failure, not a 6-hour job timeout. On expiry the error **embeds the full
 screen dump** — a CI log alone answers "what was the app showing?".
 
+A wait looks at its deadline under the state lock, the one the reader
+applies output under, and `screen()`, `resize` and a send take it too. The
+reader takes it again as soon as it has read more, and a `Mutex` is not
+fair: the thread that just let go of it wins against one asleep on it. An
+application that kept the reader busy, on a 300x100 grid in a debug build
+with a hundred small updates a second, kept a one-second wait for up to
+fourteen (#910). So the monitor (`wait.rs`) counts the threads that want the
+state, the ones a change has just woken included, and the reader lets them
+have it first. It stands back for 5 ms at first, since a machine too busy
+to run them by then still needs its PTY drained, and for longer, up to
+80 ms, each time it has passed them over. The hand-over costs a flood of
+output 3 to 7% in a release build.
+
 - `wait_until(pred)` — re-evaluates `pred` on a fresh snapshot whenever the
   reader delivers bytes (condvar notification), with a 50ms poll cap as a
   missed-wakeup backstop. An evaluation holds the state lock the reader

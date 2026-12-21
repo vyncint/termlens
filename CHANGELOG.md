@@ -222,6 +222,13 @@ reads that marker.
   read has done the same, and the screen returned shows that frame's
   picture. An update left open, never ended or drawn across several reads,
   is waited for as before. (#907)
+- Waits, sends, `screen()` and `resize` no longer block for seconds beside
+  an application that keeps the reader busy. All of them take the lock the
+  reader applies output under, and with more output already waiting the
+  reader had it back before a thread asleep on it could run. On a 300x100
+  grid in a debug build, with a counter redrawn a hundred times a second, a
+  one-second `wait_idle` returned after 3.5 s and a `resize` after 8.5 s.
+  The reader now lets every thread that wants the lock have it first. (#910)
 
 ## [0.11.12] - 2026-12-06
 
