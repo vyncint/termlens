@@ -386,7 +386,8 @@ fn osc_shape(params: &[&[u8]], dropped: bool) -> String {
 /// console asks its host for it in the preamble every child gets, and
 /// termlens's answer is to keep sending VT. Recording it would put the
 /// console's handshake in every Windows snapshot's list (#149).
-const TRACKED_PRIVATE_MODES: &[u16] = &[9, 1000, 1002, 1003, 1005, 1006, 1015, 1004, 2026, 9001];
+const TRACKED_PRIVATE_MODES: &[u16] =
+    &[9, 12, 1000, 1002, 1003, 1005, 1006, 1015, 1004, 2026, 9001];
 
 /// DEC private modes vt100's own `decset` and `decrst` carry out. vt100
 /// hands the whole list to `unhandled_csi` for each mode in it that it
@@ -756,7 +757,7 @@ mod tests {
         assert_eq!(shapes(b"\x1b[?7l"), ["^[[?7l"]);
         // In a list, the set is honoured with the others it is set with.
         assert_eq!(shapes(b"\x1b[?7;1000h"), [] as [String; 0]);
-        assert_eq!(shapes(b"\x1b[?7;12h"), ["^[[?7;12h"]);
+        assert_eq!(shapes(b"\x1b[?7;69h"), ["^[[?7;69h"]);
     }
 
     /// vt100 hands the whole list on for each mode it declines, so a list
@@ -780,7 +781,7 @@ mod tests {
             );
         }
         // A mode nobody honours still puts its list on record.
-        assert_eq!(shapes(b"\x1b[?25;12h"), ["^[[?25;12h"]);
+        assert_eq!(shapes(b"\x1b[?25;69h"), ["^[[?25;69h"]);
         assert_eq!(shapes(b"\x1b[?7;25l"), ["^[[?7;25l"]);
     }
 

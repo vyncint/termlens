@@ -59,7 +59,7 @@ use super::MouseEncoding;
 use crate::graphics::{
     GraphicsBuilder, GraphicsCounts, GraphicsPayload, KittyControl, Placement, SixelMeter,
 };
-use crate::screen::{Clipboard, Link, MouseMode, MouseModes};
+use crate::screen::{with_cursor_blink, Clipboard, Link, MouseMode, MouseModes};
 
 /// OSC strings are captured whole (titles must not truncate), but bounded:
 /// a buggy or hostile stream must not grow memory without limit. No real
@@ -1061,6 +1061,8 @@ pub(crate) struct SeqTracker {
     /// anywhere in a multi-mode list, so scanning for it beats assuming it
     /// is the only parameter.
     csi_saw_1004: bool,
+    /// The same for 12, the blinking of the cursor.
+    csi_saw_blink: bool,
     /// Whether a completed parameter of the current CSI was `4`: insert
     /// mode, when the final byte turns out to be a plain `h` or `l`.
     csi_saw_irm: bool,
@@ -1180,8 +1182,9 @@ pub(crate) struct SeqTracker {
     /// The raw `DECSCUSR` parameter the application last asked for, or
     /// `None` while it has never asked. Kept as the parameter rather than
     /// as a decoded shape so the one place that knows what `5` means is
-    /// the accessor on `Screen`, and "never asked" stays distinguishable
-    /// from every value it could have asked for.
+    /// `screen.rs`, and "never asked" stays distinguishable from every
+    /// value it could have asked for. Mode 12 changes the blink half of it:
+    /// see [`with_cursor_blink`].
     cursor_style: Option<u8>,
     /// The intermediate byte of the current `ESC <intermediate> <final>`
     /// sequence — `(` `)` `*` `+` for a 94-character G0–G3 designation,
@@ -1325,6 +1328,7 @@ impl SeqTracker {
             csi_frame_mode_count: 0,
             csi_saw_2026: false,
             csi_saw_1004: false,
+            csi_saw_blink: false,
             csi_saw_irm: false,
             csi_saw_alternate: false,
             csi_saw_mouse: 0,
@@ -1858,7 +1862,7 @@ impl SeqTracker {
         self.mouse_encoding
     }
 
-    /// The raw `DECSCUSR` parameter last requested, `None` if never.
+    /// The cursor last asked for, `None` if never: see `cursor_style`.
     pub(crate) fn cursor_style(&self) -> Option<u8> {
         self.cursor_style
     }
@@ -2118,6 +2122,7 @@ impl SeqTracker {
         self.csi_frame_mode_count = 0;
         self.csi_saw_2026 = false;
         self.csi_saw_1004 = false;
+        self.csi_saw_blink = false;
         self.csi_saw_irm = false;
         self.csi_saw_alternate = false;
         self.csi_saw_mouse = 0;
@@ -2152,6 +2157,9 @@ impl SeqTracker {
         }
         if self.csi_param == 1004 {
             self.csi_saw_1004 = true;
+        }
+        if self.csi_param == 12 {
+            self.csi_saw_blink = true;
         }
         if self.csi_param == 4 {
             self.csi_saw_irm = true;
@@ -2384,6 +2392,13 @@ impl SeqTracker {
                 b'l' => self.focus_events = false,
                 _ => {}
             }
+        }
+
+        // DEC private mode 12, whether the cursor blinks. xterm keeps it in
+        // the field `DECSCUSR` writes (`cursor_blink_esc`), so the last of
+        // the two wins, and the shape stays as it was (#933).
+        if self.csi_prefix == b'?' && self.csi_saw_blink && matches!(b, b'h' | b'l') {
+            self.cursor_style = with_cursor_blink(self.cursor_style, b == b'h');
         }
 
         // The mouse tracking modes, kept as the set the application asked

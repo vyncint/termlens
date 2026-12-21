@@ -198,6 +198,15 @@ reads that marker.
   permanently set, whatever the application asked for with `CSI ? 7 l`:
   termlens always wraps. It answered 0, "not recognized". A test that
   expected 0 should expect 3. (#959)
+- `Screen::cursor_blink()` follows DEC private mode 12, which starts
+  (`CSI ? 12 h`) and stops (`CSI ? 12 l`) the cursor's blinking: the last
+  of it and `DECSCUSR` counts, as in xterm. `DECRQM` answers 1 or 2 for the
+  mode instead of 0, and `Screen::unsupported()` no longer lists it. An
+  ncurses program that calls `curs_set(1)` sends `CSI ? 12 l`, and could
+  not have an empty list. A test that expected `None` from
+  `cursor_blink()` for a program that sends the mode without a `DECSCUSR`
+  should expect `Some(true)` or `Some(false)`, and one that expected
+  `^[[?12l` or `^[[?12h` in the list should drop it. (#933)
 
 ### Fixed
 

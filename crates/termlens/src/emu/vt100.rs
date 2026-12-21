@@ -16,7 +16,7 @@ use crate::graphics::{
     kitty_cells, GraphicsAction, GraphicsPayload, GraphicsProtocol, GraphicsSeen, Placement,
     HISTORY,
 };
-use crate::screen::{Cell, Color, MouseMode, RowLog, Screen, Style, TermState};
+use crate::screen::{cursor_blinks, Cell, Color, MouseMode, RowLog, Screen, Style, TermState};
 use crate::Graphics;
 
 pub(crate) struct Vt100Emulator {
@@ -2769,6 +2769,9 @@ impl Emulator for Vt100Emulator {
             // Autowrap, which is always on: vt100 has no way to turn it off,
             // and a `CSI ? 7 l` is listed as unsupported.
             7 => ModeState::PermanentlySet,
+            // The blink half of the cursor's style; a cursor nobody spoke
+            // of does not blink, xterm's default (#933).
+            12 => on(cursor_blinks(self.tracker.cursor_style()) == Some(true)),
             // Tracked by termlens itself, so the state is exact — which is
             // what the honesty rule requires before answering.
             1004 => on(self.tracker.focus_events()),
@@ -7567,6 +7570,67 @@ mod tests {
         // The reset did nothing, which is what the 3 says.
         feed_all(&mut emu, b"0123456789ab");
         assert_eq!(emu.snapshot().text(), "0123456789\nab\n\n");
+    }
+
+    /// Mode 12 is the blink half of the cursor `DECSCUSR` asks for: xterm
+    /// keeps both in `cursor_blink_esc`, so the last of the two wins, and
+    /// reports the mode from there. It was listed as unsupported, which
+    /// put `CSI ? 12 l` on the list of every ncurses program that calls
+    /// `curs_set(1)`, and `cursor_blink()` kept what `DECSCUSR` had said
+    /// (#933). Whole and split at every byte.
+    #[test]
+    fn mode_12_is_the_blink_half_of_the_cursor_style() {
+        use crate::CursorShape::{Bar, Block, Default, Underline};
+        for (stream, shape, blink) in [
+            ("x", Default, None),
+            ("\x1b[1 q\x1b[?12l", Block, Some(false)),
+            ("\x1b[2 q\x1b[?12h", Block, Some(true)),
+            ("\x1b[ q\x1b[?12h", Block, Some(true)),
+            ("\x1b[ q\x1b[?12l", Block, Some(false)),
+            ("\x1b[3 q\x1b[?12l", Underline, Some(false)),
+            ("\x1b[4 q\x1b[?12h", Underline, Some(true)),
+            ("\x1b[5 q\x1b[?12l", Bar, Some(false)),
+            ("\x1b[6 q\x1b[?12h", Bar, Some(true)),
+            // The other way round, `DECSCUSR` has the last word.
+            ("\x1b[?12h\x1b[6 q", Bar, Some(false)),
+            ("\x1b[?12l\x1b[0 q", Block, Some(true)),
+            // The mode alone names no shape.
+            ("\x1b[?12h", Default, Some(true)),
+            ("\x1b[?12h\x1b[?12l", Default, Some(false)),
+            ("\x1b[?12h\x1b[7 q\x1b[8 q", Default, Some(true)),
+            // terminfo's `cnorm` and `cvvis`, and other lists.
+            ("\x1b[?12l\x1b[?25h", Default, Some(false)),
+            ("\x1b[?12;25h", Default, Some(true)),
+            ("\x1b[5 q\x1b[?25;12;1004l", Bar, Some(false)),
+            // Both resets clear it, as xterm's `ReallyReset` does.
+            ("\x1b[?12h\x1b[!p", Default, None),
+            ("\x1b[5 q\x1b[?12l\x1bc", Default, None),
+        ] {
+            for cut in 0..stream.len() {
+                let mut emu = emu_with(b"");
+                feed_all(&mut emu, &stream.as_bytes()[..cut]);
+                feed_all(&mut emu, &stream.as_bytes()[cut..]);
+                let s = emu.snapshot();
+                assert_eq!(
+                    (s.cursor_shape(), s.cursor_blink()),
+                    (shape, blink),
+                    "{stream:?} cut at {cut}"
+                );
+                assert_eq!(s.unsupported(), [], "{stream:?} cut at {cut}");
+                let set = match blink {
+                    Some(true) => ModeState::Set,
+                    _ => ModeState::Reset,
+                };
+                assert_eq!(emu.mode_state(12), set, "{stream:?} cut at {cut}");
+            }
+        }
+        // Neither SRM, which is mode 12 without the `?`, nor a shape vt100
+        // does not carry out touches it, and both are listed.
+        for (sequence, shape) in [("\x1b[12l", "^[[12l"), ("\x1b[?12 l", "^[[?12 l")] {
+            let s = emu_with(format!("\x1b[?12h{sequence}").as_bytes()).snapshot();
+            assert_eq!(s.cursor_blink(), Some(true), "{sequence:?}");
+            assert_eq!(s.unsupported(), [shape], "{sequence:?}");
+        }
     }
 
     /// ANSI-mode DECRQM answers as xterm's `do_ansi_rqm` (misc.c

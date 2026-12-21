@@ -1249,7 +1249,10 @@ is specified here next to the text format (#329). Format **1**:
   cells when retained), the wrap flags, insert mode, the unsupported
   sequences with their overflow count, the visual bells. The tracking-mode
   set keeps its four mode bits and drops any other, which no termlens
-  wrote and which `len()` counted while `iter()` never yielded it.
+  wrote and which `len()` counted while `iter()` never yielded it. The
+  cursor style is `null`, a `DECSCUSR` parameter from 0 to 6, or, where the
+  application sent mode 12 alone, 7 for the default shape blinking and 8
+  for the same steady (#933).
 
 Nothing is omitted that a `Screen` holds, which is why reading the JSON
 back gives a `Screen` that is `==` to the original where the text format

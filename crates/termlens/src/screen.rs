@@ -290,6 +290,41 @@ pub enum CursorShape {
     Bar,
 }
 
+/// The [`cursor_style`](TermState::cursor_style) of a cursor mode 12 makes
+/// blink while no `DECSCUSR` has named its shape. `DECSCUSR` pairs each
+/// shape's blinking and steady cursor, 1 and 2, 3 and 4, 5 and 6, and takes
+/// nothing above; this and [`DEFAULT_STEADY`] are one pair more, for the
+/// default shape. A termlens before #933 reads either out of a JSON file as
+/// a style it does not know: the default shape, and no word on blinking.
+const DEFAULT_BLINKING: u8 = 7;
+/// The same once mode 12 has stopped it.
+const DEFAULT_STEADY: u8 = 8;
+
+/// Whether the cursor of a [`cursor_style`](TermState::cursor_style)
+/// blinks; `None` where the application has not said.
+pub(crate) fn cursor_blinks(style: Option<u8>) -> Option<bool> {
+    match style {
+        Some(0 | 1 | 3 | 5 | DEFAULT_BLINKING) => Some(true),
+        Some(2 | 4 | 6 | DEFAULT_STEADY) => Some(false),
+        _ => None,
+    }
+}
+
+/// `style` once mode 12 has started or stopped the cursor's blinking: the
+/// same shape, and itself where it says as much already.
+pub(crate) fn with_cursor_blink(style: Option<u8>, blinks: bool) -> Option<u8> {
+    if cursor_blinks(style) == Some(blinks) {
+        return style;
+    }
+    let (blinking, steady) = match style {
+        Some(0..=2) => (1, 2),
+        Some(3..=4) => (3, 4),
+        Some(5..=6) => (5, 6),
+        _ => (DEFAULT_BLINKING, DEFAULT_STEADY),
+    };
+    Some(if blinks { blinking } else { steady })
+}
+
 /// What the emulator did not implement while producing a [`Screen`] — the
 /// view [`Screen::unsupported`] returns.
 ///
@@ -572,9 +607,12 @@ pub(crate) struct TermState {
     pub(crate) bells: u64,
     /// Whether the application enabled focus reporting (mode 1004).
     pub(crate) focus_events: bool,
-    /// The raw `DECSCUSR` parameter last requested; `None` until the
-    /// application asks. One `Option<u8>` rather than a shape and a blink
-    /// flag, because the parameter is what the application actually said.
+    /// The cursor the application asked for; `None` until it asks. The raw
+    /// `DECSCUSR` parameter, 0 to 6, rather than a shape and a blink flag,
+    /// because the parameter is what the application actually said; the
+    /// other of a shape's two once mode 12 has started or stopped its
+    /// blinking; and [`DEFAULT_BLINKING`] or [`DEFAULT_STEADY`] where the
+    /// application has sent that mode alone.
     pub(crate) cursor_style: Option<u8>,
     /// `OSC 8` hyperlinks emitted, oldest first, behind an `Arc` so a
     /// snapshot costs one refcount rather than a copy of every link.
@@ -953,28 +991,32 @@ impl Screen {
             Some(0..=2) => CursorShape::Block,
             Some(3..=4) => CursorShape::Underline,
             Some(5..=6) => CursorShape::Bar,
-            // The tracker only ever stores 0..=6; anything else would be a
-            // value it declined to interpret, and guessing a shape here is
-            // the one thing this accessor must not do.
+            // Mode 12 alone, which names no shape. The tracker stores
+            // nothing else; another value would be one it declined to
+            // interpret, and guessing a shape here is the one thing this
+            // accessor must not do.
             Some(_) => CursorShape::Default,
         }
     }
 
     /// Whether the cursor the application asked for blinks.
     ///
-    /// `None` while [`cursor_shape`](Self::cursor_shape) is
-    /// [`CursorShape::Default`]: the application never said, and the
-    /// terminal's own default rate is not ours to claim. Shape and blink
-    /// travel in one `DECSCUSR` parameter but are two independent facts —
-    /// an editor that wants a steady bar and gets a blinking one has a real
-    /// bug, and it is invisible in the grid.
+    /// An application says so in two ways, and the last one counts, as in
+    /// xterm: a `DECSCUSR` parameter, which carries the shape as well, and
+    /// DEC private mode 12, which starts (`CSI ? 12 h`) and stops
+    /// (`CSI ? 12 l`) the blinking and leaves the shape alone. ncurses
+    /// sends the mode for `curs_set`, so an application that never sent a
+    /// `DECSCUSR` can have an answer here while
+    /// [`cursor_shape`](Self::cursor_shape) is [`CursorShape::Default`].
+    ///
+    /// `None` while the application has said neither, and again after a
+    /// reset (`RIS` or `DECSTR`): the terminal's own default rate is not
+    /// ours to claim. Shape and blink are two independent facts — an editor
+    /// that wants a steady bar and gets a blinking one has a real bug, and
+    /// it is invisible in the grid.
     #[must_use]
     pub fn cursor_blink(&self) -> Option<bool> {
-        match self.state.cursor_style {
-            Some(0 | 1 | 3 | 5) => Some(true),
-            Some(2 | 4 | 6) => Some(false),
-            _ => None,
-        }
+        cursor_blinks(self.state.cursor_style)
     }
 
     /// The `OSC 8` hyperlinks the application emitted, oldest first.
@@ -3581,11 +3623,11 @@ mod tests {
             Screen::from_parts(1, 1, 0, 0, true, cells, state).to_string()
         };
         let plain = render(None);
-        for ps in 0u8..=6 {
+        for style in 0..=DEFAULT_STEADY {
             assert_eq!(
-                render(Some(ps)),
+                render(Some(style)),
                 plain,
-                "DECSCUSR {ps} changed the rendering"
+                "cursor style {style} changed the rendering"
             );
         }
         // The same claim for the other fact this release captures.
