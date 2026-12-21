@@ -1540,6 +1540,7 @@ dependencies = [
 name = "termlens-cli"
 version = "0.11.12"
 dependencies = [
+ "libc",
  "serde_json",
  "termlens",
 ]

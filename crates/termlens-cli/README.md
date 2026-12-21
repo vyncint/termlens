@@ -41,12 +41,18 @@ history and the captured images, which grow with `scrollback(n)` and
 history it declares rather than for its length.
 
 `render --out PATH` writes there instead of to stdout, and creates nothing
-when the render fails. It writes beside PATH and renames the file over it
-once whole, so a write that fails, on a full disk say, leaves a file
-already at PATH as it was; a device or a pipe is written in place. A shell
-redirect cannot promise that — `> file.svg` truncates the file before
-termlens runs, so a failed render leaves an empty image attached to the
-bug report.
+when the render fails. A file already at PATH is written into, not
+replaced, so it keeps its other names, its owner, its group and its
+permissions, an ACL among them. The part that needs new room goes first: a
+write that fails, on a full disk or at a file size limit, leaves the file
+as it was. A shell redirect cannot promise that — `> file.svg` truncates
+the file before termlens runs, so a failed render leaves an empty image
+attached to the bug report.
+
+On Unix a Ctrl-C or a `SIGTERM` in the middle of the write waits until it
+is over. Two things can still leave PATH holding some of each rendering: a
+run that is killed outright, and a full disk under a file system that puts
+every change in a new place, as btrfs and ZFS do.
 
 `inspect --cwd DIR` runs the program in `DIR`, which must already exist. A
 relative `DIR` is taken from where termlens runs, and a relative program

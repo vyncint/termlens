@@ -160,13 +160,16 @@ reads that marker.
   earlier one's for the cells they share, so `0: 0-1 bold; 1 italic`
   reads column 1 as italic only. The reader is unchanged. (#904)
 - `termlens render --out PATH` leaves a file already at PATH as it was
-  when the write fails, as `--help` and the CLI README promise. It
-  truncated PATH and then wrote, so a full disk or a file size limit left
-  the start of the new rendering where the old one had been. It now
-  writes a file beside PATH and renames it over PATH once whole, keeping
-  an existing file's permissions and replacing a symbolic link's target,
-  not the link. A device or a pipe (`/dev/stdout`), or a directory that
-  takes no new file, is written in place as before. (#904)
+  when the write fails, as `--help` and the CLI README promise, and no
+  file where there was none. It truncated PATH and then wrote, so a full
+  disk or a file size limit left the start of the new rendering where the
+  old one had been. It now writes the part past the file's end first,
+  which is the part that needs room, and cuts it off again when there is
+  none. PATH stays the same file, as before, with its links, its owner,
+  its group, its permissions and its ACL. A run past its file size limit
+  (`ulimit -f`) exits with code 2 and says so, where `SIGXFSZ` ended it,
+  and one that `SIGINT`, `SIGTERM` or `SIGHUP` ends in the middle of the
+  write finishes the write first. (#904, #912, #913, #927, #928)
 - The report action's summary says a relative artifact directory went
   unsearched whenever one is given, as its README says, not only when
   nothing at all was found (#712). A failing run that left a `.snap.new`,

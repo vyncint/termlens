@@ -31,5 +31,10 @@ doc = false
 termlens = { version = "0.11.12", path = "../termlens", default-features = false, features = ["serde"] }
 serde_json.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# Already in the tree through termlens. `render --out` holds back the signals
+# that would end it in the middle of a write.
+libc.workspace = true
+
 [lints]
 workspace = true

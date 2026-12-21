@@ -1918,84 +1918,426 @@ fn render_out_writes_the_file_and_creates_none_when_the_render_fails() -> termle
     Ok(())
 }
 
+/// An empty directory of this test's own under the system's temporary one.
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("termlens-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    dir
+}
+
+/// The names in `dir`, sorted.
+fn names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("the directory lists")
+        .map(|entry| {
+            let entry = entry.expect("an entry");
+            entry.file_name().to_string_lossy().into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// `render FORMAT --out PATH SNAP` under the smallest file size limit there
+/// is, one block: 512 bytes, or 1 KiB in some shells.
+#[cfg(unix)]
+fn render_out_at_a_size_limit(
+    format: &str,
+    path: &std::path::Path,
+    snap: &str,
+) -> std::io::Result<std::process::Output> {
+    std::process::Command::new("sh")
+        .args([
+            "-c",
+            "ulimit -f 1; exec \"$0\" render \"$1\" --out \"$2\" \"$3\"",
+            env!("CARGO_BIN_EXE_termlens"),
+            format,
+        ])
+        .arg(path)
+        .arg(snap)
+        .output()
+}
+
 /// A write that fails part way leaves the file `--out` names as it was.
 /// The file used to be truncated before the write, so a full disk or a
 /// file size limit left the start of the new rendering where the old one
-/// had been, though `--help` promises `--out` does not. The rendering now
-/// goes to a file beside it, renamed over it once whole.
+/// had been, though `--help` promises `--out` does not. Whatever the file
+/// held, and however long its name is: a name of 255 bytes, the most a file
+/// system takes, left no room for that of a file beside it (#928).
 #[test]
 #[cfg(unix)]
 fn render_out_leaves_the_file_as_it_was_when_the_write_fails() -> termlens::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     let bin = env!("CARGO_BIN_EXE_termlens");
     let snap = data("before.snap");
-    let dir =
-        std::env::temp_dir().join(format!("termlens-render-out-fails-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)?;
-    let shot = dir.join("shot.json");
-    let entries = || std::fs::read_dir(&dir).map(Iterator::count).unwrap_or(0);
-    std::fs::write(&shot, "the previous rendering\n")?;
+    let dir = scratch("render-out-fails");
     let full = Command::new(bin)
         .args(["render", "--json", &snap])
         .output()?;
-    assert!(full.stdout.len() > 4096, "longer than the limit below");
+    assert!(full.stdout.len() > 4096, "longer than the limit");
 
-    // A file size limit of one block (512 bytes, or 1 KiB in bash) with
-    // SIGXFSZ ignored: the write fails with EFBIG part way.
-    let out = Command::new("sh")
-        .args([
-            "-c",
-            "trap '' XFSZ; ulimit -f 1; exec \"$0\" render --json --out \"$1\" \"$2\"",
-            bin,
-            shot.to_str().unwrap(),
-            &snap,
-        ])
-        .output()?;
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("shot.json: "),
-        "{out:?}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&shot)?,
-        "the previous rendering\n",
-        "a failed write spoiled the file"
-    );
-    assert_eq!(entries(), 1, "a temporary file was left behind");
+    let long = "x".repeat(255);
+    for name in ["shot.json", &long] {
+        let shot = dir.join(name);
+        for old in [
+            // Shorter than the limit, between the limit and the rendering,
+            // and longer than both: past the limit nothing can be written,
+            // inside the file either.
+            "the previous rendering\n".to_owned(),
+            "old\n".repeat(700),
+            "old\n".repeat(full.stdout.len()),
+        ] {
+            std::fs::write(&shot, &old)?;
+            let out = render_out_at_a_size_limit("--json", &shot, &snap)?;
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(&format!("{name}: ")), "{out:?}");
+            assert!(
+                std::fs::read_to_string(&shot)? == old,
+                "a failed write spoiled the file of {} bytes",
+                old.len()
+            );
+            assert_eq!(names(&dir), [name], "a file was left behind");
 
-    // Whole, the rendering replaces the file, which keeps its permissions.
-    std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o640))?;
-    let out = Command::new(bin)
-        .args(["render", "--json", "--out", shot.to_str().unwrap(), &snap])
-        .output()?;
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(std::fs::read(&shot)?, full.stdout);
-    assert_eq!(
-        std::fs::metadata(&shot)?.permissions().mode() & 0o777,
-        0o640
-    );
-    assert_eq!(entries(), 1, "a temporary file was left behind");
+            // Whole, the rendering takes the file over.
+            let out = Command::new(bin)
+                .args(["render", "--json", "--out", shot.to_str().unwrap(), &snap])
+                .output()?;
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            assert!(std::fs::read(&shot)? == full.stdout, "{} bytes", old.len());
+            assert_eq!(names(&dir), [name], "a file was left behind");
+        }
+        std::fs::remove_file(&shot)?;
+    }
 
-    // A symbolic link is followed: its target is replaced, the link kept.
-    let link = dir.join("link.json");
-    std::os::unix::fs::symlink("shot.json", &link)?;
-    std::fs::write(&shot, "the previous rendering\n")?;
-    let out = Command::new(bin)
-        .args(["render", "--json", "--out", link.to_str().unwrap(), &snap])
-        .output()?;
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
-    assert_eq!(std::fs::read(&shot)?, full.stdout);
-
-    // A device is written in place, as before: nothing can sit beside it.
+    // A device is written as the rendering comes: it has no old contents.
     let out = Command::new(bin)
         .args(["render", "--json", "--out", "/dev/null", &snap])
         .output()?;
     assert_eq!(out.status.code(), Some(0), "{out:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A write that fails where there was no file leaves none, under its own
+/// name or another (#927). The limit's signal, `SIGXFSZ`, ended the run
+/// before it could clean up. Through a symbolic link that points nowhere,
+/// what goes is the file made, and the link stays.
+#[test]
+#[cfg(unix)]
+fn render_out_leaves_no_file_when_the_write_fails() -> termlens::Result<()> {
+    let dir = scratch("render-out-none");
+    // Each is longer than 1 KiB.
+    for format in ["--svg", "--json"] {
+        let out = render_out_at_a_size_limit(format, &dir.join("shot"), &data("before.snap"))?;
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("shot: "),
+            "{out:?}"
+        );
+        assert_eq!(names(&dir), [""; 0]);
+    }
+
+    let link = dir.join("link");
+    std::os::unix::fs::symlink("nowhere-yet", &link)?;
+    let out = render_out_at_a_size_limit("--json", &link, &data("before.snap"))?;
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(names(&dir), ["link"]);
+    assert_eq!(std::fs::read_link(&link)?.to_str(), Some("nowhere-yet"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The file `--out` names stays the same file: only its contents change. A
+/// new file renamed over it took its permissions and nothing else, so a
+/// second name kept the old rendering, and the group became the caller's
+/// own (#912).
+#[test]
+#[cfg(unix)]
+fn render_out_keeps_the_links_group_and_permissions_of_the_file() -> termlens::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::process::Command;
+    let dir = scratch("render-out-keeps");
+    let shot = dir.join("shot.txt");
+    std::fs::write(&shot, "the previous rendering\n")?;
+    let render = |path: &std::path::Path| -> std::io::Result<()> {
+        let out = Command::new(env!("CARGO_BIN_EXE_termlens"))
+            .args(["render", "--text", "--out", path.to_str().unwrap()])
+            .arg(data("before.snap"))
+            .output()?;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(std::fs::read_to_string(path)?.starts_with("size: 30x4"));
+        Ok(())
+    };
+
+    let second = dir.join("second-name.txt");
+    std::fs::hard_link(&shot, &second)?;
+    std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o640))?;
+    // Another of the caller's groups than the one a new file here would get,
+    // where there is one that the system lets the caller hand a file to.
+    let groups = Command::new("id").arg("-G").output()?;
+    let gid = std::fs::metadata(&shot)?.gid();
+    String::from_utf8_lossy(&groups.stdout)
+        .split_whitespace()
+        .filter_map(|group| group.parse().ok())
+        .find(|&group: &u32| {
+            group != gid && std::os::unix::fs::chown(&shot, None, Some(group)).is_ok()
+        });
+    let before = std::fs::metadata(&shot)?;
+
+    render(&shot)?;
+    let after = std::fs::metadata(&shot)?;
+    assert_eq!(after.nlink(), 2, "the second name was cut off");
+    assert_eq!(std::fs::read(&second)?, std::fs::read(&shot)?);
+    assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+    assert_eq!(after.permissions().mode() & 0o7777, 0o640);
+
+    // A symbolic link is followed: its target is written, the link kept.
+    let link = dir.join("link.txt");
+    std::os::unix::fs::symlink("shot.txt", &link)?;
+    std::fs::write(&shot, "the previous rendering\n")?;
+    render(&link)?;
+    assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
+    assert_eq!(names(&dir), ["link.txt", "second-name.txt", "shot.txt"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The ACL of the file `--out` names, and its other extended attributes,
+/// are what they were (#912). A new file had none of them, so the owning
+/// group gained the write access that only the ACL's mask showed in the
+/// mode; and in a directory with a default ACL the new file brought that
+/// one along, which let a group read a file that had no ACL.
+#[test]
+#[cfg(target_os = "linux")]
+fn render_out_keeps_the_acl_and_attributes_of_the_file() -> termlens::Result<()> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// `None` where the file has no such attribute.
+    fn attribute(path: &Path, name: &CStr) -> Option<Vec<u8>> {
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut value = vec![0u8; 1024];
+        // SAFETY: both names are C strings, and `value` is written up to the
+        // length given with it.
+        #[allow(unsafe_code)]
+        let len = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+            )
+        };
+        value.truncate(usize::try_from(len).ok()?);
+        Some(value)
+    }
+    /// Whether the file system took it.
+    fn set(path: &Path, name: &CStr, value: &[u8]) -> bool {
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: both names are C strings, and `value` is read up to the
+        // length given with it.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        };
+        rc == 0
+    }
+    /// `user::rw-`, `group::r--`, `group:4242:rw-`, `mask::rw-`,
+    /// `other::r--` as Linux keeps it: a version, then a tag, a permission
+    /// and an id for each entry (`posix_acl_xattr.h`).
+    fn acl() -> Vec<u8> {
+        const NO_ID: u32 = u32::MAX;
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, permission, id) in [
+            (0x01u16, 6u16, NO_ID),
+            (0x04, 4, NO_ID),
+            (0x08, 6, 4242),
+            (0x10, 6, NO_ID),
+            (0x20, 4, NO_ID),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(permission.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        acl
+    }
+    const ACCESS: &CStr = c"system.posix_acl_access";
+    const NOTE: &CStr = c"user.note";
+
+    let dir = scratch("render-out-acl");
+    let render = |path: &Path| -> std::io::Result<()> {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_termlens"))
+            .args(["render", "--text", "--out", path.to_str().unwrap()])
+            .arg(data("before.snap"))
+            .output()?;
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(std::fs::read_to_string(path)?.starts_with("size: 30x4"));
+        Ok(())
+    };
+
+    let noted = dir.join("noted.txt");
+    std::fs::write(&noted, "the previous rendering\n")?;
+    if set(&noted, NOTE, b"mine") {
+        render(&noted)?;
+        assert_eq!(attribute(&noted, NOTE).as_deref(), Some(&b"mine"[..]));
+    }
+
+    // The rest is for a file system with ACLs, as those of Linux are but
+    // for a few in containers.
+    let shared = dir.join("shared.txt");
+    std::fs::write(&shared, "the previous rendering\n")?;
+    if set(&shared, ACCESS, &acl()) {
+        render(&shared)?;
+        assert_eq!(attribute(&shared, ACCESS), Some(acl()));
+    }
+
+    let private = dir.join("private.txt");
+    std::fs::write(&private, "the previous rendering\n")?;
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o640))?;
+    if set(&dir, c"system.posix_acl_default", &acl()) {
+        render(&private)?;
+        assert_eq!(attribute(&private, ACCESS), None, "the directory's ACL");
+        let mode = std::fs::metadata(&private)?.permissions().mode();
+        assert_eq!(mode & 0o7777, 0o640);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A screen whose JSON takes a debug build long enough to write that a test
+/// can look at the file, or end the run, in the middle.
+fn slow_to_write(dir: &std::path::Path) -> std::path::PathBuf {
+    let snap = dir.join("large.snap");
+    let rows = ["ab".repeat(100), String::new()].join("\n").repeat(200);
+    std::fs::write(&snap, format!("size: 200x200  cursor: 0,0\n{rows}")).expect("the screen");
+    snap
+}
+
+/// A rendering written over a private file is in that file and in no other.
+/// It went to a file beside it first, made with the default mode, where any
+/// user who could reach the directory could read it (#913).
+#[test]
+fn render_out_puts_the_rendering_in_no_other_file() -> termlens::Result<()> {
+    let inputs = scratch("render-out-private-in");
+    let snap = slow_to_write(&inputs);
+    let dir = scratch("render-out-private");
+    let shot = dir.join("shot.json");
+    std::fs::write(&shot, "the previous rendering\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let mut render = std::process::Command::new(env!("CARGO_BIN_EXE_termlens"))
+        .args(["render", "--json", "--out"])
+        .args([&shot, &snap])
+        .spawn()?;
+    let mut seen = std::collections::BTreeSet::new();
+    let status = loop {
+        seen.extend(names(&dir));
+        if let Some(status) = render.try_wait()? {
+            break status;
+        }
+    };
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["shot.json"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&shot)?.permissions().mode();
+        assert_eq!(mode & 0o7777, 0o600);
+    }
+    for dir in [inputs, dir] {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    Ok(())
+}
+
+/// A run that `SIGTERM` ends in the middle of the write leaves the file whole
+/// and nothing beside it (#927). It finishes the write first: the file held
+/// some of each rendering otherwise, and the one renamed over it stayed
+/// behind under its own name.
+///
+/// Whoever starts a run with the signal blocked, which a program inherits,
+/// has it blocked for the whole of the run: it does not end it at all.
+#[test]
+#[cfg(unix)]
+fn render_out_finishes_the_write_a_signal_finds_it_in() -> termlens::Result<()> {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let inputs = scratch("render-out-signal-in");
+    let snap = slow_to_write(&inputs);
+    let dir = scratch("render-out-signal");
+    let shot = dir.join("shot.json");
+    let old = "the previous rendering\n";
+    let whole = std::process::Command::new(env!("CARGO_BIN_EXE_termlens"))
+        .args(["render", "--json"])
+        .arg(&snap)
+        .output()?;
+    for blocked in [false, true] {
+        std::fs::write(&shot, old)?;
+        let mut render = std::process::Command::new(env!("CARGO_BIN_EXE_termlens"));
+        render
+            .args(["render", "--json", "--out"])
+            .args([&shot, &snap]);
+        if blocked {
+            // SAFETY: the hook runs between fork and exec, where the three
+            // calls it makes are allowed, on a set of its own.
+            #[allow(unsafe_code)]
+            unsafe {
+                render.pre_exec(|| {
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, libc::SIGTERM);
+                    libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                    Ok(())
+                });
+            }
+        }
+        let mut render = render.spawn()?;
+        // The write is under way once the file has grown, or another is
+        // there.
+        let started = std::time::Instant::now();
+        while std::fs::metadata(&shot)?.len() <= old.len() as u64 && names(&dir).len() == 1 {
+            assert!(started.elapsed().as_secs() < 60, "the write never began");
+            std::thread::yield_now();
+        }
+        // SAFETY: `kill` takes two integers. The child has not been waited
+        // for, so its id is still its own.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::kill(render.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let status = render.wait()?;
+        // A machine slow to get here may find the write over, and the run
+        // too.
+        let ended = status.signal() == Some(libc::SIGTERM) && !blocked;
+        assert!(ended || status.success(), "blocked {blocked}: {status:?}");
+        assert_eq!(names(&dir), ["shot.json"]);
+        let written = std::fs::read(&shot)?;
+        assert!(
+            written == whole.stdout || (written == old.as_bytes() && !blocked),
+            "blocked {blocked}: {} bytes, not the {} of the rendering",
+            written.len(),
+            whole.stdout.len()
+        );
+    }
+    for dir in [inputs, dir] {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     Ok(())
 }
 
