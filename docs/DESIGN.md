@@ -661,7 +661,7 @@ is.
   and more turns are less.
 
   How long the application paused must not depend on the reader. So while
-  a wait watches, it takes in all there is, up to 64 KB, before it applies
+  a wait watches, it takes in all there is, up to 16 KB, before it applies
   any of it, and again (`poll`, with no time to wait) behind every 512
   bytes it applies and every look that held it up (`intake.rs`). Each piece
   of output is then known to have come after the last time there was none,

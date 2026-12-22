@@ -10596,13 +10596,17 @@ mod tests {
             assert_eq!(state.snapshot().row_text(0).trim_end(), "\u{e9}");
         }
 
-        /// The reader is not kept from applying what it has by an application
+        /// The reader does not read far ahead of the screen, however an
+        /// application that never pauses writes: what a wait finds still is
+        /// handed back once what the reader holds has been applied, and may be
+        /// long gone by then. Nor is it kept from applying what it has by one
         /// that writes a byte at a time, and so always has one more when the
-        /// reader looks. It took in 64 KB of them first, which left the screen
-        /// a fifth of a second behind.
+        /// reader looks.
         #[test]
-        fn a_byte_at_a_time_does_not_keep_the_reader_from_applying() {
+        fn the_screen_is_not_far_behind_output_without_a_pause() {
             struct Bytes {
+                at_once: usize,
+                left: usize,
                 taken: usize,
                 applied: Arc<AtomicUsize>,
                 ahead: Arc<AtomicUsize>,
@@ -10618,35 +10622,40 @@ mod tests {
                 }
 
                 fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                    if self.taken == 2000 {
-                        return Ok(0);
-                    }
-                    self.taken += 1;
+                    let read = self.at_once.min(self.left).min(buf.len());
+                    buf[..read].fill(7);
+                    self.left -= read;
+                    self.taken += read;
                     let ahead = self.taken - self.applied.load(Ordering::SeqCst);
                     self.ahead.fetch_max(ahead, Ordering::SeqCst);
-                    buf[0] = 7;
-                    Ok(1)
+                    Ok(read)
                 }
             }
 
-            let applied = Arc::new(AtomicUsize::new(0));
-            let ahead = Arc::new(AtomicUsize::new(0));
-            let shared = state_of(Box::new(CountingEmulator {
-                inner: Box::new(Vt100Emulator::new(4, 20, 0, 0, false)),
-                snapshots: Arc::default(),
-                applied: Arc::clone(&applied),
-                pace: std::time::Duration::ZERO,
-            }));
-            look_at(&shared);
-            let output = Bytes {
-                taken: 0,
-                applied,
-                ahead: Arc::clone(&ahead),
-            };
-            read_out(output, &shared);
-            assert_eq!(shared.lock().bytes_read, 2000);
-            let ahead = ahead.load(Ordering::SeqCst);
-            assert!(ahead < 20, "{ahead} bytes ahead of the screen");
+            // The most is a full queue and, not in it any more, the piece being
+            // applied.
+            for (at_once, all, most) in [(1, 2000, 19), (4095, 200_000, 24 * 1024)] {
+                let applied = Arc::new(AtomicUsize::new(0));
+                let ahead = Arc::new(AtomicUsize::new(0));
+                let shared = state_of(Box::new(CountingEmulator {
+                    inner: Box::new(Vt100Emulator::new(4, 20, 0, 0, false)),
+                    snapshots: Arc::default(),
+                    applied: Arc::clone(&applied),
+                    pace: std::time::Duration::ZERO,
+                }));
+                look_at(&shared);
+                let output = Bytes {
+                    at_once,
+                    left: all,
+                    taken: 0,
+                    applied,
+                    ahead: Arc::clone(&ahead),
+                };
+                read_out(output, &shared);
+                assert_eq!(shared.lock().bytes_read, all as u64);
+                let ahead = ahead.load(Ordering::SeqCst);
+                assert!(ahead <= most, "{at_once} at once: {ahead} bytes ahead");
+            }
         }
 
         /// The screen a terminal goes on showing inside an update has the

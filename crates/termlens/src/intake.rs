@@ -15,9 +15,13 @@ use crate::wait::{Monitor, Taken};
 /// How much one read takes in, at most.
 pub(crate) const READ_AT_ONCE: usize = 8192;
 
-/// How much is taken in ahead of what is applied, for a stillness wait: more
-/// than a PTY holds, so that only output that goes on and on fills it.
-const READ_AHEAD: usize = 64 * 1024;
+/// How much is taken in ahead of what is applied, for a stillness wait: about
+/// as much again as a PTY holds, 14 to 22 KB on Linux. With more the screen
+/// is far behind output that never pauses: what a wait found still with 64 KB
+/// to go was gone for a tenth of a second when that had been applied, in a
+/// debug build. With less the application's pauses are known too late: with
+/// 8 KB there an unchanging 200x50 page drawn every 8 ms did not settle.
+const READ_AHEAD: usize = 16 * 1024;
 
 /// How much is applied between two looks for more, for a stillness wait: half
 /// a millisecond's work in a debug build, which is little beside a pause

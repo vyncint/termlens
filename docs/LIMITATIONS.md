@@ -243,7 +243,7 @@ CHANGELOG entry.
     spare.
   - A picture shown for less than 2 ms between longer showings of another
     is not a change: 1 ms of `A` and 49 ms of `B`, in turn, settle on `B`.
-    Nor is one that came and went while more than 64 KB of output from
+    Nor is one that came and went while more than 16 KB of output from
     before it was still to be applied.
   - An unchanging screen whose repaints keep the reader busy for more than
     three tenths of the time may not settle: in a debug build, 200 KB every
