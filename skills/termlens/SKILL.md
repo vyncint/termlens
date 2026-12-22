@@ -58,9 +58,9 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
 
 - **A `Screen` is one consistent instant.** Every accessor on it reads the
   same snapshot; two `screen()` calls are two instants.
-- **Every wait is deadline-bounded** (5 s by default) and **every failure
-  embeds the screen**, so a timeout in CI shows what the application was
-  displaying. There is no unbounded wait, on purpose.
+- **Every wait is deadline-bounded** (5 s by default) and **every failed
+  wait carries the screen**, so a timeout in CI shows what the application
+  was displaying. There is no unbounded wait, on purpose.
 - **Nothing sleeps.** The reader thread drains continuously; waits wake on
   new output. This is what makes the tests fast when green and readable
   when red.
@@ -586,13 +586,14 @@ directory (see §9b).
 | `t.send_str("quit\n")` | `t.send_str("quit")?; t.send(Key::Enter)?;` |
 | `t.wait_frame(…)` against a ratatui app | `t.snapshot_after(…)` unless the app emits synchronized updates |
 | `t.click(3, 4)?` as the first thing after spawn | `t.wait_until(\|s\| s.mouse_mode() != MouseMode::None)?;` first |
+| `t.send(Key::Enter)?` as the first thing after spawn | `t.wait_until(\|s\| s.contains("> Alpha"))?;` first — until the app has set raw mode, Enter arrives as Ctrl+J, Backspace is lost and Ctrl+C kills it (Linux, macOS) |
 | `t.resize(100, 30)?; t.wait_until(\|s\| s.contains("Ready"))?;` | `t.resize_and_wait(100, 30, \|s\| s.contains("Ready"))?;` — the plain wait passes on the old screen, which has the new size at once, and this one waits for the app to draw again; on Windows name what only the new layout has, since ConPTY repaints the old screen after a resize |
 | `t.resize(100, 30)?` right after the first screen | a key with a visible effect first: `t.send(Key::Char('j'))?; t.wait_until(\|s\| s.contains("> Beta"))?;` — an app that does not look for events yet never hears of the resize |
 | `let s = t.resize_and_wait(100, 30, \|s\| s.contains("100x30"))?; insta::assert_snapshot!(s);` | `t.resize(100, 30)?; termlens::assert_screen_snapshot!(t, after = \|s\| s.contains("100x30"));` — the first screen with the new size can be half drawn |
 | `.timeout(Duration::from_secs(60))` to stop a flake | find the race (rules 2 and 3); use `_for` on the one slow step |
 | `insta::assert_snapshot!(t.screen().text())` | `insta::assert_snapshot!(t.screen())` or `.with_styles()` |
 | `assert!(t.screen().contains("done"))` after the app printed a lot | `t.screen().full_text().contains("done")` — it scrolled |
-| `.unwrap()` everywhere in a `fn test()` | `-> termlens::Result<()>` and `?`, so the failure prints the screen |
+| `.unwrap()` everywhere in a `fn test()` | `-> termlens::Result<()>` and `?` — the same message and screen, and helpers chain (rule 9) |
 | a test that never quits the app | send the quit key, `wait_exit()?`, assert `!alternate_screen()` |
 | `INSTA_UPDATE=always cargo test` | `cargo insta review`, and read every diff |
 

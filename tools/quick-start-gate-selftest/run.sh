@@ -6,15 +6,17 @@
 # the wrong blocks, or none, and it can run them and call the outcome good.
 # Each case below gives it a README of its own.
 #
-#   - it takes the first shell block and the block under each file name, and
-#     no other: not one above the name, one in another language, or one in
-#     another section
+#   - it takes the first shell block, the block under each file name and the
+#     code of the table, and no other: not one above the name, one in another
+#     language, or one in another section
 #   - a section that names no file for the test fails, and so does a README
 #     without the section
 #   - a first run that is green fails: the page says that it is red
-#   - a test that stays red with its snapshot accepted fails
+#   - a page that prints another screen than the first run finds fails
+#   - a test that stays red with its snapshot accepted fails, and so does a
+#     row of the table that does not compile
 #
-# The last two follow the page for real, so they need a toolchain and the
+# The last four follow the page for real, so they need a toolchain and the
 # network, as the gate does.
 #
 # Usage: tools/quick-start-gate-selftest/run.sh
@@ -57,7 +59,9 @@ printf '%s\n' \
   '```sh' 'cargo new hello' '```' '' \
   '`src/main.rs`, the program:' '' '```text' 'another language' '```' '' '```rust' 'the program' '```' '' \
   '`tests/screen.rs`, the test:' '' '```rust' 'the test' '```' '' '```rust' 'one more' '```' '' \
-  '## Next' '' '```sh' 'cargo test' '```' > "$scratch/README.md"
+  '**The first `cargo test` is red.**' '' '```text' 'the screen' '```' '' \
+  '| To | Write |' '| --- | --- |' '| a row | `one(\|s\| s)?;`<br>`two()?;` |' '| no code | a word |' '| the next | `three()?` |' '' \
+  '## Next' '' '| a row | `elsewhere()?;` |' '' '```sh' 'cargo test' '```' > "$scratch/README.md"
 got=0
 QUICK_START_EXTRACT_ONLY=1 "$gate" "$scratch/README.md" > "$scratch/out.log" 2>&1 || got=$?
 taken="$(sed -n 's/^quick start under //p' "$scratch/out.log")"
@@ -65,8 +69,9 @@ gate_tmp="$taken"
 label='it takes the blocks under the names, and no other'
 if [ "$got" -ne 0 ] || [ -z "$taken" ]; then
   fail "$label" "exit $got, expected 0"
-elif [ "$(cat "$taken/commands" "$taken/main.rs" "$taken/screen.rs")" != "$(printf '%s\n' 'cargo new hello' 'the program' 'the test')" ]; then
-  cat "$taken/commands" "$taken/main.rs" "$taken/screen.rs" >> "$scratch/out.log"
+elif [ "$(cd "$taken" && cat commands main.rs screen.rs screen.txt && grep '?;$' rows.rs)" != \
+  "$(printf '%s\n' 'cargo new hello' 'the program' 'the test' 'the screen' '    one(|s| s)?;' '    two()?;' '    let _ = three()?;')" ]; then
+  (cd "$taken" && cat commands main.rs screen.rs screen.txt rows.rs) >> "$scratch/out.log"
   fail "$label" 'it took something else'
 else
   ok "$label"
@@ -91,8 +96,12 @@ refuses 'a README without the section fails' 'the section has no block for comma
 export QUICK_START_TARGET_DIR="$scratch/target"
 edit '/assert_screen_snapshot!(t, after = |s| s.contains("Hello, Ada!"))/d'
 refuses 'a first run that is green fails' 'cargo test is green the first time, and not red'
+edit 's/^1: 0-10 fg=2 bold$/1: 0-10 fg=2/'
+refuses 'a page that prints another screen fails' 'the page prints another screen'
 edit 's/assert!(status.success(), "{status}")/assert!(!status.success(), "{status}")/'
 refuses 'a test that stays red fails' 'cargo test is red with the snapshot accepted, and not green'
+edit 's/args(\["--demo"\])/arguments(["--demo"])/'
+refuses 'a row of the table that does not compile fails' 'cargo test is red with the rows of the table, and not green'
 
 [ "$status" -eq 0 ] && echo 'quick-start gate selftest: PASS'
 exit "$status"

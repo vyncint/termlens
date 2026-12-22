@@ -316,10 +316,11 @@ macro_rules! assert_screen_snapshot {
 /// ```
 ///
 /// The test has to be in a file under `tests/`, not in `src/`, and in the
-/// package the program belongs to: only there does Cargo say where the
-/// program is, in `CARGO_BIN_EXE_<name>`. Anywhere else, and for a
-/// misspelled name, this is a compile error that says so. The examples above
-/// are not compiled as doctests for the same reason.
+/// package the program belongs to: Cargo says where the program is, in
+/// `CARGO_BIN_EXE_<name>`, only to integration tests and benchmarks.
+/// Anywhere else, and for a misspelled name, this is a compile error that
+/// says so. The examples above are not compiled as doctests for the same
+/// reason.
 /// To spawn a program that is not one of your own binaries, or with
 /// different defaults, use [`Terminal::builder`] directly — the macro adds
 /// nothing else.

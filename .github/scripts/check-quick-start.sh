@@ -7,10 +7,12 @@
 #
 #   - it runs the commands of the section's shell block, and puts the block
 #     under each file name into that file;
-#   - the first `cargo test` has to be red and show the screen it found, and
-#     the second one, with that snapshot accepted, green;
+#   - the first `cargo test` has to be red and show the screen it found, the
+#     one that the page prints, and the second one, with that snapshot
+#     accepted, green;
 #   - with another colour in the program it has to be red again, for the
 #     style alone, and with another text it has to show the whole screen;
+#   - the lines of the table under the section have to compile;
 #   - the two mistakes that `termlens::bin!` explains, the test in `src/` and
 #     a name no program has, have to give that explanation and not Cargo's
 #     (#1016).
@@ -31,7 +33,8 @@ readme="${1:-$root/README.md}"
 [ -f "$readme" ] || { echo "::error::$readme does not exist"; exit 1; }
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+# On Windows a program that has only just ended can still hold a file.
+trap 'rm -rf "$tmp" || true' EXIT
 
 fail() {
   echo "::error::quick start: $1"
@@ -56,7 +59,21 @@ block() {
 block '' sh > "$tmp/commands"
 block '`src/main.rs`' rust > "$tmp/main.rs"
 block '`tests/screen.rs`' rust > "$tmp/screen.rs"
-for part in commands main.rs screen.rs; do
+block 'The first `cargo test` is red' text > "$tmp/screen.txt"
+# `| <what for> | <code> |`: a function around the code of each row. A row is
+# lines that end in `;`, or one expression.
+awk '
+  { sub(/\r$/, "") }
+  /^## / { section = ($0 == "## Quick start"); next }
+  !section || !/^\| .* \| `.*` \|$/ { next }
+  {
+    gsub(/\\\|/, "\001"); sub(/^\| [^|]* \| `/, ""); sub(/` \|$/, "")
+    gsub(/\001/, "|"); gsub(/`<br>`/, "\n    ")
+    if (!/;$/) $0 = "let _ = " $0 ";"
+    printf "#[allow(dead_code)]\nfn row%d(t: &mut termlens::Terminal) -> termlens::Result<()> {\n    %s\n    let _ = t;\n    Ok(())\n}\n", ++rows, $0
+  }
+' "$readme" > "$tmp/rows.rs"
+for part in commands main.rs screen.rs screen.txt rows.rs; do
   [ -s "$tmp/$part" ] || fail "the section has no block for $part"
 done
 if [ -n "${QUICK_START_EXTRACT_ONLY:-}" ]; then
@@ -108,7 +125,17 @@ for new in "$project"/tests/snapshots/*.snap.new; do
   found=$((found + 1))
 done
 [ "$found" = 1 ] || fail "the first run left $found new snapshots, and not one" "$tmp/log"
+# The screen is what follows the header, which ends at the second `---`.
+awk '{ sub(/\r$/, "") } header == 2 { print } /^---$/ { header++ }' \
+  "$project"/tests/snapshots/*.snap > "$tmp/found.txt"
+diff "$tmp/screen.txt" "$tmp/found.txt" > "$tmp/log" ||
+  fail "the page prints another screen (<) than the first run finds (>)" "$tmp/log"
+echo '  ok    the screen is the one that the page prints'
 tests green 'with the snapshot accepted'
+
+(echo 'use termlens::Key;' && cat "$tmp/rows.rs") > "$project/tests/rows.rs"
+tests green 'with the rows of the table'
+rm "$project/tests/rows.rs"
 
 program '1;32m' '1;31m'
 tests red 'with another colour' '0-10 fg=2 bold' '0-10 fg=1 bold'

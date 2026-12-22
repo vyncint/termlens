@@ -46,10 +46,13 @@ false`.
 One small program and its test, from an empty folder:
 
 ```sh
-cargo new hello && cd hello
-cargo add --dev termlens insta
-cargo install cargo-insta        # once: it shows and accepts snapshots
+cargo new hello
+cd hello
+cargo add --dev termlens
+cargo install cargo-insta
 ```
+
+The last line is needed once: `cargo insta` shows snapshots and accepts them.
 
 `src/main.rs`, the program:
 
@@ -98,9 +101,13 @@ What is your name? Ada
 Hello, Ada!
 
 
+
 styles:
 1: 0-10 fg=2 bold
 ```
+
+Rows and columns count from 0: the cursor is in row 2, column 0, and in row 1
+the columns 0 to 10 have colour 2, which is green, and are bold.
 
 If that is what you want to see, accept it with `cargo insta review`. From
 then on `cargo test` is green, and it turns red when the screen changes.
@@ -117,18 +124,30 @@ flowchart LR
   f --> c
 ```
 
+If the text that the test waits for is gone, the wait itself fails and shows
+the screen, and there is no snapshot to review. Correct the text in the test,
+or the program.
+
 What you will need next:
 
 | To | Write |
 | --- | --- |
-| press a key and wait for its effect | `t.send(Key::Down)?;`<br>`t.wait_until(\|s\| s.contains("> Second"))?;` |
+| press a key and wait for its effect | `t.wait_until(\|s\| s.contains("> First"))?;`<br>`t.send(Key::Down)?;`<br>`t.wait_until(\|s\| s.contains("> Second"))?;` |
 | give the program arguments | `termlens::bin!("hello", args(["--demo"]))?` |
 | use another size, and set a variable | `termlens::bin!("hello", size(120, 40), env("NO_COLOR", "1"))?` |
 | test a program that is not in your package | `termlens::Terminal::builder().arg("--version").spawn("git")?` |
 
-`bin!` starts the program in a terminal of 80 columns and 24 rows, without
-the variables of your own shell, and gives every wait five seconds. Builder
-calls after the name change any of that.
+- **Wait for the program's first screen before you send the first key.** Until
+  the program has set up its terminal, keys go wrong on Linux and macOS: Enter
+  arrives as Ctrl+J, Backspace is lost, and Ctrl+C ends the program.
+- **`bin!` starts the program in a terminal of 80 columns and 24 rows and gives
+  every wait five seconds.** Any method of the builder can follow the name, such
+  as `timeout(Duration::from_secs(20))` or `current_dir("demo")`.
+- **`bin!` keeps your own variables away from the program.** It sees `TERM`,
+  `SHELL` and what you set with `env`, so no `PATH` and no `HOME`.
+  `Terminal::builder()` passes your variables on unless you call `env_clear()`.
+- **A test may end while the program is still running.** The program is stopped
+  with it.
 
 Optional features: `decode` (inline images as pixels), `regex` (patterns over
 screen rows), `serde` (a `Screen` as JSON). `insta` is on by default and
@@ -201,7 +220,7 @@ carries the screen, at the deadline or as soon as the program has ended.
 | `wait_stable(quiet)` | no cell, cursor or size change for `quiet`; returns the screen | settling after a resize, or without a predicate |
 | `resize_and_wait(cols, rows, pred)` | after the resize, the application has drawn (a printable character, or a changed cell) and `pred` holds; returns that screen | a resize: on Linux and macOS the old screen, still on the grid at the new size, cannot satisfy it, and output that draws nothing (a cursor hide, a query) does not count; on Windows ConPTY repaints the old screen after the resize, so name what only the new layout has |
 | `wait_idle(quiet)` | no **bytes** for `quiet`, not mid-sequence, no update open | output silence is itself the fact; a heuristic, and documented as one |
-| `wait_exit()` | the process ended; returns its `ExitStatus` | the end of every test |
+| `wait_exit()` | the process ended; returns its `ExitStatus` | the end of a test in which the program quits |
 
 **To test a resize**, first show that the application is listening: press a
 key and wait for its effect. With crossterm, an application hears of a new
