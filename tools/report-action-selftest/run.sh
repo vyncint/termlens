@@ -40,6 +40,10 @@
 #     test name gives: each is shown whole, and its renderings, counter and
 #     suffix included, fit in 255 bytes, cut and hashed past that, so the
 #     artifact holds them and the count has them (#808)
+#   - the action used three times in one job, with one RUNNER_TEMP: each
+#     use's artifact holds its own screens and no other's, and a use that
+#     found none has an empty one (#948); and the upload step takes the
+#     directory the render step names
 #
 # Root reads a chmod 000 directory anyway, so as root the first two cases
 # cannot fail and are skipped by name rather than passed.
@@ -108,15 +112,19 @@ unreadable() {
 
 # `expect <label> <grep pattern …>`: the step, run in the current case's
 # workspace, exits 0, prints as many `::warning` commands as `warns` says,
-# and its summary holds every pattern.
+# and its summary holds every pattern. `uploaded` is then the directory it
+# gave the upload step.
 expect() {
   label=$1
   shift
   : > "$rt/summary.md"
+  : > "$rt/output"
   got=0
   (cd "$ws" && RUNNER_TEMP="$rt" GITHUB_STEP_SUMMARY="$rt/summary.md" \
+    GITHUB_OUTPUT="$rt/output" \
     TERMLENS_ARTIFACT_DIR="$env_dir" ARTIFACT_DIR_INPUT="$input" \
     ARTIFACT_NAME=termlens-report bash -c "$body") > "$rt/out.log" 2>&1 || got=$?
+  uploaded="$(sed -n 's/^renderings=//p' "$rt/output")"
   if [ "$got" -ne 0 ]; then
     printf '  FAIL  %-58s exit %s, expected 0\n' "$label" "$got" >&2
     sed 's/^/        /' "$rt/out.log" "$rt/summary.md" >&2
@@ -233,10 +241,10 @@ expect "a file name with a newline is one entry, escaped" \
   "<code>$artifacts/weird&#10;&lt;b&gt;&amp;&quot;name.txt</code>"
 verbatim "  holding its screen verbatim" 1 "$odd"
 label="  and its artifact file has a name upload-artifact accepts"
-if [ -f "$rt/termlens-report/1-weird__b_&_name.txt.svg" ]; then
+if [ -f "$uploaded/1-weird__b_&_name.txt.svg" ]; then
   printf '  ok    %-58s\n' "$label"
 else
-  printf '  FAIL  %-58s artifact holds: %s\n' "$label" "$(ls "$rt/termlens-report")" >&2
+  printf '  FAIL  %-58s artifact holds: %s\n' "$label" "$(ls "$uploaded")" >&2
   status=1
 fi
 if ! grep -Fq "rendered 1 screen(s)" "$rt/out.log"; then
@@ -329,10 +337,10 @@ verbatim "  holding the first four screens verbatim" 4 \
   "$artifacts/big-1.screen.txt" "$artifacts/big-2.screen.txt" \
   "$artifacts/big-3.screen.txt" "$artifacts/big-4.screen.txt"
 label="  and the artifact holds all six"
-if [ "$(ls "$rt/termlens-report" | grep -c '[.]svg$')" -eq 6 ]; then
+if [ "$(ls "$uploaded" | grep -c '[.]svg$')" -eq 6 ]; then
   printf '  ok    %-58s\n' "$label"
 else
-  printf '  FAIL  %-58s artifact holds: %s\n' "$label" "$(ls "$rt/termlens-report")" >&2
+  printf '  FAIL  %-58s artifact holds: %s\n' "$label" "$(ls "$uploaded")" >&2
   status=1
 fi
 
@@ -390,7 +398,7 @@ expect "a name near 255 bytes is shown whole" \
   "SVG and HTML renderings of each are in the \`termlens-report\` artifact."
 label="  and its renderings fit, cut and apart past 255 bytes"
 cut="app__$(printf '%0195d' 0 | tr 0 x)"
-names="$(ls "$rt/termlens-report")"
+names="$(ls "$uploaded")"
 too_long="$(printf '%s\n' "$names" | awk 'length($0) > 255')"
 if [ "$(printf '%s\n' "$names" | grep -c .)" -eq 6 ] && [ -z "$too_long" ] \
   && [ "$(printf '%s\n' "$names" | grep -Ec "^[0-9]-${cut}-[0-9a-f]{8}[.]svg\$")" -eq 2 ] \
@@ -407,6 +415,55 @@ if grep -Fq "rendered 3 screen(s), 3 of them into the step summary" "$rt/out.log
   printf '  ok    %-58s\n' "$label"
 else
   printf '  FAIL  %-58s %s\n' "$label" "$(tail -1 "$rt/out.log")" >&2
+  status=1
+fi
+
+# The step wrote into one directory below RUNNER_TEMP and never emptied it,
+# so the second use in a job uploaded the first one's screens as its own,
+# next to a summary that did not list them (#948).
+workspace twice
+mkdir -p "$artifacts/unit" "$artifacts/e2e"
+printf 'a screen\n' > "$artifacts/unit/unit-one.txt"
+printf 'a screen\n' > "$artifacts/unit/unit-two.txt"
+printf 'a screen\n' > "$artifacts/e2e/e2e.txt"
+# `holds <label> <file …>`: the last use's artifact has these files alone.
+holds() {
+  label=$1
+  shift
+  want="$(printf '%s\n' "$@")"
+  if [ -d "$uploaded" ] && [ "$(ls "$uploaded")" = "$want" ]; then
+    printf '  ok    %-58s %s\n' "$label" "$(printf '%s' "$want" | tr '\n' ' ')"
+  else
+    printf '  FAIL  %-58s artifact holds: %s\n' "$label" "$(ls "$uploaded" 2>&1 | tr '\n' ' ')" >&2
+    status=1
+  fi
+}
+input="$artifacts/unit"
+expect "the first use of the action in a job" "unit-one.txt" "unit-two.txt"
+first="$uploaded"
+holds "  uploads its screens" 1-unit-one.txt.html 1-unit-one.txt.svg \
+  2-unit-two.txt.html 2-unit-two.txt.svg
+input="$artifacts/e2e"
+expect "the second use, with an artifact directory of its own" "e2e.txt"
+holds "  uploads its own screens alone" 1-e2e.txt.html 1-e2e.txt.svg
+input="$artifacts/none"
+expect "a third use, that finds nothing" "the failures left no screen behind"
+holds "  uploads nothing" ""
+uploaded="$first"
+holds "  and leaves the first one's as they were" 1-unit-one.txt.html \
+  1-unit-one.txt.svg 2-unit-two.txt.html 2-unit-two.txt.svg
+
+label="the upload step takes the directory the render step names"
+if awk '
+  /^    - / { render = 0 }
+  /^    - name: Render the screens into the summary$/ { render = 1 }
+  render && /^      id: render$/ { named = 1 }
+  /^        path: / { path = $0; sub(/^ *path: */, "", path) }
+  END { exit !(named && path == "${{ steps.render.outputs.renderings }}") }
+' "$action"; then
+  printf '  ok    %-58s\n' "$label"
+else
+  printf '  FAIL  %-58s\n' "$label" >&2
   status=1
 fi
 

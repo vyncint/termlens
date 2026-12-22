@@ -72,6 +72,7 @@ runs:
         esac
 
     - name: Render the screens into the summary
+      id: render
       shell: bash
       env:
         ARTIFACT_DIR_INPUT: ${{ inputs.artifact-dir }}
@@ -79,10 +80,14 @@ runs:
       run: |
         set -euo pipefail
         dir="${ARTIFACT_DIR_INPUT:-${TERMLENS_ARTIFACT_DIR:-${RUNNER_TEMP}/termlens}}"
-        out="${RUNNER_TEMP}/termlens-report"
+        # A directory of its own for each use of the action in a job: one
+        # shared by all, never emptied, put the first use's screens into the
+        # second's artifact (#948). Below RUNNER_TEMP and not mktemp's own
+        # choice, a /tmp that on Windows only Git Bash understands.
+        out="$(mktemp -d "${RUNNER_TEMP}/termlens-report.XXXXXX")"
+        echo "renderings=${out}" >> "$GITHUB_OUTPUT"
         # Working files stay out of $out, which is uploaded as the artifact.
-        work="${RUNNER_TEMP}/termlens-report-work"
-        mkdir -p "$out" "$work"
+        work="$(mktemp -d "${RUNNER_TEMP}/termlens-report-work.XXXXXX")"
         termlens() { "${RUNNER_TEMP}/termlens-cli/bin/termlens" "$@"; }
 
         # `cargo test` runs each test binary in its package's directory, so
@@ -264,5 +269,5 @@ runs:
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ inputs.name }}
-        path: ${{ runner.temp }}/termlens-report
+        path: ${{ steps.render.outputs.renderings }}
         if-no-files-found: ignore

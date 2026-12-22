@@ -310,6 +310,12 @@ reads that marker.
   the command, nor the report action's README, this file and five others,
   so a broken link there went unseen, and a published README stays as it
   is until the next release. No link in them is broken today. (#947)
+- The report action can be used more than once in a job. Each use rendered
+  into the same directory, `$RUNNER_TEMP/termlens-report`, which nothing
+  emptied, so the second use's artifact held the first one's screens too,
+  next to a summary that did not list them. Each use has a directory of
+  its own now. `.snap.new` files are still searched for in the whole
+  workspace every time, as the action's README now says. (#948)
 
 ## [0.11.12] - 2026-12-06
 
