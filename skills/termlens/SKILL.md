@@ -587,8 +587,10 @@ directory (see §9b).
 - `termlens::assert_screen_snapshot!(t)` settles the terminal (100 ms of
   stillness) and snapshots **with styles**; `(t, after = |s| …)` waits for
   the predicate first; `(t, styles = false)` for text only; `(&screen)`
-  for a `Screen` already in hand; `(t, @"…")` inline. Through the `insta`
-  termlens re-exports, so no separate `insta` dev-dependency is needed.
+  for a `Screen` already in hand. Append `@""` to any of these forms for
+  an inline snapshot, e.g. `(t, after = |s| s.contains("Ready"), styles = false, @"")`.
+  The macro uses the `insta` termlens re-exports, so no separate `insta`
+  dev-dependency is needed.
 - With the `serde` feature, `insta::assert_json_snapshot!(screen)` records
   the structured form and takes insta's redactions per field.
 - Volatile content (a clock, a PID, a spinner) breaks whole-screen
