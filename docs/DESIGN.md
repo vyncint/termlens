@@ -266,8 +266,9 @@ on Linux hides it.** In raw (non-canonical) mode, which is the mode of every
 application that reads its replies, a write into a full terminal input queue
 blocks, on Linux as on macOS: the stuck replies stay in our writer, so they
 are counted, and the next wait's error names them. Measured on Linux 7.0, a
-raw-mode application that never read took about 2,300 six-byte replies
-(13.8 KB) before the write blocked, and once it did read, every reply
+raw-mode application that never read took 1,800 to 3,200 six-byte replies
+(11 to 19 KB) before its queue was full, the fewest where each came in by
+itself, or 19,499 bytes of one long send; and once it did read, every reply
 arrived. In canonical mode Linux's `n_tty` driver instead *discards* input
 once its buffer (`N_TTY_BUF_SIZE`, 4 KB) is full: the write succeeds, the
 kernel throws the bytes away, and nothing distinguishes that from delivery.

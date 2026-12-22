@@ -18,7 +18,7 @@ mod common;
 
 /// ~1000 cursor-position queries generate ~6 KB of replies from a child
 /// that never reads its input: past macOS's tty input queue, though within
-/// the ~13.8 KB Linux takes in raw mode (see `docs/DESIGN.md` §1).
+/// the 11 KB or more Linux takes in raw mode (see `docs/DESIGN.md` §1).
 fn flood() -> termlens::Result<Terminal> {
     let queries = r"\e[6n".repeat(1000);
     common::spawn_emit(
@@ -63,7 +63,7 @@ fn a_child_that_never_reads_its_replies_cannot_wedge_the_drain() {
 /// terminal input queue **blocks**, on Linux as on macOS, so the replies are
 /// visibly stuck in our writer and counted. But how much the queue holds
 /// differs: this flood's ~6 KB overflows macOS's, while Linux's raw-mode
-/// queue takes about 13.8 KB, so there nothing is stuck and nothing is
+/// queue takes 11 KB or more, so there nothing is stuck and nothing is
 /// named. (In canonical mode Linux's `n_tty` **discards** what does not fit
 /// its 4 KB buffer, and that loss is invisible.) The assertion is scoped to
 /// where this flood overflows the queue.

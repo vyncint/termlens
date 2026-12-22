@@ -370,15 +370,15 @@ CHANGELOG entry.
 
 - **A reply the terminal's own input queue cannot hold may not arrive.**
   termlens no longer drops answers of its own accord, but the tty input
-  queue is small (~1 KB on macOS; on Linux, about 13.8 KB in raw mode and
-  4 KB in canonical mode), so an application that asks thousands of
-  questions without reading has to read as it asks — as it would against a
-  real terminal. In raw mode, the mode of an application that reads its
-  replies, a full queue blocks the write on both platforms, and the replies
-  stuck behind it are counted and named in the next wait's error. Only a
-  canonical-mode application on Linux loses replies silently: there the
-  kernel discards what does not fit, so that loss is undetectable and goes
-  unreported.
+  queue is small (~1 KB on macOS; on Linux, 11 to 20 KB in raw mode,
+  depending on how the input comes in, and 4 KB in canonical mode), so an
+  application that asks thousands of questions without reading has to read
+  as it asks — as it would against a real terminal. In raw mode, the mode
+  of an application that reads its replies, a full queue blocks the write
+  on both platforms, and the replies stuck behind it are counted and named
+  in the next wait's error. Only a canonical-mode application on Linux
+  loses replies silently: there the kernel discards what does not fit, so
+  that loss is undetectable and goes unreported.
 - **Off Linux and macOS a line prompt is edited by bytes** (Unix). The
   terminal driver erases a whole character only with `IUTF8` set on the
   PTY, which `libc` does not have for illumos, so Backspace after a typed
