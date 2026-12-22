@@ -997,6 +997,99 @@ fn a_motion_with_two_buttons_held_reports_the_lower_one() -> termlens::Result<()
     Ok(())
 }
 
+/// A press, a move to each cell on the way and a release send what `drag`
+/// sends, with nothing else held and with another button held. `drag`
+/// looked at no button but its own, so with the left held a right drag
+/// reported `34`, a right-button motion, where xterm and the separate calls
+/// report the lower-numbered button that is down (#963).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
+)]
+fn a_drag_sends_what_its_separate_calls_send() -> termlens::Result<()> {
+    use termlens::MouseButton::{Left, Middle, Right};
+    use termlens::MouseChord;
+
+    let cases: [(Option<MouseChord>, MouseChord, &str); 6] = [
+        (None, Left.into(), "E[<0;3;3ME[<32;4;3ME[<32;5;3ME[<0;5;3m"),
+        (
+            None,
+            Right.ctrl(),
+            "E[<18;3;3ME[<50;4;3ME[<50;5;3ME[<18;5;3m",
+        ),
+        (
+            Some(Left.into()),
+            Right.into(),
+            "E[<2;3;3ME[<32;4;3ME[<32;5;3ME[<2;5;3m",
+        ),
+        // The dragged button is the lower one.
+        (
+            Some(Right.into()),
+            Middle.into(),
+            "E[<1;3;3ME[<33;4;3ME[<33;5;3ME[<1;5;3m",
+        ),
+        // The motions carry the modifiers of the button they report.
+        (
+            Some(Middle.shift()),
+            Right.ctrl(),
+            "E[<18;3;3ME[<37;4;3ME[<37;5;3ME[<18;5;3m",
+        ),
+        // The button held is the one dragged: pressed again as written.
+        (
+            Some(Left.shift()),
+            Left.into(),
+            "E[<0;3;3ME[<32;4;3ME[<32;5;3ME[<0;5;3m",
+        ),
+    ];
+    for (held, dragged, wire) in cases {
+        let at = format!("{held:?} held, {dragged:?} dragged");
+        let count = wire.len().to_string();
+        // The press of the button held is 9 bytes.
+        let skip = held.map_or("0", |_| "9");
+        let mut t = util::spawn_emit(
+            Terminal::builder().timeout(Duration::from_secs(10)),
+            &[
+                "--raw-mode",
+                "--raw",
+                r"\e[?1002h\e[?1006h",
+                "READY",
+                "--skip",
+                skip,
+                "NL",
+                "--read",
+                &count,
+                "NL",
+                "--read",
+                &count,
+                " WIRE-EOF",
+                "--wait",
+            ],
+        )?;
+        t.wait_until(|s| s.contains("READY"))?;
+        if let Some(button) = held {
+            t.mouse_down(button, 1, 1)?;
+        }
+        t.drag(dragged, 2, 2, 4, 2)?;
+        t.mouse_down(dragged, 2, 2)?;
+        t.mouse_move(3, 2)?;
+        t.mouse_move(4, 2)?;
+        t.mouse_up(dragged, 4, 2)?;
+        t.wait_until(|s| s.contains("WIRE-EOF"))?;
+
+        let screen = t.screen();
+        assert_eq!(screen.row_text(1).trim_end(), wire, "drag, {at}");
+        assert_eq!(
+            screen.row_text(2).trim_end(),
+            format!("{wire} WIRE-EOF"),
+            "by hand, {at}"
+        );
+        t.send(Key::Enter)?;
+        assert!(t.wait_exit()?.success(), "{at}");
+    }
+    Ok(())
+}
+
 /// With no tracking mode in force, a move, a press and a release are each
 /// refused as `click` is: bytes the application never asked for would be
 /// read as keys.

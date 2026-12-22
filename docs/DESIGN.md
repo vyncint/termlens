@@ -1554,7 +1554,8 @@ release send the bytes `drag` sends. With several buttons held, the code is
 the lowest-numbered one's, left before middle before right, as xterm picks
 it (`FirstBitN` over the buttons it holds, in `button.c`): reporting the
 one pressed last turned a left drag into a right drag the moment the right
-button went down as well.
+button went down as well. `drag` counts the buttons `mouse_down` holds in
+the same way (#963).
 
 **Focus events** (`ESC [ I` / `ESC [ O`) follow the same mode-aware contract
 as the mouse: sent only when the application enabled mode 1004, refused with

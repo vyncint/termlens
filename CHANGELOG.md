@@ -224,6 +224,13 @@ reads that marker.
   terminal sends nothing. A test that clicks after such a reset gets an
   error now, `mouse_mode()` is `None`, and the reset is not on the list.
   Setting 1001 stays on it. (#962)
+- `Terminal::drag` reports its motions with the lowest-numbered button that
+  is down, as `mouse_move` does and as xterm does. It looked at its own
+  button only, so with the left button held by `mouse_down` a right drag
+  sent right-button motions. A drag with nothing else held sends the bytes
+  it always sent. A test of a drag begun while a lower-numbered button is
+  held should expect motions of that button; the press and the release are
+  the dragged button's, as before. (#963)
 
 ### Fixed
 

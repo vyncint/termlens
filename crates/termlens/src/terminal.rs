@@ -4125,6 +4125,10 @@ impl Terminal {
     /// drawing surface painting each crossed cell, a selection highlighting
     /// incrementally, a drag that has to cross a pane edge to register.
     ///
+    /// The motion reports name this button, or a lower-numbered one that
+    /// [`mouse_down`](Self::mouse_down) holds meanwhile, as those of
+    /// [`mouse_move`](Self::mouse_move) do.
+    ///
     /// What actually reaches the application depends on what it asked
     /// for, as always. Under button-event or any-event tracking
     /// (`?1002`/`?1003`) the motion reports are included; under plain
@@ -4183,9 +4187,18 @@ impl Terminal {
             // *along* the path: a drawing surface painting each crossed
             // cell, a selection highlighting incrementally, a drag that has
             // to cross a pane edge to register. A motion report is the
-            // button code plus 32.
+            // button code plus 32, and the button is the lowest-numbered one
+            // down, as `mouse_move` reports it: this one, or one a
+            // `mouse_down` still holds (#963).
+            let lowest = self.mouse_held.iter().fold(chord, |lowest, held| {
+                if held.button.code() < lowest.button.code() {
+                    *held
+                } else {
+                    lowest
+                }
+            });
             for (col, row) in cells_between(from, to) {
-                bytes.extend(self.mouse_report(&modes, chord.code() + 32, col, row, true)?);
+                bytes.extend(self.mouse_report(&modes, lowest.code() + 32, col, row, true)?);
             }
         }
         bytes.extend(self.mouse_report(&modes, chord.code(), to.0, to.1, false)?);
