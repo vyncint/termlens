@@ -930,3 +930,27 @@ fn short_waits_after_the_exit_see_the_terminal_close() -> termlens::Result<()> {
     }
     panic!("two seconds of short waits after the exit never saw the terminal close");
 }
+
+/// The end of the program ends a wait for quiet, whose quiet time can be
+/// far longer than the rest of the test. On Windows, where nothing but the
+/// exit says so, `wait_idle` and `wait_stable` slept through the whole quiet
+/// time before they looked for it (#950).
+#[test]
+fn an_exit_ends_a_wait_for_quiet_before_the_quiet_time_is_over() -> termlens::Result<()> {
+    let quiet = Duration::from_secs(20);
+    for wait in ["wait_idle", "wait_stable"] {
+        let mut t = common::spawn_emit(Terminal::builder(), &["done"])?;
+        let started = Instant::now();
+        if wait == "wait_idle" {
+            t.wait_idle_for(quiet, quiet * 2)?;
+        } else {
+            let screen = t.wait_stable_for(quiet, quiet * 2)?;
+            assert!(screen.contains("done"), "{screen}");
+        }
+        // The program ends at once, and Windows gives its output half a
+        // second more.
+        let took = started.elapsed();
+        assert!(took < quiet / 2, "{wait} took {took:?}");
+    }
+    Ok(())
+}

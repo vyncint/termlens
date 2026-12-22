@@ -56,6 +56,16 @@ const DRAIN_GRACE: Duration = Duration::from_millis(500);
 /// terminal closing.
 const EXIT_CLOSES_THE_TERMINAL: bool = cfg!(windows);
 
+/// How long a wait for quiet sleeps at most while nothing changes. An EOF
+/// wakes it, as all output does. An exit wakes nobody: where that is what
+/// closes the terminal it has to be looked for, as every other wait does
+/// from tick to tick, and not only once the quiet time is over (#950).
+const QUIET_SLEEP: Duration = if EXIT_CLOSES_THE_TERMINAL {
+    POLL_CAP
+} else {
+    Duration::MAX
+};
+
 /// Watches the child from inside a wait, on the platform where nothing
 /// else will say it is gone: once it is reaped and [`DRAIN_GRACE`] has
 /// passed with the terminal still open, the terminal is marked closed and
@@ -5578,6 +5588,7 @@ impl Terminal {
             } else {
                 POLL_CAP
             }
+            .min(QUIET_SLEEP)
             .min(deadline - now)
             .max(Duration::from_millis(1));
             guard = self.shared.wait_timeout(guard, sleep);
@@ -5959,6 +5970,7 @@ impl Terminal {
                     .filter(|sleep| !sleep.is_zero())
                     .min()
                     .unwrap_or(POLL_CAP)
+                    .min(QUIET_SLEEP)
                     .min(until(deadline));
                 self.shared.wait_timeout(guard, sleep.max(at_least))
             };

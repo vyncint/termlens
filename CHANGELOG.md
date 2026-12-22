@@ -206,6 +206,11 @@ reads that marker.
   wait could be offered; with a recorder attached it still builds
   every one. `screen()` during such a flood waited 4.4 s at the median
   and now waits 0.37 s. (#900)
+- On Windows `wait_idle` and `wait_stable` notice that the program has
+  exited half a second after it did, as the other waits do. They looked for
+  it only once their quiet time was over, so with one longer than half a
+  second they returned late, or timed out where they return `Ok` on Unix.
+  (#950)
 - A `wait_frame` that times out counts as gone "before a wait could see
   them" only the frames that no wait was offered. After a wait that timed
   out itself the next one counted every frame since the last one returned
