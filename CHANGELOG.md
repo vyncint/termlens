@@ -256,6 +256,12 @@ reads that marker.
   hang-up reached is left running. A drop with a helper that ignores the
   hang-up takes the whole 200 ms, and off Linux a job in a process group
   of its own is still not waited for, nor killed. (#920)
+- `spawn` of a path to a named pipe fails at once and says what the path
+  is. It never returned: when the system refuses a program, `spawn` looks
+  into the file for a `#!` line to say why, and opening a named pipe waits
+  for a writer. Every other spawn and drop in the process waited with it.
+  A socket, or anything else that is no regular file, is named too, where
+  the error read "Permission denied". (#951)
 
 ## [0.11.12] - 2026-12-06
 

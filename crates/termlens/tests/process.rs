@@ -264,6 +264,55 @@ fn a_program_with_a_directory_part_that_cannot_run_names_the_os_s_reason() -> te
     Ok(())
 }
 
+/// A path to a named pipe is refused at once, and the error says what the
+/// path is (#951). `execve` refuses one with `EACCES`, and `spawn` looked
+/// into the file for a `#!` line to explain that: opening a pipe waits for a
+/// writer, so it never returned, and every other spawn and drop in the
+/// process waited with it for the lifecycle lock. A pipe without its execute
+/// bits gets there only by a name such as `sub/pipe`.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_is_refused_at_once_and_named_as_one() -> termlens::Result<()> {
+    let dir = helper_dir("named-pipe")?;
+    std::fs::create_dir_all(dir.join("sub"))?;
+    let absolute = dir.join("absolute");
+    for (mode, pipe, program) in [
+        ("755", "absolute", absolute.as_path()),
+        ("755", "dotted", std::path::Path::new("./dotted")),
+        ("755", "sub/runnable", std::path::Path::new("sub/runnable")),
+        ("644", "sub/plain", std::path::Path::new("sub/plain")),
+    ] {
+        let pipe = dir.join(pipe);
+        let made = std::process::Command::new("mkfifo")
+            .args(["-m", mode])
+            .arg(&pipe)
+            .status()?;
+        assert!(made.success(), "mkfifo: {made}");
+        let (done, outcome) = std::sync::mpsc::channel();
+        let (at, name) = (dir.clone(), program.to_owned());
+        std::thread::spawn(move || {
+            let spawned = Terminal::builder().current_dir(at).spawn(&name);
+            let _ = done.send(spawned.map(drop).map_err(|error| error.to_string()));
+        });
+        // A spawn that hangs would never answer, so how long this waits only
+        // has to be more than a busy machine takes to answer.
+        let Ok(outcome) = outcome.recv_timeout(Duration::from_secs(20)) else {
+            // Opening the other end lets go of the spawn, and of the lock
+            // every other test in this binary needs.
+            let _ = std::fs::OpenOptions::new().write(true).open(&pipe);
+            panic!("the spawn of {} did not return", program.display());
+        };
+        let given = outcome.expect_err("a named pipe is no program");
+        assert!(
+            given.contains("cannot execute") && given.ends_with("it is a named pipe"),
+            "{}, mode {mode}: {given}",
+            program.display()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// A child that ignores the hang-up is gone all the same once `drop`
 /// returns: it gets the hang-up's grace, then SIGKILL. `drop` now stops the
 /// child itself, outside the lifecycle lock (#589), and must still not

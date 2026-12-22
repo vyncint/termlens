@@ -367,10 +367,13 @@ own spawn fails that test instead of drifting apart from this one.
 The error names the culprit where the kernel's errno would point at the
 wrong file. `ENOENT` for a script that is plainly there means a missing
 `#!` interpreter, which is named. For a binary it means a missing loader.
-`EACCES` from an interpreter that cannot be run names the interpreter. A
-failure before the exec, such as a NUL in an argument or a directory that
-cannot be entered, reads as std reports it, with the directory named in the
-second case.
+`EACCES` from an interpreter that cannot be run names the interpreter.
+`EACCES` for a path that is not a regular file says what the path is, a
+directory (#839) or a named pipe, and such a path is never opened to look
+for a `#!` line: opening a named pipe waits for a writer, and the spawn
+holds the lifecycle lock (#951). A failure before the exec, such as a NUL
+in an argument or a directory that cannot be entered, reads as std reports
+it, with the directory named in the second case.
 
 Reporting the exec has a price. std's `spawn` now returns only once the
 exec has happened, so a spawn holds the lifecycle lock about a quarter of a

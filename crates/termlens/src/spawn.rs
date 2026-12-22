@@ -80,7 +80,7 @@ mod unix {
     use std::ffi::{CString, OsStr, OsString};
     use std::io::{self, Read};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     use std::os::unix::process::CommandExt;
     use std::path::{Component, Path, PathBuf};
     use std::process::Command;
@@ -318,19 +318,15 @@ mod unix {
                      is its #! interpreter or its dynamic loader"
                 ),
             },
-            // execve(2) refuses a directory with `EACCES`, not `EISDIR`, and
-            // "Permission denied" sends the reader to a mode `chmod +x`
-            // cannot fix. Say what the PTY layer says for `./dir` and `/usr`:
-            // it is a directory (#839).
-            Some(libc::EACCES) if program.is_dir() => {
-                format!("cannot execute {shown}: it is a directory")
-            }
-            Some(libc::EACCES) => match interpreter(program) {
-                Ok(Some(interpreter)) if !runnable(dir, &interpreter) => format!(
-                    "cannot execute {shown}: its #! interpreter {interpreter:?} is not an \
-                     executable file"
-                ),
-                _ => format!("cannot execute {shown}: {error}"),
+            Some(libc::EACCES) => match no_regular_file(program) {
+                Some(kind) => format!("cannot execute {shown}: it is {kind}"),
+                None => match interpreter(program) {
+                    Ok(Some(interpreter)) if !runnable(dir, &interpreter) => format!(
+                        "cannot execute {shown}: its #! interpreter {interpreter:?} is not \
+                         an executable file"
+                    ),
+                    _ => format!("cannot execute {shown}: {error}"),
+                },
             },
             Some(
                 libc::ENOENT
@@ -343,6 +339,26 @@ mod unix {
                 | libc::ENAMETOOLONG,
             ) => format!("cannot execute {shown}: {error}"),
             _ => error.to_string(),
+        }
+    }
+
+    /// What `file` is, if it is there and not a regular file, the one kind
+    /// execve(2) runs. It refuses the others with `EACCES`, a directory
+    /// included (not `EISDIR`), and "Permission denied" sends the reader to
+    /// a mode `chmod +x` cannot fix (#839). Nor is there a `#!` line to look
+    /// for in one: opening a named pipe waits for a writer (#951).
+    fn no_regular_file(file: &Path) -> Option<&'static str> {
+        let kind = std::fs::metadata(file).ok()?.file_type();
+        if kind.is_file() {
+            None
+        } else if kind.is_dir() {
+            Some("a directory")
+        } else if kind.is_fifo() {
+            Some("a named pipe")
+        } else if kind.is_socket() {
+            Some("a socket")
+        } else {
+            Some("not a regular file")
         }
     }
 
@@ -366,7 +382,12 @@ mod unix {
     /// cannot be read, which may be either.
     fn interpreter(file: &Path) -> io::Result<Option<PathBuf>> {
         let mut head = Vec::with_capacity(512);
-        std::fs::File::open(file)?
+        // Without waiting, should a named pipe have taken the file's place
+        // since it was looked at: this runs under the lifecycle lock (#951).
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(file)?
             .take(512)
             .read_to_end(&mut head)?;
         let Some(rest) = head.strip_prefix(b"#!") else {
