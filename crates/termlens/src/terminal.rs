@@ -8992,9 +8992,9 @@ mod tests {
             }
         }
 
-        // A reply of 600 bytes, past the opening.
+        // A reply longer than a piece, past the opening.
         let opening: usize = OPENING.iter().sum();
-        let reply = format!("\x1bP1+r{}\x1b\\", "ab".repeat(296));
+        let reply = format!("\x1bP1+r{}\x1b\\", "a".repeat(WRITE_CHUNK));
         let text = "x".repeat(opening) + &reply + &"x".repeat(1000);
         let ends = piece_ends(&burst_of([text.into_bytes()]));
         assert!(ends.contains(&opening) && ends.contains(&(opening + reply.len())));

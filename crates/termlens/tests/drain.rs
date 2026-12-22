@@ -402,7 +402,9 @@ fn a_send_behind_another_says_how_much_is_ahead_of_it() -> termlens::Result<()> 
                 .and_then(|head| head.rsplit(' ').next())
                 .and_then(|n| n.parse().ok())
                 .unwrap_or_else(|| panic!("no count of the bytes ahead: {what}"));
-            assert!((N / 2..N).contains(&ahead), "{ahead} of {N}: {what}");
+            // All of them on macOS, whose queue is full with the first piece,
+            // and a piece counts once it is in.
+            assert!((N / 2..=N).contains(&ahead), "{ahead} of {N}: {what}");
         }
         other => panic!("the key waits behind the string: {other:?}"),
     }
