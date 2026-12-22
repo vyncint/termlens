@@ -237,6 +237,11 @@ reads that marker.
   up, says so. It said that the application "is not reading its input",
   while it read 50 KB of it. An application that does not read is named as
   before, and one reply is no longer "1 terminal replies". (#942)
+- `click`, `drag`, `mouse_move`, `mouse_down`, `mouse_up`, `scroll` and
+  their `_with` forms no longer build a snapshot of the whole grid to
+  check the position against its size. Each built one, under the lock the
+  reader needs, when anything had been drawn since the last: at 1000x1000
+  in a debug build a click took half a second. (#945)
 
 ## [0.11.12] - 2026-12-06
 

@@ -2105,10 +2105,11 @@ impl EmuState {
     }
 
     /// The grid's size as `(cols, rows)`, as a snapshot reports it, without
-    /// building one: a snapshot copies every cell, and `record` and `resize`
-    /// built one under this lock to read two numbers, 600 ms at 1000x1000
-    /// in a debug build. Once the emulator has panicked it is never called
-    /// again (#211), and the size is the frozen screen's.
+    /// building one: a snapshot copies every cell, and `record`, `resize`
+    /// and every mouse call (#945) built one under this lock to read two
+    /// numbers, 600 ms at 1000x1000 in a debug build. Once the emulator has
+    /// panicked it is never called again (#211), and the size is the frozen
+    /// screen's.
     fn size(&self) -> (u16, u16) {
         if self.emu_panic.is_some() {
             if let Some((_, screen)) = &self.snapshot_cache {
@@ -4564,7 +4565,7 @@ impl Terminal {
             MouseMode::Press => true,
             MouseMode::PressRelease | MouseMode::ButtonMotion | MouseMode::AnyMotion => false,
         };
-        let (cols, rows) = self.screen().size();
+        let (cols, rows) = self.shared.lock().size();
         check_mouse_in_grid(col, row, cols, rows)?;
         // X10 reports the button alone: xterm sends no key state in that
         // mode, so a modifier on the wire is one the application could
@@ -4640,7 +4641,7 @@ impl Terminal {
             MouseMode::PressRelease => false,
             MouseMode::ButtonMotion | MouseMode::AnyMotion => true,
         };
-        let (cols, rows) = self.screen().size();
+        let (cols, rows) = self.shared.lock().size();
         let from = (from_col, from_row);
         let to = (to_col, to_row);
         // Endpoints only — see the Errors section above.
@@ -4739,7 +4740,7 @@ impl Terminal {
             }
             (MouseMode::ButtonMotion, Some(_)) | (MouseMode::AnyMotion, _) => {}
         }
-        let (cols, rows) = self.screen().size();
+        let (cols, rows) = self.shared.lock().size();
         check_mouse_in_grid(col, row, cols, rows)?;
         // A motion report is the button code plus 32, and with no button
         // held the code is 3, the one a release carries: xterm's `BtnCode`.
@@ -4793,7 +4794,7 @@ impl Terminal {
                 chord.code()
             }
         };
-        let (cols, rows) = self.screen().size();
+        let (cols, rows) = self.shared.lock().size();
         check_mouse_in_grid(col, row, cols, rows)?;
         let bytes = self.mouse_report(&modes, code, col, row, true)?;
         self.mouse_held.retain(|held| held.button != chord.button);
@@ -4834,7 +4835,7 @@ impl Terminal {
             }
             MouseMode::PressRelease | MouseMode::ButtonMotion | MouseMode::AnyMotion => {}
         }
-        let (cols, rows) = self.screen().size();
+        let (cols, rows) = self.shared.lock().size();
         check_mouse_in_grid(col, row, cols, rows)?;
         let bytes = self.mouse_report(&modes, chord.code(), col, row, false)?;
         self.mouse_held.retain(|held| held.button != chord.button);
@@ -4904,7 +4905,7 @@ impl Terminal {
             }
             MouseMode::PressRelease | MouseMode::ButtonMotion | MouseMode::AnyMotion => {}
         }
-        let (cols, rows) = self.screen().size();
+        let (cols, rows) = self.shared.lock().size();
         check_mouse_in_grid(col, row, cols, rows)?;
         // Wheel events are presses only; there is no release.
         let bytes = self.mouse_report(&modes, chord.code(), col, row, true)?;
@@ -7873,6 +7874,51 @@ mod tests {
         );
         drop(recorder);
         assert_eq!(t.screen().size(), (60, 14));
+        Ok(())
+    }
+
+    /// Nor does a mouse call, which needs the size to check its position
+    /// against (#945). Each built a snapshot under the lock the reader needs
+    /// if anything had been drawn since the last, so a click at 1000x1000
+    /// took half a second in a debug build.
+    #[cfg(unix)]
+    #[test]
+    fn mouse_calls_build_no_snapshot_to_read_the_size() -> crate::Result<()> {
+        use crate::{MouseButton, Scroll};
+
+        let snapshots = counting_next_spawn();
+        let mut t = crate::Terminal::builder()
+            .size(40, 10)
+            .timeout(Duration::from_secs(10))
+            .args([
+                "-c",
+                "stty raw -echo; printf '\\033[?1003h\\033[?1006hready'; exec sleep 60",
+            ])
+            .spawn("sh")?;
+        t.wait_until(|s| s.contains("ready"))?;
+        // As after any redraw: with nothing new, the last snapshot built is
+        // served again.
+        let redrawn = |t: &crate::Terminal| t.shared.mutate(super::EmuState::touch);
+        let before = snapshots.load(Ordering::SeqCst);
+        redrawn(&t);
+        t.click(1, 1)?;
+        redrawn(&t);
+        t.drag(MouseButton::Left, 1, 1, 3, 1)?;
+        redrawn(&t);
+        t.mouse_move(2, 2)?;
+        redrawn(&t);
+        t.mouse_down(MouseButton::Left, 2, 2)?;
+        redrawn(&t);
+        t.mouse_up(MouseButton::Left, 2, 2)?;
+        redrawn(&t);
+        t.scroll(2, 2, Scroll::Down)?;
+        redrawn(&t);
+        assert!(t.click(40, 1).is_err(), "past the last column");
+        assert_eq!(
+            snapshots.load(Ordering::SeqCst),
+            before,
+            "a snapshot was built to read the size"
+        );
         Ok(())
     }
 
