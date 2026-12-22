@@ -2738,7 +2738,21 @@ impl TerminalBuilder {
     /// builds unoptimized by default. Ordinary terminal sizes are cheap in
     /// either; a deliberately huge grid is a known trade-off rather than a
     /// surprise, and past 1000 per axis it stops being a trade-off — hence
-    /// the limit.
+    /// the limit. A suite need not run with `--release` to leave the debug
+    /// column behind, though: Cargo can optimize single dependencies, in
+    /// the `Cargo.toml` of the workspace root —
+    ///
+    /// ```toml
+    /// [profile.dev.package.termlens]
+    /// opt-level = 3
+    /// [profile.dev.package.vt100]
+    /// opt-level = 3
+    /// ```
+    ///
+    /// This holds for `cargo test` too, whose profile inherits from
+    /// `dev`, and the project's own code stays unoptimized. It also lifts
+    /// the large-screen limits `wait_stable` and its siblings have in a
+    /// debug build.
     #[must_use]
     pub fn size(mut self, cols: u16, rows: u16) -> Self {
         self.cols = cols;

@@ -184,6 +184,21 @@ of the screen: `wait_until_matches`, `find_match`, `mask_matches`),
 `serde` (a `Screen` as JSON and back, for `assert_json_snapshot!` or a CI
 step), `decode` (the pixels of inline images).
 
+On a large screen, `wait_stable`, `snapshot_after` and
+`assert_screen_snapshot!` have limits in a debug build that a release
+build does not. Do not reach for `--release` to lift them: optimize the
+two dependencies instead, in the `Cargo.toml` of the workspace root —
+
+```toml
+[profile.dev.package.termlens]
+opt-level = 3
+[profile.dev.package.vt100]
+opt-level = 3
+```
+
+This holds for `cargo test` too, whose profile inherits from `dev`, and
+the project's own code stays unoptimized.
+
 - Put the tests in `tests/` **of the package that owns the `[[bin]]`**:
   Cargo sets `CARGO_BIN_EXE_<name>` only there, and `bin!` needs it at
   compile time. For a binary in a sibling crate, build it and pass the path
