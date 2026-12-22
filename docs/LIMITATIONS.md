@@ -244,16 +244,19 @@ CHANGELOG entry.
     spare.
   - A picture shown for less than 2 ms between longer showings of another
     is not a change: 1 ms of `A` and 49 ms of `B`, in turn, settle on `B`.
-    Nor is one that came and went while more than 16 KB of output from
-    before it was still to be applied.
+    Nor is one that came and went while more than 16 KB of output, its own
+    included, was still to be applied: in a debug build, a 120x40 one of
+    60 KB that is there for 8 ms.
   - The picture returned may have been replaced by then, in output that the
-    reader had yet to apply: about 60 ms before at the most, in a debug
-    build beside an application that hardly pauses, and 2 in a release
-    build.
+    reader had yet to apply. Beside an application that hardly pauses that
+    was up to 60 ms before in a debug build and 2 in a release build, on a
+    fast machine; a slower one is further behind.
   - An unchanging screen whose repaints keep the reader busy for more than
-    three tenths of the time may not settle: in a debug build, 200 KB every
-    50 ms (a 200x50 screen with a 24-bit colour for every cell), or a plain
-    300x100 screen every 16 ms.
+    three tenths of the time may not settle, if each shows another picture
+    on its way, as one that clears the screen first does: in a debug build,
+    96 KB every 33 ms (a 120x40 screen with a 24-bit colour for every cell),
+    or a plain screen of 300x100 every 20 ms or of 300x200 every 40 ms. A
+    release build settles on all of these.
   - Nor does one repainted in pieces with 2 ms or more between them, or
     with a question in the middle whose answer the application waits for,
     where what a piece leaves differs from the whole, the cursor's place
