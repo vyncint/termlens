@@ -1089,7 +1089,8 @@ fn declared_graphics_support_reaches_the_probe() -> termlens::Result<()> {
     );
     sixel.send(Key::Enter)?;
 
-    // Kitty declared: the a=q probe is answered OK, echoing the id.
+    // Kitty declared: the a=q probe, as kitty's protocol gives it, is
+    // answered OK, echoing the id.
     let mut kitty = common::spawn_emit(
         Terminal::builder()
             .size(80, 6)
@@ -1098,7 +1099,7 @@ fn declared_graphics_support_reaches_the_probe() -> termlens::Result<()> {
         &[
             "--raw-mode",
             "--raw",
-            r"\e_Gi=7,a=q;\e\\",
+            r"\e_Gi=7,s=1,v=1,a=q,t=d,f=24;AAAA\e\\",
             "--read",
             "9",
             " DONE",

@@ -488,7 +488,8 @@ impl Clipboard {
     /// worth catching.
     ///
     /// Empty means the application named none, in which case a real
-    /// terminal picks its default (xterm: clipboard *and* primary).
+    /// terminal picks its default (xterm: `s0`, which is the selection it
+    /// is configured to use, and cut buffer 0).
     #[must_use]
     pub fn targets(&self) -> &str {
         &self.targets
@@ -1476,9 +1477,12 @@ impl Screen {
     /// The retained history as text: one line per scrolled-off row, oldest
     /// first, trailing whitespace stripped, joined with `\n`.
     ///
-    /// Empty when nothing has scrolled. History is text only — a scrolled
-    /// row has no [`Style`] and no [`cell`](Self::cell) addressing, which
-    /// is what keeps a snapshot cheap enough to take on every wait.
+    /// Empty when nothing has scrolled. This is the text alone. A terminal
+    /// built with
+    /// [`scrollback_styles(true)`](crate::TerminalBuilder::scrollback_styles)
+    /// keeps the cells of a scrolled row too, and
+    /// [`scrollback_cell`](Self::scrollback_cell) gives each with its
+    /// [`Style`].
     ///
     /// A line scrolls off the main screen when a line feed or `CSI S`
     /// moves the screen up past it, and also when the application deletes
@@ -2558,7 +2562,8 @@ impl Screen {
 /// The pattern's literal text is folded to NFC as well, as a needle is, so
 /// `regex::escape` of decomposed text (the form macOS keeps file names in)
 /// matches it on screen. Only a run of characters written as themselves
-/// and matched one after another is folded, so the fold never changes
+/// and matched one after another is folded (under `(?x)`, across the white
+/// space and comments between them), so the fold never changes
 /// what the pattern means: a quantifier keeps the character it applies
 /// to (`e\u{301}?` is still `e` and an optional mark), and a class
 /// (`[e\u{301}]`) or a character written as an escape (`\u{301}`) is
@@ -2652,18 +2657,19 @@ impl Screen {
     }
 }
 
-/// `re` as a pattern over NFC-folded rows: itself when its pattern is NFC
-/// already, as every ASCII pattern is, or when folding its literal runs
-/// changes nothing, and otherwise a copy compiled from the pattern with
-/// those runs folded. The rows were folded and the pattern was not, so
-/// `regex::escape("cafe\u{301}")` never matched the `cafe\u{301}` that
-/// `contains` found on the same row (#847). A pattern that does not parse
+/// `re` as a pattern over NFC-folded rows: itself when folding its literal
+/// runs changes nothing, as in every ASCII pattern, and otherwise a copy
+/// compiled from the pattern with those runs folded. The rows were folded
+/// and the pattern was not, so `regex::escape("cafe\u{301}")` never matched
+/// the `cafe\u{301}` that `contains` found on the same row (#847). That the
+/// pattern's text is NFC does not say its runs are: under `(?x)` one goes on
+/// across white space and comments (#960). A pattern that does not parse
 /// with the default options, or whose fold does not compile, is used as
 /// written rather than refused.
 #[cfg(feature = "regex")]
 fn nfc_regex(re: &regex::Regex) -> std::borrow::Cow<'_, regex::Regex> {
     let pattern = re.as_str();
-    if pattern.is_ascii() || unicode_normalization::is_nfc(pattern) {
+    if pattern.is_ascii() {
         return std::borrow::Cow::Borrowed(re);
     }
     nfc_pattern(pattern)
@@ -3202,6 +3208,40 @@ mod tests {
         let s = screen(10, 1, &[&format!("{nfd} ok")]);
         let re = regex::Regex::new("(?i)CAFE\u{301} OK").unwrap();
         assert_eq!(s.find_match(&re), Some((0, 0, format!("{nfc} ok"))));
+    }
+
+    /// Under `(?x)` a run of literals goes on across the white space and the
+    /// comments the match skips, so how the pattern is laid out does not say
+    /// whether a base and its mark fold. The text of such a pattern can be
+    /// in NFC while a run is not, and it was then used as written (#960).
+    #[cfg(feature = "regex")]
+    #[test]
+    fn a_pattern_folds_across_what_verbose_mode_skips() {
+        for (on, pattern) in [
+            ("caf\u{e9}", "(?x) cafe\u{301} # with a comment"),
+            ("caf\u{e9}", "(?x) caf e \u{301}"),
+            ("caf\u{e9}", "(?x) caf e # the base\n \u{301} # its accent"),
+            ("caf\u{e9}", "(?x: caf e \u{301} )"),
+            // Jamo compose, and are no marks.
+            ("\u{d55c}", "(?x) \u{1112} \u{1161} \u{11ab}"),
+            // These never compose, and change places.
+            ("q\u{353}\u{363}", "(?x) q \u{363} \u{353}"),
+        ] {
+            let s = screen(10, 1, &[&format!("{on} ok")]);
+            let re = regex::Regex::new(pattern).unwrap();
+            assert!(s.matches(&re), "{pattern:?}");
+            assert_eq!(s.find_match(&re), Some((0, 0, on.to_owned())));
+            assert_eq!(
+                s.mask_matches(&re, '#').row_text(0),
+                s.mask_matching(on, '#').row_text(0),
+                "{pattern:?}"
+            );
+        }
+        // White space before a quantifier is skipped as well, and what the
+        // quantifier applies to is still a run of its own.
+        let s = screen(10, 1, &["cafe ok"]);
+        let re = regex::Regex::new("(?x) caf e \u{301} ? \\ ok").unwrap();
+        assert_eq!(s.find_match(&re), Some((0, 0, "cafe ok".to_owned())));
     }
 
     /// The fold keeps the pattern's structure. Folding its whole text moved

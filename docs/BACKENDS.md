@@ -2,9 +2,9 @@
 
 [STABILITY.md](STABILITY.md) §2 says `vt100` stays and the attribute
 shadow stays on purpose. This is the comparison it rests on (#150),
-measured in September 2026 against the seven methods the `Emulator` trait
-needs — `process`, `snapshot`, `mid_sequence`, `in_sync_update`,
-`input_modes`, `mode_state`, `set_size` — and against the three places the
+measured in September 2026 against what the `Emulator` trait asks for —
+bytes in, a snapshot out, what is still open (a sequence, a synchronized
+update), the modes in force, a resize — and against the three places the
 backend, not the design, was the limit: blink/conceal/strikethrough (the
 shadow), mouse modes collapsing into one value, and exotic grapheme
 clusters rendering however the backend renders them.
@@ -60,9 +60,9 @@ would survive any swap unchanged:
    for.** It tracks two of the three attributes and drops blink. A swap
    keeps a shadow (or a fork) for one attribute, so the mechanism stays
    and only the reason shrinks. It also pulls an event loop and a tty
-   layer termlens has its own of, triples the dependency count, moves the
-   MSRV onto Alacritty's schedule, and — because it ignores what it does
-   not implement — would cost `Screen::unsupported` its source.
+   layer termlens has its own of, brings more than five times the crates,
+   moves the MSRV onto Alacritty's schedule, and — because it ignores what
+   it does not implement — would cost `Screen::unsupported` its source.
 3. **The shadow is not a performance problem.** 40,000 lines through an
    80x24 screen: 260 ms with it, 263 ms without; 284 ms against 282 ms
    when every line carries four SGR sequences. A terminal's throughput is

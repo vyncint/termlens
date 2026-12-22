@@ -3,9 +3,10 @@
 # pushing" block, with the toolchain and flags CI gives it, and every gate
 # §1 lists must be one CI runs (#858). The paragraph under that block
 # promises the workflow is the source of truth when the two disagree; this
-# is what makes the promise hold. It also holds §7's "Required checks" list to the jobs
-# `required-green` needs, which drifted twice with nothing comparing them
-# (#509, #861). Usage: check-ci-gates-listed.sh [ci.yml] [CONTRIBUTING.md]
+# is what makes the promise hold. It also holds §7's "Required checks" list
+# to the jobs `required-green` needs, which drifted twice with nothing
+# comparing them (#509, #861), and those to the jobs ci.yml has (#946).
+# Usage: check-ci-gates-listed.sh [ci.yml] [CONTRIBUTING.md]
 set -euo pipefail
 
 ci="${1:-.github/workflows/ci.yml}"
@@ -262,6 +263,16 @@ needs="$(awk '
     exit
   }
 ' "$ci" | sort -u)"
+# Every job but `required-green` itself: a key at the first level under
+# `jobs:`. The ruleset on main asks for `required-green` alone, so a job it
+# does not need can fail on a pull request that still merges (#946).
+jobs="$(awk '
+  /^[^ #]/ { inside = /^jobs:/; next }
+  inside && /^  [^ #]/ {
+    v = $0; sub(/^  /, "", v); sub(/:.*$/, "", v); gsub(/["\047]/, "", v)
+    if (v != "required-green") print v
+  }
+' "$ci" | sort -u)"
 listed="$(awk '
   /^- Required checks:/ { inside = 1 }
   inside && /commit-policy/ { sub(/commit-policy.*/, "commit-policy`"); print; exit }
@@ -275,6 +286,10 @@ elif [ -z "$listed" ]; then
   status=1
 else
   while IFS= read -r job; do
+    echo "::error::$ci has the job \`$job\`, which required-green does not need, so it can fail on a pull request that still merges"
+    status=1
+  done < <(comm -23 <(printf '%s\n' "$jobs") <(printf '%s\n' "$needs"))
+  while IFS= read -r job; do
     echo "::error::required-green needs \`$job\` but CONTRIBUTING.md §7's Required checks does not name it"
     status=1
   done < <(comm -23 <(printf '%s\n' "$needs") <(printf '%s\n' "$listed"))
@@ -286,6 +301,6 @@ fi
 
 if [ "$status" -eq 0 ]; then
   echo "every CI gate is listed in CONTRIBUTING.md §1 ($cargo_count cargo commands, $script_count script gates, $pin)" \
-    "and §7 names the $(grep -c . <<<"$needs") jobs required-green needs"
+    "and §7 names the $(grep -c . <<<"$needs") jobs required-green needs, which are all there are"
 fi
 exit "$status"

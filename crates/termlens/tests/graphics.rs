@@ -292,7 +292,7 @@ mod decoded {
         let redefined = top_row(r"\033P0;1q#1;2;100;0;0#1!3~#1;2;0;0;100!3~\033\\")?;
         // Register 0 paints two columns red and is redefined green; P2 = 0 fills
         // the other two columns of the 4x6 raster with it.
-        let background = top_row(r#"\033P0;0q"1;1;4;6#0;2;100;0;0#0!2~#0;2;0;100;0\033\\"#)?;
+        let background = top_row(r#"\033P0;0q"1;1;4;6#0;2;100;0;0#0!2~#0;2;0;100;0$\033\\"#)?;
         assert_eq!((redefined, background), (vec![blue; 6], vec![green; 4]));
         Ok(())
     }
@@ -461,7 +461,9 @@ fn a_repeated_kitty_id_is_echoed_by_its_last_value() -> termlens::Result<()> {
 
 /// A kitty escape kitty's parser refuses is no command (#841): nothing is
 /// counted as an image, and `X` stays where it was. kitty 0.49 refuses each
-/// of these, the last as "Image too large"; termlens placed all six.
+/// of these, the last three for what the escape declares: "Image too
+/// large", no size, and a format it does not know (#940). termlens placed
+/// them all.
 #[test]
 #[cfg_attr(
     windows,
@@ -476,6 +478,8 @@ fn a_command_kitty_rejects_is_not_an_image() -> termlens::Result<()> {
         "a=T,f=24,s=1,v=1,c=3,r=2,X=-1",
         "a=T,f=24,s=1,v=1,c=3,r=2,i=4294967296",
         "a=T,f=24,s=20000,v=1,c=3,r=2",
+        "a=T,f=24,c=3,r=2",
+        "a=T,f=99,s=1,v=1,c=3,r=2",
     ] {
         let escape = format!(r"\e_G{control};AAAA\e\\X");
         let mut t = kitty_emit(&["--raw", escape.as_str(), "--wait"])?;
@@ -485,14 +489,15 @@ fn a_command_kitty_rejects_is_not_an_image() -> termlens::Result<()> {
         t.send(termlens::Key::Enter)?;
         t.wait_exit()?;
     }
-    assert_eq!(seen, [(0, Some((0, 0))); 6]);
+    assert_eq!(seen, [(0, Some((0, 0))); 8]);
     Ok(())
 }
 
 /// A query kitty's parser refuses gets no reply (#841): a malformed one,
 /// and a feature query (`e=`), whose key kitty 0.49 does not have. Both
-/// were answered `OK`. A query kitty refuses as too large is answered with
-/// kitty's error.
+/// were answered `OK`. A query kitty refuses for what it declares is
+/// answered with kitty's error: too large, no size, and a format kitty does
+/// not know (#940).
 #[test]
 #[cfg_attr(
     windows,
@@ -504,6 +509,8 @@ fn a_query_kitty_rejects_is_not_answered() -> termlens::Result<()> {
         "a=q,i=31,s=1,v=1,f=24,",
         "a=q,i=31,e=T,U=1,C=1",
         "a=q,i=31,s=20000,v=1,f=24",
+        "a=q,i=31,f=24",
+        "a=q,i=31,f=99,s=1,v=1",
     ] {
         let escape = format!(r"\e_G{control};AAAA\e\\");
         let mut t = kitty_emit(&[
@@ -526,7 +533,9 @@ fn a_query_kitty_rejects_is_not_answered() -> termlens::Result<()> {
         [
             "|",
             "|",
-            r"E_Gi=31;EINVAL:Imagetoolarge,widthorheightgreaterthan10000E\|"
+            r"E_Gi=31;EINVAL:Imagetoolarge,widthorheightgreaterthan10000E\|",
+            r"E_Gi=31;EINVAL:Zerowidth/heightnotallowedE\|",
+            r"E_Gi=31;EINVAL:Unknownimageformat:99E\|",
         ]
     );
     Ok(())

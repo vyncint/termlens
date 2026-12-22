@@ -55,13 +55,13 @@ and give mouse modes and grapheme clusters a stronger footing?
 **The measurement.** [BACKENDS.md](BACKENDS.md) holds the comparison:
 attribute coverage, grapheme handling, mouse-mode fidelity, reflow,
 dependency weight, MSRV, licence, publishability and maintenance cadence
-of the three, against the seven methods the trait needs. The numbers that
+of the three, against what the `Emulator` trait asks for. The numbers that
 decided it: `wezterm-term` is not on crates.io (a git dependency cannot be
 published, and `deny.toml` refuses it); `alacritty_terminal` tracks
 conceal and strikethrough but **not blink**, so a swap keeps one carrier
 attribute in a shadow or a fork anyway, and brings 27 crates (an event
 loop, `polling`, `rustix`, `signal-hook` — its tty half is not optional)
-against `vt100`'s 9, under a single Apache-2.0 licence and an MSRV that
+against `vt100`'s 5, under a single Apache-2.0 licence and an MSRV that
 moves with the Alacritty release train; and the shadow's measured cost is
 noise (260 ms with, 263 ms without, for 40,000 lines through 80x24).
 

@@ -46,6 +46,7 @@ cargo clippy -p termlens --all-targets --no-default-features -- -D warnings     
 cargo clippy -p termlens --all-targets --no-default-features --features decode -- -D warnings
 cargo clippy --workspace --all-targets -- -D warnings    # default features: what `cargo add termlens --dev` gives you
 .github/scripts/check-feature-isolation.sh              # the minimal library tree really is minimal
+.github/scripts/check-minimal-versions.sh               # the library builds with each direct dependency at the lowest version its manifest allows
 .github/scripts/check-ci-gates-listed.sh                  # every single-line CI gate is documented here
 cargo test -p termlens --no-default-features
 cargo test -p termlens --no-default-features --features decode
@@ -54,8 +55,9 @@ cargo test -p termlens --no-default-features --features serde
 cargo test --workspace                                   # default features
 cargo build -p termlens-cli                              # then the CLI's documented exit codes:
 .github/scripts/check-cli-contract.sh target/debug/termlens
-.github/scripts/check-readme-links.sh README.md CONTRIBUTING.md .github/PULL_REQUEST_TEMPLATE.md docs/*.md skills/termlens/SKILL.md   # every in-repo link target exists, resolved against the linking file's directory; the packaged README and the pull-request template may not use relative ones
+.github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md   # every in-repo link target exists, resolved against the linking file's directory; the packaged READMEs and the pull-request template may not use relative ones
 .github/scripts/check-emit-steps.sh                      # the emit fixture documents exactly the steps it implements
+.github/scripts/check-grep-pipes.sh                      # no script pipes into `grep -q` under pipefail, which can read a match as no match
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 .github/scripts/check-candidate-statement.sh              # README, CHANGELOG and STABILITY state the candidate in the same words
@@ -79,8 +81,10 @@ tools/preflight-selftest/run.sh                         # …and the runner acco
 tools/report-action-selftest/run.sh                     # …and the report action writes its summary past a directory it cannot read, a fence, a newline or CR in a name, a relative artifact directory, screens past 1 MiB, or a pair it cannot read
 tools/gates-listed-selftest/run.sh                      # …and the gates-listed gate, named, quoted and folded gates included
 tools/snippet-gate-selftest/run.sh                      # …and the snippet gate reads indented, tilde-fenced and variant-tagged Rust blocks
-tools/release-notes-selftest/run.sh                     # …and the release notes carry the link definitions their section uses
+tools/release-notes-selftest/run.sh                     # …and the release notes carry the link definitions their section uses, and a candidate becomes a pre-release
 tools/unsafe-gate-selftest/run.sh                       # …and the unsafe gate counts two blocks on one line, and fails an `unsafe impl`
+tools/minimal-versions-selftest/run.sh                  # …and the minimal-versions gate fails a requirement that is too low
+tools/grep-pipes-gate-selftest/run.sh                   # …and the grep-pipes gate finds such a pipe, broken over two lines too
 .github/scripts/check-semver.sh 0.11.12                 # …and the public API is compatible with the last published release
 ```
 
@@ -94,7 +98,8 @@ so the bug cannot sit here unnoticed again. It compares each line whole,
 with the toolchain and `RUSTDOCFLAGS` CI gives the step, and both ways: a
 gate CI runs that is missing here fails it, and so does a gate listed here
 that CI no longer runs. The same job holds §7's list
-of required checks to the jobs `required-green` needs.
+of required checks to the jobs `required-green` needs, and those to every
+job there is.
 
 The integration tests spawn real PTYs and small fixture apps from
 `fixtures/`; there is nothing to install beyond a Rust toolchain

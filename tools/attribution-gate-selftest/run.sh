@@ -12,6 +12,7 @@
 #   - the Dependabot identity carve-out passes
 #   - the Dependabot squash-merge Co-authored-by trailer passes
 #   - Dependabot carrying a watermark in its message still fails
+#   - a trailer and an emoji at the top of a message of 136 KB fail (#937)
 #   - an unresolvable commit range fails (#214)
 #   - an empty commit range fails (#214)
 #
@@ -75,6 +76,22 @@ git -C "$scratch" -c user.name="dependabot[bot]" \
   -m "Generated with SomeBot" \
   -m "Signed-off-by: dependabot[bot] <support@github.com>"
 
+# 9. A banned trailer, and an emoji, at the top of a message longer than a
+#    pipe holds. The gate piped the message into a grep that stops at its
+#    first match, and under pipefail the SIGPIPE its writer got made that
+#    match read as none (#937).
+long_message() {
+  printf '%s\n' "$@"
+  awk 'BEGIN { for (i = 0; i < 1500; i++) printf "%090d\n", i }'
+}
+git -C "$scratch" checkout -q -b case-long-trailer main
+long_message "feat: a squash with a whole changelog in it" "" \
+  "Co-Authored-By: Example Bot <example[bot]@users.noreply.github.com>" "" > "$scratch/message"
+git -C "$scratch" commit -q --allow-empty -F "$scratch/message"
+git -C "$scratch" checkout -q -b case-long-emoji main
+long_message "feat: a long message 🤖" "" > "$scratch/message"
+git -C "$scratch" commit -q --allow-empty -F "$scratch/message"
+
 # `<label> <expected: zero|nonzero> <range>`
 expect() {
   label=$1
@@ -100,10 +117,12 @@ expect "a bot author identity fails" nonzero main..case-bot-identity
 expect "the Dependabot identity carve-out passes" zero main..case-dependabot-clean
 expect "the Dependabot squash co-author trailer passes" zero main..case-dependabot-squash-coauthor
 expect "Dependabot with a watermark in message fails" nonzero main..case-dependabot-watermark
+expect "a trailer at the top of a 136 KB message fails (#937)" nonzero main..case-long-trailer
+expect "an emoji at the top of a 136 KB message fails (#937)" nonzero main..case-long-emoji
 expect "an unresolvable range fails (#214)" nonzero main..deadbeefdeadbeefdeadbeefdeadbeefdeadbeef
 expect "an empty range fails (#214)" nonzero main..main
 
 if [ "$status" -eq 0 ]; then
-  echo "attribution gate selftest: 10 expectation(s), the gate fails when it should"
+  echo "attribution gate selftest: 12 expectation(s), the gate fails when it should"
 fi
 exit "$status"

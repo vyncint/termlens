@@ -14,7 +14,7 @@ use super::unhandled::{CutOsc, Unhandled};
 use super::{Emulator, FrameSpan, InputModes, ModeState, MouseEncoding, Processed, Stop};
 use crate::graphics::{
     kitty_cells, GraphicsAction, GraphicsPayload, GraphicsProtocol, GraphicsSeen, Placement,
-    HISTORY,
+    SixelExtent, HISTORY,
 };
 use crate::screen::{cursor_blinks, Cell, Color, MouseMode, RowLog, Screen, Style, TermState};
 use crate::Graphics;
@@ -170,8 +170,9 @@ struct Named {
 enum ImageStep {
     /// kitty: the placement's size in cells.
     Kitty { cols: u32, rows: u32 },
-    /// xterm's sixel: the text rows the image covers.
-    Sixel { rows: u32 },
+    /// xterm's sixel: the text rows the image covers, those it covered at
+    /// the last `-` in its data, and how many `-` that holds.
+    Sixel { rows: u32, fed: u32, feeds: u32 },
 }
 
 impl Vt100Emulator {
@@ -328,25 +329,84 @@ impl Vt100Emulator {
             }
             (Graphics::Sixel, GraphicsProtocol::Sixel) => {
                 let (_, cell_height) = self.cell_size.filter(|&(w, h)| w > 0 && h > 0)?;
-                let rows = placement.height.div_ceil(u32::from(cell_height));
-                (rows > 0).then_some(ImageStep::Sixel { rows })
+                let SixelExtent { height, fed, feeds } = placement.sixel;
+                let rows = |pixels: u32| pixels.div_ceil(u32::from(cell_height));
+                (height > 0).then_some(ImageStep::Sixel {
+                    rows: rows(height),
+                    fed: rows(fed),
+                    feeds,
+                })
             }
             _ => None,
         }
     }
 
-    /// Move the cursor past an image (#588): down to its last row — a line
+    /// Move the cursor past an image, as the declared terminal does (#588).
+    fn move_past_image(&mut self, step: ImageStep) {
+        match step {
+            ImageStep::Kitty { cols, rows } => self.move_past_kitty(cols, rows),
+            ImageStep::Sixel { rows, fed, feeds } => self.move_past_sixel(rows, fed, feeds),
+        }
+    }
+
+    /// Move the cursor past a sixel as xterm does (`graphics_sixel.c`): to
+    /// the last text row the image covers, in the column it is in, with the
+    /// region scrolled to make room.
+    ///
+    /// xterm makes room twice (#929). At each `-`, `parse_sixel_char`
+    /// scrolls until the text row *after* what the image covers by then is
+    /// inside the region, and at the end `finished_parsing` scrolls until
+    /// the image's last text row is. So an image that ends in the text row
+    /// its last `-` left it in has the row below it free, and the cursor
+    /// stops one row above the margin. A cursor below the region scrolls
+    /// the region too, and ends inside it.
+    ///
+    /// No call of `xtermScroll` scrolls further than the region is tall,
+    /// which holds the `-` back where the cursor is far below a short
+    /// region. Counting them is exact for an image that paints every band:
+    /// one that leaves more blank in a row than such a region is tall can
+    /// scroll it a row further than xterm. No image scrolls further than
+    /// the screen is tall, as no kitty image does: past that, every row
+    /// pushed out is blank.
+    ///
+    /// The rows scrolled in are filled with the colours in force, as
+    /// `xtermScroll` fills them and as a line feed's scroll is filled
+    /// (#818).
+    fn move_past_sixel(&mut self, rows: u32, fed: u32, feeds: u32) {
+        let row = self.cursor_position().0;
+        let (top, bottom) = (self.tracker.top_margin(), self.tracker.bottom_margin());
+        // How far the row this many below the image's first is past the
+        // margin.
+        let past = |down: u32| i64::from(row) + i64::from(down) - i64::from(bottom);
+        let held = i64::from(feeds) * i64::from(bottom - top + 1);
+        let scroll = past(fed).min(held).max(past(rows - 1)).max(0);
+        let screen_rows = i64::from(size(self.parser.screen()).0);
+        for _ in 0..scroll.min(screen_rows) {
+            self.feed(b"\x1b[S");
+            self.fill_rows(bottom, bottom);
+        }
+        // `VPA`, which vt100 takes as an absolute row whatever the margins
+        // and origin mode say, and which keeps the column, a pending wrap
+        // included, as xterm keeps it. On a screen of one row there is no
+        // row above the margin, and xterm leaves the cursor where it is.
+        let last = (i64::from(row) + i64::from(rows) - 1 - scroll).max(0);
+        if last != i64::from(row) {
+            self.feed(format!("\x1b[{}d", last + 1).as_bytes());
+        }
+    }
+
+    /// Move the cursor past a kitty placement: down to its last row — a line
     /// feed at a time, so the bottom margin scrolls and the rows it pushes
-    /// out reach history as any other scroll does — then, for kitty, one
-    /// column past its right edge, or to the start of the next row when that
-    /// is past the screen's. No image scrolls further than the screen is
-    /// tall, as kitty's `screen_scroll` caps it (`MIN(count, lines)`): past
-    /// that every row it pushed out was blank. The cap is on the scroll,
-    /// not on the line feeds, which first walk the cursor down to the
-    /// margin: capped there, an image taller than the screen scrolled it by
-    /// that walk too little (#765). The rows a sixel image scrolls in are
-    /// filled with the colours in force, as xterm fills them; kitty's are
-    /// left default, as kitty leaves them.
+    /// out reach history as any other scroll does — then one column past its
+    /// right edge, or to the start of the next row when that is past the
+    /// screen's. No image scrolls further than the screen is tall, as
+    /// kitty's `screen_scroll` caps it (`MIN(count, lines)`): past that
+    /// every row it pushed out was blank. The cap is on the scroll, not on
+    /// the line feeds, which first walk the cursor down to the margin:
+    /// capped there, an image taller than the screen scrolled it by that
+    /// walk too little (#765). kitty clears the rows its image scrolls in to
+    /// the default (`INDEX_UP`), whatever colours are in force, as vt100
+    /// leaves them.
     ///
     /// Past the bottom margin of a scroll region, kitty does not leave the
     /// cursor on the margin, as line feeds do: `screen_handle_graphics_command`
@@ -358,42 +418,21 @@ impl Vt100Emulator {
     /// follows kitty (#697). Not where the cursor starts below the region:
     /// kitty scrolls the region then too, which line feeds there do not do,
     /// and termlens keeps the line feeds.
-    fn move_past_image(&mut self, step: ImageStep) {
+    fn move_past_kitty(&mut self, cols: u32, rows: u32) {
         let (screen_rows, screen_cols) = size(self.parser.screen());
         let (row, col) = self.cursor_position();
-        let (rows, across) = match step {
-            ImageStep::Kitty { cols, rows } => (rows, Some(u32::from(col).saturating_add(cols))),
-            ImageStep::Sixel { rows } => (rows, None),
-        };
-        let wrap = across.is_some_and(|x| x >= u32::from(screen_cols));
+        let across = u32::from(col).saturating_add(cols);
+        let wrap = across >= u32::from(screen_cols);
         // Below the region the walk ends on the screen's last row, and no
         // line feed there scrolls.
         let walk = self.tracker.bottom_margin().saturating_sub(row);
         let down = (rows.saturating_sub(1) + u32::from(wrap))
             .min(u32::from(walk) + u32::from(screen_rows));
         let mut bytes = vec![b'\n'; down as usize];
-        match across {
-            Some(_) if wrap => bytes.push(b'\r'),
-            Some(x) if x > u32::from(col) => {
-                bytes.extend_from_slice(format!("\x1b[{}C", x - u32::from(col)).as_bytes());
-            }
-            _ => {}
-        }
-        if across.is_none() && self.colours_in_force() {
-            // xterm scrolls a sixel image's rows in with `xtermScroll`
-            // (graphics_sixel.c 329 and 855), which fills them with the
-            // colours in force, as a line feed's scroll is filled (#818);
-            // they were left default. kitty clears the rows its image
-            // scrolls in to the default (`INDEX_UP`), as vt100 leaves them.
-            for _ in 0..down {
-                let scrolls = self.scrolls_at_line_feed();
-                self.feed(b"\n");
-                if scrolls {
-                    let bottom = self.tracker.bottom_margin();
-                    self.fill_rows(bottom, bottom);
-                }
-            }
-            return;
+        if wrap {
+            bytes.push(b'\r');
+        } else if across > u32::from(col) {
+            bytes.extend_from_slice(format!("\x1b[{}C", across - u32::from(col)).as_bytes());
         }
         self.feed(&bytes);
         // Where kitty leaves it, clamped to the screen: the line feeds above
@@ -403,7 +442,7 @@ impl Vt100Emulator {
         let kitty_row = (u32::from(row) + down).min(u32::from(screen_rows.saturating_sub(1)));
         let (fed_row, _) = self.cursor_position();
         let held_in_region = self.tracker.origin_mode() && u32::from(fed_row) == last;
-        if across.is_some() && u32::from(fed_row) < kitty_row && !held_in_region {
+        if u32::from(fed_row) < kitty_row && !held_in_region {
             // `VPA`, which vt100 takes as an absolute row whatever the
             // margins and origin mode say.
             self.feed(format!("\x1b[{}d", kitty_row + 1).as_bytes());
@@ -6644,6 +6683,9 @@ mod tests {
             "a=T,f=24,s=1,v=1,c=3,r=2,i=4294967296",
             "a=T,f=24,s=20000,v=1,c=3,r=2",
             "a=T,f=24,s=1,v=1,c=3,r=2,e=T",
+            // The parser takes these two, and the loader refuses them (#940).
+            "a=T,f=24,c=3,r=2",
+            "a=T,f=99,s=1,v=1,c=3,r=2",
         ] {
             let wire = format!("\x1b_G{control};AAAA\x1b\\X");
             let emu = graphics_emu_bytewise(Graphics::Kitty, 5, 20, wire.as_bytes());
@@ -6877,16 +6919,118 @@ mod tests {
         assert_eq!(screen.find("X"), Some((23, 1)));
     }
 
-    /// The same for a sixel, as xterm scrolls it (#765): 600 px is 30 rows
-    /// of 20 px, and `finished_parsing` scrolls while row 2 - 1 + 30 is past
-    /// row 23, 8 times. termlens scrolled 3.
+    /// The same for a sixel, as xterm scrolls it (#765, #929): 600 px is 30
+    /// rows of 20 px, and so is what its last `-` ends, 594 px. That `-`
+    /// scrolls until row 2 + 30 is row 23, 9 times, which leaves the image's
+    /// last row, where the text goes on, a row above the bottom one.
+    /// termlens scrolled 3 rows, and then 8.
     #[test]
     fn a_sixel_taller_than_the_screen_scrolls_it_as_xterm_does() {
         let sixel = format!("\x1bPq#1;2;100;0;0#1~{}\x1b\\", "-~".repeat(99));
         let screen = under_a_tall_image(Graphics::Sixel, "", &sixel);
-        assert_eq!(screen.find("L08"), Some((0, 0)));
-        assert_eq!(screen.scrollback_text(), numbered(8).join("\n"));
-        assert_eq!(screen.find("X"), Some((23, 0)));
+        assert_eq!(screen.find("L09"), Some((0, 0)));
+        assert_eq!(screen.scrollback_text(), numbered(9).join("\n"));
+        assert_eq!(screen.find("X"), Some((22, 0)));
+    }
+
+    /// How far xterm scrolls for a sixel that reaches the bottom margin, and
+    /// the row the text goes on from (#929): at each `-` it makes room for
+    /// one text row more than the image covers by then (`parse_sixel_char`),
+    /// and at the end for the image's last (`finished_parsing`). termlens
+    /// knew only the second rule. Ten numbered rows with 20-px cells.
+    #[test]
+    fn a_sixel_at_the_bottom_margin_scrolls_it_as_xterm_does() {
+        const BOTTOM: &str = "\x1b[10;1H";
+        const BELOW: &str = "\x1b[1;6r\x1b[9;1H";
+        let bands = |count: usize| vec!["~"; count].join("-");
+        for (place, image, scrolled, top, row) in [
+            // From the bottom row: 6, 12, 24, 60 and 120 pixels.
+            (BOTTOM, bands(1), 0, "L00", 9),
+            (BOTTOM, bands(2), 1, "L01", 8),
+            (BOTTOM, bands(4), 1, "L01", 9),
+            (BOTTOM, bands(10), 3, "L03", 8),
+            (BOTTOM, bands(20), 6, "L06", 8),
+            // A last `-` makes room as any other, and a declared height
+            // makes none before the end.
+            (BOTTOM, bands(1) + "-", 1, "L01", 8),
+            (BOTTOM, "\"1;1;1;60~".to_owned(), 2, "L02", 9),
+            // From below the scroll region, the region scrolls and the text
+            // goes on inside it. termlens scrolled nothing.
+            (BELOW, bands(1), 3, "L03", 5),
+            (BELOW, bands(10), 6, "", 4),
+            // Each `-` scrolls no further than the region is tall.
+            ("\x1b[1;2r\x1b[10;1H", bands(2), 8, "", 1),
+        ] {
+            let wire = format!(
+                "{}{place}\x1bP0;1q{image}\x1b\\X",
+                numbered(10).join("\r\n")
+            );
+            let emu = graphics_emu(Graphics::Sixel, 10, 20, wire.as_bytes());
+            assert_eq!(x_at(&emu), Some((row, 0)), "{place:?} {image:?}");
+            let screen = emu.snapshot();
+            assert_eq!(screen.scrollback_rows(), scrolled, "{place:?} {image:?}");
+            assert_eq!(screen.row_text(0).trim(), top, "{place:?} {image:?}");
+            if place != BOTTOM {
+                assert_eq!(screen.row_text(6).trim(), "L06", "below the region");
+            }
+        }
+    }
+
+    /// A sixel stream is read as xterm's `parse_sixel_char`
+    /// (`graphics_sixel.c`) reads it, malformed data included, and by the
+    /// decode and by what moves the cursor alike (#938, #939, #961). For
+    /// each: the size it decodes to, the size it declares, the top left
+    /// pixel, and the row the text goes on from.
+    #[cfg(feature = "decode")]
+    #[test]
+    fn a_sixel_stream_is_read_as_xterm_reads_it() {
+        // Registers 0, 1 and 2 as the VT340 starts them, and 15, which
+        // paints until the image selects another.
+        const R0: Option<[u8; 4]> = Some([0, 0, 0, 255]);
+        const R1: Option<[u8; 4]> = Some([51, 51, 204, 255]);
+        const R15: Option<[u8; 4]> = Some([204, 204, 204, 255]);
+        for (data, decoded, declared, corner, row) in [
+            // A refused definition drops the byte the error is at, here a
+            // `;`, and leaves the register it selected as it was.
+            ("#1;;50~", (1, 6), None, R1, 0),
+            (r#"#1;;"1;1;4;30~"#, (4, 30), Some((4, 30)), R1, 1),
+            ("#1;2;;100;0!9~", (9, 6), None, R1, 0),
+            ("#1;2;100;0;0;7;8;~~", (2, 6), None, R1, 0),
+            // Without a register, everything up to its first digit goes.
+            ("#;0~", (1, 6), None, R0, 0),
+            ("#~~~", (0, 0), None, None, 0),
+            // White space may stand anywhere, inside a number too.
+            ("!5 ~", (5, 6), None, R15, 0),
+            ("!1\r\n2~", (12, 6), None, R15, 0),
+            (r#""1;1;10; 45~"#, (10, 45), Some((10, 45)), R15, 2),
+            // A repeat drops what follows it that is no sixel, and a NUL
+            // ends one.
+            ("!5-~", (1, 6), None, R15, 0),
+            ("#1!5#2~", (1, 6), None, R1, 0),
+            ("!5\0~", (1, 6), None, R15, 0),
+            // A record takes effect at the byte after it, which the end of
+            // the string is not.
+            ("#1@#1;2;100;0;0", (1, 1), None, R1, 0),
+            (r#"@"1;1;10;45"#, (1, 1), None, R15, 0),
+            // Raster attributes that are not whole, or come late, or twice.
+            (r#""1;1;10~"#, (10, 6), None, R15, 0),
+            (r#""1;1;;45~"#, (1, 45), Some((1, 45)), R15, 2),
+            (r#"~"1;1;10;45$"#, (10, 45), Some((10, 45)), R15, 2),
+            (r#""1;1;3;30"1;1;5;14@"#, (5, 30), Some((5, 30)), R15, 1),
+            (r#""1;1;10;45;0;0~~"#, (1, 6), None, R15, 0),
+            // A column with no pixel set does not widen the image.
+            ("~????", (1, 6), None, R15, 0),
+        ] {
+            let wire = format!("\x1bP0;1q{data}\x1b\\X");
+            let screen = graphics_emu(Graphics::Sixel, 10, 20, wire.as_bytes()).snapshot();
+            let seen = screen.graphics();
+            let payload = &seen.payloads()[0];
+            let image = payload.decode().expect("decodes");
+            assert_eq!((image.width(), image.height()), decoded, "{data:?}");
+            assert_eq!(payload.size(), declared, "{data:?}");
+            assert_eq!(image.pixel(0, 0), corner, "{data:?}");
+            assert_eq!(screen.find("X"), Some((row, 0)), "{data:?}");
+        }
     }
 
     #[test]
@@ -6904,6 +7048,34 @@ mod tests {
         emu.declare_graphics(Graphics::Kitty, None);
         feed_all(&mut emu, b"\x1b_Ga=T,f=24,s=20,v=40;ESIz\x1b\\X");
         assert_eq!(x_at(&emu), Some((0, 0)));
+    }
+
+    /// A PNG is sized by `s=` and `v=` like any other image, though kitty
+    /// takes its size from the file and ignores both (`inflate_png`): right
+    /// where they match it, and no size at all without them (#968). This
+    /// file is 30x60 pixels, 3x3 cells.
+    #[test]
+    fn a_kitty_png_is_sized_by_its_keys_and_not_by_its_file() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAB4AAAA8AQAAAABZLzcyAAAADUlEQVR42mNg\
+                           GAXEAgABLAAB2NTUPgAAAABJRU5ErkJggg==";
+        for (keys, at) in [
+            ("", (0, 0)),
+            (",s=30,v=60", (2, 3)),
+            // One side is no size.
+            (",s=30", (0, 0)),
+            // kitty moves to (2, 3) after this one too.
+            (",s=10,v=20", (0, 1)),
+            // Pinned in cells, it needs no size.
+            (",c=2,r=4", (3, 2)),
+        ] {
+            let placed = x_after(&format!("\x1b_Ga=T,f=100{keys};{PNG}\x1b\\"));
+            assert_eq!(placed, Some(at), "a=T{keys}");
+        }
+        for (keys, at) in [("", (0, 0)), (",s=30,v=60", (2, 3))] {
+            let sent = format!("\x1b_Ga=t,i=7,f=100{keys};{PNG}\x1b\\");
+            let placed = x_after(&format!("{sent}\x1b_Ga=p,i=7\x1b\\"));
+            assert_eq!(placed, Some(at), "a=p after a=t{keys}");
+        }
     }
 
     #[test]
@@ -7033,6 +7205,70 @@ mod tests {
         }
     }
 
+    /// A placement of an image for which kitty holds no data shows nothing
+    /// ("that could not load its data", `handle_put_command`), so it moves
+    /// nothing, `c=` and `r=` given or not (#940). The start of a load is
+    /// what lets go of the image that id had, so it holds none while an
+    /// upload is open, nor after one that was refused or dropped. The size
+    /// limit is checked before, and leaves the older image. Each placement
+    /// was sized from the image sent first, 3x2 cells.
+    #[test]
+    fn a_kitty_placement_of_an_image_without_data_does_not_move() {
+        const FIRST: &str = "\x1b_Ga=t,NAME,f=24,s=30,v=40;AAAA\x1b\\";
+        const OPEN: &str = "\x1b_Ga=t,NAME,f=24,s=30,v=40,m=1;AAAA\x1b\\";
+        const LAST: &str = "\x1b_Gm=0;AAAA\x1b\\";
+        const NO_SIZE: &str = "\x1b_Ga=t,NAME,f=24;AAAA\x1b\\";
+        const FORMAT: &str = "\x1b_Ga=t,NAME,f=99,s=1,v=1;AAAA\x1b\\";
+        const TOO_LARGE: &str = "\x1b_Ga=t,NAME,f=24,s=20000,v=1;AAAA\x1b\\";
+        const OTHER: &str = "\x1b_Ga=t,i=8,f=24,s=1,v=1;AAAA\x1b\\";
+        const DELETE: &str = "\x1b_Ga=d,d=i,i=8\x1b\\";
+        const QUERY: &str = "\x1b_Ga=q,i=31,s=1,v=1;AAAA\x1b\\";
+        const MORE: &str = "\x1b_Ga=q,i=31,s=1,v=1,m=1;AAAA\x1b\\";
+        let place = |name: &str, sent: &[&str], keys: &str| {
+            let wire = format!("{}\x1b_Ga=p,NAME{keys}\x1b\\", sent.concat());
+            x_after(&wire.replace("NAME", name))
+        };
+        let (moved, stays) = (Some((1, 3)), Some((0, 0)));
+        for (sent, by_id, by_number) in [
+            (&[FIRST][..], moved, moved),
+            (&[FIRST, NO_SIZE], stays, stays),
+            (&[FIRST, FORMAT], stays, stays),
+            (&[FIRST, TOO_LARGE], moved, moved),
+            (&[FIRST, OPEN], stays, stays),
+            (&[FIRST, OPEN, LAST], moved, moved),
+            (&[FIRST, NO_SIZE, FIRST], moved, moved),
+            // An upload dropped by a delete, and one whose image a query
+            // with `m=1` made kitty remove.
+            (&[FIRST, OPEN, DELETE], stays, stays),
+            (&[FIRST, OPEN, MORE], stays, moved),
+            // One that a query completed.
+            (&[FIRST, OPEN, QUERY], moved, moved),
+            // The next load of any kind trims an image without data: by
+            // number, the one before it is then the newest again.
+            (&[FIRST, NO_SIZE, OTHER], stays, moved),
+            (&[FIRST, NO_SIZE, QUERY], stays, moved),
+        ] {
+            assert_eq!(place("i=7", sent, ""), by_id, "{sent:?}");
+            assert_eq!(place("I=7", sent, ""), by_number, "{sent:?}");
+        }
+        // Nor does it where no image came before, `c=` and `r=` given.
+        for name in ["i=7", "I=7"] {
+            for sent in [NO_SIZE, FORMAT, OPEN] {
+                assert_eq!(place(name, &[sent], ",c=2,r=3"), stays, "{name} {sent}");
+            }
+            assert_eq!(place(name, &[TOO_LARGE], ",c=2,r=3"), Some((2, 2)));
+        }
+        // Another image is as it was.
+        assert_eq!(
+            x_after(&format!(
+                "{}{}\x1b_Ga=p,i=7\x1b\\",
+                FIRST.replace("NAME", "i=7"),
+                NO_SIZE.replace("NAME", "i=9")
+            )),
+            moved
+        );
+    }
+
     /// A delete that frees an image makes kitty forget it, and a later
     /// `a=p` of it is refused ("Put command refers to non-existent image",
     /// `handle_put_command` in kitty's `graphics.c`): nothing is placed, so
@@ -7144,13 +7380,21 @@ mod tests {
     /// and 855) and as a line feed's scroll is filled (#818): they were
     /// left default. kitty's are left default, as kitty clears them. On
     /// 10x6 with 10x20 cells, a 45-pixel sixel from the bottom row scrolls
-    /// two rows in; in a region, the region's bottom row. Whole and split
-    /// at every byte.
+    /// two rows in; in a region, the region's bottom row. One of 12 pixels
+    /// scrolls in the row under it, which the text does not go on in.
+    /// Whole and split at every byte.
     #[test]
     fn the_rows_a_sixel_image_scrolls_in_take_the_colours_in_force() {
         let sixel = "\x1bP0;1q\"1;1;10;45#1~~~~-~~~~\x1b\\X";
+        let short = "\x1bP0;1q#1~-~\x1b\\X";
         let kitty = "\x1b_Ga=T,f=24,s=1,v=1,c=1,r=3;AAAA\x1b\\X";
         for (support, image, place, styles) in [
+            (
+                Graphics::Sixel,
+                short,
+                "\x1b[6;1H",
+                "4: 0 bg=4\n5: 0-9 bg=4",
+            ),
             (
                 Graphics::Sixel,
                 sixel,
