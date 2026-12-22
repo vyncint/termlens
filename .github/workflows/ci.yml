@@ -151,6 +151,13 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: .github/scripts/check-feature-isolation.sh
+      # The other end of what a consumer can have: the lowest version of
+      # each dependency the manifest allows. CI builds with Cargo.lock's and
+      # install.yml with the newest, so a requirement that let in a vt100
+      # termlens does not compile with went unseen (#923). The selftest
+      # proves the gate can fail.
+      - run: tools/minimal-versions-selftest/run.sh
+      - run: .github/scripts/check-minimal-versions.sh
       - run: cargo test -p termlens --no-default-features
       - run: cargo test -p termlens --no-default-features --features decode
       - run: cargo test -p termlens --no-default-features --features regex

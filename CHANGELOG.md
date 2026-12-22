@@ -283,6 +283,15 @@ reads that marker.
   right after the other, but the pattern was used as written and matched
   nothing on a row reading `café`. Korean letters written apart had the
   same trouble. (#960)
+- termlens asks for `vt100 = "0.18.1"`. It asked for 0.18, which allows
+  0.18.0, and it does not compile with that one. Cargo keeps the version a
+  project has locked, so a project with vt100 0.18.0 that added termlens
+  for its tests got errors from inside a dependency, and nothing in them
+  said that `cargo update -p vt100` is the cure. The `regex` feature had
+  the same trouble with `unicode-normalization` before 0.1.6. The
+  requirements on `unicode-width`, `libc` and `serde` now name the
+  versions that vt100, portable-pty and insta ask for. CI builds the
+  library with every direct dependency at its lowest version. (#923)
 
 ## [0.11.12] - 2026-12-06
 

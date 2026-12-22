@@ -21,20 +21,26 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/vyncint/termlens"
 authors = ["Vyncint Ng <vyncint@icloud.com>"]
 
+# Each requirement names the lowest version the library works with, not just
+# its series: Cargo keeps what a project's lock file has (#923).
+# .github/scripts/check-minimal-versions.sh builds with those versions.
 [workspace.dependencies]
 
 portable-pty = "0.9"
-vt100 = "0.18"
+vt100 = "0.18.1"
 thiserror = "2"
-unicode-width = "0.2"
+# The version is what vt100 asks for.
+unicode-width = "0.2.2"
 # Needle matching folds both sides to NFC. Terminals draw NFC and NFD
 # identically, so without this a test author's needle silently misses text
 # the application happened to normalize the other way — a false negative
-# invisible in the terminal, in the failure output, and in the diff.
-unicode-normalization = "0.1"
+# invisible in the terminal, in the failure output, and in the diff. 0.1.6
+# is the first with `is_nfc`, which the `regex` feature uses.
+unicode-normalization = "0.1.6"
 # Already in the tree transitively (portable-pty); used directly for one
-# kill(2) call behind Terminal::signal.
-libc = "0.2"
+# kill(2) call behind Terminal::signal. The version is what portable-pty's
+# nix asks for.
+libc = "0.2.153"
 # zlib, for the `decode` feature: kitty transmits `o=z` compressed, so an
 # image cannot be read back off the wire without inflating it first.
 miniz_oxide = "0.9"
@@ -46,8 +52,9 @@ regex = "1"
 # default features; regex turns on the Unicode tables it needs.
 regex-syntax = { version = "0.8", default-features = false }
 # The `serde` feature: a Screen as JSON, and back. `rc` because the grid and
-# the out-of-band state live behind `Arc`s so a snapshot stays cheap.
-serde = { version = "1", features = ["derive", "rc"] }
+# the out-of-band state live behind `Arc`s so a snapshot stays cheap. The
+# version is what insta asks for.
+serde = { version = "1.0.117", features = ["derive", "rc"] }
 serde_json = "1"
 
 # Dev / fixture dependencies.

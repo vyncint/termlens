@@ -46,6 +46,7 @@ cargo clippy -p termlens --all-targets --no-default-features -- -D warnings     
 cargo clippy -p termlens --all-targets --no-default-features --features decode -- -D warnings
 cargo clippy --workspace --all-targets -- -D warnings    # default features: what `cargo add termlens --dev` gives you
 .github/scripts/check-feature-isolation.sh              # the minimal library tree really is minimal
+.github/scripts/check-minimal-versions.sh               # the library builds with each direct dependency at the lowest version its manifest allows
 .github/scripts/check-ci-gates-listed.sh                  # every single-line CI gate is documented here
 cargo test -p termlens --no-default-features
 cargo test -p termlens --no-default-features --features decode
@@ -81,6 +82,7 @@ tools/gates-listed-selftest/run.sh                      # …and the gates-liste
 tools/snippet-gate-selftest/run.sh                      # …and the snippet gate reads indented, tilde-fenced and variant-tagged Rust blocks
 tools/release-notes-selftest/run.sh                     # …and the release notes carry the link definitions their section uses
 tools/unsafe-gate-selftest/run.sh                       # …and the unsafe gate counts two blocks on one line, and fails an `unsafe impl`
+tools/minimal-versions-selftest/run.sh                  # …and the minimal-versions gate fails a requirement that is too low
 .github/scripts/check-semver.sh 0.11.12                 # …and the public API is compatible with the last published release
 ```
 
