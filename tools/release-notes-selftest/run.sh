@@ -48,6 +48,11 @@
 # regex, rather than by the script's awk, so the two do not share a mistake.
 # v0.11.0's `Unsupported` is asserted by name.
 #
+# Last, the step of release.yml that creates the GitHub Release from these
+# notes, run with a `gh` that prints what it is given: a candidate's tag
+# makes a pre-release and no other tag does (#967). Without the flag GitHub
+# could show the candidate as the latest release.
+#
 # Usage: tools/release-notes-selftest/run.sh
 set -euo pipefail
 
@@ -449,7 +454,36 @@ else
   status=1
 fi
 
+step="$(awk '
+  /^      - name: Create the release$/ { step = 1; next }
+  step && /^        run: [|]$/ { run = 1; next }
+  run && /^          / { print substr($0, 11); next }
+  run { exit }
+' "$root/.github/workflows/release.yml")"
+mkdir -p "$scratch/bin"
+printf '%s\n' '#!/bin/sh' 'echo "$*"' > "$scratch/bin/gh"
+chmod +x "$scratch/bin/gh"
+# `releases <tag> <the arguments gh must get, past the tag>`: the step as
+# GitHub runs one that names no shell, under `bash -e`.
+releases() {
+  want="release create $1${2:+ $2} --title $1 --notes-file $scratch/notes.md --verify-tag"
+  got="$(PATH="$scratch/bin:$PATH" GITHUB_REF_NAME="$1" RUNNER_TEMP="$scratch" \
+    bash -e -c "$step" 2>&1)" || got="$got (exit $?)"
+  if [ -n "$step" ] && [ "$got" = "$want" ]; then
+    printf '  ok    %-58s %s\n' "the GitHub release for $1" "${2:-an ordinary one}"
+  else
+    printf '  FAIL  %-58s gh %s\n' "the GitHub release for $1" "$got" >&2
+    printf '        expected gh %s\n' "$want" >&2
+    status=1
+  fi
+}
+releases v1.0.0-rc.1 --prerelease
+releases v1.0.0 ""
+releases v0.11.15 ""
+# What follows a `+` is build metadata, a `-` in it included.
+releases v1.0.0+build-5 ""
+
 if [ "$status" -eq 0 ]; then
-  echo "release notes selftest: every section carries the links it uses"
+  echo "release notes selftest: every section carries the links it uses, and a candidate is a pre-release"
 fi
 exit "$status"

@@ -316,6 +316,10 @@ reads that marker.
   next to a summary that did not list them. Each use has a directory of
   its own now. `.snap.new` files are still searched for in the whole
   workspace every time, as the action's README now says. (#948)
+- A release candidate, tagged `v1.0.0-rc.1`, will be a pre-release on
+  GitHub, as it is on crates.io. The release workflow created every GitHub
+  Release alike, so GitHub could have shown a candidate as the latest
+  release. No candidate has been tagged so far. (#967)
 
 ## [0.11.12] - 2026-12-06
 

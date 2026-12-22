@@ -274,7 +274,8 @@ jobs:
       - run: tools/snippet-gate-selftest/run.sh
       # …and the release-notes extraction (#658): a section copied without
       # the foot definitions it names showed v0.11.0's `[Unsupported]` in
-      # brackets on the GitHub Release.
+      # brackets on the GitHub Release. It runs release.yml's step that
+      # creates the release as well: a candidate is a pre-release (#967).
       - run: tools/release-notes-selftest/run.sh
       # …and the unsafe-count gate (#864): it counted lines holding
       # `unsafe {`, so an `unsafe impl` passed at the documented count and
