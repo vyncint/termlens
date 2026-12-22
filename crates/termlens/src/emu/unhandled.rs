@@ -23,6 +23,10 @@
 //! its parameters were left empty, which vte reports as 0 (#827), and says
 //! which `OSC` set an icon name (#760).
 //!
+//! And vt100 has no callback at all for a DCS, APC, PM or SOS string, so
+//! one that nothing carried out is listed on the tracker's word alone
+//! (#934).
+//!
 //! The same callback set counts the rows vt100 drops off the front of the
 //! main screen's history, which is the one thing its history cannot tell
 //! afterwards: at the retention bound the length stops changing (#671).
@@ -41,7 +45,7 @@ pub(super) const MAX_UNSUPPORTED: usize = 32;
 /// (#828). Past this many, a shape it does not remember counts each time.
 pub(super) const MAX_OVERFLOW_TRACKED: usize = 256;
 
-/// Bytes of an OSC string's content an entry keeps: enough for the command
+/// Bytes of a string's content an entry keeps: enough for an OSC's command
 /// number and its first parameters, which is what names the sequence, and
 /// an entry ends in `…` where it was cut.
 ///
@@ -49,8 +53,8 @@ pub(super) const MAX_OVERFLOW_TRACKED: usize = 256;
 /// OSC whole — an iTerm2 inline image (`OSC 1337 ; File=… : <base64>`) is
 /// one, so its whole payload, up to the 64 KiB the tracker lets through,
 /// sat in every snapshot's list, once per distinct image up to 32 (#695).
-/// No other string sequence reaches the list: vt100 has no callback for a
-/// DCS, APC, PM or SOS it declines.
+/// A DCS, APC, PM or SOS string, which the tracker hands over since vt100
+/// has no callback for one, is kept to as much (#934).
 pub(super) const MAX_STRING_SHAPE: usize = 64;
 
 /// The callback set the primary parser is built with.
@@ -80,8 +84,8 @@ pub(super) struct Unhandled {
     query: bool,
     /// The intermediates and the final byte of the CSI vt100 reports next,
     /// which it reports without the intermediates, or with another final —
-    /// see [`expect_spaced`](Self::expect_spaced).
-    spaced: Option<([u8; 2], u8)>,
+    /// see [`expect_misread`](Self::expect_misread).
+    misread: Option<([u8; 2], u8)>,
     /// The parameters of the CSI vt100 reports next that the application
     /// wrote nothing in, as bits by position — see
     /// [`expect_omitted`](Self::expect_omitted).
@@ -108,7 +112,7 @@ impl Default for Unhandled {
             icon_name: false,
             cut_osc: None,
             query: false,
-            spaced: None,
+            misread: None,
             omitted: 0,
             written: None,
             #[cfg(test)]
@@ -155,7 +159,7 @@ impl Unhandled {
     /// maybe a read later.
     pub(super) fn settle(&mut self) {
         self.query = false;
-        self.spaced = None;
+        self.misread = None;
         self.omitted = 0;
         self.written = None;
     }
@@ -181,18 +185,19 @@ impl Unhandled {
     /// listed as `^[[2@`, ICH, which the grid does have, and `CSI 1 SP c`
     /// not at all, taken for DA1 (#764). The emulator says so just before
     /// it feeds the final byte, alone, and passes the one the application
-    /// wrote: DECSCUSR with a sub-parameter, which xterm does not take and
-    /// vt100 carries out with no callback, reaches vt100 with a final it
-    /// reports instead (#804).
-    pub(super) fn expect_spaced(&mut self, intermediates: [u8; 2], fin: u8) {
-        self.spaced = Some((intermediates, fin));
+    /// wrote: what vt100 would carry out with no callback, and xterm does
+    /// not, reaches vt100 with a final it reports instead. That is DECSCUSR
+    /// with a sub-parameter (#804), and a private mode or erase with an
+    /// intermediate, whose first is the `?` (#958).
+    pub(super) fn expect_misread(&mut self, intermediates: [u8; 2], fin: u8) {
+        self.misread = Some((intermediates, fin));
     }
 
     /// Tell the record which parameters of the CSI vt100 reports next the
     /// application wrote nothing in, as bits by position. vte hands each
     /// on as 0, and the entry listed `CSI 22 ; t` as `^[[22;0t`, with a 0
     /// nobody wrote (#827). The emulator says so just before it feeds the
-    /// final byte, alone, as for [`expect_spaced`](Self::expect_spaced).
+    /// final byte, alone, as for [`expect_misread`](Self::expect_misread).
     pub(super) fn expect_omitted(&mut self, omitted: u32) {
         self.omitted = omitted;
     }
@@ -242,6 +247,14 @@ impl Unhandled {
         self.icon_name = true;
     }
 
+    /// List a DCS, APC, PM or SOS string that nothing carried out: its
+    /// introducer, the opening bytes of its content as the tracker kept
+    /// them, and the length of the whole content. vt100 has no callback for
+    /// one, so none was ever listed (#934).
+    pub(super) fn record_string(&mut self, introducer: u8, head: &[u8], len: u64) {
+        self.record(string_shape(introducer, head, len));
+    }
+
     fn record(&mut self, shape: String) {
         if self.seen.iter().any(|s| **s == *shape) {
             return;
@@ -266,6 +279,20 @@ impl Unhandled {
         self.seen.push(Arc::from(shape));
         self.shared = self.seen.iter().cloned().collect();
     }
+}
+
+/// A CSI's entry in the order it is written: a private marker (`<`, `=`,
+/// `>`, `?`), which vte hands over with the intermediates, then `params`,
+/// the intermediates and the final byte.
+fn csi_shape(collected: [Option<u8>; 2], params: &str, fin: char) -> String {
+    let private = |b: &u8| (b'<'..=b'?').contains(b);
+    let collected = || collected.into_iter().flatten();
+    let mut shape = String::from("^[[");
+    shape.extend(collected().filter(private).map(char::from));
+    shape.push_str(params);
+    shape.extend(collected().filter(|b| !private(b)).map(char::from));
+    shape.push(fin);
+    shape
 }
 
 /// `params` as they were written: `;` between parameters, `:` between the
@@ -351,18 +378,44 @@ fn osc_shape(params: &[&[u8]], dropped: bool) -> String {
     // cut below falls where it would have.
     let lossy = String::from_utf8_lossy(&content);
     let text = super::vt100::restore_replacement(&lossy);
-    let mut shape = String::from("^[]");
-    if !dropped && total == content.len() && text.len() <= MAX_STRING_SHAPE {
-        shape.push_str(&text);
-    } else {
-        let mut end = MAX_STRING_SHAPE.min(text.len());
-        while !text.is_char_boundary(end) {
-            end -= 1;
+    format!("^[]{}", clipped(&text, !dropped && total == content.len()))
+}
+
+/// The entry of a DCS, APC, PM or SOS string: `^[`, its introducer and its
+/// content, clipped as an OSC's is. `head` is the start of a content of
+/// `len` bytes, longer than an entry keeps where it is not the whole.
+///
+/// vte drops the controls in an OSC, and these strings may hold any, which
+/// the entry writes out: C0 and DEL in caret form and C1 by number, as
+/// [`unhandled_control`](Callbacks::unhandled_control) lists them.
+fn string_shape(introducer: u8, head: &[u8], len: u64) -> String {
+    let mut text = String::new();
+    for c in String::from_utf8_lossy(head).chars() {
+        match c {
+            '\0'..='\x1f' | '\x7f' => {
+                text.push('^');
+                text.push(char::from(c as u8 ^ 0x40));
+            }
+            '\u{80}'..='\u{9f}' => text.push_str(&format!("\\x{:02x}", u32::from(c))),
+            _ => text.push(c),
         }
-        shape.push_str(&text[..end]);
-        shape.push('…');
     }
-    shape
+    let whole = u64::try_from(head.len()).is_ok_and(|kept| kept == len);
+    format!("^[{}{}", char::from(introducer), clipped(&text, whole))
+}
+
+/// The first [`MAX_STRING_SHAPE`] bytes of a string's content as an entry
+/// writes it, ending in `…` where that is not all of it: `text` is longer,
+/// or is itself not the whole content. The cut falls between two characters.
+fn clipped(text: &str, whole: bool) -> String {
+    if whole && text.len() <= MAX_STRING_SHAPE {
+        return text.to_owned();
+    }
+    let mut end = MAX_STRING_SHAPE.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
 }
 
 /// DEC private modes the sequence tracker keeps itself, so a set or reset
@@ -371,7 +424,8 @@ fn osc_shape(params: &[&[u8]], dropped: bool) -> String {
 /// console asks its host for it in the preamble every child gets, and
 /// termlens's answer is to keep sending VT. Recording it would put the
 /// console's handshake in every Windows snapshot's list (#149).
-const TRACKED_PRIVATE_MODES: &[u16] = &[9, 1000, 1002, 1003, 1005, 1006, 1015, 1004, 2026, 9001];
+const TRACKED_PRIVATE_MODES: &[u16] =
+    &[9, 12, 1000, 1002, 1003, 1005, 1006, 1015, 1004, 2026, 9001];
 
 /// DEC private modes vt100's own `decset` and `decrst` carry out. vt100
 /// hands the whole list to `unhandled_csi` for each mode in it that it
@@ -383,6 +437,11 @@ const VT100_PRIVATE_MODES: &[u16] = &[1, 6, 9, 25, 47, 1000, 1002, 1003, 1005, 1
 /// has, so `CSI ? 7 h` — which ncurses sends at every start (`smam`) — is
 /// honoured; resetting it is not modelled, and stays on record (#581).
 const AUTOWRAP: u16 = 7;
+
+/// Highlight tracking, a mouse mode termlens does not implement: setting it
+/// stays on record. Resetting it is carried out, since that ends mouse
+/// reporting whichever tracking mode is in force, as in xterm (#962).
+const HIGHLIGHT_TRACKING: u16 = 1001;
 
 /// The SGR parameters [`shadow`](super::shadow) recovers: blink, conceal,
 /// strikethrough and their three "off" forms.
@@ -518,7 +577,7 @@ impl Callbacks for Unhandled {
         params: &[&[u16]],
         c: char,
     ) {
-        let spaced = self.spaced.take();
+        let misread = self.misread.take();
         // Read, not taken: vt100 reports a mode list once for each mode
         // it declines, all from one dispatch, and `settle` ends it.
         let omitted = self.omitted;
@@ -526,18 +585,16 @@ impl Callbacks for Unhandled {
             return;
         }
         // None of these is the tracker's, which reads `SP` only for
-        // DECSCUSR and not with a sub-parameter, so each is on record, as
-        // vte collected it and with the final the application wrote.
-        if let Some((intermediates, fin)) = spaced {
-            let mut shape = format!("^[[{}", params_text(params, omitted));
-            shape.extend(
-                intermediates
-                    .into_iter()
-                    .filter(|&b| b != 0)
-                    .map(char::from),
-            );
-            shape.push(char::from(fin));
-            self.record(shape);
+        // DECSCUSR and not with a sub-parameter, and `?` with an
+        // intermediate only for DECRQM, so each is on record, as vte
+        // collected it and with the final the application wrote.
+        if let Some((intermediates, fin)) = misread {
+            let collected = intermediates.map(|b| (b != 0).then_some(b));
+            self.record(csi_shape(
+                collected,
+                &params_text(params, omitted),
+                char::from(fin),
+            ));
             return;
         }
         // vte hands the private marker (`<`, `=`, `>`, `?`) over as the
@@ -577,14 +634,7 @@ impl Callbacks for Unhandled {
             // ones it names in a timeout — `seq.rs`'s own predicate.
             // Everything else in the family, the title stack included,
             // nobody honoured.
-            (None, None, 't') => {
-                let second = params.get(1).and_then(|p| p.first()).copied();
-                super::seq::is_window_report(
-                    params.len(),
-                    first.map_or(0, u32::from),
-                    second.map_or(0, u32::from),
-                )
-            }
+            (None, None, 't') => super::seq::is_window_report(first.map_or(0, u32::from)),
             // Insert mode is the one ANSI mode honoured, so a list is
             // handled only when it names nothing else: `CSI 4;20 h` sets
             // LNM too, which nobody models, and checking the first
@@ -599,13 +649,14 @@ impl Callbacks for Unhandled {
             (Some(b'?'), None, 'u' | 'S') => true,
             // The prefixed queries `seq.rs` answers or names, in the shapes
             // it claims them in: DECXCPR (`CSI ? 6 n`, answered) and every
-            // other `CSI ? Ps n` or `CSI = Ps n`, DA3 (`CSI = c`, by its
-            // first parameter as DA1, #807), and XTVERSION (`CSI > q`, whose
-            // only parameter is 0). These were listed here while the
-            // responder handled them (#691).
+            // other `CSI ? Ps n` or `CSI = Ps n`, DA3 (`CSI = c`) and
+            // XTVERSION (`CSI > q`), both by a first parameter of 0 as DA1
+            // (#807, #957). These were listed here while the responder
+            // handled them (#691).
             (Some(b'?' | b'='), None, 'n') => true,
-            (Some(b'='), None, 'c') => matches!(first, None | Some(0)),
-            (Some(b'>'), None, 'q') => params == [&[0][..]],
+            (Some(b'='), None, 'c') | (Some(b'>'), None, 'q') => {
+                matches!(first, None | Some(0))
+            }
             // The private modes the tracker keeps, beside the ones vt100
             // carries out itself; any other private mode vt100 declined is
             // one nobody honoured.
@@ -613,6 +664,7 @@ impl Callbacks for Unhandled {
                 TRACKED_PRIVATE_MODES.contains(m)
                     || VT100_PRIVATE_MODES.contains(m)
                     || (c == 'h' && *m == AUTOWRAP)
+                    || (c == 'l' && *m == HIGHLIGHT_TRACKING)
             }),
             _ => false,
         };
@@ -627,12 +679,7 @@ impl Callbacks for Unhandled {
             self.record(written.clone());
             return;
         }
-        let mut shape = String::from("^[[");
-        shape.extend(prefix.map(char::from));
-        shape.push_str(&params_text(params, omitted));
-        shape.extend(intermediate.map(char::from));
-        shape.push(c);
-        self.record(shape);
+        self.record(csi_shape([i1, i2], &params_text(params, omitted), c));
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
@@ -754,7 +801,7 @@ mod tests {
         assert_eq!(shapes(b"\x1b[?7l"), ["^[[?7l"]);
         // In a list, the set is honoured with the others it is set with.
         assert_eq!(shapes(b"\x1b[?7;1000h"), [] as [String; 0]);
-        assert_eq!(shapes(b"\x1b[?7;12h"), ["^[[?7;12h"]);
+        assert_eq!(shapes(b"\x1b[?7;69h"), ["^[[?7;69h"]);
     }
 
     /// vt100 hands the whole list on for each mode it declines, so a list
@@ -778,7 +825,7 @@ mod tests {
             );
         }
         // A mode nobody honours still puts its list on record.
-        assert_eq!(shapes(b"\x1b[?25;12h"), ["^[[?25;12h"]);
+        assert_eq!(shapes(b"\x1b[?25;69h"), ["^[[?25;69h"]);
         assert_eq!(shapes(b"\x1b[?7;25l"), ["^[[?7;25l"]);
     }
 
@@ -807,8 +854,9 @@ mod tests {
         assert!(shapes(b"\x1b[14t\x1b[16t\x1b[18t").is_empty());
         // Named in the timeout note by `seq.rs`, so not unsupported here.
         assert!(shapes(b"\x1b[11t\x1b[13t\x1b[19t\x1b[20t\x1b[21t").is_empty());
-        // Multi-parameter forms the responder does not claim.
-        assert_eq!(shapes(b"\x1b[18;0t"), ["^[[18;0t"]);
+        // By the first parameter, as the responder claims them (#957).
+        assert!(shapes(b"\x1b[18;0t\x1b[11;1;2t").is_empty());
+        assert_eq!(shapes(b"\x1b[1;18t"), ["^[[1;18t"]);
         // The screen's pixel size and the `; 2` reports, named since #692.
         assert!(shapes(b"\x1b[15t\x1b[14;2t\x1b[13;2t").is_empty());
     }

@@ -82,10 +82,14 @@ reads that marker.
   own attributes, so `CSI 7 m` `東` `CSI 0 m` `CSI 2 G` `X` showed a
   reverse blank before the `X`, where xterm shows a default one. Only the
   first character after a control or a sequence can land on a second
-  half. A character drawn over a first half, at the start of a run or in
-  the middle of one, still strands the second half in the attributes in
-  force (LIMITATIONS). A test that expected the wide character's
-  attributes on its first half should expect the colours in force. (#905)
+  half. One that draws nothing there erases nothing: a combining mark
+  joins the wide character, and a wide character sent at the last column
+  goes to the next row. A row that wrapped into the next stays wrapped
+  when the character erased was its last. A character drawn over a first
+  half, at the start of a run or in the middle of one, still strands the
+  second half in the attributes in force (LIMITATIONS). A test that
+  expected the wide character's attributes on its first half should
+  expect the colours in force. (#905, #911, #915)
 - `HTS` (`ESC H`) and `TBC` (`CSI g`, `CSI 0 g`) at a pending wrap set
   and clear the tab stop at the last column, where xterm's cursor is.
   They set and cleared no stop there, which showed once the grid was
@@ -102,12 +106,14 @@ reads that marker.
   A mixed form xterm reads no colour from is skipped, and still listed.
   A test that expected the colour or the rest of the SGR to be dropped
   should expect them applied. (#905)
-- `unsupported()` lists an SGR with its parameters as the application
-  wrote them. It listed the form termlens rewrites an SGR to for its
-  backend, so `58;5;3` was listed as `^[[58:5:3m`, the same entry as
-  `58:5:3`, and an empty sub-parameter as 0: `58:2::255:0:0` was
-  `^[[58:2:0:255:0:0m`. A test that expected the rewritten form should
-  expect the written one, `^[[58;5;3m` and `^[[58:2::255:0:0m`. (#905)
+- `unsupported()` lists an SGR that termlens rewrites for its backend, and
+  any with a `:` in it, with its parameters as the application wrote them.
+  It listed the rewritten form, so `58;5;3` was listed as `^[[58:5:3m`,
+  the same entry as `58:5:3`, and an empty sub-parameter as 0:
+  `58:2::255:0:0` was `^[[58:2:0:255:0:0m`. Any other SGR is listed by its
+  numbers, as before, so `021` is `^[[21m`. A test that expected the
+  rewritten form should expect the written one, `^[[58;5;3m` and
+  `^[[58:2::255:0:0m`. (#905, #969)
 - A 0x9C byte inside a DCS no longer ends it on the grid. The backend's
   parser read the raw byte as ST, so a payload with “ (`e2 80 9c`), М
   (`d0 9c`) or U+009C in it drew the rest of the payload as text, where
@@ -186,6 +192,108 @@ reads that marker.
   that expected `OK` for a probe without a size, such as `a=q,i=31`, or an
   image from such a transmission, should expect the error and no image, or
   have the application declare what it sends. (#940)
+- An erase (`ECH`, `EL` or `ED`, and the private `CSI ? K` and
+  `CSI ? J`) that starts or ends in the middle of a wide character clears
+  the character's other half too, in the colours in force, as xterm's
+  does. That half was left a blank in the character's own attributes, or
+  in the default colours: on eight columns, `CSI 7 m` `東東東東`
+  `CSI 0 m` `CSI 44 m` `CSI 2 G` `CSI K` left a reverse blank in the first
+  column of a blue row. A `REP` whose first repeat is drawn on a second
+  half erases the character first too. A test that expected the
+  character's attributes, or the default colours, on the half beside an
+  erase should expect the colours in force. (#930)
+- A character above U+00FF inside an escape sequence, such as an ellipsis
+  or a CJK character, ends the sequence with no effect, as in xterm. It was
+  ignored there, so the next letter was taken for the sequence's final byte
+  and lost: an application that shortens a coloured string by characters
+  and appends `…` printed `CSI 1`, `…`, `done` as `one`, on the first row.
+  A test that expected the letter to be missing, or the sequence it
+  completed to act, should expect the text after the character whole.
+  (#931)
+- A private mode or erase with an intermediate byte, such as
+  `CSI ? 1049 $ h`, `CSI ? 25 SP l` or `CSI ? 3 SP J`, does nothing and is
+  listed by `unsupported()`. It is another sequence, which xterm ignores;
+  the backend took it for the one without the byte, so it switched
+  screens, hid the cursor or dropped history, and the result depended on
+  where a read ended. `CSI 2 $ SP q` no longer sets the cursor's style
+  either. A test that expected such a sequence to act should expect the
+  screen as it was, and the sequence in `unsupported()`. (#958)
+- After an SGR `38` or `48`, a colour form other than `5` or `2` is
+  skipped alone, as in xterm, and the parameters after it apply:
+  `38;1;31` is red, `38;3;1` bold and `48;9;4` underlined. They were lost,
+  and the form itself could set an attribute: `48;9;4` was struck through.
+  A form or a code with a leading zero is read by its value, so `05` is
+  `5` and `058;5;3` is the underline colour `58;5;3` is. And a colour with
+  a 58 in it is no longer taken for an underline colour: `38;2;58;5;9`,
+  and any other with a 5 or a 2 right after the 58, was lost with the rest
+  of its SGR. A test that expected the missing style, or the attribute
+  that was not asked for, should expect the style xterm shows. (#956)
+- A query is read by its first parameter, whatever follows it, as xterm
+  reads it: `CSI 6;1 n`, `CSI ? 6;1 n`, `CSI 5;1 n`, `CSI ? 25;1 $ p`,
+  `CSI 4;1 $ p`, `CSI 18;1 t` and the pixel reports `14 t` and `16 t` got
+  no reply. `CSI 14;2 t`, which asks for the whole window's size, is still
+  a query of its own. The ones termlens does not answer, `CSI > 0;1 q`
+  (XTVERSION) and the other window reports among them, are named in the
+  next timeout and no longer listed by `unsupported()`. And `CSI 2;1 SP q`
+  sets the cursor's style. A test that expected no reply, or such a query
+  in `unsupported()`, should expect what the query gives with its first
+  parameter alone. (#957)
+- `DECRQM` for autowrap (`CSI ? 7 $ p`) answers `CSI ? 7 ; 3 $ y`,
+  permanently set, whatever the application asked for with `CSI ? 7 l`:
+  termlens always wraps. It answered 0, "not recognized". A test that
+  expected 0 should expect 3. (#959)
+- `Screen::cursor_blink()` follows DEC private mode 12, which starts
+  (`CSI ? 12 h`) and stops (`CSI ? 12 l`) the cursor's blinking: the last
+  of it and `DECSCUSR` counts, as in xterm. `DECRQM` answers 1 or 2 for the
+  mode instead of 0, and `Screen::unsupported()` no longer lists it. An
+  ncurses program that calls `curs_set(1)` sends `CSI ? 12 l`, and could
+  not have an empty list. A test that expected `None` from
+  `cursor_blink()` for a program that sends the mode without a `DECSCUSR`
+  should expect `Some(true)` or `Some(false)`, and one that expected
+  `^[[?12l` or `^[[?12h` in the list should drop it. (#933)
+- `Screen::unsupported()` lists a `DCS`, `APC`, `PM` or `SOS` string that
+  nothing carried out, by its introducer and the first 64 bytes of its
+  content: a tmux passthrough as `^[Ptmux;…`, the older synchronized
+  update as `^[P=1s`. A sixel, a kitty image or a question is listed only
+  where its string was cut short, by an ESC that starts another sequence,
+  by CAN or by SUB. None of these left a trace, so a test that asserts an
+  empty list passed for an application that wraps its whole output for
+  another terminal. `XTGETXRES` (`DCS + Q`) is a question, and the next
+  timeout names it. A test that pins the list of an application that sends
+  such a string should add its entry. (#934)
+- Resetting mouse mode 1001 (`CSI ? 1001 l`, highlight tracking) turns
+  mouse reporting off, as it does in xterm and as a reset of any other
+  tracking mode does. It was on the `unsupported()` list and changed
+  nothing, so `click` and `scroll` typed a report at an application a
+  terminal sends nothing. A test that clicks after such a reset gets an
+  error now, `mouse_mode()` is `None`, and the reset is not on the list.
+  Setting 1001 stays on it. (#962)
+- `Terminal::drag` reports its motions with the lowest-numbered button that
+  is down, as `mouse_move` does and as xterm does. It looked at its own
+  button only, so with the left button held by `mouse_down` a right drag
+  sent right-button motions. A drag with nothing else held sends the bytes
+  it always sent. A test of a drag begun while a lower-numbered button is
+  held should expect motions of that button; the press and the release are
+  the dragged button's, as before. (#963)
+- Lines an application deletes from the top of the main screen (`CSI H`,
+  `CSI M`) go to the scrollback, as in xterm and as lines that scroll off
+  do. They were dropped, so `scrollback_text()` and `full_text()` held an
+  earlier line after one way to scroll a screen up and not after the
+  other. A test that pins the history of an application that scrolls this
+  way should expect these lines in it, and `scrollback_rows()` to count
+  them. (#952)
+- `CSI 3 J` sent on the alternate screen erases the terminal's saved lines,
+  as in xterm and as it does on the main screen. It was ignored there, and
+  a taller `resize` after the application had left the alternate screen
+  pulled the erased lines back onto the main one. A test that makes the
+  window taller after such a clear should expect the screen's text to stay
+  at the top, with blank rows below it. `scrollback_text()` keeps the lines
+  it had, as before. (#954)
+- `Screen::locate` gives the column of the cell a match starts in when the
+  needle starts with a combining mark and the row is in the history, as
+  `find` gives it on the screen. It gave the column after that cell. A test
+  that pins such a history column should expect the one the needle had on
+  the screen. (#965)
 
 ### Fixed
 
@@ -343,6 +451,18 @@ reads that marker.
   `raw_value` feature, which is off, and one a map with `bool` keys. To
   be rid of both versions, install this release, or leave `--locked` out.
   (#903, #969)
+- An `XTGETTCAP` request longer than 128 bytes, about twenty names, gets a
+  reply for every name in it. The names after the first 128 bytes got
+  none, and the one the cut fell in was answered as its first half, a
+  name nobody had asked for. A program that waited for the last reply
+  hung, and the timeout did not say why. A request is now read up to 4096
+  bytes, and the timeout names a longer one. (#932)
+- The rustdoc of `Terminal::resize`, DESIGN and LIMITATIONS say how a
+  change of height moves the screen that is not on display. The rustdoc
+  said that rows move as in xterm and that nothing reaches the history
+  while the alternate screen is up. The main screen behind it does push
+  rows into the history, by its own cursor, where xterm drops them. That
+  stays as it is, since it loses no text. (#966)
 
 ## [0.11.12] - 2026-12-06
 

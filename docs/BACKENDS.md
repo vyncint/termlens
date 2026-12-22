@@ -42,7 +42,9 @@ would survive any swap unchanged:
 - **Tab stops** (HTS/TBC/CHT/CBT, and plain `HT`): rewritten to `CHA`.
 - **Insert mode** (IRM): rewritten to `ICH` sized in columns.
 - **The unsupported record** (`Screen::unsupported`): every sequence the
-  backend did not implement, from `Callbacks` — the honesty layer that
+  backend did not implement, from `Callbacks`, and every `DCS`, `APC`,
+  `PM` or `SOS` string nothing carried out, from the sequence tracker,
+  since the backend has no callback for those — the honesty layer that
   says "this grid may be wrong" instead of looking plausible.
 - **Queries and their answers**, the title, the clipboard, links, the
   counters, graphics payloads: the sequence tracker, not the emulator.

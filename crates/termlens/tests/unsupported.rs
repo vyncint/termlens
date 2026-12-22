@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use termlens::{Key, Terminal};
+use termlens::{CursorShape, Key, Terminal};
 
 mod common;
 
@@ -127,9 +127,72 @@ fn a_list_of_honoured_modes_is_not_listed() -> termlens::Result<()> {
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
 
-    let mut t = emit(&["--raw", r"\e[?25;12h", "DONE", "--wait"])?;
+    let mut t = emit(&["--raw", r"\e[?25;69h", "DONE", "--wait"])?;
     t.wait_until(|s| s.contains("DONE"))?;
-    assert_eq!(shapes(&t), ["^[[?25;12h"], "{}", t.screen());
+    assert_eq!(shapes(&t), ["^[[?25;69h"], "{}", t.screen());
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// The cursor strings of `xterm-256color`'s terminfo entry, which an
+/// ncurses program sends when it calls `curs_set`, list nothing: `cnorm`
+/// is `CSI ? 12 l`, `CSI ? 25 h` and `cvvis` is `CSI ? 12;25 h`. Mode 12
+/// starts and stops the blinking of the cursor, and the screen reports it
+/// (#933).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+)]
+fn the_cursor_strings_of_terminfo_are_not_listed() -> termlens::Result<()> {
+    let mut t = emit(&[
+        "--raw",
+        r"\e[1 q\e[?12l\e[?25h",
+        "cnorm",
+        "--wait",
+        "--raw",
+        r"\e[?25l\e[?12;25h",
+        "cvvis",
+        "--wait",
+    ])?;
+    for (string, blink) in [("cnorm", false), ("cvvis", true)] {
+        t.wait_until(|s| s.contains(string))?;
+        let s = t.screen();
+        assert_eq!(s.cursor_blink(), Some(blink), "{string}: {s}");
+        assert_eq!(s.cursor_shape(), CursorShape::Block, "{string}: {s}");
+        assert!(s.cursor_visible(), "{string}: {s}");
+        assert_eq!(s.unsupported(), [], "{string}: {s}");
+        t.send(Key::Enter)?;
+    }
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// A `DCS`, `APC`, `PM` or `SOS` string nothing carried out is listed by its
+/// introducer and the start of its content. A program that brackets its
+/// frames with the older synchronized update, or wraps its output for a
+/// tmux that is not there, had an empty list (#934).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+)]
+fn a_string_nothing_carried_out_is_listed() -> termlens::Result<()> {
+    let mut t = emit(&[
+        "--raw",
+        r"\eP=1s\e\\frame\eP=2s\e\\\ePtmux;\e\e[1mwrapped\e\\\e^abc\e\\",
+        " DONE",
+        "--wait",
+    ])?;
+    t.wait_until(|s| s.contains("DONE"))?;
+    assert_eq!(
+        t.screen().unsupported(),
+        ["^[P=1s", "^[P=2s", "^[Ptmux;", "^[^abc"],
+        "{}",
+        t.screen()
+    );
+    assert!(t.screen().contains("framewrapped DONE"), "{}", t.screen());
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())

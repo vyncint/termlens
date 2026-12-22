@@ -1125,6 +1125,38 @@ mod tests {
         serde_json::from_value(document).map_err(|e| e.to_string())
     }
 
+    /// The cursor's style is one number in the JSON, `DECSCUSR`'s parameter
+    /// where the application sent one, and 7 or 8 where it sent mode 12
+    /// alone (#933). A number no release writes names no cursor.
+    #[test]
+    fn a_cursor_style_reads_as_the_shape_and_blink_it_was_written_for() {
+        use crate::CursorShape::{Bar, Block, Default, Underline};
+        for (style, shape, blink) in [
+            (serde_json::json!(null), Default, None),
+            (serde_json::json!(0), Block, Some(true)),
+            (serde_json::json!(1), Block, Some(true)),
+            (serde_json::json!(2), Block, Some(false)),
+            (serde_json::json!(3), Underline, Some(true)),
+            (serde_json::json!(4), Underline, Some(false)),
+            (serde_json::json!(5), Bar, Some(true)),
+            (serde_json::json!(6), Bar, Some(false)),
+            (serde_json::json!(7), Default, Some(true)),
+            (serde_json::json!(8), Default, Some(false)),
+            (serde_json::json!(9), Default, None),
+        ] {
+            let screen = read_state("cursor_style", style.clone()).expect("a style reads");
+            assert_eq!(
+                (screen.cursor_shape(), screen.cursor_blink()),
+                (shape, blink),
+                "{style}"
+            );
+            assert_eq!(
+                serde_json::to_value(&screen).unwrap()["state"]["cursor_style"],
+                style
+            );
+        }
+    }
+
     /// History is held a row at a time (#778). The empty row, three bytes
     /// of file, is one allocation however many times it comes, where the
     /// derive made one each, so a file of them cost about fifty bytes of

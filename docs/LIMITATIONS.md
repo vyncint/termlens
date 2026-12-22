@@ -30,7 +30,21 @@ CHANGELOG entry.
   fully-featured surface. History also outlives what clears a terminal's
   own: RIS and ED 3 (`CSI 3 J`, which `clear` sends, and its `CSI ? 3 J`
   and `CSI 3:1 J` spellings) empty a terminal's scrollback, and termlens
-  keeps the rows it had already retained.
+  keeps the rows it had already retained. A taller `resize` pulls back only
+  what the terminal still has, so nothing from before an ED 3, whichever
+  screen it was sent on (#954).
+- **A change of height moves each screen by its own cursor**, the one it
+  was left with, and the main screen's rows go to its history and come
+  back from it whether it is on display or behind the alternate screen.
+  xterm has one cursor for both screens, and saves and restores rows for
+  the screen on display alone, the alternate one included. A shorter
+  window there takes as many rows off the top of the hidden screen as off
+  the one on display, and keeps none of them. So after a full-screen
+  program has been resized to fewer rows and has quit, the shell's last
+  rows are on the main screen here and the ones above them in the history,
+  where xterm can show the first rows and have lost the last. That is by
+  choice: what xterm does loses text (#966). An alternate screen left by
+  `CSI ? 47 l` goes by its own cursor too.
 - A resize that pushes rows off the top of a screen, or pulls them back
   out of history, moves that screen's saved cursor with the text, so
   `ESC 8` returns to a different row than in xterm, which moves only the
@@ -93,7 +107,10 @@ CHANGELOG entry.
   plausible-looking wrong grid from a right one. An `OSC` is listed by the
   first 64 bytes of its content and at most its first sixteen parameters,
   ending in `…` where it was cut, so an iTerm2 inline image
-  (`OSC 1337 ; File=…`) is named there, not kept. ANSI-mode `DECRQM`
+  (`OSC 1337 ; File=…`) is named there, not kept. A `DCS`, `APC`, `PM` or
+  `SOS` string that is no picture and no question is listed the same way
+  (#934): a tmux passthrough as `^[Ptmux;…`, and the older synchronized
+  update, which completes no frame here, as `^[P=1s`. ANSI-mode `DECRQM`
   reports KAM, SRM and LNM as termlens carries them out, xterm's
   defaults (the keyboard unlocked, no local echo, a line feed without a
   carriage return), whatever the application set.
@@ -117,7 +134,8 @@ CHANGELOG entry.
 - **Autowrap cannot be turned off.** `CSI ? 7 l` (DECAWM reset) is not
   modelled: text past the right margin still wraps, and `unsupported()`
   names the sequence. `CSI ? 7 h`, which every ncurses program sends, asks
-  for what the emulator already does and is not named.
+  for what the emulator already does and is not named. `DECRQM` reports the
+  mode permanently set (`CSI ? 7 ; 3 $ y`, #959).
 - **A pending wrap is xterm's, but for five corners.** After a character
   in the last column, xterm keeps the cursor on that column with the wrap
   pending. `CUU`, `CUD`, `VPA`, `CUB`, `BS`, `ICH`, `DCH`, `RI`, a line
@@ -174,10 +192,21 @@ CHANGELOG entry.
   or in the middle of one, strands the second half, and so does a wide
   character whose right half lands on another's first half. The stranded
   half keeps all the attributes in force, where xterm keeps only the
-  colours. It shows in the styles only, never in the text: `東京`, `CR`,
-  `CSI 7 m`, `abc` gives `0: 0-3 reverse`, where xterm gives
-  `0: 0-2 reverse`. Catching it would mean reading the grid before every
-  character drawn.
+  colours: `東京`, `CR`, `CSI 7 m`, `abc` gives `0: 0-3 reverse`, where
+  xterm gives `0: 0-2 reverse`. The rows read the same but for one case.
+  When the right half of a wide character lands on one that ends a
+  wrapped row, the backend ends the row's soft wrap too: after
+  `abcdef東NEXT` on eight columns and `CSI 1;6 H`, `京`,
+  `Screen::row_wrapped(0)` is false and `Screen::logical_text` cuts the
+  line there, where xterm keeps it whole (#915). Catching either would
+  mean reading the grid before every character drawn.
+- **A character up to U+00FF inside an escape sequence is ignored.** One
+  above it, such as an ellipsis, ends the sequence with no effect, as in
+  xterm (#931). But xterm reads one from U+00A0 to U+00FF as the ASCII
+  character 128 below it, so `CSI 3 í` starts italics there (`í` stands for
+  `m`), and here still waits for its final byte. A combining mark leaves the
+  sequence open in both; xterm adds the mark to the character drawn before
+  the sequence, and termlens drops it.
 - **Tab stops are the application's to set.** `HTS` (`ESC H`), `TBC`
   (`CSI g`, `CSI 3 g`), `CHT` (`CSI I`) and `CBT` (`CSI Z`) all work, and a
   plain `\t` honours whatever stops are set rather than a fixed eight.

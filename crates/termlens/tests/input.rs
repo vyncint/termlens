@@ -997,6 +997,99 @@ fn a_motion_with_two_buttons_held_reports_the_lower_one() -> termlens::Result<()
     Ok(())
 }
 
+/// A press, a move to each cell on the way and a release send what `drag`
+/// sends, with nothing else held and with another button held. `drag`
+/// looked at no button but its own, so with the left held a right drag
+/// reported `34`, a right-button motion, where xterm and the separate calls
+/// report the lower-numbered button that is down (#963).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
+)]
+fn a_drag_sends_what_its_separate_calls_send() -> termlens::Result<()> {
+    use termlens::MouseButton::{Left, Middle, Right};
+    use termlens::MouseChord;
+
+    let cases: [(Option<MouseChord>, MouseChord, &str); 6] = [
+        (None, Left.into(), "E[<0;3;3ME[<32;4;3ME[<32;5;3ME[<0;5;3m"),
+        (
+            None,
+            Right.ctrl(),
+            "E[<18;3;3ME[<50;4;3ME[<50;5;3ME[<18;5;3m",
+        ),
+        (
+            Some(Left.into()),
+            Right.into(),
+            "E[<2;3;3ME[<32;4;3ME[<32;5;3ME[<2;5;3m",
+        ),
+        // The dragged button is the lower one.
+        (
+            Some(Right.into()),
+            Middle.into(),
+            "E[<1;3;3ME[<33;4;3ME[<33;5;3ME[<1;5;3m",
+        ),
+        // The motions carry the modifiers of the button they report.
+        (
+            Some(Middle.shift()),
+            Right.ctrl(),
+            "E[<18;3;3ME[<37;4;3ME[<37;5;3ME[<18;5;3m",
+        ),
+        // The button held is the one dragged: pressed again as written.
+        (
+            Some(Left.shift()),
+            Left.into(),
+            "E[<0;3;3ME[<32;4;3ME[<32;5;3ME[<0;5;3m",
+        ),
+    ];
+    for (held, dragged, wire) in cases {
+        let at = format!("{held:?} held, {dragged:?} dragged");
+        let count = wire.len().to_string();
+        // The press of the button held is 9 bytes.
+        let skip = held.map_or("0", |_| "9");
+        let mut t = util::spawn_emit(
+            Terminal::builder().timeout(Duration::from_secs(10)),
+            &[
+                "--raw-mode",
+                "--raw",
+                r"\e[?1002h\e[?1006h",
+                "READY",
+                "--skip",
+                skip,
+                "NL",
+                "--read",
+                &count,
+                "NL",
+                "--read",
+                &count,
+                " WIRE-EOF",
+                "--wait",
+            ],
+        )?;
+        t.wait_until(|s| s.contains("READY"))?;
+        if let Some(button) = held {
+            t.mouse_down(button, 1, 1)?;
+        }
+        t.drag(dragged, 2, 2, 4, 2)?;
+        t.mouse_down(dragged, 2, 2)?;
+        t.mouse_move(3, 2)?;
+        t.mouse_move(4, 2)?;
+        t.mouse_up(dragged, 4, 2)?;
+        t.wait_until(|s| s.contains("WIRE-EOF"))?;
+
+        let screen = t.screen();
+        assert_eq!(screen.row_text(1).trim_end(), wire, "drag, {at}");
+        assert_eq!(
+            screen.row_text(2).trim_end(),
+            format!("{wire} WIRE-EOF"),
+            "by hand, {at}"
+        );
+        t.send(Key::Enter)?;
+        assert!(t.wait_exit()?.success(), "{at}");
+    }
+    Ok(())
+}
+
 /// With no tracking mode in force, a move, a press and a release are each
 /// refused as `click` is: bytes the application never asked for would be
 /// read as keys.
@@ -1119,7 +1212,8 @@ fn clicking_without_mouse_tracking_is_a_typed_error() -> termlens::Result<()> {
 /// force, as xterm does (`really_set_mousemode` in its `charproc.c`) and as
 /// `Screen::mouse_mode` says. After `?1002h ?1000l`, or `?9h ?1000l`, the
 /// mode stayed and `click` typed a report at an application a terminal
-/// would have sent nothing (#693).
+/// would have sent nothing (#693). A reset of `?1001`, highlight tracking,
+/// does the same, though termlens implements no more of that mode (#962).
 #[test]
 #[cfg_attr(
     windows,
@@ -1127,16 +1221,17 @@ fn clicking_without_mouse_tracking_is_a_typed_error() -> termlens::Result<()> {
 )]
 fn a_reset_of_another_tracking_mode_turns_reporting_off() -> termlens::Result<()> {
     use termlens::MouseMode;
-    for (set, in_force) in [
-        ("?1002h", MouseMode::ButtonMotion),
-        ("?9h", MouseMode::Press),
+    for (set, reset, in_force) in [
+        ("?1002h", "?1000l", MouseMode::ButtonMotion),
+        ("?9h", "?1000l", MouseMode::Press),
+        ("?1000h", "?1001l", MouseMode::PressRelease),
     ] {
         let mut t = util::spawn_emit(
             Terminal::builder()
                 .size(40, 4)
                 .timeout(Duration::from_secs(10)),
             &[
-                "--csi", set, "ON", "--wait", "--csi", "?1000l", "OFF", "--wait",
+                "--csi", set, "ON", "--wait", "--csi", reset, "OFF", "--wait",
             ],
         )?;
         t.wait_until(|s| s.contains("ON") && s.mouse_mode() == in_force)?;
@@ -1144,14 +1239,14 @@ fn a_reset_of_another_tracking_mode_turns_reporting_off() -> termlens::Result<()
         // `OFF` follows the reset in the stream, so the reset has been seen.
         t.wait_until(|s| s.contains("OFF"))?;
         let s = t.screen();
-        assert_eq!(s.mouse_mode(), MouseMode::None, "after {set} ?1000l: {s}");
+        assert_eq!(s.mouse_mode(), MouseMode::None, "after {set} {reset}: {s}");
         // The set empties with it: xterm then holds no tracking mode, and
         // DECRQM reports none set (#832).
-        assert!(s.mouse_modes().is_empty(), "after {set} ?1000l: {s}");
+        assert!(s.mouse_modes().is_empty(), "after {set} {reset}: {s}");
         let err = t
             .click(1, 1)
             .expect_err("a terminal with reporting off sends nothing");
-        assert!(matches!(err, Error::Input(_)), "after {set} ?1000l: {err}");
+        assert!(matches!(err, Error::Input(_)), "after {set} {reset}: {err}");
         // The refusal does not say no `h` was seen: one was.
         let message = err.to_string();
         assert!(message.contains("mouse tracking"), "{message}");

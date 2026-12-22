@@ -60,7 +60,7 @@ use super::MouseEncoding;
 use crate::graphics::{
     GraphicsBuilder, GraphicsCounts, GraphicsPayload, KittyControl, Placement, SixelMeter, HISTORY,
 };
-use crate::screen::{Clipboard, Link, MouseMode, MouseModes};
+use crate::screen::{with_cursor_blink, Clipboard, Link, MouseMode, MouseModes};
 
 /// OSC strings are captured whole (titles must not truncate), but bounded:
 /// a buggy or hostile stream must not grow memory without limit. No real
@@ -75,6 +75,13 @@ pub(super) const OSC_CAPTURE_MAX: usize = 64 * 1024;
 /// each at its longest value, is under 400 bytes: the bound is there for
 /// the stream that never ends one.
 const KITTY_CONTROL_MAX: usize = 256 * 1024;
+
+/// How much of an XTGETTCAP request's list of names is kept: about 580
+/// names of three letters, each in hex and followed by a `;`. xterm reads
+/// the whole string, whatever its length; the bound is there for the stream
+/// that never ends one, and for the replies, one a name and most of them
+/// longer than it.
+pub(crate) const TERMCAP_NAMES_MAX: usize = 4096;
 
 /// How many `OSC 8` spans to keep, oldest evicted.
 ///
@@ -539,7 +546,8 @@ pub(crate) enum SeqEvent {
     /// `ED 3` (`CSI 3 J`) completed: erase the saved lines. vt100 empties
     /// the active grid's history for it, so this is RIS's case without the
     /// reset: the emulator saves the rows that scrolled before this byte,
-    /// and the history it reads next starts over.
+    /// and the history it reads next starts over. With the alternate screen
+    /// up, it has the main grid's emptied (#954).
     ScrollbackErased,
     /// `CSI ? 47`, `? 1047` or `? 1049`, set or reset, is about to switch
     /// screens. Every grid accessor reads the screen on display, so on the
@@ -610,6 +618,17 @@ pub(crate) enum SeqEvent {
     /// tracking to xterm, not `SD`. The emulator hands vt100 a final byte
     /// vte ignores in place of this one, as it does for `REP`.
     Withheld,
+    /// A `DCS`, `APC`, `PM` or `SOS` string completed that is nothing this
+    /// tracker reads: no picture and no question. vt100 has no callback for
+    /// one, so the emulator puts it on the record of what was not carried
+    /// out (#934) — see [`string_opening`](SeqTracker::string_opening), and
+    /// [`cuts_string`](SeqTracker::cuts_string) for one that never completes.
+    StringIgnored,
+    /// A character above U+00FF arrived inside an escape and ended it,
+    /// with no effect and nothing drawn (#931) — see [`PassingChar`]. vte
+    /// ignores such a character there and goes on with the escape, so the
+    /// emulator ends the escape in both parsers.
+    GivenUp,
     /// `DECSC` (`ESC 7`) completed. vt100 saves the rendition in one slot
     /// for both screens, where xterm keeps a cursor save per screen
     /// (`screen->sc[screen->whichBuf]`, cursor.c 419), so the emulator
@@ -625,6 +644,53 @@ pub(crate) enum SeqEvent {
     /// are fed, the cursor read, and the final byte either fed as it is or
     /// replaced by the motion written out in moves vt100 gets right.
     Motion(Motion),
+}
+
+/// A character that arrives inside an escape, gathered a byte at a time.
+///
+/// xterm's parse tables end at 255, and a character past them that comes
+/// between `ESC` and the final byte takes its parser back to ground
+/// (`doparsing`, charproc.c 3225-3236): the escape is given up, and the
+/// character is not drawn. A combining mark never gets that far: xterm adds
+/// it to the last character drawn before its parser looks at it (3099-3159),
+/// and the escape goes on. One up to U+00FF does not end the escape either,
+/// and vte ignores it there, as it does every byte from 0x80.
+#[derive(Debug, Clone, Default)]
+pub(super) struct PassingChar {
+    bytes: [u8; 4],
+    len: u8,
+}
+
+impl PassingChar {
+    /// Take a byte from 0x80 that arrived inside an escape, and say
+    /// whether the character it completes ends the escape.
+    pub(super) fn ends_escape(&mut self, b: u8) -> bool {
+        if b >= 0xc0 {
+            self.len = 0;
+        }
+        let at = usize::from(self.len);
+        if at < self.bytes.len() {
+            self.bytes[at] = b;
+            self.len += 1;
+        }
+        let gathered = std::str::from_utf8(&self.bytes[..usize::from(self.len)]);
+        let Some(c) = gathered.ok().and_then(|text| text.chars().next()) else {
+            return false;
+        };
+        self.len = 0;
+        // Without a width, but control characters to xterm
+        // (`init_classtab`, charclass.c), which its combining path leaves
+        // to the parser.
+        let formatting = matches!(
+            c,
+            '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+        );
+        c > '\u{ff}' && (formatting || crate::width::char_columns(c) != Some(0))
+    }
 }
 
 /// A terminal query the application issued. The tracker classifies;
@@ -709,11 +775,15 @@ pub(crate) enum Query {
     RequestTermcap {
         /// Hex-encoded names, `;`-separated, as the application wrote them.
         names: String,
+        /// The list was longer than [`TERMCAP_NAMES_MAX`], and `names` are
+        /// the whole ones before it: the timeout names the request for the
+        /// rest (#932).
+        cut: bool,
         /// Printable rendering, for the timeout note when unanswered.
         shape: String,
     },
     /// Recognized as a question, but one termlens has no answer for
-    /// (XTGETTCAP, kitty `CSI ? u`, DECRQSS, `OSC 4`/`OSC 52`, other
+    /// (kitty `CSI ? u`, DECRQSS, XTGETXRES, `OSC 4`/`OSC 52`, other
     /// DSR/DA/XTWINOPS reports, a kitty transmission or placement kitty
     /// would answer, …). Carries a printable rendering for diagnostics.
     Unanswerable(String),
@@ -968,24 +1038,21 @@ fn kitty_completed(
     }
 }
 
-/// Whether `CSI Ps ; Ps t` with `count` parameters, the first two `first`
-/// and `second`, is one of xterm's window reports: a question, whose
-/// reply the responder gives (`14`, `16` and `18`, alone) or names in a
-/// timeout. Every report ctlseqs documents: the window state (11), its
-/// position (13) and pixel size (14), each also with `; 2`, the screen's
-/// size in pixels (15), the cell size (16), the text area's and the
-/// screen's size in characters (18, 19) and the icon label and title (20,
-/// 21). `15` and the `; 2` forms were missing, so a program blocked on one
-/// was never named (#692).
+/// Whether `CSI Ps ; … t` with `first` as its first parameter is one of
+/// xterm's window reports: a question, whose reply the responder gives
+/// (`14`, `16` and `18`) or names in a timeout. Every report ctlseqs
+/// documents: the window state (11), its position (13) and pixel size (14),
+/// each also with `; 2`, the screen's size in pixels (15), the cell size
+/// (16), the text area's and the screen's size in characters (18, 19) and
+/// the icon label and title (20, 21). `15` and the `; 2` forms were
+/// missing, so a program blocked on one was never named (#692). xterm goes
+/// by the first parameter (`window_ops`, charproc.c), and so does this:
+/// `CSI 18;1 t` was neither answered nor named (#957).
 ///
 /// `unhandled.rs` reads this too, so what is named here is never also
 /// listed in `Screen::unsupported`.
-pub(super) fn is_window_report(count: usize, first: u32, second: u32) -> bool {
-    match count {
-        1 => matches!(first, 11 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 21),
-        2 => matches!(first, 13 | 14) && second == 2,
-        _ => false,
-    }
+pub(super) fn is_window_report(first: u32) -> bool {
+    matches!(first, 11 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 21)
 }
 
 /// Render a captured escape sequence printably (`ESC` becomes `^[`).
@@ -1063,8 +1130,8 @@ pub(crate) struct SeqTracker {
     csi_intermediate: u8,
     /// The intermediates of the current CSI as vte collects them — a
     /// private marker that opens it, then the bytes 0x20–0x2F — the first
-    /// two, as many as vte keeps, and 0 for none. vt100 drops them for a
-    /// `SP` first; see [`spaced_csi`](Self::spaced_csi).
+    /// two, as many as vte keeps, and 0 for none. vt100 does not go by
+    /// both; see [`misread_csi`](Self::misread_csi).
     csi_collected: [u8; 2],
     csi_invalid: bool,
     /// The current CSI wrote a sub-parameter (`:`). Only ED reads one —
@@ -1101,6 +1168,8 @@ pub(crate) struct SeqTracker {
     /// anywhere in a multi-mode list, so scanning for it beats assuming it
     /// is the only parameter.
     csi_saw_1004: bool,
+    /// The same for 12, the blinking of the cursor.
+    csi_saw_blink: bool,
     /// Whether a completed parameter of the current CSI was `4`: insert
     /// mode, when the final byte turns out to be a plain `h` or `l`.
     csi_saw_irm: bool,
@@ -1113,6 +1182,10 @@ pub(crate) struct SeqTracker {
     /// them named, which is the one a set leaves in force.
     csi_saw_mouse: u8,
     csi_last_mouse: MouseMode,
+    /// Whether the list names 1001, highlight tracking: a tracking mode of
+    /// xterm's that termlens does not implement, but whose reset ends
+    /// reporting as a reset of the four above does (#962).
+    csi_saw_highlight: bool,
     /// The mouse encodings (1005, 1006, 1015) named in the current CSI's
     /// parameter list, as bits, and the last of them: a set selects the
     /// last one named, since each replaces the one before, and a reset
@@ -1197,19 +1270,21 @@ pub(crate) struct SeqTracker {
     /// which members of the group were asked for; crossterm asks for three
     /// at once. The set is kept here so `DECRQM` can answer each mode on
     /// its own evidence and a snapshot can report what was requested
-    /// (#151). A reset of any of the four empties it, as it ends reporting:
-    /// xterm then holds no tracking mode, and DECRQM there answers each one
-    /// reset. Taking out only the mode the reset named reported 1003 set
-    /// after `?1003h ?1000l`, though nothing reported in it (#832).
+    /// (#151). A reset of any of the four, or of 1001 (#962), empties it, as
+    /// it ends reporting: xterm then holds no tracking mode, and DECRQM
+    /// there answers each one reset. Taking out only the mode the reset
+    /// named reported 1003 set after `?1003h ?1000l`, though nothing
+    /// reported in it (#832).
     mouse_tracking: u8,
     /// The one protocol mouse events are reported in, by xterm's rule: the
     /// tracking mode set last, and none once any of the four is reset,
     /// whichever was in force — `really_set_mousemode` in xterm's
     /// `charproc.c` sets `MOUSE_OFF` on a reset of 9, 1000, 1002 or 1003
-    /// alike. Tracked here and not read from vt100, which clears its mode
-    /// only when the reset names the one it holds: after `?1002h ?1000l`
-    /// it went on reporting, and `click` typed a report at an application
-    /// a terminal would have sent nothing (#693).
+    /// alike, and of 1001, which cannot be set here (#962). Tracked here
+    /// and not read from vt100, which clears its mode only when the reset
+    /// names the one it holds: after `?1002h ?1000l` it went on reporting,
+    /// and `click` typed a report at an application a terminal would have
+    /// sent nothing (#693).
     mouse_protocol: MouseMode,
     /// How mouse coordinates are encoded: the last of 1005, 1006 and 1015
     /// set and not since reset, as in xterm, where each replaces the one
@@ -1222,8 +1297,9 @@ pub(crate) struct SeqTracker {
     /// The raw `DECSCUSR` parameter the application last asked for, or
     /// `None` while it has never asked. Kept as the parameter rather than
     /// as a decoded shape so the one place that knows what `5` means is
-    /// the accessor on `Screen`, and "never asked" stays distinguishable
-    /// from every value it could have asked for.
+    /// `screen.rs`, and "never asked" stays distinguishable from every
+    /// value it could have asked for. Mode 12 changes the blink half of it:
+    /// see [`with_cursor_blink`].
     cursor_style: Option<u8>,
     /// The intermediate byte of the current `ESC <intermediate> <final>`
     /// sequence — `(` `)` `*` `+` for a 94-character G0–G3 designation,
@@ -1278,13 +1354,17 @@ pub(crate) struct SeqTracker {
     /// without keeping the payload.
     dcs_data_len: u64,
     /// The opening bytes of a DCS-class payload: enough to tell a kitty
-    /// escape by its `G`, and for an XTGETTCAP name list, whose hex names
-    /// run about six bytes each. A longer list truncates, and the names
-    /// that survive are still answered — a partial answer beats none, and
-    /// the ones we drop get no reply, which is what an application already
-    /// has to handle.
+    /// escape by its `G` and two of the questions by their first two bytes,
+    /// and to name a string nothing carries out in the record.
     dcs_head: [u8; 128],
     dcs_head_len: u8,
+    /// An XTGETTCAP request's names, everything after the `q` of its
+    /// header. Kept apart from the 128-byte head, which lost the names past
+    /// it and had the one it cut in two answered as its own first half
+    /// (#932). Bounded by [`TERMCAP_NAMES_MAX`], and `termcap_cut` says
+    /// that the list went on.
+    termcap_names: Vec<u8>,
+    termcap_cut: bool,
     /// A kitty escape's control block: the `G` and the `key=value` pairs
     /// after it, up to the first `;`. Kept apart from the 128-byte head,
     /// which cut a long block short: a value that straddled byte 127 was
@@ -1324,10 +1404,12 @@ pub(crate) struct SeqTracker {
     /// is incomplete.
     rep_partial: [u8; 4],
     rep_partial_len: u8,
+    /// The character arriving inside the escape that is open.
+    passing: PassingChar,
     /// Whether a byte stepped since the emulator last looked may have put
     /// the cursor on the second half of a wide character, where the next
     /// character drawn must erase the character it splits — see
-    /// [`take_split_check`](Self::take_split_check). Any control or
+    /// [`split_check_due`](Self::split_check_due). Any control or
     /// completed sequence but a carriage return, which leaves the cursor
     /// on column 0, never a second half, and a plain SGR, which moves
     /// nothing. Drawing never leaves the cursor on one: vt100 blanks the
@@ -1365,10 +1447,12 @@ impl SeqTracker {
             csi_frame_mode_count: 0,
             csi_saw_2026: false,
             csi_saw_1004: false,
+            csi_saw_blink: false,
             csi_saw_irm: false,
             csi_saw_alternate: false,
             csi_saw_mouse: 0,
             csi_last_mouse: MouseMode::None,
+            csi_saw_highlight: false,
             csi_saw_encodings: 0,
             csi_last_encoding: None,
             seq_buf: [0; 24],
@@ -1413,6 +1497,8 @@ impl SeqTracker {
             dcs_data_len: 0,
             dcs_head: [0; 128],
             dcs_head_len: 0,
+            termcap_names: Vec::new(),
+            termcap_cut: false,
             kitty_control: Vec::new(),
             kitty_control_open: false,
             kitty_payload: false,
@@ -1424,6 +1510,7 @@ impl SeqTracker {
             rep: None,
             rep_partial: [0; 4],
             rep_partial_len: 0,
+            passing: PassingChar::default(),
             split_check: false,
             wide_printed: false,
         }
@@ -1709,6 +1796,22 @@ impl SeqTracker {
         }
     }
 
+    /// Whether any question put before `b` is stepped can have an answer
+    /// other than no: [`withholds`](Self::withholds),
+    /// [`osc_ending`](Self::osc_ending), [`cuts_string`](Self::cuts_string),
+    /// [`misread_csi`](Self::misread_csi) and
+    /// [`omitted_params`](Self::omitted_params). None can outside a
+    /// sequence, where most bytes are, nor at a byte that only goes on with
+    /// a CSI, so asking this first spares those bytes the five calls.
+    #[inline]
+    pub(crate) fn asks_before(&self, b: u8) -> bool {
+        match self.state {
+            State::Ground => false,
+            State::Csi => (0x40..=0x7e).contains(&b),
+            _ => true,
+        }
+    }
+
     pub(crate) fn mid_sequence(&self) -> bool {
         self.state != State::Ground || self.utf8_remaining > 0
     }
@@ -1733,9 +1836,10 @@ impl SeqTracker {
         self.sync_update
     }
 
-    /// The erase the CSI that just ended on `b` is to vt100, written plain
-    /// (`CSI Ps J`, `CSI Ps K` or `CSI Ps X`), so that the emulator can
-    /// carry it out again in other attributes (#817). Read right after the
+    /// The parameter of the erase the CSI that just ended on `b` is to
+    /// vt100, whose plain form is `CSI Ps J`, `CSI Ps K` or `CSI Ps X`, so
+    /// that the emulator can carry it out again in other attributes (#817)
+    /// and find the wide characters it splits (#930). Read right after the
     /// step that returned [`SeqEvent::Erased`], while the scanner still
     /// holds the sequence; the next `CSI` resets it.
     ///
@@ -1743,7 +1847,7 @@ impl SeqTracker {
     /// intermediate, or a private marker other than DECSED's and DECSEL's
     /// `?`, which vt100 carries out as `ED` and `EL`. The parameter is the
     /// first, as vt100 reads it, and saturates where vte's does.
-    pub(crate) fn erase_written_plain(&self, b: u8) -> Option<String> {
+    pub(crate) fn erase_written(&self, b: u8) -> Option<u16> {
         let plain = match self.csi_collected {
             [0, 0] => matches!(b, b'J' | b'K' | b'X'),
             [b'?', 0] => matches!(b, b'J' | b'K'),
@@ -1752,12 +1856,11 @@ impl SeqTracker {
         if !plain || self.state != State::Ground {
             return None;
         }
-        let ps = if self.csi_param_count == 0 {
+        Some(if self.csi_param_count == 0 {
             0
         } else {
             u16::try_from(self.csi_first_param).unwrap_or(u16::MAX)
-        };
-        Some(format!("\x1b[{ps}{}", char::from(b)))
+        })
     }
 
     /// The count of the `IL`, `DL`, `SU` or `SD` that just
@@ -1765,9 +1868,8 @@ impl SeqTracker {
     /// saturating where vte's does), for the emulator to fill what it
     /// brought in (#818). Read right after the step that returned
     /// [`SeqEvent::Shifted`] or [`SeqEvent::LinesMoved`], as
-    /// [`erase_written_plain`](Self::erase_written_plain) is. `None` for a
-    /// shape vt100 carries out as no edit: one with an intermediate or a
-    /// private marker.
+    /// [`erase_written`](Self::erase_written) is. `None` for a shape vt100
+    /// carries out as no edit: one with an intermediate or a private marker.
     pub(crate) fn shift_written(&self, b: u8) -> Option<u16> {
         if self.csi_collected != [0, 0]
             || self.state != State::Ground
@@ -1899,7 +2001,7 @@ impl SeqTracker {
         self.mouse_encoding
     }
 
-    /// The raw `DECSCUSR` parameter last requested, `None` if never.
+    /// The cursor last asked for, `None` if never: see `cursor_style`.
     pub(crate) fn cursor_style(&self) -> Option<u8> {
         self.cursor_style
     }
@@ -1967,14 +2069,19 @@ impl SeqTracker {
     /// every other one to its callback as if it had none — SL
     /// (`CSI 2 SP @`) as ICH (#764) — and DECSCUSR with a sub-parameter,
     /// which xterm does not take and vt100 carries out by its first value,
-    /// with no callback at all (#804). The second is 0 when there is none.
+    /// with no callback at all (#804). And a private mode or erase with an
+    /// intermediate, which is another sequence, one xterm ignores: vt100
+    /// looks at the `?` alone and carried `CSI ? 1049 $ h` out (#958). The
+    /// second is 0 when there is none.
     ///
     /// Consulted **before** the byte is stepped.
-    pub(crate) fn spaced_csi(&self, b: u8) -> Option<[u8; 2]> {
-        (self.state == State::Csi
-            && (0x40..=0x7e).contains(&b)
-            && (b != b'q' || self.csi_colon)
-            && self.csi_collected[0] == b' ')
+    pub(crate) fn misread_csi(&self, b: u8) -> Option<[u8; 2]> {
+        let misread = match self.csi_collected {
+            [b' ', _] => b != b'q' || self.csi_colon,
+            [b'?', second] => second != 0 && matches!(b, b'J' | b'K' | b'h' | b'l'),
+            _ => false,
+        };
+        (misread && self.state == State::Csi && (0x40..=0x7e).contains(&b))
             .then_some(self.csi_collected)
     }
 
@@ -1986,7 +2093,7 @@ impl SeqTracker {
     /// omitted parameter the record already reads as none (`CSI t`).
     ///
     /// Consulted **before** the byte is stepped, as
-    /// [`spaced_csi`](Self::spaced_csi) is.
+    /// [`misread_csi`](Self::misread_csi) is.
     pub(crate) fn omitted_params(&self, b: u8) -> Option<u32> {
         if self.state != State::Csi || !(0x40..=0x7e).contains(&b) || self.csi_param_count == 0 {
             return None;
@@ -2129,6 +2236,8 @@ impl SeqTracker {
         self.dcs_intermediate = 0;
         self.dcs_data_len = 0;
         self.dcs_head_len = 0;
+        self.termcap_names.clear();
+        self.termcap_cut = false;
         self.kitty_control.clear();
         self.kitty_control_open = introducer == b'_';
         self.kitty_payload = false;
@@ -2154,10 +2263,12 @@ impl SeqTracker {
         self.csi_frame_mode_count = 0;
         self.csi_saw_2026 = false;
         self.csi_saw_1004 = false;
+        self.csi_saw_blink = false;
         self.csi_saw_irm = false;
         self.csi_saw_alternate = false;
         self.csi_saw_mouse = 0;
         self.csi_last_mouse = MouseMode::None;
+        self.csi_saw_highlight = false;
         self.csi_saw_encodings = 0;
         self.csi_last_encoding = None;
     }
@@ -2189,6 +2300,9 @@ impl SeqTracker {
         if self.csi_param == 1004 {
             self.csi_saw_1004 = true;
         }
+        if self.csi_param == 12 {
+            self.csi_saw_blink = true;
+        }
         if self.csi_param == 4 {
             self.csi_saw_irm = true;
         }
@@ -2198,6 +2312,9 @@ impl SeqTracker {
         self.csi_saw_mouse |= mouse_bit(self.csi_param);
         if let Some(mode) = mouse_mode_of(self.csi_param) {
             self.csi_last_mouse = mode;
+        }
+        if self.csi_param == 1001 {
+            self.csi_saw_highlight = true;
         }
         if let Some(encoding) = mouse_encoding_of(self.csi_param) {
             self.csi_saw_encodings |= encoding_bit(encoding);
@@ -2326,21 +2443,20 @@ impl SeqTracker {
             self.end_csi_param();
         }
         let params_empty = self.csi_param_count == 0;
-        let (count, first) = (self.csi_param_count, self.csi_first_param);
-        let single = move |v: u32| count == 1 && first == v;
+        // What xterm reads a request by, whatever follows it (#957): 0 when
+        // it is empty or there is none.
+        let first = self.csi_first_param;
 
         // DECRQM (`CSI ? n $ p`) and DECRQSS-adjacent `$`-intermediate
         // requests. Handled before the plain-CSI table below, which
         // assumes no intermediate.
         if self.csi_intermediate == b'$' {
-            return match (self.csi_prefix, b) {
-                (b'?', b'p') if self.csi_param_count == 1 => {
-                    SeqEvent::Query(Query::RequestMode(self.csi_first_param))
-                }
-                // The ANSI form, which needs the `$` alone, as xterm's
-                // table does (#830).
-                (0, b'p') if self.csi_param_count == 1 && self.csi_collected == [b'$', 0] => {
-                    SeqEvent::Query(Query::RequestAnsiMode(self.csi_first_param))
+            return match (self.csi_collected, b) {
+                // Both forms need the `$` alone, as xterm's tables do, and
+                // a parameter to ask about (#830).
+                ([b'?', b'$'], b'p') if !params_empty => SeqEvent::Query(Query::RequestMode(first)),
+                ([b'$', 0], b'p') if !params_empty => {
+                    SeqEvent::Query(Query::RequestAnsiMode(first))
                 }
                 // Mode *reports*, and requests of another shape, which we
                 // cannot answer.
@@ -2378,17 +2494,12 @@ impl SeqTracker {
         // the plain-CSI table below, which assumes no intermediate — exactly
         // as they were kept out by `csi_invalid` before `SP` was accepted.
         if self.csi_intermediate == b' ' {
-            if b == b'q' && self.csi_prefix == 0 && self.csi_param_count <= 1 {
+            if b == b'q' && self.csi_collected == [b' ', 0] {
                 // An omitted parameter means 0. Values above 6 are undefined
                 // and xterm ignores them; so do we, leaving the last style
                 // the application actually asked for rather than inventing
                 // one it did not.
-                let ps = if self.csi_param_count == 0 {
-                    0
-                } else {
-                    self.csi_first_param
-                };
-                if let Ok(style @ 0..=6) = u8::try_from(ps) {
+                if let Ok(style @ 0..=6) = u8::try_from(first) {
                     self.cursor_style = Some(style);
                 }
             }
@@ -2428,21 +2539,28 @@ impl SeqTracker {
             }
         }
 
+        // DEC private mode 12, whether the cursor blinks. xterm keeps it in
+        // the field `DECSCUSR` writes (`cursor_blink_esc`), so the last of
+        // the two wins, and the shape stays as it was (#933).
+        if self.csi_prefix == b'?' && self.csi_saw_blink && matches!(b, b'h' | b'l') {
+            self.cursor_style = with_cursor_blink(self.cursor_style, b == b'h');
+        }
+
         // The mouse tracking modes, kept as the set the application asked
         // for — see `mouse_tracking`. Every mode named in one list is set
         // together, which is how they arrive. And the one protocol reports
         // are made in — see `mouse_protocol`: a list is applied in order,
         // so a set leaves the last mode it names in force, and a reset
-        // naming any of them turns reporting off, and empties the set with
-        // it, since xterm then holds no tracking mode for DECRQM to report
-        // set (#832).
-        if self.csi_prefix == b'?' && self.csi_saw_mouse != 0 {
+        // naming any of them, or 1001, turns reporting off, and empties the
+        // set with it, since xterm then holds no tracking mode for DECRQM
+        // to report set (#832, #962).
+        if self.csi_prefix == b'?' {
             match b {
-                b'h' => {
+                b'h' if self.csi_saw_mouse != 0 => {
                     self.mouse_tracking |= self.csi_saw_mouse;
                     self.mouse_protocol = self.csi_last_mouse;
                 }
-                b'l' => {
+                b'l' if self.csi_saw_mouse != 0 || self.csi_saw_highlight => {
                     self.mouse_tracking = 0;
                     self.mouse_protocol = MouseMode::None;
                 }
@@ -2625,26 +2743,27 @@ impl SeqTracker {
         }
 
         // Queries. Classification only — answering policy lives upstream.
+        // Each is read by its first parameter, whatever follows, as xterm
+        // reads it: `GetParam(0)` for the status requests, the device
+        // attributes and XTVERSION (`CASE_CPR`, `CASE_DA1`, `CASE_DA2`,
+        // `CASE_REPORT_VERSION`) and `zero_if_default(0)` for the window
+        // reports. Taken only alone, `CSI 0;1 c` and `CSI 6;1 n` got no
+        // reply here, and xterm answers them (#807, #957).
         let query = match (self.csi_prefix, b) {
-            (0, b'n') if single(6) => Some(Query::CursorPosition { private: false }),
-            (b'?', b'n') if single(6) => Some(Query::CursorPosition { private: true }),
-            (0, b'n') if single(5) => Some(Query::OperatingStatus),
-            // The device attributes by their first parameter alone, 0 or
-            // none, whatever follows: xterm's `GetParam(0) <= 0` in
-            // `CASE_DA1` and `CASE_DA2` (charproc.c 4098 and 4224). Taken
-            // only alone, `CSI 0;1 c` got no reply here, and xterm answers
-            // it (#807).
+            (0, b'n') if first == 6 => Some(Query::CursorPosition { private: false }),
+            (b'?', b'n') if first == 6 => Some(Query::CursorPosition { private: true }),
+            (0, b'n') if first == 5 => Some(Query::OperatingStatus),
             (0, b'c') if first == 0 => Some(Query::PrimaryDa),
             (b'>', b'c') if first == 0 => Some(Query::SecondaryDa),
-            (b'>', b'q') if params_empty || single(0) => {
-                Some(Query::Unanswerable(self.seq_printable()))
-            }
-            (0, b't') if single(18) => Some(Query::TextAreaSize),
+            // XTVERSION.
+            (b'>', b'q') if first == 0 => Some(Query::Unanswerable(self.seq_printable())),
+            (0, b't') if first == 18 => Some(Query::TextAreaSize),
             // Pixel geometry. Arithmetic, not rendering: answering claims
             // nothing the emulator cannot do, and DA1 goes on declining
-            // graphics either way.
-            (0, b't') if single(14) => Some(Query::WindowSizePixels),
-            (0, b't') if single(16) => Some(Query::CellSizePixels),
+            // graphics either way. The size of the text area alone: with a
+            // second parameter of 2, `14` asks for the whole window's.
+            (0, b't') if first == 14 && self.csi_second_param != 2 => Some(Query::WindowSizePixels),
+            (0, b't') if first == 16 => Some(Query::CellSizePixels),
             // Questions we can recognize but not answer: the DSR family,
             // and DA3. Not `CSI > Ps n`, which is XTMODKEYS's "disable", a
             // setting with no reply (#692).
@@ -2668,17 +2787,9 @@ impl SeqTracker {
                 // terminal, but the probe itself is still unanswered.
                 Some(Query::Unanswerable(self.seq_printable()))
             }
-            // The other window reports; `14`, `16` and `18` alone are
-            // classified above.
-            (0, b't')
-                if is_window_report(
-                    usize::from(self.csi_param_count),
-                    self.csi_first_param,
-                    self.csi_second_param,
-                ) =>
-            {
-                Some(Query::Unanswerable(self.seq_printable()))
-            }
+            // The other window reports; `14`, `16` and `18` are classified
+            // above.
+            (0, b't') if is_window_report(first) => Some(Query::Unanswerable(self.seq_printable())),
             _ => None,
         };
         query.map_or(SeqEvent::None, SeqEvent::Query)
@@ -2952,27 +3063,48 @@ impl SeqTracker {
             };
         }
         // XTGETTCAP (`ESC P + q <hex names> ST`). The names are needed to
-        // answer, so they come out of the header capture rather than the
-        // 24-byte diagnostic buffer.
+        // answer, so they have a buffer of their own rather than the 24-byte
+        // diagnostic one.
         if self.dcs_introducer == b'P' && self.dcs_intermediate == b'+' && self.dcs_final == b'q' {
-            let head = &self.dcs_head[..usize::from(self.dcs_head_len)];
-            // `head` starts at `+`; the names follow the `q`.
-            let names = head
-                .iter()
-                .position(|&b| b == b'q')
-                .map(|at| String::from_utf8_lossy(&head[at + 1..]).into_owned())
-                .unwrap_or_default();
             return SeqEvent::Query(Query::RequestTermcap {
-                names,
+                names: String::from_utf8_lossy(&self.termcap_names).into_owned(),
+                cut: self.termcap_cut,
                 shape: self.seq_printable(),
             });
         }
-        // DECRQSS (`ESC P $ q … ST`, "what is the current setting of …?").
-        let body = &self.seq_buf[..usize::from(self.seq_len)];
-        if matches!(body.get(2..4), Some(b"+q" | b"$q")) {
+        // DECRQSS (`ESC P $ q … ST`, "what is the current setting of …?")
+        // and XTGETXRES (`ESC P + Q … ST`, the same of an X resource). Only
+        // a DCS asks: the same bytes in an APC, PM or SOS are ignored by
+        // xterm, and were named as a question here.
+        let head = &self.dcs_head[..usize::from(self.dcs_head_len)];
+        if self.dcs_introducer == b'P' && (head.starts_with(b"$q") || head.starts_with(b"+Q")) {
             return SeqEvent::Query(Query::Unanswerable(self.seq_printable()));
         }
-        SeqEvent::None
+        SeqEvent::StringIgnored
+    }
+
+    /// The DCS-class string that has just ended, or that the next byte cuts
+    /// short: its introducer, the opening bytes of its content, and how
+    /// many bytes of content it had.
+    pub(crate) fn string_opening(&self) -> (u8, &[u8], u64) {
+        let head = &self.dcs_head[..usize::from(self.dcs_head_len)];
+        (self.dcs_introducer, head, self.dcs_data_len)
+    }
+
+    /// Whether `b` ends a DCS-class string that will never complete, so
+    /// that nothing carries it out whatever it was: CAN or SUB inside it, or
+    /// after an ESC in it any byte but the `\` of its ST, which makes that
+    /// ESC the start of another sequence. A second ESC there decides
+    /// nothing: `ESC ESC \` ends the string too, in xterm as here.
+    ///
+    /// Consulted **before** the byte is stepped, as
+    /// [`withholds`](Self::withholds) is.
+    pub(crate) fn cuts_string(&self, b: u8) -> bool {
+        match self.state {
+            State::Dcs => matches!(b, 0x18 | 0x1a),
+            State::DcsEsc => !matches!(b, 0x1b | b'\\'),
+            _ => false,
+        }
     }
 
     /// The question an `OSC 10`–`19` string asks, if it asks one. xterm
@@ -3175,6 +3307,24 @@ impl SeqTracker {
         }
     }
 
+    /// Take one byte of an XTGETTCAP request's names. A name the bound cuts
+    /// in two is dropped whole: its first half is another name, one the
+    /// application did not ask for.
+    fn push_termcap_name(&mut self, b: u8) {
+        if self.termcap_cut {
+            return;
+        }
+        if self.termcap_names.len() < TERMCAP_NAMES_MAX {
+            self.termcap_names.push(b);
+            return;
+        }
+        if b != b';' {
+            let whole = self.termcap_names.iter().rposition(|&b| b == b';');
+            self.termcap_names.truncate(whole.unwrap_or(0));
+        }
+        self.termcap_cut = true;
+    }
+
     /// Consume one byte of a DCS-class string: header first, then payload.
     fn push_dcs(&mut self, b: u8) {
         // Every byte between the introducer and the terminator, for both
@@ -3182,10 +3332,15 @@ impl SeqTracker {
         // are a handful of bytes against an image's thousands, and counting
         // them uniformly is easier to reason about than two rules.
         self.dcs_data_len += 1;
-        // A sixel's data: everything after the `q` that closes a header with
-        // no intermediate — which is the test the terminator applies too.
-        if self.dcs_introducer == b'P' && self.dcs_final == b'q' && self.dcs_intermediate == 0 {
-            self.sixel_meter.feed(b);
+        // What follows the `q` that closes a header: a sixel's data where
+        // there is no intermediate, and an XTGETTCAP request's names after a
+        // `+` — which are the tests the terminator applies too.
+        if self.dcs_introducer == b'P' && self.dcs_final == b'q' {
+            match self.dcs_intermediate {
+                0 => self.sixel_meter.feed(b),
+                b'+' => self.push_termcap_name(b),
+                _ => {}
+            }
         }
         if self.dcs_introducer != b'_' && self.dcs_final == 0 {
             match b {
@@ -3206,7 +3361,7 @@ impl SeqTracker {
         }
         self.push_kitty_control(b);
         // The body is what a decoder needs and the head is not: 128 bytes
-        // holds a name list, never an image. Bounded, and the flag says
+        // never hold an image. Bounded, and the flag says
         // which of the two this is, so a truncated payload is reported as
         // uncaptured rather than decoded into a plausible wrong picture.
         if self.dcs_body.len() < self.capture {
@@ -3252,13 +3407,27 @@ impl SeqTracker {
     /// Whether the cursor may stand on the second half of a wide character
     /// now, so that the character about to be drawn must first erase the
     /// character it splits, as xterm's `WriteText` does (util.c 1563-1572):
-    /// something since the last look may have moved the cursor or the cells
-    /// under it, and a wide character has been printed. The answer is
-    /// cleared by asking.
+    /// something since the last character drawn may have moved the cursor
+    /// or the cells under it, and a wide character has been printed. It
+    /// stays so past a character that draws nothing there, a combining mark
+    /// say, until [`settle_split_check`](Self::settle_split_check) (#911).
     ///
     /// Asked at the first byte of a character, before it is stepped.
-    pub(crate) fn take_split_check(&mut self) -> bool {
-        std::mem::take(&mut self.split_check) && self.wide_printed
+    pub(crate) fn split_check_due(&mut self) -> bool {
+        self.split_check &= self.wide_printed;
+        self.split_check
+    }
+
+    /// Whether a character two columns wide, or the selector that widens
+    /// one, has ever been printed: until one has, no edit splits one.
+    pub(crate) fn wide_printed(&self) -> bool {
+        self.wide_printed
+    }
+
+    /// The character about to be drawn has been looked at: see
+    /// [`split_check_due`](Self::split_check_due).
+    pub(crate) fn settle_split_check(&mut self) {
+        self.split_check = false;
     }
 
     /// Follow one byte of a character printed in ground: when it completes
@@ -3449,10 +3618,15 @@ impl SeqTracker {
                 // to ground here put the two out of step (#627): in
                 // `ESC CR [6n` the parser answers a CSI the tracker never
                 // saw, and a byte the invoked set redraws was staged as
-                // UTF-8 the parser then swallowed inside the escape.
+                // UTF-8 the parser then swallowed inside the escape. A
+                // character above U+00FF ends it (#931).
                 0x00..=0x1f | 0x7f..=0xff => {
-                    self.execute_in_sequence(b);
-                    State::Esc
+                    if self.execute_in_sequence(b) {
+                        State::Esc
+                    } else {
+                        event = SeqEvent::GivenUp;
+                        State::Ground
+                    }
                 }
                 // RIS (`ESC c`), the hard reset: the terminal returns to its
                 // power-on state, so the cursor is the terminal's default
@@ -3589,10 +3763,15 @@ impl SeqTracker {
                     self.designate(b);
                     State::Ground
                 }
-                // C0 executes and the rest is ignored, as in `Esc` (#627).
+                // C0 executes and the rest is ignored or ends it, as in
+                // `Esc` (#627, #931).
                 _ => {
-                    self.execute_in_sequence(b);
-                    State::EscIntermediate
+                    if self.execute_in_sequence(b) {
+                        State::EscIntermediate
+                    } else {
+                        event = SeqEvent::GivenUp;
+                        State::Ground
+                    }
                 }
             },
             State::Csi => match b {
@@ -3604,10 +3783,14 @@ impl SeqTracker {
                 CAN | SUB => State::Ground,
                 // Executed or ignored in passing, as in `Esc`: vte's CSI
                 // states do the same, so `CSI 6 CR n` is still a question
-                // (#627).
+                // (#627). A character above U+00FF ends it here too (#931).
                 0x00..=0x1f | 0x7f..=0xff => {
-                    self.execute_in_sequence(b);
-                    State::Csi
+                    if self.execute_in_sequence(b) {
+                        State::Csi
+                    } else {
+                        event = SeqEvent::GivenUp;
+                        State::Ground
+                    }
                 }
                 // Parameter/intermediate bytes (and embedded C0 controls).
                 _ => {
@@ -3666,7 +3849,9 @@ impl SeqTracker {
     /// A byte that arrived inside an escape and is not part of it: a C0
     /// control is carried out as in ground state, and anything else (DEL,
     /// 0x80 and up) is ignored. CAN, SUB and ESC never reach here; they end
-    /// or restart the sequence.
+    /// or restart the sequence. Returns whether the escape goes on: a
+    /// character above U+00FF ends it with its last byte — see
+    /// [`PassingChar`].
     ///
     /// Only the tracker's own share of the control is done. `HT` is not
     /// turned into a tab-stop request: the column it moves to would be
@@ -3674,13 +3859,15 @@ impl SeqTracker {
     /// which would abort that escape there and not here. vt100 moves it by
     /// its own fixed stops instead — a divergence confined to a tab inside
     /// an escape, against a desynchronised parser for everything after it.
-    fn execute_in_sequence(&mut self, b: u8) {
+    fn execute_in_sequence(&mut self, b: u8) -> bool {
         match b {
             0x07 => self.bells = self.bells.saturating_add(1),
             0x0e => self.shifted_out = true,
             0x0f => self.shifted_out = false,
+            0x80..=0xff => return !self.passing.ends_escape(b),
             _ => {}
         }
+        true
     }
 
     fn track_utf8(&mut self, b: u8) {
@@ -3713,6 +3900,67 @@ mod tests {
         let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
         t.feed(bytes);
         t
+    }
+
+    /// `asks_before` stands in front of the five questions put before a
+    /// step, so it must say yes at every byte one of them has an answer to.
+    /// Every byte is tried in every kind of sequence, and text and the
+    /// parameters of a CSI, which are most of what is fed, are not asked.
+    #[test]
+    fn every_byte_a_question_has_an_answer_to_is_asked_about() {
+        let long_osc = [b"\x1b]2;".as_slice(), &[b'x'; OSC_CAPTURE_MAX]].concat();
+        let mut answers = [0; 5];
+        for before in [
+            b"".as_slice(),
+            b"text",
+            b"\xe6\x9d",
+            b"\x1b",
+            b"\x1b(",
+            b"\x1b[",
+            b"\x1b[1",
+            b"\x1b[;",
+            b"\x1b[1;",
+            b"\x1b[4:",
+            b"\x1b[2 ",
+            b"\x1b[4:3 ",
+            b"\x1b[?1049",
+            b"\x1b[?1049$",
+            b"\x1b]",
+            b"\x1b]1;name",
+            &long_osc,
+            b"\x1bP",
+            b"\x1bP$q",
+            b"\x1bP1q#0",
+            b"\x1bPtext\x1b",
+            b"\x1b_Ga=t",
+            b"\x1b^text",
+            b"\x1bXtext\x1b",
+        ] {
+            let t = fed(before);
+            for b in 0..=u8::MAX {
+                let answered = [
+                    t.withholds(b),
+                    t.osc_ending(b).is_some(),
+                    t.cuts_string(b),
+                    t.misread_csi(b).is_some(),
+                    t.omitted_params(b).is_some(),
+                ];
+                for (count, yes) in answers.iter_mut().zip(answered) {
+                    *count += usize::from(yes);
+                }
+                assert!(
+                    t.asks_before(b) || !answered.contains(&true),
+                    "{:?} then {b:#04x}: {answered:?}",
+                    String::from_utf8_lossy(&before[..before.len().min(20)])
+                );
+            }
+        }
+        assert!(
+            !answers.contains(&0),
+            "a question never answered: {answers:?}"
+        );
+        assert!(!fed(b"text").asks_before(b'x'));
+        assert!(!fed(b"\x1b[38;5").asks_before(b';'));
     }
 
     /// Every event a `BEL` byte can be, and only one of them is a bell.
@@ -5091,10 +5339,12 @@ mod tests {
         // would report one the application never asked for.
         assert_eq!(fed(b"\x1b[5 q\x1b[7 q").cursor_style(), Some(5));
         assert_eq!(fed(b"\x1b[7 q").cursor_style(), None);
-        // A private prefix or a second parameter makes it a different
-        // sequence, not a DECSCUSR with extra decoration.
+        // A private prefix makes it a different sequence, not a DECSCUSR
+        // with extra decoration. A second parameter does not: xterm reads
+        // the first alone (`GetParam(0)`, #957).
         assert_eq!(fed(b"\x1b[?5 q").cursor_style(), None);
-        assert_eq!(fed(b"\x1b[5;2 q").cursor_style(), None);
+        assert_eq!(fed(b"\x1b[5;2 q").cursor_style(), Some(5));
+        assert_eq!(fed(b"\x1b[5 q\x1b[;2 q").cursor_style(), Some(0));
         // A parameter after the `SP` makes it nothing at all: vte ignores
         // the sequence, and xterm's `CSI SP` table sends the digit to
         // `CASE_CSI_IGNORE`.
@@ -5157,9 +5407,10 @@ mod tests {
     fn hostile_input_cannot_panic_or_grow_a_buffer_past_its_bound() {
         let capture = crate::graphics::DEFAULT_CAPTURE;
         let mut tracker = SeqTracker::new(capture, TEST_ROWS, TEST_COLS);
-        // (links, label, osc, dcs_body, kitty_control) high-water marks.
-        type Peak = (usize, usize, usize, usize, usize);
-        let mut peak: Peak = (0, 0, 0, 0, 0);
+        // (links, label, osc, dcs_body, kitty_control, termcap_names)
+        // high-water marks.
+        type Peak = (usize, usize, usize, usize, usize, usize);
+        let mut peak: Peak = (0, 0, 0, 0, 0, 0);
 
         fn observe(t: &SeqTracker, capture: usize, peak: &mut Peak) {
             assert!(t.links.len() <= LINK_HISTORY, "link log overran");
@@ -5172,11 +5423,16 @@ mod tests {
                 t.kitty_control.len() <= KITTY_CONTROL_MAX,
                 "kitty control block overran"
             );
+            assert!(
+                t.termcap_names.len() <= TERMCAP_NAMES_MAX,
+                "XTGETTCAP names overran"
+            );
             peak.0 = peak.0.max(t.links.len());
             peak.1 = peak.1.max(t.link_label.len());
             peak.2 = peak.2.max(t.osc_buf.len());
             peak.3 = peak.3.max(t.dcs_body.len());
             peak.4 = peak.4.max(t.kitty_control.len());
+            peak.5 = peak.5.max(t.termcap_names.len());
         }
 
         // Phase 1 — the panic net. xorshift64: a few lines, no dependency,
@@ -5228,6 +5484,14 @@ mod tests {
             &mut peak,
         );
         feed(b"\x1b\\", &mut tracker, &mut peak);
+        // (e) one XTGETTCAP request that never ends.
+        feed(b"\x1bP+q", &mut tracker, &mut peak);
+        feed(
+            &b"6b6631;".repeat(TERMCAP_NAMES_MAX / 7 * 2),
+            &mut tracker,
+            &mut peak,
+        );
+        feed(b"\x1b\\", &mut tracker, &mut peak);
 
         // The corpus must actually have reached each bound, or every check
         // above was inert.
@@ -5237,6 +5501,10 @@ mod tests {
         assert_eq!(
             peak.4, KITTY_CONTROL_MAX,
             "the kitty control bound was never reached"
+        );
+        assert_eq!(
+            peak.5, TERMCAP_NAMES_MAX,
+            "the XTGETTCAP bound was never reached"
         );
 
         // And the accessors stay total on whatever state that left behind.
@@ -5706,7 +5974,7 @@ mod tests {
     }
 
     /// The protocol mouse events are reported in is the tracking mode set
-    /// last, and a reset of any of the four turns reporting off, whichever
+    /// last, and a reset of any of them turns reporting off, whichever
     /// is in force — xterm's `really_set_mousemode`, which vt100 follows
     /// only for a reset of the mode it holds (#693). Unlike the encoding
     /// above, where a reset clears only the one in force.
@@ -5734,7 +6002,15 @@ mod tests {
             MouseMode::None
         );
         assert_eq!(protocol(b"\x1b[?1003h\x1b[?25;1002l"), MouseMode::None);
-        // A reset that names none of the four leaves it, and so does a set
+        // 1001, highlight tracking, is a tracking mode of xterm's that is
+        // not modelled: its reset ends reporting as the others' do, and
+        // setting it changes nothing, alone or in a list (#962).
+        assert_eq!(protocol(b"\x1b[?1000h\x1b[?1001l"), MouseMode::None);
+        assert_eq!(protocol(b"\x1b[?1003h\x1b[?25;1001l"), MouseMode::None);
+        assert_eq!(protocol(b"\x1b[?1001h"), MouseMode::None);
+        assert_eq!(protocol(b"\x1b[?1002h\x1b[?1001h"), MouseMode::ButtonMotion);
+        assert_eq!(protocol(b"\x1b[?1000;1001h"), MouseMode::PressRelease);
+        // A reset that names none of these leaves it, and so does a set
         // of another mode.
         assert_eq!(
             protocol(b"\x1b[?1002h\x1b[?1006l\x1b[?25l\x1b[?1004h"),
@@ -5756,6 +6032,11 @@ mod tests {
             protocol(b"\x1b[?1002h\x1b[?1000$p"),
             MouseMode::ButtonMotion
         );
+        assert_eq!(protocol(b"\x1b[?1002h\x1b[1001l"), MouseMode::ButtonMotion);
+        assert_eq!(
+            protocol(b"\x1b[?1002h\x1b[?1001$p"),
+            MouseMode::ButtonMotion
+        );
 
         // A reset empties the set the application asked for too, as
         // xterm's `MOUSE_OFF` leaves no mode for DECRQM to report set
@@ -5767,6 +6048,16 @@ mod tests {
         assert_eq!(
             tracker.mouse_tracking().iter().collect::<Vec<_>>(),
             [MouseMode::Press]
+        );
+        assert!(fed(b"\x1b[?1002h\x1b[?1003h\x1b[?1001l")
+            .mouse_tracking()
+            .is_empty());
+        assert_eq!(
+            fed(b"\x1b[?1000;1001h")
+                .mouse_tracking()
+                .iter()
+                .collect::<Vec<_>>(),
+            [MouseMode::PressRelease]
         );
     }
 
@@ -6215,9 +6506,59 @@ mod tests {
             q,
             vec![Query::RequestTermcap {
                 names: "544e;636f6c6f7273".into(),
+                cut: false,
                 shape: "^[P+q544e;636f6c6f7273^[\\".into(),
             }]
         );
+    }
+
+    /// The names used to come out of the first 128 bytes of the string: the
+    /// ones after that were lost, and the one the cut fell in was answered
+    /// as its own first half (#932). They are kept up to
+    /// [`TERMCAP_NAMES_MAX`]; past it the whole ones are, and the request is
+    /// marked cut.
+    #[test]
+    fn a_long_xtgettcap_request_keeps_its_whole_names() {
+        let read = |names: &str| match &queries_of(format!("\x1bP+q{names}\x1b\\").as_bytes())[..] {
+            [Query::RequestTermcap { names, cut, .. }] => (names.clone(), *cut),
+            other => panic!("not one XTGETTCAP: {other:?}"),
+        };
+        let mut names = String::from("436f");
+        for n in 1..=20 {
+            let hex: String = format!("kf{n}")
+                .bytes()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            names.push(';');
+            names.push_str(&hex);
+        }
+        assert_eq!(names.len(), 166, "past the 128-byte head");
+        assert_eq!(read(&names), (names.clone(), false));
+
+        let whole = "6b6631;".repeat(584) + "6b663131";
+        assert_eq!(whole.len(), TERMCAP_NAMES_MAX);
+        assert_eq!(read(&whole), (whole.clone(), false), "at the bound");
+        assert_eq!(
+            read(&format!("{whole}31;436f")),
+            (whole[..TERMCAP_NAMES_MAX - 9].to_owned(), true),
+            "the name the bound cuts in two is dropped"
+        );
+        assert_eq!(
+            read(&format!("{whole};436f")),
+            (whole.clone(), true),
+            "the name that ends at the bound is whole"
+        );
+        assert_eq!(
+            read(&"6b".repeat(TERMCAP_NAMES_MAX)),
+            (String::new(), true),
+            "one name past the bound on its own"
+        );
+        // Nothing of one request is left for the next.
+        let stream = format!("\x1bP+q{whole}31\x1b\\\x1bP+q544e\x1b\\");
+        assert!(matches!(
+            &queries_of(stream.as_bytes())[..],
+            [_, Query::RequestTermcap { names, cut: false, .. }] if names == "544e"
+        ));
     }
 
     #[test]
@@ -6274,8 +6615,45 @@ mod tests {
         let q = queries_of(b"\x1b]12;?\x07"); // cursor color
         assert_eq!(q, vec![Query::Unanswerable("^[]12;?^G".into())]);
         // Any CSI …n is a DSR-family status request by definition.
-        let q = queries_of(b"\x1b[6;1n");
-        assert_eq!(q, vec![Query::Unanswerable("^[[6;1n".into())]);
+        let q = queries_of(b"\x1b[7;1n");
+        assert_eq!(q, vec![Query::Unanswerable("^[[7;1n".into())]);
+    }
+
+    /// xterm reads a request by its first parameter and ignores the rest:
+    /// `GetParam(0)` for the status requests and XTVERSION, `params[0]` for
+    /// DECRQM (`do_dec_rqm`, misc.c 5466) and `zero_if_default(0)` for the
+    /// window reports. Taken only alone, `CSI 6;1 n` got no reply (#957).
+    /// The pixel size is the one that reads a second: with a 2 it asks for
+    /// the whole window's.
+    #[test]
+    fn a_request_is_read_by_its_first_parameter() {
+        let named = |shape: &str| Query::Unanswerable(shape.into());
+        for (wire, query) in [
+            (&b"\x1b[6;1n"[..], Query::CursorPosition { private: false }),
+            (b"\x1b[?6;1n", Query::CursorPosition { private: true }),
+            (b"\x1b[5;1n", Query::OperatingStatus),
+            (b"\x1b[5;;9n", Query::OperatingStatus),
+            (b"\x1b[?25;1$p", Query::RequestMode(25)),
+            (b"\x1b[4;1$p", Query::RequestAnsiMode(4)),
+            (b"\x1b[18;1t", Query::TextAreaSize),
+            (b"\x1b[16;1;2t", Query::CellSizePixels),
+            (b"\x1b[14;1t", Query::WindowSizePixels),
+            (b"\x1b[14;0;2t", Query::WindowSizePixels),
+            (b"\x1b[14;2t", named("^[[14;2t")),
+            (b"\x1b[14;2;1t", named("^[[14;2;1t")),
+            (b"\x1b[11;2t", named("^[[11;2t")),
+            (b"\x1b[>0;1q", named("^[[>0;1q")),
+            (b"\x1b[>;1q", named("^[[>;1q")),
+        ] {
+            assert_eq!(queries_of(wire), vec![query], "{}", printable(wire));
+        }
+        // Another first parameter, whatever follows it, and another
+        // sequence: `CSI ? 25 SP $ p` is nothing xterm answers.
+        for wire in [&b"\x1b[>1;0q"[..], b"\x1b[;18t", b"\x1b[8;18t"] {
+            assert_eq!(queries_of(wire), vec![], "{}", printable(wire));
+        }
+        assert_eq!(queries_of(b"\x1b[;6n"), vec![named("^[[;6n")]);
+        assert_eq!(queries_of(b"\x1b[?25 $p"), vec![named("^[[?25 $p")]);
     }
 
     /// `CSI > Ps n` is XTMODKEYS's "disable", a setting with no reply,
@@ -6307,9 +6685,8 @@ mod tests {
                 printable(wire)
             );
         }
-        // Not reports: a resize, the title stack, and a second parameter
-        // xterm gives no meaning to.
-        for wire in [&b"\x1b[8;24;80t"[..], b"\x1b[22;0t", b"\x1b[11;2t"] {
+        // Not reports: a resize and the title stack.
+        for wire in [&b"\x1b[8;24;80t"[..], b"\x1b[22;0t"] {
             assert_eq!(queries_of(wire), Vec::<Query>::new(), "{}", printable(wire));
         }
     }

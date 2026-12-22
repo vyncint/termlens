@@ -23,7 +23,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtyPair, PtySize};
 
-use crate::emu::{Emulator, InputModes, KittyLoad, MouseEncoding, Query, Stop, Vt100Emulator};
+use crate::emu::{
+    Emulator, InputModes, KittyLoad, MouseEncoding, Query, Stop, Vt100Emulator, TERMCAP_NAMES_MAX,
+};
 use crate::error::{Error, Result};
 use crate::keys::Input;
 use crate::keys::{mouse_legacy, mouse_sgr, mouse_urxvt, mouse_utf8};
@@ -1863,13 +1865,22 @@ impl EmuState {
                 let value = self.emu.ansi_mode_state(*mode).report_value();
                 format!("\x1b[{mode};{value}$y").into_bytes()
             }
-            Query::RequestTermcap { names, shape } => {
+            Query::RequestTermcap { names, cut, shape } => {
                 // The mode as of this query: processing stops at each query,
                 // so a DECCKM ahead of it in the same read is applied and
                 // one after it is not, as for DECRPM above.
                 let application_cursor = self.emu.input_modes().application_cursor;
                 match termcap_reply(names, &self.term_name, application_cursor) {
-                    Some(reply) => reply,
+                    Some(reply) => {
+                        if *cut {
+                            // The names past the bound get no reply, and an
+                            // application may wait for the last one's.
+                            self.note_unanswered(format!(
+                                "{shape}… (the names past {TERMCAP_NAMES_MAX} bytes)"
+                            ));
+                        }
+                        reply
+                    }
                     None => {
                         // Nothing in the request was even readable as a hex
                         // name, so there is no cap to answer or decline.
@@ -4110,6 +4121,10 @@ impl Terminal {
     /// drawing surface painting each crossed cell, a selection highlighting
     /// incrementally, a drag that has to cross a pane edge to register.
     ///
+    /// The motion reports name this button, or a lower-numbered one that
+    /// [`mouse_down`](Self::mouse_down) holds meanwhile, as those of
+    /// [`mouse_move`](Self::mouse_move) do.
+    ///
     /// What actually reaches the application depends on what it asked
     /// for, as always. Under button-event or any-event tracking
     /// (`?1002`/`?1003`) the motion reports are included; under plain
@@ -4168,9 +4183,18 @@ impl Terminal {
             // *along* the path: a drawing surface painting each crossed
             // cell, a selection highlighting incrementally, a drag that has
             // to cross a pane edge to register. A motion report is the
-            // button code plus 32.
+            // button code plus 32, and the button is the lowest-numbered one
+            // down, as `mouse_move` reports it: this one, or one a
+            // `mouse_down` still holds (#963).
+            let lowest = self.mouse_held.iter().fold(chord, |lowest, held| {
+                if held.button.code() < lowest.button.code() {
+                    *held
+                } else {
+                    lowest
+                }
+            });
             for (col, row) in cells_between(from, to) {
-                bytes.extend(self.mouse_report(&modes, chord.code() + 32, col, row, true)?);
+                bytes.extend(self.mouse_report(&modes, lowest.code() + 32, col, row, true)?);
             }
         }
         bytes.extend(self.mouse_report(&modes, chord.code(), to.0, to.1, false)?);
@@ -5974,15 +5998,21 @@ impl Terminal {
     /// on. The visible grid is not reflowed either: the backend clips or pads
     /// each row to the new width, which is the stale-frame trap above.
     ///
-    /// A change of *height* moves rows the way xterm does. A shorter screen
-    /// drops the rows below the cursor first, then pushes rows off the top
-    /// into history; a taller one pulls the newest history rows back onto
-    /// the grid, and they leave the history again, so no row is on record
-    /// twice. The screen moves down only by the rows the history holds, and
-    /// the rest of the new rows go below, so with
+    /// A change of *height* moves the main screen's rows the way xterm
+    /// does. A shorter screen drops the rows below the cursor first, then
+    /// pushes rows off the top into history; a taller one pulls the newest
+    /// history rows back onto the grid, and they leave the history again, so
+    /// no row is on record twice. The screen moves down only by the rows the
+    /// history holds, and the rest of the new rows go below, so with
     /// [`scrollback(0)`](crate::TerminalBuilder::scrollback) the text stays
-    /// at the top. On the alternate screen nothing moves into history at
-    /// all.
+    /// at the top. The alternate screen has no history: what a shorter one
+    /// drops at the top is gone, and a taller one grows below.
+    ///
+    /// The main screen does the same behind the alternate one, by the cursor
+    /// it was left with. So after a full-screen program has been resized and
+    /// has quit, the rows its smaller window took from the shell are in the
+    /// history. xterm drops them, and goes by the program's cursor: see
+    /// `docs/LIMITATIONS.md`.
     ///
     /// # After the child exits
     ///
