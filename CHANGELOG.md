@@ -206,6 +206,11 @@ reads that marker.
   wait could be offered; with a recorder attached it still builds
   every one. `screen()` during such a flood waited 4.4 s at the median
   and now waits 0.37 s. (#900)
+- A `wait_frame` that times out counts as gone "before a wait could see
+  them" only the frames that no wait was offered. After a wait that timed
+  out itself the next one counted every frame since the last one returned
+  that the ring no longer holds, those included that the first was offered
+  and turned down. (#953)
 - A send to an application that reads its input, slowly, no longer
   fails saying the application "is not reading its input". The writer
   handed a send to `write(2)` in one piece, which says nothing until all

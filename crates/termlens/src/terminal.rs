@@ -2942,6 +2942,8 @@ impl TerminalBuilder {
             command_desc,
             frame_cursor: 0,
             frame_cursor_resize: None,
+            frames_offered: 0,
+            frames_missed: 0,
             last_frame: None,
             record_budget: self.record_budget,
             capture_graphics: self.capture_graphics,
@@ -3806,6 +3808,14 @@ pub struct Terminal {
     /// what the application has not repainted since, and that is the resize
     /// then, not a frame this terminal returned (#705).
     frame_cursor_resize: Option<(u16, u16)>,
+    /// Index of the newest frame a `wait_frame` has offered its predicate,
+    /// across calls: one that timed out returned no frame, and the next
+    /// counted those it had been offered as gone unseen (#953).
+    frames_offered: u64,
+    /// How many frames left the ring before any `wait_frame` was offered
+    /// them, since the cursor last moved. A frame in the ring is newer than
+    /// each of them, so a frame returned leaves them all behind the cursor.
+    frames_missed: u64,
     /// The frame `wait_frame` last returned, so a timeout can show what
     /// changed since rather than the live grid alone (#246).
     last_frame: Option<Screen>,
@@ -5227,12 +5237,13 @@ impl Terminal {
         let mut cursor = self.frame_cursor;
         let after_resize = self.frame_cursor_resize.is_some();
         let mut seen_frame = None;
-        // Frames past the cursor that left the ring before this wait could
+        // Frames past the cursor that left the ring before a wait could
         // offer them: a burst longer than FRAME_HISTORY drops its oldest
         // frames, and the timeout says so rather than reading as frames the
-        // predicate rejected (#840).
-        let mut next_unoffered = cursor + 1;
-        let mut dropped = 0u64;
+        // predicate rejected (#840). Counted across calls, since the ones an
+        // earlier wait was offered did not go unseen (#953).
+        let mut offered = self.frames_offered.max(cursor);
+        let mut missed = self.frames_missed;
         let outcome = self.shared.wait_until(deadline, |state| {
             self.exit_watch
                 .tick(&mut self.child, &mut self.exit_status, state);
@@ -5241,18 +5252,13 @@ impl Terminal {
             }
             if after_resize && state.stale_frame == Some(cursor + 1) {
                 cursor += 1;
-                next_unoffered = next_unoffered.max(cursor + 1);
+                offered = offered.max(cursor);
             }
             if state.frames_seen > cursor && seen_frame != Some(state.frames_seen) {
                 seen_frame = Some(state.frames_seen);
-                if let Some((oldest, _)) = state
-                    .frames
-                    .iter()
-                    .find(|(index, _)| *index >= next_unoffered)
-                {
-                    dropped += oldest - next_unoffered;
+                if let Some((oldest, _)) = state.frames.iter().find(|(index, _)| *index > offered) {
+                    missed += oldest - offered - 1;
                 }
-                next_unoffered = next_unoffered.max(state.frames_seen + 1);
                 // Oldest unobserved frame first: several frames can
                 // complete inside one read, and a test asserting on a
                 // sequence must see them in the order the application drew
@@ -5262,6 +5268,7 @@ impl Terminal {
                     .frames
                     .iter()
                     .find(|(index, frame)| *index > cursor && predicate(frame));
+                offered = offered.max(matched.map_or(state.frames_seen, |(index, _)| *index));
                 if let Some((index, frame)) = matched {
                     let found = Ok((*index, frame.clone()));
                     // A frame is not a snapshot a wait takes, so the live
@@ -5284,10 +5291,13 @@ impl Terminal {
         });
         // Kept across calls: the stale frame stays behind the cursor.
         self.frame_cursor = cursor;
+        self.frames_offered = offered;
+        self.frames_missed = missed;
         match outcome {
             Ok(Ok((index, frame))) => {
                 self.frame_cursor = index;
                 self.frame_cursor_resize = None;
+                self.frames_missed = 0;
                 self.last_frame = Some(frame.clone());
                 Ok(frame)
             }
@@ -5314,7 +5324,7 @@ impl Terminal {
                         open_at_resize,
                     )
                 };
-                let dropped_note = match dropped {
+                let missed_note = match missed {
                     0 => String::new(),
                     1 => format!(
                         "; 1 of them left the ring before a wait could see it, since only \
@@ -5405,19 +5415,19 @@ impl Terminal {
                     )
                 } else if cursor == 0 {
                     format!(
-                        "{WHAT} ({} observed{dropped_note}{open_note}){note}",
+                        "{WHAT} ({} observed{missed_note}{open_note}){note}",
                         frames_phrase(frames)
                     )
                 } else if let Some((cols, rows)) = resized {
                     format!(
                         "{WHAT} ({} since the resize to {cols}x{rows}, {frames} in total\
-                         {dropped_note}{open_note}){note}",
+                         {missed_note}{open_note}){note}",
                         frames_phrase(frames - cursor)
                     )
                 } else {
                     format!(
                         "{WHAT} ({} since the last one returned, {frames} in total\
-                         {dropped_note}{open_note}){note}",
+                         {missed_note}{open_note}){note}",
                         frames_phrase(frames - cursor)
                     )
                 };
@@ -6313,6 +6323,7 @@ impl Terminal {
         };
         self.frame_cursor = cursor;
         self.frame_cursor_resize = Some((cols, rows));
+        self.frames_missed = 0;
         Ok(Some(resized))
     }
 
