@@ -305,6 +305,11 @@ reads that marker.
   such a job could fail on a pull request that merged all the same.
   Every job is needed today; nothing would have said so of a new one.
   (#946)
+- The link check reads every markdown file of the repository. CI did not
+  give it `crates/termlens-cli/README.md`, the page crates.io shows for
+  the command, nor the report action's README, this file and five others,
+  so a broken link there went unseen, and a published README stays as it
+  is until the next release. No link in them is broken today. (#947)
 
 ## [0.11.12] - 2026-12-06
 

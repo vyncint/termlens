@@ -105,7 +105,10 @@ jobs:
       # The docs and the agent skill are checked too: their relative links
       # resolve against the file, and three in docs/LIMITATIONS.md pointed at
       # docs/docs/… unseen while the gate resolved against the root (#384).
-      - run: .github/scripts/check-readme-links.sh README.md CONTRIBUTING.md .github/PULL_REQUEST_TEMPLATE.md docs/*.md skills/termlens/SKILL.md
+      # So is every other markdown file: the command's README is a crates.io
+      # page too, and was not given to the gate (#947). The link selftest
+      # fails when a file is missing here.
+      - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md
       # The screens of whatever failed, in the step summary (#251). The
       # suite dogfoods the action with the CLI from this tree.
       # The same inputs the READMEs tell a consumer to pass (#654): the
