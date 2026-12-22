@@ -3289,21 +3289,38 @@ fn paced_until(
 /// docs, `wait_until(|s| s.contains(..))`, has that failure mode built in.
 /// The note cannot know what the predicate was looking for, since it is an
 /// arbitrary closure, so it says only what is true — rows are off the top,
-/// and where they can be seen — and leaves the inference to the reader.
-/// Silent when nothing has scrolled, so an application that owns its
-/// viewport is never told about history it does not have.
+/// how many of them the history kept, and where they can be seen — and leaves
+/// the inference to the reader. The number is of all that scrolled off: the
+/// kept ones alone sent a reader to `full_text()` for text it does not have,
+/// and said nothing with `scrollback(0)` (#955). Silent when nothing has
+/// scrolled, so an application that owns its viewport is never told about
+/// history it does not have.
 fn history_note(screen: &Screen) -> String {
-    match screen.scrollback_rows() {
-        0 => String::new(),
-        1 => " — note: 1 row has scrolled off the top and is not on this screen; if \
-              the text you are waiting for is in it, Screen::full_text() spans history"
-            .to_owned(),
-        rows => format!(
-            " — note: {rows} rows have scrolled off the top and are not on this \
-             screen; if the text you are waiting for is among them, \
-             Screen::full_text() spans history"
+    let (gone, kept) = (screen.rows_scrolled_off(), screen.scrollback_rows());
+    let (rows, among) = match gone {
+        0 => return String::new(),
+        1 => ("1 row has scrolled off the top and is".to_owned(), "in it"),
+        _ => (
+            format!("{gone} rows have scrolled off the top and are"),
+            "among them",
         ),
-    }
+    };
+    let text = "if the text you are waiting for is";
+    let advice = match kept {
+        _ if kept as u64 == gone => {
+            format!("; {text} {among}, Screen::full_text() spans history")
+        }
+        0 => format!(
+            ", nor in the history; {text} {among}, raise TerminalBuilder::scrollback to \
+             find it in Screen::full_text()"
+        ),
+        _ => format!(
+            ", and the history keeps only the newest {kept}; {text} among those, \
+             Screen::full_text() spans history, and if it is older, raise \
+             TerminalBuilder::scrollback"
+        ),
+    };
+    format!(" — note: {rows} not on this screen{advice}")
 }
 
 /// A query shape's hash, which is all that is kept of a shape past
@@ -7089,7 +7106,7 @@ mod tests {
         ScrollChord, Vt100Emulator, PACE_FROM,
     };
     use crate::emu::{Emulator, InputModes, KittyLoad, ModeState, MouseEncoding, Processed, Query};
-    use crate::screen::{Cell, Style, TermState};
+    use crate::screen::{Cell, RowLog, Style, TermState};
     use crate::{Error, Screen};
     use std::time::{Duration, Instant};
 
@@ -8948,27 +8965,58 @@ mod tests {
         assert_eq!(Scroll::Right.ctrl().alt().shift().code(), 67 + 28);
     }
 
-    fn with_history(rows: usize) -> Screen {
+    /// A screen past which `gone` rows have scrolled, the newest `kept` of
+    /// them kept.
+    fn with_history(gone: usize, kept: usize) -> Screen {
+        let mut rows = RowLog::<Arc<str>>::default();
+        rows.pass_over(gone - kept);
+        for n in 0..kept {
+            rows.push_back(Arc::from(format!("row {n}")));
+        }
         let state = TermState {
-            scrollback: (0..rows)
-                .map(|n| Arc::from(format!("row {n}")))
-                .collect::<Vec<Arc<str>>>()
-                .into(),
+            scrollback: rows.shared(),
             ..TermState::default()
         };
         let cells = vec![Cell::new("x".into(), Style::default(), false, false)];
         Screen::from_parts(1, 1, 0, 0, true, cells, state)
     }
 
-    /// Silent without history, grammatical with it, and it names the remedy.
+    /// Silent without history, grammatical with it, and it names the remedy:
+    /// where the rows are, or how to keep them when the history did not
+    /// (#955).
     #[test]
     fn the_history_note_speaks_only_when_rows_have_scrolled() {
-        assert_eq!(history_note(&with_history(0)), "");
-        let one = history_note(&with_history(1));
-        assert!(one.contains("1 row has scrolled off"), "{one}");
-        let many = history_note(&with_history(12));
-        assert!(many.contains("12 rows have scrolled off"), "{many}");
-        assert!(many.contains("Screen::full_text()"), "{many}");
+        let note = |gone, kept| history_note(&with_history(gone, kept));
+        assert_eq!(note(0, 0), "");
+        assert_eq!(
+            note(1, 1),
+            " — note: 1 row has scrolled off the top and is not on this screen; if the text \
+             you are waiting for is in it, Screen::full_text() spans history"
+        );
+        assert_eq!(
+            note(12, 12),
+            " — note: 12 rows have scrolled off the top and are not on this screen; if the \
+             text you are waiting for is among them, Screen::full_text() spans history"
+        );
+        assert_eq!(
+            note(496, 10),
+            " — note: 496 rows have scrolled off the top and are not on this screen, and the \
+             history keeps only the newest 10; if the text you are waiting for is among \
+             those, Screen::full_text() spans history, and if it is older, raise \
+             TerminalBuilder::scrollback"
+        );
+        assert_eq!(
+            note(496, 0),
+            " — note: 496 rows have scrolled off the top and are not on this screen, nor in \
+             the history; if the text you are waiting for is among them, raise \
+             TerminalBuilder::scrollback to find it in Screen::full_text()"
+        );
+        assert_eq!(
+            note(1, 0),
+            " — note: 1 row has scrolled off the top and is not on this screen, nor in the \
+             history; if the text you are waiting for is in it, raise \
+             TerminalBuilder::scrollback to find it in Screen::full_text()"
+        );
     }
 
     #[test]

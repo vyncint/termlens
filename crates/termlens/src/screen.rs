@@ -1429,6 +1429,13 @@ impl Screen {
         rows.map(text).sum::<usize>() + styled
     }
 
+    /// How many rows have scrolled off the top of the main screen and are
+    /// not back on it, retained or not: what the note of a failed wait gives
+    /// (#955).
+    pub(crate) fn rows_scrolled_off(&self) -> u64 {
+        self.state.scrollback.scrolled_off()
+    }
+
     /// How many rows have scrolled off the top and are still retained.
     ///
     /// Zero when nothing has scrolled — or when the terminal was built with
@@ -1578,7 +1585,8 @@ impl Screen {
     /// and then scrolled away in the same burst can never succeed, and the
     /// screen embedded in the timeout will not show the text either. The
     /// timeout therefore says how many rows have scrolled off whenever any
-    /// have.
+    /// have, and how many of them are kept
+    /// ([`TerminalBuilder::scrollback`](crate::TerminalBuilder::scrollback)).
     ///
     /// The same trap one row lower: a line long enough to **wrap** is two
     /// rows here, and a needle spanning the wrap is not found even though a

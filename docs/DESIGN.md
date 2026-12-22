@@ -467,8 +467,9 @@ is.
   evaluates every screen it stops on, and the last before its deadline.
   Fails fast with `Error::Eof` the moment the PTY closes while `pred` is
   false: more waiting can never succeed. When rows
-  have scrolled into history, both errors say how many and point at
-  `full_text` — a content predicate cannot see them and neither can the
+  have scrolled off the top, both errors say how many, and how many of them
+  the history kept (#955), and point at `full_text`, or at `scrollback(n)`
+  for the rest — a content predicate cannot see them and neither can the
   embedded screen, so text printed and then scrolled away in one burst
   otherwise reads as text the application never printed. The note is
   conditional on purpose: the predicate is an arbitrary closure, so the
@@ -886,6 +887,15 @@ resize had left narrow (#671). Now each row is read once, whole. Measured
 on 50,000 lines through an 80x24 screen, release build, end to end: 40 ms
 with retention off and 84 ms with the default 1,000-row history, which
 re-reading the window had taken to 90 ms.
+
+That count also says how many rows have scrolled off in all, which the note
+of a failed wait gives beside the number kept (#955). `RowLog` adds up the
+rows it drops at the bound and those vt100 had dropped before they could be
+copied, every one with `scrollback(0)`, and a `Screen` carries the sum with
+its history. A row that a taller screen pulls back leaves the count, being on
+the screen again. ED 3 and RIS take nothing from it, as they take nothing
+from the copy, and rows that scroll off the alternate screen are never in it,
+since no history is kept of that.
 
 A recording is a snapshot for every frame, each with the history as it
 stood, so a row the terminal has dropped lasts for as long as a frame has

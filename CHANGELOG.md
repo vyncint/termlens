@@ -169,6 +169,15 @@ reads that marker.
   off than `scrollback` keeps holds the frames it did. A test that
   expects every frame of a longer one should give `record_budget` more.
   (#922)
+- The note in a failed wait's error gives the number of rows that have
+  scrolled off the top, also where the history did not keep them all, and
+  says how many it kept. It gave the number kept as the number scrolled
+  off, and sent its reader to `full_text()` for text that is not there:
+  after 500 lines on five rows with `scrollback(10)`, 10 rows rather than
+  496. With `scrollback(0)` it was missing. It now names
+  `TerminalBuilder::scrollback` as what to raise in both cases. A test
+  that matched the note with a full history should expect the larger
+  number, and one with `scrollback(0)` the note. (#955)
 
 ### Fixed
 

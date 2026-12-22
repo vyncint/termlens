@@ -181,6 +181,47 @@ fn a_wait_on_scrolled_off_text_names_the_history_in_its_error() -> termlens::Res
     Ok(())
 }
 
+/// The number in the note is of the rows that scrolled off, not of those the
+/// history kept, and it says how many those are: a reader sent to
+/// `full_text()` for a row that history has dropped finds nothing there, and
+/// with `scrollback(0)` the one hint at the cause was missing (#955).
+#[test]
+fn the_history_note_counts_the_rows_the_history_did_not_keep() -> termlens::Result<()> {
+    for (keep, says) in [
+        (1000, "Screen::full_text() spans history"),
+        (10, "the history keeps only the newest 10"),
+        (0, "nor in the history"),
+    ] {
+        // 500 lines and the row after them, on five rows.
+        let mut t = numbered(5, 500, keep)?;
+        t.wait_until(|s| s.contains("READY"))?;
+        let err = t
+            .wait_until_for(|s| s.contains("line-1\n"), Duration::from_millis(100))
+            .expect_err("the text is not on the grid");
+        assert!(matches!(err, Error::Timeout { .. }), "got: {err}");
+        t.send(Key::Enter)?;
+        let eof = t
+            .wait_until(|s| s.contains("line-1\n"))
+            .expect_err("the child has exited");
+        assert!(matches!(eof, Error::Eof { .. }), "got: {eof}");
+        // On Windows conhost paints the lines, as it finds best, so how many
+        // rows scroll is not the application's to say; and the Enter's echo
+        // may be one more line.
+        let count = if cfg!(unix) { "note: 496" } else { "" };
+        for (err, count) in [(err, count), (eof, "")] {
+            let kept = err.screen().unwrap().full_text().contains("line-1\n");
+            assert_eq!(kept, keep == 1000, "scrollback({keep}): {err}");
+            let msg = err.to_string();
+            let note = format!("{count} rows have scrolled off the top");
+            assert!(msg.contains(&note), "scrollback({keep}): {msg}");
+            assert!(msg.contains(says), "scrollback({keep}): {msg}");
+            let raise = msg.contains("raise TerminalBuilder::scrollback");
+            assert_eq!(raise, !kept, "scrollback({keep}): {msg}");
+        }
+    }
+    Ok(())
+}
+
 /// No history, no note: an application that owns its viewport is never told
 /// about rows it does not have.
 #[test]

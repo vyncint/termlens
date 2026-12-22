@@ -589,9 +589,6 @@ impl Vt100Emulator {
     /// can observe the grid. No snapshot ever depends on parser state read
     /// later.
     fn capture_scrolled_rows(&mut self) {
-        if self.scrollback_len == 0 {
-            return;
-        }
         // The alternate screen's grid keeps no history, and every accessor
         // reads the grid on display: its length of zero is not the main
         // screen's history emptied. Reading it as that restarted the mark,
@@ -604,6 +601,12 @@ impl Vt100Emulator {
         }
         let evicted = self.parser.callbacks_mut().take_evicted();
         let len = self.parser.screen().scrollback_len();
+        // The rows dropped are the copied ones first. Any past those came
+        // and went since the last capture, more in one feed than the history
+        // has room for, so the copy only counts them: with `scrollback(0)`,
+        // every row (#955).
+        self.history
+            .pass_over(evicted.saturating_sub(self.captured));
 
         // The copy's newest `captured` rows are the history vt100 held at
         // the last capture. Rows only scroll *into* it at the back, and
@@ -4459,6 +4462,96 @@ mod tests {
         assert_eq!(s.scrollback_text(), "");
         // full_text is then just the visible screen.
         assert_eq!(s.full_text(), s.text());
+    }
+
+    /// Every row off the top of the main screen is counted, whatever the
+    /// history kept, and one that a taller screen pulls back is not (#955).
+    /// The stream says how many there are: its rows end at the cursor, so
+    /// the ones above the screen are its line feeds less the cursor's row.
+    ///
+    /// `ED 3` and RIS take no row from the count: such a row did scroll off,
+    /// and the history keeps it through both. What the alternate screen
+    /// scrolls off is not in it, since no history is kept of that.
+    #[test]
+    fn every_row_off_the_top_is_counted_whether_the_history_kept_it_or_not() {
+        let mut seed: u64 = 0x0955_5eed;
+        let mut next = move |n: u16| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u16::try_from((seed >> 33) % u64::from(n)).unwrap()
+        };
+        for scrollback in [0, 1, 5, 300, 1000] {
+            for case in 0..20 {
+                let capture = crate::graphics::DEFAULT_CAPTURE;
+                let mut emu = Vt100Emulator::new(4, 8, scrollback, capture, case % 2 == 1);
+                let mut rows = 4;
+                // The line feeds since the last RIS, and the rows off by then.
+                let (mut fed, mut before) = (0, 0);
+                let mut steps = Vec::new();
+                for _ in 0..40 {
+                    let (n, bytewise) = (1 + next(9), next(2) == 0);
+                    let mut feed = |bytes: &str| {
+                        for piece in bytes.as_bytes().chunks(if bytewise { 1 } else { 9999 }) {
+                            feed_all(&mut emu, piece);
+                        }
+                    };
+                    let step = match next(9) {
+                        0..=2 => {
+                            feed(&"x\r\n".repeat(n.into()));
+                            fed += u64::from(n);
+                            "lines"
+                        }
+                        3 => {
+                            feed(&"x\r\n".repeat(700));
+                            fed += 700;
+                            "700 lines"
+                        }
+                        4 => {
+                            // Up from under a cursor that stays.
+                            feed(&format!("\x1b[{n}S"));
+                            fed += u64::from(n.min(rows));
+                            "SU"
+                        }
+                        5 => {
+                            feed("\x1b[3J");
+                            feed("\x1b[?1049halt\n\n\n\n\n\n\n\n\n\x1b[3J\x1b[?1049l");
+                            "ED 3"
+                        }
+                        6 => {
+                            feed(["", "\x1b[?1049h\n\n\n\n\n\n\n\n\n"][usize::from(n % 2)]);
+                            before = emu.snapshot().rows_scrolled_off();
+                            fed = 0;
+                            feed_all(&mut emu, b"\x1bc");
+                            "RIS"
+                        }
+                        7 => {
+                            rows = 1 + n;
+                            emu.set_size(rows, 8);
+                            "resize"
+                        }
+                        _ => {
+                            // Behind the alternate screen, and inside a
+                            // sequence there, where vt100 alone resizes the
+                            // main one, which is as xterm does if shorter.
+                            let inside = 1 + n < rows && bytewise;
+                            let (open, close) = [("", ""), ("\x1b[", "m")][usize::from(inside)];
+                            feed_all(&mut emu, format!("\x1b[?1049h{open}").as_bytes());
+                            rows = 1 + n;
+                            emu.set_size(rows, 8);
+                            feed_all(&mut emu, format!("{close}\x1b[?1049l").as_bytes());
+                            "resize behind the alternate screen"
+                        }
+                    };
+                    steps.push((step, n, bytewise));
+                    let s = emu.snapshot();
+                    let expected = before + fed - u64::from(s.cursor().0);
+                    let at = format!("scrollback({scrollback}) after {steps:?}");
+                    assert_eq!(s.rows_scrolled_off(), expected, "{at}");
+                    assert!(s.scrollback_rows() as u64 <= expected, "{at}");
+                }
+            }
+        }
     }
 
     #[test]

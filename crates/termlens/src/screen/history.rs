@@ -32,11 +32,20 @@ struct Chunks<T> {
     len: usize,
     /// [`RowLog::let_go`] when this was built.
     let_go: u64,
+    /// [`RowLog::unkept`] when this was built.
+    unkept: u64,
 }
 
 impl<T> HistoryRows<T> {
     pub(crate) fn len(&self) -> usize {
         self.0.len
+    }
+
+    /// How many rows have scrolled off and are not back on the screen: the
+    /// ones here and, before them, the ones not kept (#955). No part of what
+    /// a history is equal to or serialized as, which is its rows.
+    pub(crate) fn scrolled_off(&self) -> u64 {
+        self.0.unkept + self.0.len as u64
     }
 
     pub(crate) fn get(&self, row: usize) -> Option<&T> {
@@ -100,6 +109,7 @@ impl<T> Default for HistoryRows<T> {
             skip: 0,
             len: 0,
             let_go: 0,
+            unkept: 0,
         }))
     }
 }
@@ -164,6 +174,9 @@ pub(crate) struct RowLog<T> {
     /// How many rows this has let go of, of all it was given. A row dropped
     /// off the front of a sealed chunk is kept with it until all are.
     let_go: u64,
+    /// How many rows scrolled off before the oldest one here: dropped off
+    /// the front, or never given to this ([`pass_over`](Self::pass_over)).
+    unkept: u64,
     /// What [`shared`](Self::shared) hands out until the next change. A
     /// `OnceCell` because a snapshot reads the emulator through `&self`;
     /// the emulator is `Send` and never shared, so nothing here needs a
@@ -178,6 +191,7 @@ impl<T> Default for RowLog<T> {
             tail: Vec::new(),
             skip: 0,
             let_go: 0,
+            unkept: 0,
             shared: OnceCell::new(),
         }
     }
@@ -197,6 +211,15 @@ impl<T> RowLog<T> {
         }
     }
 
+    /// Count `rows` that scrolled off and were gone before this could be
+    /// given them, all of them older than any row it is given next.
+    pub(crate) fn pass_over(&mut self, rows: usize) {
+        if rows > 0 {
+            self.shared.take();
+            self.unkept += rows as u64;
+        }
+    }
+
     /// Drop the oldest row, as a history at its bound does.
     pub(crate) fn pop_front(&mut self) {
         self.shared.take();
@@ -204,9 +227,11 @@ impl<T> RowLog<T> {
             if !self.tail.is_empty() {
                 self.tail.remove(0);
                 self.let_go += 1;
+                self.unkept += 1;
             }
             return;
         }
+        self.unkept += 1;
         self.skip += 1;
         if self.skip == CHUNK {
             self.sealed.pop_front();
@@ -227,6 +252,7 @@ impl<T> RowLog<T> {
             skip: self.skip,
             len,
             let_go: self.let_go,
+            unkept: self.unkept,
         }))
     }
 }
@@ -270,6 +296,7 @@ impl<T: Clone> RowLog<T> {
                     skip: self.skip,
                     len: self.len(),
                     let_go: self.let_go,
+                    unkept: self.unkept,
                 }))
             })
             .clone()
@@ -283,6 +310,8 @@ mod tests {
     /// The log against a `VecDeque` doing the same thing, through every
     /// chunk boundary: pushes, evictions from the front at a bound, and
     /// rows pulled back off the end, read through `shared` after each step.
+    /// With them the count of what scrolled off, in which a row that is no
+    /// longer kept stays and one pulled back does not (#955).
     #[test]
     fn a_row_log_reads_as_the_rows_it_was_given() {
         let mut log = RowLog::default();
@@ -295,17 +324,24 @@ mod tests {
             state % bound
         };
         let mut row = 0u32;
+        let mut scrolled_off = 0;
         for _ in 0..20_000 {
-            match next(10) {
+            match next(11) {
                 0 => {
                     log.pop_back();
-                    model.pop_back();
+                    scrolled_off -= u64::from(model.pop_back().is_some());
                 }
                 1 | 2 => {
                     log.pop_front();
                     model.pop_front();
                 }
+                3 => {
+                    let rows = next(3);
+                    log.pass_over(usize::try_from(rows).unwrap());
+                    scrolled_off += rows;
+                }
                 _ => {
+                    scrolled_off += 1;
                     row += 1;
                     log.push_back(row);
                     model.push_back(row);
@@ -317,6 +353,7 @@ mod tests {
                 }
             }
             let shared = log.shared();
+            assert_eq!(shared.scrolled_off(), scrolled_off);
             assert_eq!(log.len(), model.len());
             assert_eq!(shared.len(), model.len());
             assert!(shared.iter().eq(model.iter()));
