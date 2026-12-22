@@ -6002,15 +6002,21 @@ impl Terminal {
     /// on. The visible grid is not reflowed either: the backend clips or pads
     /// each row to the new width, which is the stale-frame trap above.
     ///
-    /// A change of *height* moves rows the way xterm does. A shorter screen
-    /// drops the rows below the cursor first, then pushes rows off the top
-    /// into history; a taller one pulls the newest history rows back onto
-    /// the grid, and they leave the history again, so no row is on record
-    /// twice. The screen moves down only by the rows the history holds, and
-    /// the rest of the new rows go below, so with
+    /// A change of *height* moves the main screen's rows the way xterm
+    /// does. A shorter screen drops the rows below the cursor first, then
+    /// pushes rows off the top into history; a taller one pulls the newest
+    /// history rows back onto the grid, and they leave the history again, so
+    /// no row is on record twice. The screen moves down only by the rows the
+    /// history holds, and the rest of the new rows go below, so with
     /// [`scrollback(0)`](crate::TerminalBuilder::scrollback) the text stays
-    /// at the top. On the alternate screen nothing moves into history at
-    /// all.
+    /// at the top. The alternate screen has no history: what a shorter one
+    /// drops at the top is gone, and a taller one grows below.
+    ///
+    /// The main screen does the same behind the alternate one, by the cursor
+    /// it was left with. So after a full-screen program has been resized and
+    /// has quit, the rows its smaller window took from the shell are in the
+    /// history. xterm drops them, and goes by the program's cursor: see
+    /// `docs/LIMITATIONS.md`.
     ///
     /// # After the child exits
     ///

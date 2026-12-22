@@ -329,6 +329,12 @@ reads that marker.
   name nobody had asked for. A program that waited for the last reply
   hung, and the timeout did not say why. A request is now read up to 4096
   bytes, and the timeout names a longer one. (#932)
+- The rustdoc of `Terminal::resize`, DESIGN and LIMITATIONS say how a
+  change of height moves the screen that is not on display. The rustdoc
+  said that rows move as in xterm and that nothing reaches the history
+  while the alternate screen is up. The main screen behind it does push
+  rows into the history, by its own cursor, where xterm drops them. That
+  stays as it is, since it loses no text. (#966)
 
 ## [0.11.12] - 2026-12-06
 

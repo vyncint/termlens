@@ -33,6 +33,18 @@ CHANGELOG entry.
   keeps the rows it had already retained. A taller `resize` pulls back only
   what the terminal still has, so nothing from before an ED 3, whichever
   screen it was sent on (#954).
+- **A change of height moves each screen by its own cursor**, the one it
+  was left with, and the main screen's rows go to its history and come
+  back from it whether it is on display or behind the alternate screen.
+  xterm has one cursor for both screens, and saves and restores rows for
+  the screen on display alone, the alternate one included. A shorter
+  window there takes as many rows off the top of the hidden screen as off
+  the one on display, and keeps none of them. So after a full-screen
+  program has been resized to fewer rows and has quit, the shell's last
+  rows are on the main screen here and the ones above them in the history,
+  where xterm can show the first rows and have lost the last. That is by
+  choice: what xterm does loses text (#966). An alternate screen left by
+  `CSI ? 47 l` goes by its own cursor too.
 - A resize that pushes rows off the top of a screen, or pulls them back
   out of history, moves that screen's saved cursor with the text, so
   `ESC 8` returns to a different row than in xterm, which moves only the

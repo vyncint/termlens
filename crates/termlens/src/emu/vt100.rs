@@ -5341,6 +5341,58 @@ mod tests {
         assert_eq!(s.scrollback_text(), "1");
     }
 
+    /// A shorter resize takes rows off the hidden screen by the cursor that
+    /// screen was left with, and what the main one loses at the top goes to
+    /// its history. xterm goes by the one cursor it has for both screens,
+    /// and saves nothing of the hidden one (`Reallocate`, screen.c), so a
+    /// shell behind a full-screen program loses its text there. That is not
+    /// followed, and `Terminal::resize` and LIMITATIONS say so (#966).
+    #[test]
+    fn a_shorter_resize_goes_by_each_screen_s_own_cursor() {
+        for (before, after, text, history) in [
+            // The main screen with its prompt on the last row, behind a
+            // program with its cursor on the top row, and on the bottom one.
+            (
+                "a\r\nb\r\nc\r\nd\x1b[?1049h\x1b[H1\r\n2\r\n3\r\n4\x1b[H",
+                "\x1b[?1049l",
+                "c\nd",
+                "a\nb",
+            ),
+            (
+                "a\r\nb\r\nc\r\nd\x1b[?1049h\x1b[H1\r\n2\r\n3\r\n4",
+                "\x1b[?1049l",
+                "c\nd",
+                "a\nb",
+            ),
+            // The program's own rows, which reach no history.
+            ("\x1b[?1049h\x1b[H1\r\n2\r\n3\r\n4\x1b[H", "", "1\n2", ""),
+            ("\x1b[?1049h\x1b[H1\r\n2\r\n3\r\n4", "", "3\n4", ""),
+            // The alternate screen left on its last row, behind a cursor on
+            // the top row, and left on its top row, behind one on the last.
+            (
+                "\x1b[?47h\x1b[H1\r\n2\r\n3\r\n4\x1b[?47l\x1b[H",
+                "\x1b[?47h",
+                "3\n4",
+                "",
+            ),
+            // There the main screen pushes two blank rows of its own.
+            (
+                "\x1b[?47h\x1b[H1\r\n2\r\n3\r\n4\x1b[H\x1b[?47l\x1b[4;1H",
+                "\x1b[?47h",
+                "1\n2",
+                "\n",
+            ),
+        ] {
+            let mut emu = Vt100Emulator::new(4, 8, 9, crate::graphics::DEFAULT_CAPTURE, false);
+            feed_all(&mut emu, before.as_bytes());
+            emu.set_size(2, 8);
+            feed_all(&mut emu, after.as_bytes());
+            let s = emu.snapshot();
+            assert_eq!(s.text(), text, "{before:?}");
+            assert_eq!(s.scrollback_text(), history, "{before:?}");
+        }
+    }
+
     #[test]
     fn a_resize_while_the_alternate_screen_is_up_keeps_the_rows_still_in_history() {
         // At the bound, a shorter main screen pushed `g1` and dropped `a`,

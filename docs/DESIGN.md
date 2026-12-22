@@ -865,23 +865,26 @@ discarding history on resize, would cost a suite that exercises a
 responsive layout everything it had asserted on. Rows captured
 after a resize have the new width, so `full_text()` can hold both
 geometries, and says so where a caller meets it. A change of *height*
-moves rows the way xterm does (vt100 0.18): a shorter screen with the
-cursor on its last row pushes its top rows into history, and a taller one
-pulls the newest back onto the grid — where they leave the history, so no
-row is on record twice. A taller screen moves down only by the rows the
-history holds, as xterm's `ScreenResize` does, and grows below for the
-rest; vt100 counts every row that ever scrolled off, and termlens resizes
-it in two steps so it adds no blank rows above the text (#684). RIS and ED
-3 (`CSI 3 J`, which `clear` sends) empty the terminal's own history; the
-rows already retained survive both, since a record that forgets what a
-test may still assert on is worse than one a real terminal would have
-cleared. ED 3 empties it from the alternate screen too, as in xterm, where
-the saved lines are the terminal's and not a screen's: vt100 empties the
-history of the grid on display, so the main grid is put there for it, as
-for a resize, and a taller resize finds no erased row to pull back (#954).
-The alternate screen accumulates no history at all (vt100 gives the
-alternate grid none), which is what makes retention safe to default on for
-full-screen TUIs.
+moves the main screen's rows the way xterm does (vt100 0.18): a shorter
+screen with the cursor on its last row pushes its top rows into history,
+and a taller one pulls the newest back onto the grid — where they leave
+the history, so no row is on record twice. A taller screen moves down only
+by the rows the history holds, as xterm's `ScreenResize` does, and grows
+below for the rest; vt100 counts every row that ever scrolled off, and
+termlens resizes it in two steps so it adds no blank rows above the text
+(#684). The main screen behind the alternate one goes by its own cursor
+and its own history all the same, where xterm trims it by the cursor on
+display and saves nothing of it: following that would lose text a test may
+still ask for (#966). RIS and ED 3 (`CSI 3 J`, which `clear` sends) empty
+the terminal's own history; the rows already retained survive both, since
+a record that forgets what a test may still assert on is worse than one a
+real terminal would have cleared. ED 3 empties it from the alternate
+screen too, as in xterm, where the saved lines are the terminal's and not
+a screen's: vt100 empties the history of the grid on display, so the main
+grid is put there for it, as for a resize, and a taller resize finds no
+erased row to pull back (#954). The alternate screen accumulates no
+history at all (vt100 gives the alternate grid none), which is what makes
+retention safe to default on for full-screen TUIs.
 
 ## 3. Snapshot text format (spec)
 
