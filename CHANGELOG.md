@@ -278,6 +278,13 @@ reads that marker.
   one that writes there writes into it. A `current_dir(dir)` that goes away
   between the builder's check and the start of the program is an error, as
   one that was never there is. (#935)
+- On Windows a builder that clears the environment and passes `Path` on
+  finds a program by its bare name. Windows spells the variable that way,
+  and so does `std::env::vars_os()`, but the builder looked for `PATH` to
+  the letter and refused: "env_clear() removed PATH, so nothing can
+  resolve it". A `TERM` spelled another way is found as well, and named in
+  a recording's header. Elsewhere the case of a name counts, as before.
+  (#949)
 
 ## [0.11.12] - 2026-12-06
 

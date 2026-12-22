@@ -1071,6 +1071,28 @@ fn a_panicking_child_puts_its_message_on_the_screen() -> termlens::Result<()> {
     Ok(())
 }
 
+/// Windows spells `PATH` as `Path`, which is how `std::env::vars_os()` gives
+/// it, and ignores the case of a variable's name. The builder looked for
+/// `PATH` to the letter, so one that cleared the environment and passed
+/// `Path` on was refused, and told that it had removed PATH (#949).
+#[cfg(windows)]
+#[test]
+fn a_bare_name_is_found_along_path_however_it_is_spelled() -> termlens::Result<()> {
+    let (own, path) = std::env::vars_os()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+        .expect("this process has a Path");
+    for name in [own, "Path".into(), "path".into(), "PATH".into()] {
+        let mut t = Terminal::builder()
+            .timeout(Duration::from_secs(10))
+            .env_clear()
+            .env(&name, &path)
+            .args(["/c", "echo done"])
+            .spawn("cmd.exe")?;
+        t.wait_until(|s| s.contains("done"))?;
+    }
+    Ok(())
+}
+
 /// A pseudoconsole never reports EOF while it is open, so on Windows a
 /// reaped child plus the drain grace is the terminal closing — measured from
 /// the reap. Every wait used to restart the grace, so waits shorter than it

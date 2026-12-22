@@ -2849,7 +2849,7 @@ impl TerminalBuilder {
         let bare = std::path::Path::new(program)
             .parent()
             .is_none_or(|dir| dir.as_os_str().is_empty());
-        if self.env_clear && !self.envs.iter().any(|(k, _)| k == "PATH") && bare {
+        if self.env_clear && variable(&self.envs, "PATH").is_none() && bare {
             return spawn_err(format!(
                 "`{}` is a bare program name and env_clear() removed PATH, so nothing can \
                  resolve it — give an absolute path, or set a PATH with .env(\"PATH\", …)",
@@ -2961,21 +2961,21 @@ impl TerminalBuilder {
         // same string — an application must not be able to get two different
         // answers to "which terminal is this?". Set twice, the later value is
         // the one the child gets, so it is the one reported.
-        let term_name = self.envs.iter().rfind(|(k, _)| k == "TERM").map_or_else(
+        let term_name = variable(&self.envs, "TERM").map_or_else(
             || "xterm-256color".to_owned(),
-            |(_, v)| v.to_string_lossy().into_owned(),
+            |term| term.to_string_lossy().into_owned(),
         );
         // What the child gets on top of the inherited environment, or on top
         // of nothing under env_clear. Later entries win.
         let mut env: Vec<(OsString, OsString)> = Vec::new();
-        if !self.envs.iter().any(|(k, _)| k == "TERM") {
+        if variable(&self.envs, "TERM").is_none() {
             env.push(("TERM".into(), "xterm-256color".into()));
         }
         // The PTY layer fills SHELL from the host's login shell when the
         // variable is absent, which put one machine-shaped value inside an
         // environment env_clear promises is hermetic (#221). Pinned the way
         // TERM is; an explicit `.env("SHELL", …)` still wins.
-        if self.env_clear && !self.envs.iter().any(|(k, _)| k == "SHELL") {
+        if self.env_clear && variable(&self.envs, "SHELL").is_none() {
             env.push(("SHELL".into(), "/bin/sh".into()));
         }
         env.extend(self.envs.iter().cloned());
@@ -3300,6 +3300,27 @@ fn cells_between(from: (u16, u16), to: (u16, u16)) -> Vec<(u16, u16)> {
             (col as u16, row as u16)
         })
         .collect()
+}
+
+/// What the builder was told to set the environment variable `name` to, the
+/// last value if there are several, as that is the one the child gets.
+fn variable<'a>(envs: &'a [(OsString, OsString)], name: &str) -> Option<&'a OsStr> {
+    envs.iter()
+        .rfind(|(key, _)| same_variable(key, name, cfg!(windows)))
+        .map(|(_, value)| value.as_os_str())
+}
+
+/// Whether `key` names the environment variable `name`, on a platform that
+/// ignores the case of such a name or on one that does not. Windows does,
+/// and spells `PATH` as `Path`, which is how `std::env::vars_os()` gives it:
+/// a builder that passed it on after `env_clear()` was refused, and told
+/// that it had removed PATH (#949).
+fn same_variable(key: &OsStr, name: &str, ignores_case: bool) -> bool {
+    if ignores_case {
+        key.eq_ignore_ascii_case(name)
+    } else {
+        key == name
+    }
 }
 
 /// `cells * per_cell` for `TIOCGWINSZ`, saturating, and 0 when no cell size
@@ -9414,6 +9435,33 @@ mod tests {
         assert_eq!(panic_detail(&*literal), "static message");
         let formatted = super::panic::catch_unwind(|| panic!("{} {}", "formatted", 7)).unwrap_err();
         assert_eq!(panic_detail(&*formatted), "formatted 7");
+    }
+
+    /// The case of a variable's name counts on Unix, where `Path` is another
+    /// variable than `PATH`, and not on Windows, where it is the usual
+    /// spelling of the same one (#949).
+    #[test]
+    fn a_variable_is_found_by_the_platform_s_own_rule() {
+        use super::{same_variable, variable};
+
+        for (key, name, on_unix, on_windows) in [
+            ("PATH", "PATH", true, true),
+            ("Path", "PATH", false, true),
+            ("path", "PATH", false, true),
+            ("Term", "TERM", false, true),
+            ("PATHEXT", "PATH", false, false),
+            ("PAT", "PATH", false, false),
+            ("", "PATH", false, false),
+        ] {
+            assert_eq!(same_variable(key.as_ref(), name, false), on_unix, "{key}");
+            assert_eq!(same_variable(key.as_ref(), name, true), on_windows, "{key}");
+        }
+
+        let envs = [("Path", "a"), ("PATH", "b"), ("PATH", "c"), ("path", "d")]
+            .map(|(key, value)| (key.into(), value.into()));
+        let last = if cfg!(windows) { "d" } else { "c" };
+        assert_eq!(variable(&envs, "PATH"), Some(last.as_ref()));
+        assert_eq!(variable(&envs, "TERM"), None);
     }
 
     /// One column panics on a wide character and one row panics on a wrap,
