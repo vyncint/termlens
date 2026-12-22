@@ -30,7 +30,9 @@ CHANGELOG entry.
   fully-featured surface. History also outlives what clears a terminal's
   own: RIS and ED 3 (`CSI 3 J`, which `clear` sends, and its `CSI ? 3 J`
   and `CSI 3:1 J` spellings) empty a terminal's scrollback, and termlens
-  keeps the rows it had already retained.
+  keeps the rows it had already retained. A taller `resize` pulls back only
+  what the terminal still has, so nothing from before an ED 3, whichever
+  screen it was sent on (#954).
 - A resize that pushes rows off the top of a screen, or pulls them back
   out of history, moves that screen's saved cursor with the text, so
   `ESC 8` returns to a different row than in xterm, which moves only the

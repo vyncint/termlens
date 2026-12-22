@@ -580,13 +580,30 @@ impl Vt100Emulator {
     /// at its final byte: everything before goes first — one write can carry
     /// lines and the reset together — and the capture that feed runs takes
     /// those rows. The final byte follows alone, and the capture its feed
-    /// runs is told the history starts over (#391). ED 3 on the alternate
-    /// screen empties only that grid's history, which is always empty, so
-    /// the main screen's mark stands.
+    /// runs is told the history starts over (#391).
+    ///
+    /// The saved lines are the terminal's and not a screen's, so ED 3 on
+    /// the alternate screen erases them too, as xterm's `do_erase_display`
+    /// (util.c) does. vt100 empties the history of the grid on display, and
+    /// the alternate grid never has one, so the main grid is put on display
+    /// for it, as `set_size` puts it there for a resize (#954).
     fn feed_history_reset(&mut self, before: &[u8], last: &[u8], hard: bool) {
         self.feed_staged(before);
-        self.history_reset = hard || !self.parser.screen().alternate_screen();
-        self.feed_staged(last);
+        if hard || !self.parser.screen().alternate_screen() {
+            self.history_reset = true;
+            self.feed(last);
+            return;
+        }
+        self.feed(CSI_IGNORED);
+        self.parser.process(SHOW_MAIN_GRID);
+        self.shadow.feed_verbatim(SHOW_MAIN_GRID);
+        // A resize inside a sequence leaves rows it pushed uncopied until
+        // the main screen is read again, which is now.
+        self.capture_scrolled_rows();
+        self.history_reset = true;
+        self.feed(b"\x1b[3J");
+        self.parser.process(SHOW_ALTERNATE_GRID);
+        self.shadow.feed_verbatim(SHOW_ALTERNATE_GRID);
     }
 
     /// Copy any rows that have scrolled off since the last call.
@@ -5537,7 +5554,13 @@ mod tests {
                     // the cursor to row 0 (#821).
                     let region = piece.ends_with('r');
                     let before = raw.screen().cursor_position();
-                    if !region || piece == "\x1b[r" || rows > 2 {
+                    if piece == "\x1b[3J" && alternate {
+                        // The lines ED 3 erases are the main screen's,
+                        // whichever screen is up (#954).
+                        raw.process(SHOW_MAIN_GRID);
+                        raw.process(piece.as_bytes());
+                        raw.process(SHOW_ALTERNATE_GRID);
+                    } else if !region || piece == "\x1b[r" || rows > 2 {
                         raw.process(piece.as_bytes());
                         if region {
                             raw.process(b"\x1b[H");
@@ -5582,7 +5605,7 @@ mod tests {
                     if piece == "\x1b[K" && pending {
                         raw.process(format!("\x1b[{cols}G\x1b[K").as_bytes());
                     }
-                    if piece == "\x1bc" || (piece == "\x1b[3J" && !alternate) {
+                    if piece == "\x1bc" || piece == "\x1b[3J" {
                         exact = false;
                     }
                 }
@@ -5708,16 +5731,51 @@ mod tests {
         }
     }
 
+    /// The saved lines are the terminal's, not a screen's: `CSI 3 J` erases
+    /// them whichever screen is up, as xterm's `do_erase_display` (util.c)
+    /// sets `savedlines` to 0. vt100 empties the history of the grid on
+    /// display, and the alternate grid has none, so sent there it left the
+    /// main screen's, and a taller resize pulled the erased lines back onto
+    /// it (#954). The rows termlens has copied outlive it on either screen.
     #[test]
-    fn erasing_saved_lines_on_the_alternate_screen_leaves_the_main_history() {
-        // ED 3 empties the history of the grid on display, and the alternate
-        // grid has none: the main screen's history and its mark are untouched.
-        let mut emu = Vt100Emulator::new(4, 10, 100, crate::graphics::DEFAULT_CAPTURE, false);
-        feed_all(&mut emu, b"a\r\nb\r\nc\r\nd\r\ne\r\n");
-        feed_all(&mut emu, b"\x1b[?1049h\x1b[3Jtui\x1b[?1049l");
-        let s = emu.snapshot();
-        assert_eq!(s.scrollback_text(), "a\nb");
-        assert_eq!(s.text(), "c\nd\ne\n");
+    fn erasing_saved_lines_on_either_screen_leaves_a_resize_none_to_pull_back() {
+        let (kept, grown) = ("a\nb", "c\nd\ne\n\n");
+        for (clear, text, history, grown) in [
+            ("\x1b[3J", "c\nd\ne", kept, grown),
+            ("\x1b[?1049h\x1b[3J\x1b[?1049l", "c\nd\ne", kept, grown),
+            (
+                "\x1b[?1049htui\x1b[?3J\x1b[H\x1b[?1049l",
+                "c\nd\ne",
+                kept,
+                grown,
+            ),
+            ("\x1b[?47h\x1b[3:1J\x1b[?47l", "c\nd\ne", kept, grown),
+            // Still on the alternate screen when the window grows.
+            ("\x1b[?1049h\x1b[Htui\x1b[3J", "tui\n\n", kept, grown),
+            // A row that scrolls off after it is copied, and pulled back.
+            (
+                "\x1b[?1049h\x1b[3J\x1b[?1049l\r\nf",
+                "d\ne\nf",
+                "a\nb\nc",
+                "c\nd\ne\nf\n",
+            ),
+        ] {
+            let stream = format!("a\r\nb\r\nc\r\nd\r\ne{clear}");
+            for (cut, styled) in (0..stream.len()).flat_map(|cut| [(cut, false), (cut, true)]) {
+                let mut emu = Vt100Emulator::new(3, 8, 9, crate::graphics::DEFAULT_CAPTURE, styled);
+                feed_all(&mut emu, &stream.as_bytes()[..cut]);
+                feed_all(&mut emu, &stream.as_bytes()[cut..]);
+                let at = format!("{clear:?} cut at {cut}, styled {styled}");
+                let s = emu.snapshot();
+                assert_eq!(s.text(), text, "{at}");
+                assert_eq!(s.scrollback_text(), history, "{at}");
+                emu.set_size(5, 8);
+                feed_all(&mut emu, b"\x1b[?1049l");
+                let s = emu.snapshot();
+                assert_eq!(s.text(), grown, "after a resize, {at}");
+                assert_eq!(s.scrollback_text(), kept, "after a resize, {at}");
+            }
+        }
     }
 
     #[test]

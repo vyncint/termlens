@@ -545,7 +545,8 @@ pub(crate) enum SeqEvent {
     /// `ED 3` (`CSI 3 J`) completed: erase the saved lines. vt100 empties
     /// the active grid's history for it, so this is RIS's case without the
     /// reset: the emulator saves the rows that scrolled before this byte,
-    /// and the history it reads next starts over.
+    /// and the history it reads next starts over. With the alternate screen
+    /// up, it has the main grid's emptied (#954).
     ScrollbackErased,
     /// `CSI ? 47`, `? 1047` or `? 1049`, set or reset, is about to switch
     /// screens. Every grid accessor reads the screen on display, so on the

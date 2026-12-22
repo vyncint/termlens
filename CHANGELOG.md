@@ -238,6 +238,13 @@ reads that marker.
   other. A test that pins the history of an application that scrolls this
   way should expect these lines in it, and `scrollback_rows()` to count
   them. (#952)
+- `CSI 3 J` sent on the alternate screen erases the terminal's saved lines,
+  as in xterm and as it does on the main screen. It was ignored there, and
+  a taller `resize` after the application had left the alternate screen
+  pulled the erased lines back onto the main one. A test that makes the
+  window taller after such a clear should expect the screen's text to stay
+  at the top, with blank rows below it. `scrollback_text()` keeps the lines
+  it had, as before. (#954)
 
 ### Fixed
 
