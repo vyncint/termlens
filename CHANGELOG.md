@@ -27,6 +27,10 @@ reads that marker.
   in the README under "Waiting without flakes", in the rustdoc of
   `TerminalBuilder::size`, and in `skills/termlens/SKILL.md`. (#981)
 
+### Fixed
+
+- Unhandled OSC entries now show DEL as `^?` and C1 controls as `\xNN` (#1012).
+
 ## [0.11.15] - 2026-12-22
 
 The release after 0.11.12: there is no 0.11.13 and no 0.11.14.
