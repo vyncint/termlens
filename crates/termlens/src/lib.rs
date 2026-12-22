@@ -230,8 +230,8 @@ pub use insta;
 /// (`after =` is refused: an instant has nothing to wait for). Failures come
 /// from insta unchanged; review them with `cargo insta review`. The macro
 /// uses `?`, so the test returns [`Result`], as every test should: a failed
-/// wait then ends it with its description and the screen printed (the
-/// harness shows the error's `Debug` form, which carries both).
+/// wait then ends it with its message and the screen printed ([`Error`]
+/// shows how that looks).
 ///
 /// `insta::assert_snapshot!(t.screen())` remains the low-level spelling for
 /// a screen already waited for by hand.

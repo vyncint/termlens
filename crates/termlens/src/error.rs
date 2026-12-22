@@ -15,6 +15,23 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Errors returned by [`Terminal`](crate::Terminal) operations.
 ///
+/// # What a failed test prints
+///
+/// `Debug` writes the same text as `Display`: the message, and under it the
+/// screen. So a test that ends in `?`, or that calls `unwrap()`, shows this
+/// when it fails:
+///
+/// ```text
+/// Error: timed out after 1s while waiting for the screen predicate to hold
+/// --- screen at timeout ---
+/// size: 40x2  cursor: 0,22
+/// What is your name? Ada
+///
+/// ```
+///
+/// The lines from `size:` on are a saved screen. `termlens render` and
+/// `termlens diff` read them as they are.
+///
 /// # `TERMLENS_ARTIFACT_DIR`
 ///
 /// Every variant that carries a [`Screen`] prints it, so a CI log shows
@@ -41,7 +58,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// files stay where insta puts them. This repository's `report` action
 /// (`.github/actions/report`) renders that directory into a pull
 /// request's step summary.
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
     /// A `wait_*` call ran past its deadline. The screen at the moment of
@@ -166,6 +183,15 @@ pub enum Error {
         /// The screen when the write failed.
         screen: Screen,
     },
+}
+
+/// The readable message, as [`Display`](std::fmt::Display) writes it. A
+/// failed test prints this form: one that ends in `?` does, and so do
+/// `unwrap()` and `expect()` (#1015).
+impl std::fmt::Debug for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 impl Error {

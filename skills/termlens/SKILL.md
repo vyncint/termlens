@@ -134,12 +134,10 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
 
 9. **Return `termlens::Result<()>` from the test and use `?`.** Steps and
    helpers then chain without an `.unwrap()` each, and a failed wait still
-   prints everything: the test harness shows the error's `Debug` form,
-   `Error: Timeout { waiting_for: "…", timeout: …, screen: Screen(…) }`,
-   with the description, any note and the grid. That is the same content
-   `unwrap()` would print, without the panic. The readable `Display` form
-   that §6 quotes is `err.to_string()`, for a test that asserts on an
-   error it expects.
+   prints everything: `Error: ` and the message that §6 explains, with its
+   notes and the screen under it. `unwrap()` prints the same text and also
+   names the line in the test. `err.to_string()` is this text too, for a
+   test that asserts on an error it expects.
 
 10. **Snapshot the `Screen`, not its text.** `insta::assert_snapshot!(screen)`
     records the header (`size: 80x24  cursor: 3,5` or `cursor: hidden`) and
@@ -446,16 +444,24 @@ fn snapshot_diff_and_mask() -> termlens::Result<()> {
 
 ## 6. Reading a failure
 
-A wait error's `Display` (a timeout, an EOF, an emulator failure) and a
-failed write's end with the screen, under a header that says which screen
-it is (`--- screen at timeout ---`, `--- final screen ---`); a spawn, size
-or input error carries none.
-Read the first line for the cause. A test that fails through `?` or
-`unwrap()` prints the `Debug` form instead, which carries the same text in
-another shape: `timed out after 5s while waiting for X` is
-`Timeout { waiting_for: "X", timeout: 5s, screen: Screen(…) }`, notes
-included in `X`, and `terminal closed (EOF) while waiting for X` is
-`Eof { waiting_for: "X", … }`. The grid follows inside `Screen(…)`:
+A failed wait prints its message and, under a header that says which screen
+it is (`--- screen at timeout ---`, `--- final screen ---`), the whole
+screen. A failed write does the same. A spawn, size or input error has no
+screen.
+
+```text
+Error: timed out after 5s while waiting for the screen predicate to hold
+--- screen at timeout ---
+size: 40x2  cursor: 0,22
+What is your name? Ada
+
+```
+
+Read the first line for the cause; the table says what to do. To look at the
+screen, copy the lines from `size:` to the last row into a file and give it
+to `termlens render`. (Before 0.11.16, a test that failed through `?` or
+`unwrap()` printed the same content as `Timeout { waiting_for: "X", timeout:
+5s, screen: Screen(…) }` or `Eof { waiting_for: "X", … }`.)
 
 | First line says | Meaning | Do |
 |---|---|---|
