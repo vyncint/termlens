@@ -246,6 +246,10 @@ CHANGELOG entry.
     is not a change: 1 ms of `A` and 49 ms of `B`, in turn, settle on `B`.
     Nor is one that came and went while more than 16 KB of output from
     before it was still to be applied.
+  - The picture returned may have been replaced by then, in output that the
+    reader had yet to apply: about 60 ms before at the most, in a debug
+    build beside an application that hardly pauses, and 2 in a release
+    build.
   - An unchanging screen whose repaints keep the reader busy for more than
     three tenths of the time may not settle: in a debug build, 200 KB every
     50 ms (a 200x50 screen with a 24-bit colour for every cell), or a plain
