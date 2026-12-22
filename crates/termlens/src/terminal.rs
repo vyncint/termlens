@@ -252,12 +252,196 @@ struct WriteRequest {
     written: Option<Arc<AtomicUsize>>,
 }
 
-/// The most the writer hands `write(2)` at once. A write into a PTY
-/// reports nothing until all of it is in, so a send to an application
-/// reading slowly looked exactly like one to an application not reading at
-/// all: blocked, whatever it had taken in. Written a piece at a time, it
-/// shows how far it got, and when it last got further.
-const WRITE_CHUNK: usize = 1024;
+/// The most the writer hands `write(2)` at once, past a burst's
+/// [`OPENING`].
+///
+/// A write into a PTY reports nothing until all of it is in, so a send to
+/// an application reading slowly looked exactly like one to an application
+/// not reading at all: blocked, whatever it had taken in. Written a piece at
+/// a time, it shows how far it got, and when it last got further. The size
+/// decides how little an application may read and still be seen to: Linux
+/// keeps the input no read can take yet in buffers of twice the piece, and
+/// makes room for more only as one of them is read to its end. Measured with
+/// a reader of a byte every millisecond, that is every 512 bytes, where
+/// pieces of 1 KiB made it 2048. On Windows the size would show nothing, as
+/// ConPTY takes input in whether or not the application reads it (#149).
+const WRITE_CHUNK: usize = if cfg!(windows) { 1024 } else { 256 };
+
+/// The most in each of the first pieces of a burst, which are larger.
+///
+/// Small pieces cost reads: 3000 bytes written 256 at a time reached a
+/// program that reads 4096 at a time in six reads, where they had come in
+/// one, and a program that takes each read for a whole key or paste sees the
+/// difference. An empty queue passes what comes first on to where a read
+/// finds it, so its size says nothing about the application, and the small
+/// pieces begin where the queue can fill.
+///
+/// Linux itself takes a write 2048 bytes at a time. Of the 4095 bytes a read
+/// can find there, the two large pieces fill 3584, in one buffer. The third
+/// is sized for what is left of its own buffer, with two small pieces in it
+/// too, to be 300 bytes when the queue is full: the first room then shows
+/// after 300 bytes have been read, not 512, so that an application reading a
+/// byte every millisecond is told from a stuck one within half a second.
+/// Elsewhere nothing of the kind is measured, and macOS's whole queue holds
+/// about 1 KB.
+const OPENING: &[usize] = if cfg!(target_os = "linux") {
+    &[2048, 1536, 299]
+} else {
+    &[1024]
+};
+
+/// The longest escape sequence that is kept whole, in a piece of its own if
+/// need be. A reply to XTGETTCAP for many names can take hundreds of bytes.
+const LONGEST_KEY: usize = 2048;
+
+/// More than a terminal's input queue holds, so what goes in past this in
+/// one burst went in because the application read. Linux takes about 20 KB
+/// in before a write waits, macOS about 1 KB.
+const QUEUE_HOLDS: usize = if cfg!(target_os = "macos") {
+    4 * 1024
+} else {
+    32 * 1024
+};
+
+/// How long the terminal takes nothing in before its input queue counts as
+/// full, where nothing says so sooner ([`PtyInput::unread`]).
+const HELD_UP: Duration = Duration::from_millis(50);
+
+/// The first pause between two looks for room in a full input queue. Each
+/// one after it is twice as long, up to [`POLL_CAP`].
+const FIRST_LOOK: Duration = Duration::from_millis(1);
+
+/// What a terminal's input queue says before a piece is written into it.
+// Only Linux can say; see `PtyWriter::room`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Room {
+    /// It takes input in now.
+    Free,
+    /// It is full.
+    Full,
+    /// Nothing holds the other side of the terminal open any more.
+    Closed,
+    /// It cannot be asked: a write into a full one blocks.
+    Unknown,
+}
+
+/// Where the writer thread writes: the PTY, or a unit test's stand-in.
+trait PtyInput: Write {
+    /// Whether the terminal takes input in, asked for up to `wait`.
+    fn room(&mut self, wait: Duration) -> Room {
+        let _ = wait;
+        Room::Unknown
+    }
+
+    /// How much input a read would find, up to [`UNREAD_COUNT_CAP`], or 0
+    /// where that is not asked.
+    fn unread(&mut self) -> usize {
+        0
+    }
+}
+
+/// The writer thread's handle on the PTY: a duplicate of the master, or the
+/// PTY layer's own writer where there is none.
+struct PtyWriter {
+    out: MasterDup<Box<dyn Write + Send>>,
+    /// On Linux, the duplicate's descriptor, which `out` keeps open, and the
+    /// name of the slave, to ask them for room.
+    #[cfg(target_os = "linux")]
+    ask: Option<(std::os::fd::RawFd, Option<PathBuf>)>,
+}
+
+impl Write for PtyWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.out.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+impl PtyInput for PtyWriter {
+    /// Linux only. There a write into a full queue is let on only once 16 to
+    /// 20 KB more have been read, and `poll` sees room as soon as a write
+    /// would find some. Elsewhere a blocked write is let on by each read, or
+    /// that is not known, and macOS's `POLLOUT` on a master says that there
+    /// is room for a byte and not for a piece.
+    #[cfg(target_os = "linux")]
+    fn room(&mut self, wait: Duration) -> Room {
+        use filedescriptor::{poll, pollfd, POLLOUT};
+
+        let Some((fd, _)) = self.ask else {
+            return Room::Unknown;
+        };
+        let mut asked = [pollfd {
+            fd,
+            events: POLLOUT,
+            revents: 0,
+        }];
+        match poll(&mut asked, Some(wait)) {
+            Ok(0) => Room::Full,
+            Ok(_) if asked[0].revents & POLLOUT != 0 => Room::Free,
+            // POLLHUP without room: Linux does not fail or wake a write into
+            // a terminal whose other side has closed.
+            Ok(_) => Room::Closed,
+            // A signal ended it early, and the caller looks again.
+            Err(filedescriptor::Error::Poll(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                Room::Full
+            }
+            Err(_) => Room::Unknown,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unread(&mut self) -> usize {
+        match &self.ask {
+            Some((_, Some(slave))) => unread_on(slave).unwrap_or(0),
+            _ => 0,
+        }
+    }
+}
+
+/// How long ago, at least, the application may last have read its input and
+/// still count as reading it ([`InputFlow::reading`]). One that slept for
+/// 20 ms between two reads left up to 340 ms between them on an idle macOS
+/// runner, whose sleeps took 50 to 115 ms in the median. With 100 allowed,
+/// one wait in ten said that it was not reading its input.
+const LATELY: Duration = Duration::from_millis(500);
+
+/// How the input gets into the terminal, as the writer thread sees it. A
+/// send that gives up, and a wait that finds replies undelivered, say from
+/// this what became of the input.
+#[derive(Debug, Default)]
+struct InputFlow {
+    /// Set while the writer thread has a burst to write.
+    busy: AtomicBool,
+    /// How many bytes were handed to the writer thread, ever, and how many
+    /// of them it has written. A send notes the first as it queues its own,
+    /// so the difference is what is queued ahead of it.
+    queued: AtomicU64,
+    written: AtomicU64,
+    /// When the application was last seen to read its input, and how long
+    /// that had taken it: input went in that a terminal which had been full
+    /// could take only because of a read.
+    read: Mutex<Option<(Instant, Duration)>>,
+}
+
+impl InputFlow {
+    fn saw_a_read(&self, at: Instant, took: Duration) {
+        *self.read.lock().unwrap_or_else(PoisonError::into_inner) = Some((at, took));
+    }
+
+    /// How long ago the application was last seen to read its input, if it
+    /// still counts as reading: within `lately`, or within twice what the
+    /// read before had taken it, since one that reads slowly makes room that
+    /// much less often.
+    fn reading(&self, lately: Duration) -> Option<Duration> {
+        let (at, took) = (*self.read.lock().unwrap_or_else(PoisonError::into_inner))?;
+        let ago = at.elapsed();
+        (ago <= lately.max(took * 2)).then_some(ago)
+    }
+}
 
 /// The least time a send waits for the writer to acknowledge its bytes,
 /// whatever the terminal's deadline.
@@ -467,13 +651,20 @@ const PTY_OPEN_BACKOFF: Duration = Duration::from_millis(25);
 /// classifying an `anyhow` error by its text is guesswork, a permanent fault
 /// still reports its own message at the end, and the cost of being wrong is
 /// under two seconds on a spawn that was going to fail anyway.
+///
+/// On Linux and macOS the PTY is set to edit a line by characters, as UTF-8
+/// terminals set theirs (`edit_lines_as_utf8`).
 pub(crate) fn open_pty(size: PtySize) -> Result<(PtyPair, LifecycleGuard)> {
     let pty = native_pty_system();
     let mut last = String::new();
     for attempt in 0..PTY_OPEN_ATTEMPTS {
         let lifecycle = pty_lifecycle_guard();
         match pty.openpty(size) {
-            Ok(pair) => return Ok((pair, lifecycle)),
+            Ok(pair) => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                edit_lines_as_utf8(pair.master.as_ref());
+                return Ok((pair, lifecycle));
+            }
             Err(error) => {
                 drop(lifecycle);
                 last = error.to_string();
@@ -486,6 +677,38 @@ pub(crate) fn open_pty(size: PtySize) -> Result<(PtyPair, LifecycleGuard)> {
     Err(Error::Pty(format!(
         "openpty failed after {PTY_OPEN_ATTEMPTS} attempts: {last}"
     )))
+}
+
+/// Tell the terminal driver that what is typed is UTF-8 (`IUTF8`), before
+/// the child is there to read its settings (#924).
+///
+/// A program that reads whole lines leaves the editing to the driver, which
+/// without the flag takes a byte for a character: Backspace erased the last
+/// byte of an `\u{e9}`, and the program read the rest of it as a line that
+/// is not UTF-8. xterm sets the flag in UTF-8 mode, and kitty and tmux
+/// always do; the PTY layer does not. termlens sends UTF-8 and nothing else,
+/// so there is no terminal it would be wrong for.
+///
+/// `libc` has no such flag for illumos, which termlens builds for too. A
+/// driver that refuses it is left as it was: only the editing of a line
+/// depends on it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn edit_lines_as_utf8(master: &dyn portable_pty::MasterPty) {
+    let Some(fd) = master.as_raw_fd() else {
+        return;
+    };
+    // SAFETY: `fd` is the live master descriptor, owned by the master the
+    // caller holds for the whole of these calls. A zeroed termios is a valid
+    // value for tcgetattr to overwrite, tcsetattr only reads the one it
+    // filled, and neither keeps the pointer.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut attributes: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut attributes) == 0 {
+            attributes.c_iflag |= libc::IUTF8;
+            libc::tcsetattr(fd, libc::TCSANOW, &attributes);
+        }
+    }
 }
 
 /// The PTY layer's own writer, held by the terminal, and by a spawn until it
@@ -1471,7 +1694,8 @@ struct EmuState {
     /// not reading its input — evidence for the diagnosis, not an error.
     replies_dropped: usize,
     /// Replies handed to the writer thread and not yet written, because the
-    /// PTY input queue is full and the write is blocked.
+    /// PTY input queue is full, or because input queued before them still is
+    /// on its way into it.
     ///
     /// An atomic rather than state behind the lock: the writer thread updates
     /// it, and it must never need the state lock — the rule that the state
@@ -1484,6 +1708,9 @@ struct EmuState {
     /// a plain timeout, with the replies stuck in the writer and nothing
     /// saying so.
     replies_pending: Arc<AtomicUsize>,
+    /// How the writer thread gets on with them, which the terminal's sends
+    /// ask as well.
+    flow: Arc<InputFlow>,
     /// Reads delivered by the PTY so far. A query last seen in an earlier
     /// read than this cannot be what the application is blocked on: it
     /// produced output after asking.
@@ -1628,6 +1855,7 @@ impl EmuState {
             latest_unanswered: None,
             replies_dropped: 0,
             replies_pending,
+            flow: Arc::default(),
             reads: 0,
             watch: Watch::Off,
             whole_after: None,
@@ -1929,10 +2157,11 @@ impl EmuState {
     }
 
     /// The grid's size as `(cols, rows)`, as a snapshot reports it, without
-    /// building one: a snapshot copies every cell, and `record` and `resize`
-    /// built one under this lock to read two numbers, 600 ms at 1000x1000
-    /// in a debug build. Once the emulator has panicked it is never called
-    /// again (#211), and the size is the frozen screen's.
+    /// building one: a snapshot copies every cell, and `record`, `resize`
+    /// and every mouse call (#945) built one under this lock to read two
+    /// numbers, 600 ms at 1000x1000 in a debug build. Once the emulator has
+    /// panicked it is never called again (#211), and the size is the frozen
+    /// screen's.
     fn size(&self) -> (u16, u16) {
         if self.emu_panic.is_some() {
             if let Some((_, screen)) = &self.snapshot_cache {
@@ -2071,6 +2300,44 @@ impl EmuState {
             .then(|| "an incomplete UTF-8 character".to_owned())
     }
 
+    /// The timeout note's clause on the terminal replies the application
+    /// has not had, or nothing.
+    ///
+    /// That replies are still queued does not say that the application is
+    /// not reading: they wait their turn behind the input sent before them,
+    /// and while that is still going in, the application is taking it. A wait
+    /// after a send that had given up on a slow reader said "not reading"
+    /// all the same, one error after the send's had said the opposite
+    /// (#942).
+    fn backlog_note(&self) -> String {
+        let waiting = self.replies_pending.load(Ordering::Relaxed);
+        let undelivered = self.replies_dropped + waiting;
+        let replies = |n: usize| match n {
+            1 => "1 terminal reply".to_owned(),
+            n => format!("{n} terminal replies"),
+        };
+        if undelivered == 0 {
+            String::new()
+        } else if waiting > 0 && self.flow.reading(LATELY).is_some() {
+            let wait = if waiting == 1 { "waits" } else { "wait" };
+            let dropped = match self.replies_dropped {
+                0 => String::new(),
+                n => format!(", and {n} more could not be queued"),
+            };
+            format!(
+                " — note: the application is still reading the input sent to it \
+                 ({} {wait} behind what it has not read yet{dropped})",
+                replies(waiting)
+            )
+        } else {
+            format!(
+                " — note: the application is not reading its input \
+                 ({} could not be delivered)",
+                replies(undelivered)
+            )
+        }
+    }
+
     /// One-line diagnosis when a query went unanswered, appended to every
     /// wait's error — a probing app blocked on a reply is otherwise
     /// indistinguishable from a hung one.
@@ -2089,16 +2356,7 @@ impl EmuState {
     /// all. The bounded list could leave it out, and the note then blamed
     /// none of the eight it named, and none at all (#690).
     fn query_note(&self) -> String {
-        let stuck = self.replies_pending.load(Ordering::Relaxed);
-        let undelivered = self.replies_dropped + stuck;
-        let backlog = if undelivered > 0 {
-            format!(
-                " — note: the application is not reading its input \
-                 ({undelivered} terminal replies could not be delivered)"
-            )
-        } else {
-            String::new()
-        };
+        let backlog = self.backlog_note();
         if self.unanswered.is_empty() {
             return backlog;
         }
@@ -2263,11 +2521,11 @@ impl TerminalBuilder {
     /// Default deadline applied to **every** `wait_*` call. Defaults to 5s.
     ///
     /// It is also how long a send waits for its bytes to be written before
-    /// it reports the application as not reading, though never less than a
-    /// tenth of a second: the write happens on another thread, and a
-    /// shorter wait reported writes that were merely not yet done (#632). A
-    /// send whose application releases the terminal meanwhile fails then,
-    /// without waiting the rest (#770).
+    /// it reports the application as not reading, or as reading too slowly,
+    /// though never less than a tenth of a second: the write happens on
+    /// another thread, and a shorter wait reported writes that were merely
+    /// not yet done (#632). A send whose application releases the terminal
+    /// meanwhile fails then, without waiting the rest (#770).
     #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -2356,7 +2614,9 @@ impl TerminalBuilder {
     /// relative program path or a directory-sensitive program behaves as it
     /// would under any other Rust process API, and no `cd … && …` through a
     /// shell is needed. (Before 0.9 the default was the PTY layer's
-    /// fallback, `$HOME`, while this text claimed otherwise: #215.)
+    /// fallback, `$HOME`, while this text claimed otherwise: #215.) That
+    /// holds for a directory that has been deleted too: the child inherits
+    /// it, and finds nothing in it.
     ///
     /// A relative `dir` is relative to the test process's working directory,
     /// as with `std::process::Command`, and a program named with a directory
@@ -2603,7 +2863,7 @@ impl TerminalBuilder {
         let bare = std::path::Path::new(program)
             .parent()
             .is_none_or(|dir| dir.as_os_str().is_empty());
-        if self.env_clear && !self.envs.iter().any(|(k, _)| k == "PATH") && bare {
+        if self.env_clear && variable(&self.envs, "PATH").is_none() && bare {
             return spawn_err(format!(
                 "`{}` is a bare program name and env_clear() removed PATH, so nothing can \
                  resolve it — give an absolute path, or set a PATH with .env(\"PATH\", …)",
@@ -2706,31 +2966,30 @@ impl TerminalBuilder {
             // of a runtime abort instead. `absolute` fails only on an empty
             // path or an unreadable cwd; the given path stands then.
             Some(dir) => cmd.cwd(std::path::absolute(dir).unwrap_or_else(|_| dir.clone())),
-            None => {
-                if let Ok(here) = std::env::current_dir() {
-                    cmd.cwd(here);
-                }
-            }
+            // One deleted while this process was in it has no name left, and
+            // is still there as `.`. The child inherits it, as `Command`'s
+            // does; with none set it ran in its $HOME (#935).
+            None => cmd.cwd(std::env::current_dir().unwrap_or_else(|_| ".".into())),
         }
         // Whatever the child is told TERM is, XTGETTCAP's `TN` reports the
         // same string — an application must not be able to get two different
         // answers to "which terminal is this?". Set twice, the later value is
         // the one the child gets, so it is the one reported.
-        let term_name = self.envs.iter().rfind(|(k, _)| k == "TERM").map_or_else(
+        let term_name = variable(&self.envs, "TERM").map_or_else(
             || "xterm-256color".to_owned(),
-            |(_, v)| v.to_string_lossy().into_owned(),
+            |term| term.to_string_lossy().into_owned(),
         );
         // What the child gets on top of the inherited environment, or on top
         // of nothing under env_clear. Later entries win.
         let mut env: Vec<(OsString, OsString)> = Vec::new();
-        if !self.envs.iter().any(|(k, _)| k == "TERM") {
+        if variable(&self.envs, "TERM").is_none() {
             env.push(("TERM".into(), "xterm-256color".into()));
         }
         // The PTY layer fills SHELL from the host's login shell when the
         // variable is absent, which put one machine-shaped value inside an
         // environment env_clear promises is hermetic (#221). Pinned the way
         // TERM is; an explicit `.env("SHELL", …)` still wins.
-        if self.env_clear && !self.envs.iter().any(|(k, _)| k == "SHELL") {
+        if self.env_clear && variable(&self.envs, "SHELL").is_none() {
             env.push(("SHELL".into(), "/bin/sh".into()));
         }
         env.extend(self.envs.iter().cloned());
@@ -2755,12 +3014,7 @@ impl TerminalBuilder {
             .map_err(|e| Error::Pty(format!("taking PTY writer failed: {e}")))?;
 
         let replies_pending = Arc::new(AtomicUsize::new(0));
-        // Whether the writer thread is inside `write(2)` right now, so a send
-        // that gives up can tell a blocked write from one not yet begun.
-        let writer_busy = Arc::new(AtomicBool::new(false));
-        // How many bytes the writer thread has written, ever, so a send that
-        // gives up can tell whether the application is still taking them.
-        let writer_written = Arc::new(AtomicU64::new(0));
+        let closing = Arc::new(AtomicBool::new(false));
         // Reply bytes waiting for the writer, so the drain can refuse on a
         // memory bound instead of on a queue-slot count.
         let queued_bytes = Arc::new(AtomicUsize::new(0));
@@ -2792,6 +3046,10 @@ impl TerminalBuilder {
             },
             Arc::clone(&replies_pending),
         )));
+        // How far the writer thread has got, so a send that gives up can tell
+        // a write held up from one not yet begun, and an application that is
+        // still taking input in from one that has stopped.
+        let flow = Arc::clone(&shared.lock().flow);
         // Everything written *to* the child goes through a thread of its
         // own: query replies from the drain, and typed input from the
         // test. A write into the PTY blocks whenever the application has
@@ -2814,22 +3072,37 @@ impl TerminalBuilder {
         } else {
             dup
         };
-        let (pty_writer, writer): (Box<dyn Write + Send>, _) = match dup {
+        #[cfg(target_os = "linux")]
+        let ask = dup.as_ref().map(|dup| {
+            let fd = std::os::fd::AsRawFd::as_raw_fd(dup);
+            (fd, opening.pair().master.tty_name())
+        });
+        let (out, writer): (Box<dyn Write + Send>, _) = match dup {
             Some(dup) => (Box::new(dup), Some(writer)),
             None => (writer, None),
         };
         let writer: SharedWriter = Arc::new(Mutex::new(writer));
         opening.writer = Some(Arc::clone(&writer));
-        let mut pty_writer = MasterDup(Some(pty_writer));
+        let mut pty_writer = PtyWriter {
+            out: MasterDup(Some(out)),
+            #[cfg(target_os = "linux")]
+            ask,
+        };
         let (write_tx, write_rx) = mpsc::channel::<WriteRequest>();
         let written = Arc::clone(&replies_pending);
         let drained = Arc::clone(&queued_bytes);
-        let busy = Arc::clone(&writer_busy);
-        let ever = Arc::clone(&writer_written);
+        let (progress, ends) = (Arc::clone(&flow), Arc::clone(&closing));
         thread::Builder::new()
             .name("termlens-pty-writer".into())
             .spawn(move || {
-                writer_loop(&mut pty_writer, &write_rx, &written, &drained, &busy, &ever);
+                writer_loop(
+                    &mut pty_writer,
+                    &write_rx,
+                    &written,
+                    &drained,
+                    &progress,
+                    &ends,
+                );
             })
             .map_err(Error::Io)?;
 
@@ -2862,8 +3135,8 @@ impl TerminalBuilder {
             master: Some(opening.spawned()),
             writer,
             write_tx,
-            writer_busy,
-            writer_written,
+            flow,
+            closing,
             shared,
             default_timeout: self.timeout,
             exit_status: None,
@@ -3043,6 +3316,27 @@ fn cells_between(from: (u16, u16), to: (u16, u16)) -> Vec<(u16, u16)> {
         .collect()
 }
 
+/// What the builder was told to set the environment variable `name` to, the
+/// last value if there are several, as that is the one the child gets.
+fn variable<'a>(envs: &'a [(OsString, OsString)], name: &str) -> Option<&'a OsStr> {
+    envs.iter()
+        .rfind(|(key, _)| same_variable(key, name, cfg!(windows)))
+        .map(|(_, value)| value.as_os_str())
+}
+
+/// Whether `key` names the environment variable `name`, on a platform that
+/// ignores the case of such a name or on one that does not. Windows does,
+/// and spells `PATH` as `Path`, which is how `std::env::vars_os()` gives it:
+/// a builder that passed it on after `env_clear()` was refused, and told
+/// that it had removed PATH (#949).
+fn same_variable(key: &OsStr, name: &str, ignores_case: bool) -> bool {
+    if ignores_case {
+        key.eq_ignore_ascii_case(name)
+    } else {
+        key == name
+    }
+}
+
 /// `cells * per_cell` for `TIOCGWINSZ`, saturating, and 0 when no cell size
 /// was declared — the value a real terminal reports when it has no pixel
 /// geometry.
@@ -3220,108 +3514,365 @@ fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+/// Requests taken off the writer's queue together, written as one run of
+/// bytes.
+#[derive(Default)]
+struct Burst {
+    bytes: Vec<u8>,
+    /// The requests `bytes` is made of, in order, each with its place in
+    /// them, until it is written.
+    requests: VecDeque<(std::ops::Range<usize>, WriteRequest)>,
+}
+
+impl Burst {
+    fn push(&mut self, mut request: WriteRequest) {
+        let begins = self.bytes.len();
+        if begins == 0 {
+            self.bytes = std::mem::take(&mut request.bytes);
+        } else {
+            self.bytes.append(&mut request.bytes);
+        }
+        self.requests.push_back((begins..self.bytes.len(), request));
+    }
+
+    /// Where the piece that begins at `start` ends: after `size` bytes at the
+    /// most, but between two keys, never inside a character, an escape
+    /// sequence or a mouse report.
+    ///
+    /// An application whose read comes between two pieces gets the first
+    /// alone. Cut every 1024 bytes, a burst of arrow keys reached it with an
+    /// ESC as the last byte of a read, which many a program takes for the
+    /// Escape key (#916).
+    fn piece_end(&self, start: usize, size: usize) -> usize {
+        let limit = start + size;
+        if self.bytes.len() <= limit {
+            return self.bytes.len();
+        }
+        // A request ends between two keys, so the piece ends with the last
+        // one that fits, or inside the one that does not.
+        let mut begins = start;
+        for (place, _) in &self.requests {
+            let ends = place.end;
+            if ends > limit {
+                // One that fits a piece of its own is left whole: a mouse
+                // report in the X10 encoding holds bytes that only its
+                // length tells from the start of the next key.
+                if begins > start && ends - begins <= WRITE_CHUNK {
+                    break;
+                }
+                let input = &self.bytes[begins..ends];
+                let cut = begins + cut_between_keys(input, limit - begins);
+                if cut > start {
+                    return cut;
+                }
+                // The first key alone is longer than the piece.
+                let key = key_len(&input[..input.len().min(LONGEST_KEY)]);
+                return start + if key > size { key } else { size };
+            }
+            begins = ends;
+        }
+        begins
+    }
+}
+
+/// The furthest place within the first `max` bytes of `input`, which is
+/// longer, where it can be cut between two keys: 0 when the first key is
+/// longer than that.
+fn cut_between_keys(input: &[u8], max: usize) -> usize {
+    let mut at = 0;
+    while let Some(plain) = input[at..max].iter().position(|&b| b == 0x1b) {
+        let key = at + plain;
+        let window = input.len().min(key + LONGEST_KEY);
+        let end = key + key_len(&input[key..window]);
+        if end > max {
+            return key;
+        }
+        at = end;
+    }
+    // Characters from here to `max`, the last of which may go on past it.
+    let mut end = max;
+    while end > at && input[end] & 0xc0 == 0x80 {
+        end -= 1;
+    }
+    end
+}
+
+/// How many bytes the key at the start of `input` takes, or the mouse report
+/// or query reply: an escape sequence with whatever belongs to it, or one
+/// character. What does not turn out to be a sequence within `input` is read
+/// as Alt held with the character after the ESC.
+fn key_len(input: &[u8]) -> usize {
+    // Where the character that begins at `at` ends.
+    let character = |at: usize| {
+        let len = match input.get(at) {
+            Some(0xc0..=0xdf) => 2,
+            Some(0xe0..=0xef) => 3,
+            Some(0xf0..=0xf7) => 4,
+            _ => 1,
+        };
+        (at + len).min(input.len())
+    };
+    if input.first() != Some(&0x1b) {
+        return character(0);
+    }
+    match input.get(1) {
+        None => 1,
+        // Alt held with a key that is itself a sequence, as rxvt sends it.
+        Some(0x1b) => match input.get(2) {
+            Some(b'[' | b'O') => 1 + key_len(&input[1..]),
+            _ => 1,
+        },
+        Some(b'[') => {
+            let last = 2 + input[2..]
+                .iter()
+                .take_while(|b| matches!(b, 0x20..=0x3f))
+                .count();
+            match input.get(last) {
+                // An X10 mouse report: the button and the position follow the
+                // M, a character each, in UTF-8 where the application asked
+                // for that (mode 1005).
+                Some(b'M') if last == 2 => character(character(character(3))),
+                // A function key on the Linux console: ESC [ [ A.
+                Some(b'[') if last == 2 => character(3),
+                Some(0x40..=0x7e) => last + 1,
+                _ => 2,
+            }
+        }
+        // SS3: a function or cursor key, with the modifier some terminals
+        // put before the letter.
+        Some(b'O') => {
+            let last = 2 + input[2..]
+                .iter()
+                .take_while(|b| matches!(b, b'0'..=b'9' | b';'))
+                .count();
+            match input.get(last) {
+                Some(0x20..) => character(last),
+                _ => last,
+            }
+        }
+        // A string: a reply to XTGETTCAP, to a colour query or to a kitty
+        // graphics command. It ends with ST or BEL.
+        Some(b'P' | b']' | b'_' | b'^' | b'X') => {
+            match input[2..].iter().position(|b| matches!(b, 0x07 | 0x1b)) {
+                Some(n) if input[2 + n] == 0x07 => 2 + n + 1,
+                Some(n) if input.get(2 + n + 1) == Some(&b'\\') => 2 + n + 2,
+                _ => 2,
+            }
+        }
+        Some(_) => character(1),
+    }
+}
+
+/// Wait until the terminal takes input in, or cannot be asked whether it
+/// does. `full` is set once its input queue is known to be full: from then
+/// on, only the application's reading makes room.
+///
+/// Looked for again and again, because Linux wakes nobody as room appears:
+/// a writer hears of it only when the application has read nearly all there
+/// is. The pauses grow, so that a queue nobody reads costs next to nothing.
+fn wait_for_room(
+    pty: &mut dyn PtyInput,
+    full: &mut Option<Instant>,
+    closing: &AtomicBool,
+) -> io::Result<Room> {
+    let began = Instant::now();
+    let mut pause = Duration::ZERO;
+    let mut looks = 0;
+    loop {
+        // Asked first: teardown flushes the queue, which makes room.
+        if closing.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the terminal was dropped",
+            ));
+        }
+        match pty.room(pause) {
+            Room::Closed => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "the other side of the terminal is closed",
+                ))
+            }
+            Room::Full => {}
+            room => return Ok(room),
+        }
+        looks += 1;
+        // What a read can find is filled from the rest of the queue by a
+        // kernel thread, which may still be at it when there first is no
+        // room, and make some without a read. Not once that part is full.
+        // Where it is not known to be, time tells, and several looks as
+        // well: one can take that long on a machine too busy to run this
+        // thread.
+        if full.is_none()
+            && ((pty.unread() >= UNREAD_COUNT_CAP && pty.room(Duration::ZERO) == Room::Full)
+                || (looks > 4 && began.elapsed() >= HELD_UP))
+        {
+            *full = Some(began);
+        }
+        pause = (pause * 2).clamp(FIRST_LOOK, POLL_CAP);
+    }
+}
+
+/// Write `burst` a piece at a time, telling `flow` how far it got, and hand
+/// each request to `done` as soon as its last byte is out.
+///
+/// As soon as that, and not when the burst is out: a send whose own bytes
+/// had all gone in ran out its deadline, and failed, when replies queued
+/// behind it were stuck (#944).
+fn write_burst(
+    pty: &mut dyn PtyInput,
+    burst: &mut Burst,
+    flow: &InputFlow,
+    closing: &AtomicBool,
+    mut done: impl FnMut(WriteRequest),
+) -> io::Result<()> {
+    // Since when the terminal's input queue has been full, or when the
+    // application last read once it had been. ConPTY takes input in whether
+    // or not the application reads it (#149), so on Windows every piece
+    // counts, and the send that gives up says no more than that it did.
+    let mut full = cfg!(windows).then(Instant::now);
+    let mut read_took = Duration::ZERO;
+    let mut start = 0;
+    // The large pieces are for an application that keeps up. Behind input
+    // it has left unread no read finds them whole, and they hide the next
+    // reads: Linux takes one in past its limit, and then nothing until as
+    // much has been read. Half of what a read can find is enough to tell: a
+    // full queue shows less than all of it for a moment after each read.
+    let crowded = burst.bytes.len() > WRITE_CHUNK && pty.unread() >= UNREAD_COUNT_CAP / 2;
+    let mut sizes = if crowded { &[] } else { OPENING }.iter();
+    while start < burst.bytes.len() {
+        let began = Instant::now();
+        let room = wait_for_room(pty, &mut full, closing)?;
+        let size = match full {
+            None => *sizes.next().unwrap_or(&WRITE_CHUNK),
+            Some(_) => WRITE_CHUNK,
+        };
+        let end = burst.piece_end(start, size);
+        pty.write_all(&burst.bytes[start..end])?;
+        let now = Instant::now();
+        flow.written
+            .fetch_add((end - start) as u64, Ordering::Relaxed);
+        if full.is_none()
+            && (end > QUEUE_HOLDS || (room == Room::Unknown && now - began >= HELD_UP))
+        {
+            full = Some(began);
+        }
+        if let Some(since) = &mut full {
+            // The pieces that go in one after another came of one read.
+            if now - began >= FIRST_LOOK {
+                read_took = now - *since;
+            }
+            flow.saw_a_read(now, read_took);
+            *since = now;
+        }
+        start = end;
+        let mut flushed = false;
+        while let Some((place, request)) = burst.requests.front() {
+            if let Some(written) = &request.written {
+                let out = start.min(place.end).saturating_sub(place.start);
+                written.store(out, Ordering::Relaxed);
+            }
+            if place.end > start {
+                break;
+            }
+            if !flushed {
+                pty.flush()?;
+                flushed = true;
+            }
+            if let Some((_, request)) = burst.requests.pop_front() {
+                done(request);
+            }
+        }
+    }
+    // Nothing was typed: an empty string has no last byte to go out.
+    for (_, request) in burst.requests.drain(..) {
+        done(request);
+    }
+    Ok(())
+}
+
 /// Write what the test types and the reader answers into the PTY, until
-/// the queue closes or a write fails. Runs on a dedicated thread.
+/// the queue closes, the terminal is dropped or a write fails. Runs on a
+/// dedicated thread.
 fn writer_loop(
-    pty_writer: &mut dyn Write,
+    pty: &mut dyn PtyInput,
     requests: &mpsc::Receiver<WriteRequest>,
     pending: &AtomicUsize,
     queued_bytes: &AtomicUsize,
-    busy: &AtomicBool,
-    written_ever: &AtomicU64,
+    flow: &InputFlow,
+    closing: &AtomicBool,
 ) {
+    // The bytes are out, or never will be. While a reply waits to be written
+    // it is undelivered, and that is precisely what the next wait's error
+    // needs to be able to say. Only what `queue_replies` added for these
+    // replies comes off either count, and it did so before it queued them,
+    // so neither can go below zero.
+    let settle = |request: WriteRequest, outcome: io::Result<()>| {
+        pending.fetch_sub(request.replies, Ordering::Relaxed);
+        queued_bytes.fetch_sub(request.reply_bytes, Ordering::Relaxed);
+        if let Some(ack) = request.ack {
+            // The caller may have given up already.
+            let _ = ack.send(outcome);
+        }
+    };
     while let Ok(request) = requests.recv() {
         // Take everything already queued behind this one and write it as
         // one burst. A write per burst instead of one per entry is what
         // keeps the writer from becoming the bottleneck the reader outruns;
-        // a burst past `WRITE_CHUNK` goes in pieces of that size.
-        let mut sends = vec![(0, request.bytes.len(), request.written)];
-        let mut bytes = request.bytes;
-        let mut acks: Vec<_> = request.ack.into_iter().collect();
-        let mut replies = request.replies;
-        let mut reply_bytes = request.reply_bytes;
+        // a long one goes in pieces.
+        let mut burst = Burst::default();
+        burst.push(request);
         while let Ok(next) = requests.try_recv() {
-            sends.push((bytes.len(), next.bytes.len(), next.written));
-            bytes.extend_from_slice(&next.bytes);
-            acks.extend(next.ack);
-            replies += next.replies;
-            reply_bytes += next.reply_bytes;
+            burst.push(next);
         }
-        busy.store(true, Ordering::Relaxed);
-        let result = write_in_chunks(pty_writer, &bytes, |done, chunk| {
-            written_ever.fetch_add(chunk as u64, Ordering::Relaxed);
-            for (start, len, written) in &sends {
-                if let Some(written) = written {
-                    written.store(done.saturating_sub(*start).min(*len), Ordering::Relaxed);
-                }
-            }
+        flow.busy.store(true, Ordering::Relaxed);
+        let result = write_burst(pty, &mut burst, flow, closing, |request| {
+            settle(request, Ok(()));
         });
-        busy.store(false, Ordering::Relaxed);
-        // Only after the bytes are actually out: while this write is
-        // blocked, those replies are undelivered, and that is precisely what
-        // the next wait's error needs to be able to say. Only the replies in
-        // this write come off either count, and `queue_replies` added each
-        // of them before it queued them, so neither can go below zero.
-        pending.fetch_sub(replies, Ordering::Relaxed);
-        queued_bytes.fetch_sub(reply_bytes, Ordering::Relaxed);
-        let failed = result.is_err();
-        for ack in acks {
-            // Every waiter in the batch learns the same outcome, which is
-            // the truth: their bytes went out together. Callers may have
-            // given up already.
-            let _ = ack.send(match &result {
-                Ok(()) => Ok(()),
-                Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
-            });
-        }
-        if failed {
-            break; // terminal gone; nothing left to write
+        flow.busy.store(false, Ordering::Relaxed);
+        if let Err(e) = result {
+            // Every sender left learns why, and nothing more can be written.
+            for (_, request) in burst.requests {
+                settle(request, Err(io::Error::new(e.kind(), e.to_string())));
+            }
+            break;
         }
     }
 }
 
-/// What a send that gave up at its deadline says when its bytes were still
-/// going in: `written` of `total` in `waited`. On Unix a terminal's input
-/// queue, once full, takes bytes in only as the application reads them, so
-/// bytes still going in mean the application is reading, slowly. ConPTY
-/// reads its input pipe whether or not the application reads (#149): a
-/// program that never read took 800 KB in a second there. So on Windows
-/// the same observation says nothing about the application, and the
+/// What a send that gave up at its deadline says when input was still going
+/// in: `written` of its `total` bytes in `waited`, `ahead` naming what is
+/// queued before them if none were, and the last of it `ago`. On Unix a
+/// terminal's input queue, once full, takes bytes in only as the application
+/// reads them, so bytes still going in mean the application is reading,
+/// slowly. ConPTY reads its input pipe whether or not the application reads
+/// (#149): a program that never read took 800 KB in a second there. So on
+/// Windows the same observation says nothing about the application, and the
 /// message does not claim it is reading.
-fn still_going_in(written: usize, total: usize, waited: Duration) -> String {
+fn still_going_in(
+    written: usize,
+    total: usize,
+    ahead: &str,
+    waited: Duration,
+    ago: Duration,
+) -> String {
     if cfg!(windows) {
         format!(
             "the input was still going in when the deadline came — {written} of {total} \
-             bytes were written in {waited:?}; ConPTY takes input in whether or not the \
-             application reads it, so this does not tell an application reading slowly \
+             bytes were written in {waited:?}{ahead}; ConPTY takes input in whether or not \
+             the application reads it, so this does not tell an application reading slowly \
              from one that stopped; what was not written stays queued and is written on \
              in order"
         )
     } else {
         format!(
             "the application is reading its input more slowly than the deadline allows — \
-             {written} of {total} bytes were written in {waited:?}, and it was still taking \
-             them in; what was not written stays queued and reaches the application as it \
-             reads"
+             {written} of {total} bytes were written in {waited:?}{ahead}, and it was last \
+             seen to read {} ms before the deadline; what was not written stays queued and \
+             reaches the application as it reads",
+            ago.as_millis()
         )
     }
-}
-
-/// Write `bytes` [`WRITE_CHUNK`] at a time, then flush, telling `progress`
-/// after each piece how many are written in all and how many that piece
-/// held.
-fn write_in_chunks(
-    pty_writer: &mut dyn Write,
-    bytes: &[u8],
-    mut progress: impl FnMut(usize, usize),
-) -> io::Result<()> {
-    let mut done = 0;
-    for chunk in bytes.chunks(WRITE_CHUNK) {
-        pty_writer.write_all(chunk)?;
-        done += chunk.len();
-        progress(done, chunk.len());
-    }
-    pty_writer.flush()
 }
 
 /// Drain the PTY into the emulator until EOF, handing query replies to the
@@ -3567,6 +4118,7 @@ fn queue_replies(
     // the write is blocked can say how many answers are stuck.
     pending.fetch_add(count, Ordering::Relaxed);
     queued_bytes.fetch_add(size, Ordering::Relaxed);
+    state.flow.queued.fetch_add(size as u64, Ordering::Relaxed);
     let request = WriteRequest {
         bytes: batch,
         ack: None, // fire and forget: never wait
@@ -3642,10 +4194,10 @@ pub struct Terminal {
     writer: SharedWriter,
     /// Queue to the writer thread, which makes every write into the PTY.
     write_tx: mpsc::Sender<WriteRequest>,
-    /// Set by the writer thread while it is inside `write(2)`.
-    writer_busy: Arc<AtomicBool>,
-    /// How many bytes the writer thread has written, ever.
-    writer_written: Arc<AtomicU64>,
+    /// How the writer thread gets on with what it was handed.
+    flow: Arc<InputFlow>,
+    /// Set by `Drop`: the writer thread ends as soon as it sees it.
+    closing: Arc<AtomicBool>,
     shared: Arc<Monitor<EmuState>>,
     default_timeout: Duration,
     exit_status: Option<ExitStatus>,
@@ -4088,7 +4640,7 @@ impl Terminal {
             MouseMode::Press => true,
             MouseMode::PressRelease | MouseMode::ButtonMotion | MouseMode::AnyMotion => false,
         };
-        let (cols, rows) = self.screen().size();
+        let (cols, rows) = self.shared.lock().size();
         check_mouse_in_grid(col, row, cols, rows)?;
         // X10 reports the button alone: xterm sends no key state in that
         // mode, so a modifier on the wire is one the application could
@@ -4168,7 +4720,7 @@ impl Terminal {
             MouseMode::PressRelease => false,
             MouseMode::ButtonMotion | MouseMode::AnyMotion => true,
         };
-        let (cols, rows) = self.screen().size();
+        let (cols, rows) = self.shared.lock().size();
         let from = (from_col, from_row);
         let to = (to_col, to_row);
         // Endpoints only — see the Errors section above.
@@ -4276,7 +4828,7 @@ impl Terminal {
             }
             (MouseMode::ButtonMotion, Some(_)) | (MouseMode::AnyMotion, _) => {}
         }
-        let (cols, rows) = self.screen().size();
+        let (cols, rows) = self.shared.lock().size();
         check_mouse_in_grid(col, row, cols, rows)?;
         // A motion report is the button code plus 32, and with no button
         // held the code is 3, the one a release carries: xterm's `BtnCode`.
@@ -4330,7 +4882,7 @@ impl Terminal {
                 chord.code()
             }
         };
-        let (cols, rows) = self.screen().size();
+        let (cols, rows) = self.shared.lock().size();
         check_mouse_in_grid(col, row, cols, rows)?;
         let bytes = self.mouse_report(&modes, code, col, row, true)?;
         self.mouse_held.retain(|held| held.button != chord.button);
@@ -4371,7 +4923,7 @@ impl Terminal {
             }
             MouseMode::PressRelease | MouseMode::ButtonMotion | MouseMode::AnyMotion => {}
         }
-        let (cols, rows) = self.screen().size();
+        let (cols, rows) = self.shared.lock().size();
         check_mouse_in_grid(col, row, cols, rows)?;
         let bytes = self.mouse_report(&modes, chord.code(), col, row, false)?;
         self.mouse_held.retain(|held| held.button != chord.button);
@@ -4441,7 +4993,7 @@ impl Terminal {
             }
             MouseMode::PressRelease | MouseMode::ButtonMotion | MouseMode::AnyMotion => {}
         }
-        let (cols, rows) = self.screen().size();
+        let (cols, rows) = self.shared.lock().size();
         check_mouse_in_grid(col, row, cols, rows)?;
         // Wheel events are presses only; there is no release.
         let bytes = self.mouse_report(&modes, chord.code(), col, row, true)?;
@@ -4566,10 +5118,8 @@ impl Terminal {
     /// Why a send of `len` bytes failed when the terminal closed while its
     /// write was still going.
     ///
-    /// How much of it went is not said, because it is not known: a blocked
-    /// `write(2)` into a PTY reports no count until it returns, Linux leaves
-    /// this one asleep in the kernel until teardown, and macOS fails it with
-    /// EIO, which carries none.
+    /// How much of it went is not said: what the terminal had taken in may
+    /// never have been read, and is lost with it just the same.
     fn closed_mid_write(&self, len: usize) -> String {
         let closed = match &self.exit_status {
             Some(status) => format!("the child is gone ({status}) and the terminal closed"),
@@ -4603,11 +5153,12 @@ impl Terminal {
     ///
     /// Writes into a PTY block once the application stops reading its
     /// input, and there is no portable way to ask whether the next write
-    /// would block — `POLLOUT` on a macOS master reports writable and
-    /// then blocks anyway. So the write happens on the writer thread and
-    /// this one waits for an acknowledgement with a deadline: the test
-    /// gets a screen-carrying failure naming the real cause instead of
-    /// the six-hour CI job `docs/DESIGN.md` §2 exists to prevent.
+    /// would block: `POLLOUT` on a macOS master reports writable and
+    /// then blocks anyway, and only Linux answers ([`PtyInput::room`]). So
+    /// the write happens on the writer thread and this one waits for an
+    /// acknowledgement with a deadline: the test gets a screen-carrying
+    /// failure naming the real cause instead of the six-hour CI job
+    /// `docs/DESIGN.md` §2 exists to prevent.
     fn write_within_deadline(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         let written = Arc::new(AtomicUsize::new(0));
@@ -4619,6 +5170,13 @@ impl Terminal {
             reply_bytes: 0,
             written: Some(Arc::clone(&written)),
         };
+        // What was handed over before these bytes, for a send that gives up
+        // to say how much is still ahead of them. Counted beside the queue
+        // and not in it: replies queued in this very moment may be missing.
+        let before = self
+            .flow
+            .queued
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         // The queue is unbounded, so handing off cannot block and there is
         // no full-queue case to retry. The deadline that matters is the
         // acknowledgement below: it is the write itself that can stall, when
@@ -4629,11 +5187,6 @@ impl Terminal {
         let mut waited = self.default_timeout.max(ACK_FLOOR);
         let mut deadline = deadline_after(waited);
         let mut floor_given = false;
-        // When the writer was last seen to get further, this send's bytes
-        // or those ahead of it: what tells an application reading slowly
-        // from one that stopped.
-        let mut seen_written = self.writer_written.load(Ordering::Relaxed);
-        let mut progressed: Option<Instant> = None;
         // Waited for in slices, with the terminal looked at between them. An
         // application that exits while the write is blocked leaves nothing to
         // end it: Linux does not wake a master write when the other side
@@ -4644,11 +5197,6 @@ impl Terminal {
             match ack_rx.recv_timeout(left.min(POLL_CAP)) {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 outcome => break outcome,
-            }
-            let now_written = self.writer_written.load(Ordering::Relaxed);
-            if now_written != seen_written {
-                seen_written = now_written;
-                progressed = Some(Instant::now());
             }
             if self.terminal_closed() {
                 // The write may have finished in the meantime: then the
@@ -4663,7 +5211,7 @@ impl Terminal {
                 // and the application but the writer thread getting to run,
                 // so it is given the floor once more before anything is
                 // reported.
-                if floor_given || self.writer_busy.load(Ordering::Relaxed) {
+                if floor_given || self.flow.busy.load(Ordering::Relaxed) {
                     break Err(mpsc::RecvTimeoutError::Timeout);
                 }
                 floor_given = true;
@@ -4671,9 +5219,13 @@ impl Terminal {
                 waited += ACK_FLOOR;
             }
         };
-        let busy = || self.writer_busy.load(Ordering::Relaxed);
+        let busy = || self.flow.busy.load(Ordering::Relaxed);
+        // Read once: what a send that gives up says is what decided it.
+        let written = written.load(Ordering::Relaxed);
         match outcome {
             Ok(Ok(())) => Ok(()),
+            // The last of the bytes went out in this very moment.
+            Err(mpsc::RecvTimeoutError::Timeout) if written > 0 && written == bytes.len() => Ok(()),
             // A write into a terminal whose other side has closed fails on
             // macOS (EIO) where Linux leaves it blocked. The reader is about
             // to read the EOF that close caused, and the send then says what
@@ -4695,28 +5247,31 @@ impl Terminal {
                     Err(e.to_string())
                 }
             }
-            // The write is not withdrawn: it is mid-`write(2)` on the writer
-            // thread, which no portable call can interrupt, and the rest of
-            // it follows once the application reads again (#590). A full
-            // buffer is claimed only while a write is seen blocked, this one
-            // or one ahead of it (#632), and not reading only when the writer
-            // got no further for the last quarter of the wait: an
-            // application still taking bytes in is reading, if slowly.
-            Err(mpsc::RecvTimeoutError::Timeout)
-                if busy()
-                    && progressed.is_some_and(|at| at.elapsed() <= (waited / 4).max(ACK_FLOOR)) =>
-            {
-                Err(still_going_in(
-                    written.load(Ordering::Relaxed),
-                    bytes.len(),
-                    waited,
-                ))
+            // The write is not withdrawn: it is with the writer thread, and
+            // the rest of it follows once the application reads again (#590).
+            // A full buffer is claimed only while a write is seen held up,
+            // this one or one ahead of it (#632), and not reading only when
+            // nothing the application did lately let any input in: one still
+            // taking bytes in is reading, if slowly.
+            Err(mpsc::RecvTimeoutError::Timeout) if busy() => {
+                let ahead = before.saturating_sub(self.flow.written.load(Ordering::Relaxed));
+                let ahead = if written == 0 && ahead > 0 {
+                    format!(", with {ahead} bytes of input queued ahead of them")
+                } else {
+                    String::new()
+                };
+                // Not from before the send, where its deadline is short.
+                let lately = (waited / 4).max(LATELY.min(waited));
+                Err(match self.flow.reading(lately) {
+                    Some(ago) => still_going_in(written, bytes.len(), &ahead, waited, ago),
+                    None => format!(
+                        "the application is not reading its input, and the PTY buffer is \
+                         full — a write into it was still blocked after {waited:?}{ahead}; \
+                         what was not written stays queued and reaches the application if it \
+                         reads again"
+                    ),
+                })
             }
-            Err(mpsc::RecvTimeoutError::Timeout) if busy() => Err(format!(
-                "the application is not reading its input, and the PTY buffer is \
-                 full — a write into it was still blocked after {waited:?}; what was not \
-                 written stays queued and reaches the application if it reads again"
-            )),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
                 "the bytes were not acknowledged within {waited:?}, and no write into \
                  the PTY was blocked; they stay queued and reach the application in order"
@@ -5805,9 +6360,12 @@ impl Terminal {
     ///
     /// # Errors
     ///
-    /// [`Error::Input`] when the child has already been reaped (its pid may
-    /// have been reused — signaling it would be misdirected) or reports no
-    /// pid; [`Error::Io`] when `kill(2)` itself fails.
+    /// [`Error::Input`] when the child has already exited, or reports no
+    /// pid; [`Error::Io`] when `kill(2)` itself fails. A signal does nothing
+    /// to a child that has exited, and reported as delivered it let a test
+    /// of a clean shutdown pass for a program that had quit by itself
+    /// before (#925). Once the child is reaped, its pid may be another
+    /// process's too.
     #[cfg(unix)]
     pub fn signal(&mut self, signal: Signal) -> Result<()> {
         if let Some(status) = &self.exit_status {
@@ -5816,8 +6374,19 @@ impl Terminal {
                 self.command_desc
             )));
         }
+        // Asked, and not reaped: its status is `wait_exit`'s to report, and
+        // its zombie holds its group's id for `Drop`.
         if !self.reaped_elsewhere {
-            self.reaped_elsewhere = self.pid().is_some_and(gone_unwaited);
+            match self.pid().map(child_state) {
+                Some(ChildState::Exited) => {
+                    return Err(Error::Input(format!(
+                        "cannot deliver {signal:?} to `{}`: it already exited (wait_exit \
+                         has its status)",
+                        self.command_desc
+                    )))
+                }
+                state => self.reaped_elsewhere = state == Some(ChildState::Gone),
+            }
         }
         if self.reaped_elsewhere {
             return Err(Error::Input(format!(
@@ -6370,13 +6939,6 @@ fn child_state(pid: u32) -> ChildState {
     }
 }
 
-/// Whether `pid`, our own child that no wait of ours has reaped, is gone all
-/// the same.
-#[cfg(unix)]
-fn gone_unwaited(pid: u32) -> bool {
-    child_state(pid) == ChildState::Gone
-}
-
 /// Who took the child's status, as best this process can tell.
 #[cfg(unix)]
 fn reaped_elsewhere_cause() -> &'static str {
@@ -6393,8 +6955,9 @@ fn reaped_elsewhere_cause() -> &'static str {
     "something else reaped it"
 }
 
-/// How long a hung-up child has to exit on its own before it is killed:
-/// portable-pty's own grace, kept so a program's SIGHUP handler still runs.
+/// How long a hung-up child, and whatever else the hang-up reached, has to
+/// exit on its own before it is killed: portable-pty's own grace, kept so a
+/// program's SIGHUP handler still runs.
 #[cfg(unix)]
 const HANGUP_GRACE: Duration = Duration::from_millis(200);
 
@@ -6416,7 +6979,7 @@ fn stop_child(child: &mut PtyChild, deadline: Instant) {
     }
 }
 
-/// Hang up the process group the child leads, give the child
+/// Hang up the process group the child leads, give everything in it
 /// [`HANGUP_GRACE`] to go, then kill the group, and reap the child (#714).
 ///
 /// The child is a session and group leader (`setsid` in `spawn`), so its
@@ -6426,15 +6989,23 @@ fn stop_child(child: &mut PtyChild, deadline: Instant) {
 /// on a PTY nobody holds. The kernel's own hangup, as the session leader
 /// exits, goes to the same group and such a member ignores it.
 ///
+/// The grace runs until nothing is left running, not until the child is
+/// gone (#920). When a shell started the program, the shell is the child,
+/// and dies of the hang-up at once: the kill that followed cut the program
+/// off in the middle of its `SIGHUP` handler, its state unsaved. A child
+/// that had exited before the stop is the same case, since the kernel hung
+/// the rest up only then.
+///
 /// The group id is safe to signal while the child is unreaped, or while
 /// anything else is in the group: POSIX reuses no process group id while a
-/// member of the group exists. So the child is never reaped before the last
-/// signal: its exit is polled with `WNOWAIT`, and an exited child is a
-/// zombie that holds the id. A child found reaped elsewhere before the stop
-/// began, where the kernel reaps children itself, ends it: nothing is
+/// member of the group exists. So on Linux the child is not reaped before
+/// the last signal: its exit is polled with `WNOWAIT`, and an exited child
+/// is a zombie that holds the id. A child found reaped elsewhere before the
+/// stop began, where the kernel reaps children itself, ends it: nothing is
 /// signalled, since the group may have emptied long ago and its id gone to
 /// another (#630). One the kernel reaps during the stop, as the hang-up
-/// ends it, does not: the group is killed all the same (#774).
+/// ends it, does not: what is left of the group is killed all the same
+/// (#774).
 ///
 /// This is portable-pty's `kill` sequence, aimed at the group, with the
 /// exit polled from 1 ms where portable-pty slept in fixed 50 ms steps, so a
@@ -6442,45 +7013,106 @@ fn stop_child(child: &mut PtyChild, deadline: Instant) {
 /// rather than fifty (#589).
 #[cfg(unix)]
 fn stop_group(child: &mut PtyChild, id: u32, pid: libc::pid_t, deadline: Instant) {
-    let group = -pid;
     // `Drop` has not reaped the child, and only this thread reaps it.
-    let mut state = child_state(id);
-    // The other groups of the child's session, found while the child holds
-    // the session's id; a child reaped elsewhere before the stop returns
-    // below without signalling anything, as it did (#630).
-    let others = if state == ChildState::Gone {
-        Vec::new()
-    } else {
-        session_groups(pid)
-    };
-    if state == ChildState::Running {
-        let _ = send_signal(group, libc::SIGHUP);
-        for &other in &others {
-            let _ = send_signal(-other, libc::SIGHUP);
-        }
-        state = settled_by(id, (Instant::now() + HANGUP_GRACE).min(deadline));
-        if state == ChildState::Gone {
-            // The hang-up ended the child and the kernel reaped it (SIGCHLD
-            // ignored), so no zombie holds the id. A member that ignored the
-            // hang-up still does, while it lives, and it is what this kill is
-            // for; an emptied group's id is taken again only once the pid
-            // space has wrapped, and this comes a poll step after the reap,
-            // the window `send_signal` accepts. Stopping here left that
-            // member running where the default disposition killed it (#774).
-            let _ = send_signal(group, libc::SIGKILL);
-            kill_session_groups(pid, &others);
-            return;
-        }
-    }
-    if state == ChildState::Gone {
+    if child_state(id) == ChildState::Gone {
         return;
     }
-    // Exited and unreaped, or still running after the grace: either way the
-    // group id is still the child's. Whatever in the group ignored the
-    // hangup, the child's or the kernel's, is killed, and the child reaped.
+    let group = -pid;
+    // Found while the child holds the session's id.
+    let members = session_members(pid);
+    let others = other_groups(pid, &members);
+    let _ = send_signal(group, libc::SIGHUP);
+    for &other in &others {
+        let _ = send_signal(-other, libc::SIGHUP);
+    }
+    let grace = (Instant::now() + HANGUP_GRACE).min(deadline);
+    if settled_by(id, grace) != ChildState::Running && rest_gone_by(child, pid, &members, grace) {
+        // Nothing is left to kill, and nothing but the child's zombie, if
+        // the kernel left one, holds the group's id.
+        reaped_by(child, deadline);
+        return;
+    }
+    // Whatever is left ignored the hang-up, the drop's or the kernel's, or
+    // took too long. It holds the group's id, or the child does, running or
+    // unreaped. Where the kernel has reaped the child (SIGCHLD ignored) and
+    // no other member was known of, neither may: an emptied group's id is
+    // taken again only once the pid space has wrapped, and this comes a poll
+    // step after the reap, the window `send_signal` accepts. Stopping there
+    // left a member running where the default disposition killed it (#774).
     let _ = send_signal(group, libc::SIGKILL);
     kill_session_groups(pid, &others);
     reaped_by(child, deadline);
+}
+
+/// Wait until nothing in the session of the child, which is no longer
+/// running itself, runs any more, or `deadline` passes; whether the session
+/// is known to be empty then, the child aside.
+///
+/// `members` are those found before the hang-up. When none was running,
+/// nothing is waited for and nothing known, and the scan that would tell is
+/// spared: it reads every process's `stat`, about 2 ms with 500 processes,
+/// and most drops have a child alone. Otherwise the session is scanned again
+/// once those are gone, for what they started meanwhile.
+///
+/// A zombie found by that scan is not waited for, but the session is not
+/// called empty either: `stat` reports a process as one when its main thread
+/// has ended and others run on, and such a process still has to be killed.
+#[cfg(target_os = "linux")]
+fn rest_gone_by(
+    _child: &mut PtyChild,
+    sid: libc::pid_t,
+    members: &[Member],
+    deadline: Instant,
+) -> bool {
+    let mut running: Vec<Member> = members.iter().copied().filter(|m| m.running).collect();
+    if running.is_empty() {
+        return false;
+    }
+    let mut backoff = INITIAL_BACKOFF;
+    loop {
+        running.retain(|m| session_member(m.pid, sid).is_some_and(|now| now.running));
+        if running.is_empty() {
+            let left = session_members(sid);
+            running = left.iter().copied().filter(|m| m.running).collect();
+            if running.is_empty() {
+                return left.is_empty();
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        thread::sleep(backoff.min(deadline - now));
+        backoff = next_backoff(backoff);
+    }
+}
+
+/// Wait until nothing is left in the group of the child, which is no longer
+/// running, or `deadline` passes; whether nothing is.
+///
+/// There is no list of the members here, and `kill` counts the zombie the
+/// child is for one. So the child is reaped first, which lets go of the
+/// group's id: from then on whatever else is in the group holds it, and once
+/// nothing is, nothing more is signalled.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn rest_gone_by(
+    child: &mut PtyChild,
+    pid: libc::pid_t,
+    _members: &[Member],
+    deadline: Instant,
+) -> bool {
+    reaped_by(child, deadline);
+    let mut backoff = INITIAL_BACKOFF;
+    // Signal 0 asks whether there is anything to signal, and sends nothing.
+    while send_signal(-pid, 0).is_ok() {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        thread::sleep(backoff.min(deadline - now));
+        backoff = next_backoff(backoff);
+    }
+    true
 }
 
 /// Kill the process groups of the child's session other than its own.
@@ -6503,7 +7135,7 @@ fn kill_session_groups(sid: libc::pid_t, first: &[libc::pid_t]) {
     if first.is_empty() {
         return;
     }
-    for group in session_groups(sid) {
+    for group in other_groups(sid, &session_members(sid)) {
         // A group id read from the session a moment ago: it names a group
         // while a member lives, and POSIX reuses no group id until then. One
         // that emptied between the scan and this call frees its id in a
@@ -6512,56 +7144,87 @@ fn kill_session_groups(sid: libc::pid_t, first: &[libc::pid_t]) {
     }
 }
 
-/// The process groups in session `sid` other than the one its leader leads,
-/// read from `/proc/<pid>/stat`, whose fields after the command name are
-/// state, ppid, pgrp and session (proc(5)). The session's id is the child's
-/// pid, which no other process can take while the child is unreaped or a
-/// member of the session lives: Linux frees a pid only once nothing uses it
-/// as a process, group or session id.
-///
-/// Elsewhere it is empty: macOS lists a session's processes through
-/// `sysctl` with `KERN_PROC_SESSION`, which is not done yet, and a job in a
-/// group of its own outlives the drop there (docs/LIMITATIONS.md).
-#[cfg(target_os = "linux")]
-fn session_groups(sid: libc::pid_t) -> Vec<libc::pid_t> {
+/// The process groups `members`, of session `sid`, are in, other than the
+/// one the session's leader leads.
+#[cfg(unix)]
+fn other_groups(sid: libc::pid_t, members: &[Member]) -> Vec<libc::pid_t> {
     let mut groups = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return groups;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.parse::<libc::pid_t>().ok()) else {
-            continue;
-        };
-        // Gone since the listing, or another user's under hidepid: neither
-        // is a member this process could signal.
-        let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        // The command name is parenthesised and may itself hold `)`, so
-        // the fields start after the last one.
-        let Some(close) = stat.iter().rposition(|&b| b == b')') else {
-            continue;
-        };
-        let tail = String::from_utf8_lossy(&stat[close + 1..]);
-        let mut fields = tail.split_ascii_whitespace().skip(2);
-        let (Some(pgrp), Some(session)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        let (Ok(pgrp), Ok(session)) = (pgrp.parse::<libc::pid_t>(), session.parse::<libc::pid_t>())
-        else {
-            continue;
-        };
-        if session == sid && pgrp > 0 && pgrp != sid && !groups.contains(&pgrp) {
-            groups.push(pgrp);
+    for member in members {
+        if member.group != sid && !groups.contains(&member.group) {
+            groups.push(member.group);
         }
     }
     groups
 }
 
+/// A process in the child's session, other than the child.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Member {
+    pid: libc::pid_t,
+    group: libc::pid_t,
+    /// Whether it still runs, as far as `stat` tells. A zombie does not: it
+    /// waits for its own parent, and has nothing left to save.
+    running: bool,
+}
+
+/// The processes in session `sid` other than its leader, read from
+/// `/proc/<pid>/stat`. The session's id is the child's pid, which no other
+/// process can take while the child is unreaped or a member of the session
+/// lives: Linux frees a pid only once nothing uses it as a process, group or
+/// session id.
+///
+/// Elsewhere it is empty: macOS lists a session's processes through
+/// `sysctl` with `KERN_PROC_SESSION`, which is not done yet, and a job in a
+/// group of its own outlives the drop there (docs/LIMITATIONS.md).
+#[cfg(target_os = "linux")]
+fn session_members(sid: libc::pid_t) -> Vec<Member> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter_map(|pid| session_member(pid, sid))
+        .collect()
+}
+
 #[cfg(all(unix, not(target_os = "linux")))]
-fn session_groups(_sid: libc::pid_t) -> Vec<libc::pid_t> {
+fn session_members(_sid: libc::pid_t) -> Vec<Member> {
     Vec::new()
+}
+
+/// `pid`, if it is in session `sid` and does not lead it.
+#[cfg(target_os = "linux")]
+fn session_member(pid: libc::pid_t, sid: libc::pid_t) -> Option<Member> {
+    // Gone since it was listed, or another user's under hidepid: neither is
+    // a member this process could signal.
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let (group, running) = group_in_session(&stat, sid)?;
+    (pid != sid).then_some(Member {
+        pid,
+        group,
+        running,
+    })
+}
+
+/// The process group of the process `stat` tells of, and whether it still
+/// runs, if it is in session `sid`. The fields after the command name are
+/// state, ppid, pgrp and session (proc(5)).
+#[cfg(target_os = "linux")]
+fn group_in_session(stat: &[u8], sid: libc::pid_t) -> Option<(libc::pid_t, bool)> {
+    // The command name is parenthesised and may itself hold `)`, so the
+    // fields start after the last one.
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let mut fields = std::str::from_utf8(&stat[close + 1..])
+        .ok()?
+        .split_ascii_whitespace();
+    // A zombie, or a process being taken away: X, and x before Linux 3.13.
+    let running = !matches!(fields.next()?, "Z" | "X" | "x");
+    let group = fields.nth(1)?.parse().ok()?;
+    let session: libc::pid_t = fields.next()?.parse().ok()?;
+    (session == sid && group > 0).then_some((group, running))
 }
 
 /// Poll `id`, our own unreaped child, until it is no longer running or
@@ -6728,13 +7391,20 @@ const UNREAD_COUNT_CAP: usize = 4095;
 /// the pipe, so Windows has no count to give.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn unread_input(master: &dyn portable_pty::MasterPty) -> Option<usize> {
+    unread_on(&master.tty_name()?)
+}
+
+/// [`unread_input`] by the name of the slave, for the writer thread, which
+/// has no master to ask.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unread_on(slave: &Path) -> Option<usize> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
 
     let slave = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
-        .open(master.tty_name()?)
+        .open(slave)
         .ok()?;
     let mut queued: libc::c_int = 0;
     // SAFETY: `slave` is an open descriptor for the whole call, and
@@ -6760,15 +7430,17 @@ impl Drop for Terminal {
     /// joined here — a grandchild holding the PTY open must not hang Drop.
     ///
     /// On Unix the whole process group the child leads is stopped: it is
-    /// hung up, and whatever in it outlives the hangup is killed, a helper
-    /// that ignores `SIGHUP` included (#714). That takes the child unreaped,
-    /// so after `wait_exit`, or where the kernel reaped the child itself
-    /// (SIGCHLD ignored) before the drop, nothing is signalled: the group's
-    /// id may be another process's by then. Where SIGCHLD is ignored and the
-    /// hangup itself ends the child, the kernel reaps it at once, and the
-    /// group is killed all the same: a member still running keeps its id
-    /// from being reused (#774). A helper meant to outlive the terminal has
-    /// to leave the group, with `setsid`.
+    /// hung up, and whatever in it still runs 200 ms later is killed, a
+    /// helper that ignores `SIGHUP` included (#714). So a program's `SIGHUP`
+    /// handler has that long to save its state, whether the program is the
+    /// child or a shell started it (#920). Stopping the group takes the
+    /// child unreaped, so after `wait_exit`, or where the kernel reaped the
+    /// child itself (SIGCHLD ignored) before the drop, nothing is signalled:
+    /// the group's id may be another process's by then. Where SIGCHLD is
+    /// ignored and the hangup itself ends the child, the kernel reaps it at
+    /// once, and the group is killed all the same: a member still running
+    /// keeps its id from being reused (#774). A helper meant to outlive the
+    /// terminal has to leave the group, with `setsid`.
     ///
     /// Closing the master and writer descriptors runs under the
     /// process-wide PTY lifecycle lock: on macOS, letting a master close
@@ -6793,6 +7465,9 @@ impl Drop for Terminal {
         if self.exit_status.is_none() && !self.reaped_elsewhere {
             stop_child(&mut self.child, Instant::now() + DROP_REAP_GRACE);
         }
+        // Before the queue is flushed, which makes room: the writer thread
+        // would take it for the application reading and write on.
+        self.closing.store(true, Ordering::Relaxed);
         #[cfg(unix)]
         if let Some(master) = &self.master {
             unblock_teardown(master.as_ref());
@@ -7408,6 +8083,51 @@ mod tests {
         Ok(())
     }
 
+    /// Nor does a mouse call, which needs the size to check its position
+    /// against (#945). Each built a snapshot under the lock the reader needs
+    /// if anything had been drawn since the last, so a click at 1000x1000
+    /// took half a second in a debug build.
+    #[cfg(unix)]
+    #[test]
+    fn mouse_calls_build_no_snapshot_to_read_the_size() -> crate::Result<()> {
+        use crate::{MouseButton, Scroll};
+
+        let snapshots = counting_next_spawn();
+        let mut t = crate::Terminal::builder()
+            .size(40, 10)
+            .timeout(Duration::from_secs(10))
+            .args([
+                "-c",
+                "stty raw -echo; printf '\\033[?1003h\\033[?1006hready'; exec sleep 60",
+            ])
+            .spawn("sh")?;
+        t.wait_until(|s| s.contains("ready"))?;
+        // As after any redraw: with nothing new, the last snapshot built is
+        // served again.
+        let redrawn = |t: &crate::Terminal| t.shared.mutate(super::EmuState::touch);
+        let before = snapshots.load(Ordering::SeqCst);
+        redrawn(&t);
+        t.click(1, 1)?;
+        redrawn(&t);
+        t.drag(MouseButton::Left, 1, 1, 3, 1)?;
+        redrawn(&t);
+        t.mouse_move(2, 2)?;
+        redrawn(&t);
+        t.mouse_down(MouseButton::Left, 2, 2)?;
+        redrawn(&t);
+        t.mouse_up(MouseButton::Left, 2, 2)?;
+        redrawn(&t);
+        t.scroll(2, 2, Scroll::Down)?;
+        redrawn(&t);
+        assert!(t.click(40, 1).is_err(), "past the last column");
+        assert_eq!(
+            snapshots.load(Ordering::SeqCst),
+            before,
+            "a snapshot was built to read the size"
+        );
+        Ok(())
+    }
+
     /// The next spawn on this thread counts the snapshots taken of its
     /// emulator here.
     #[cfg(unix)]
@@ -7799,6 +8519,8 @@ mod tests {
         }
     }
 
+    impl super::PtyInput for GatedWriter {}
+
     /// A writer that takes each piece only when the test lets it, and
     /// reports its size as it begins: an application reading slowly.
     struct SteppedWriter {
@@ -7820,6 +8542,98 @@ mod tests {
         }
     }
 
+    impl super::PtyInput for SteppedWriter {}
+
+    /// A writer thread writing into `SteppedWriter`, and what it shares.
+    struct Stepped {
+        requests: std::sync::mpsc::Sender<super::WriteRequest>,
+        began: std::sync::mpsc::Receiver<usize>,
+        release: std::sync::mpsc::Sender<()>,
+        flow: Arc<super::InputFlow>,
+        writer: std::thread::JoinHandle<()>,
+    }
+
+    impl Stepped {
+        fn start() -> Self {
+            use std::sync::atomic::AtomicBool;
+            use std::sync::mpsc;
+
+            let (requests, rx) = mpsc::channel();
+            let (began_tx, began) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel();
+            let flow = Arc::new(super::InputFlow::default());
+            let writer = {
+                let flow = Arc::clone(&flow);
+                std::thread::spawn(move || {
+                    let mut pty = SteppedWriter {
+                        began: began_tx,
+                        release: release_rx,
+                    };
+                    let none = AtomicUsize::new(0);
+                    super::writer_loop(
+                        &mut pty,
+                        &rx,
+                        &none,
+                        &AtomicUsize::new(0),
+                        &flow,
+                        &AtomicBool::new(false),
+                    );
+                })
+            };
+            Self {
+                requests,
+                began,
+                release,
+                flow,
+                writer,
+            }
+        }
+
+        /// The size of the piece whose write has begun, and is held up.
+        fn piece(&self) -> usize {
+            // Only bounds a writer thread that has stopped handing off.
+            self.began
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the writer begins another piece")
+        }
+
+        /// Let the write of the piece that has begun return.
+        fn take(&self) {
+            self.release.send(()).expect("the writer is running");
+        }
+
+        /// Hand `bytes` over as a send does: how many of them are written,
+        /// and the acknowledgement.
+        fn send(
+            &self,
+            bytes: Vec<u8>,
+        ) -> (
+            Arc<AtomicUsize>,
+            std::sync::mpsc::Receiver<std::io::Result<()>>,
+        ) {
+            let written = Arc::new(AtomicUsize::new(0));
+            let (ack, acked) = std::sync::mpsc::sync_channel(1);
+            let request = super::WriteRequest {
+                bytes,
+                ack: Some(ack),
+                replies: 0,
+                reply_bytes: 0,
+                written: Some(Arc::clone(&written)),
+            };
+            self.requests.send(request).expect("the writer is running");
+            (written, acked)
+        }
+
+        /// Take whatever is left, and see the writer end with its queue.
+        fn finish(self) {
+            drop(self.requests);
+            drop(self.release);
+            self.writer
+                .join()
+                .expect("the writer ends when its queue closes");
+        }
+    }
+
     /// A burst goes out a piece at a time, and each send in it learns how
     /// much of it is written as each piece goes, so that one that gives up
     /// can say how far it got. A single `write(2)` of the burst said
@@ -7827,75 +8641,445 @@ mod tests {
     /// read as one not reading at all.
     #[test]
     fn a_burst_is_written_a_piece_at_a_time_and_each_send_sees_its_progress() {
-        use std::sync::atomic::{AtomicBool, AtomicU64};
-        use std::sync::mpsc;
-        use std::time::Duration;
+        use super::{OPENING, WRITE_CHUNK};
 
-        use super::{writer_loop, WriteRequest, WRITE_CHUNK};
+        let pty = Stepped::start();
+        // The first piece of a first send blocks; two more sends queue
+        // behind it and go out together, as one burst.
+        let (first_written, _) = pty.send(vec![b'x'; 10]);
+        assert_eq!(pty.piece(), 10);
+        let second = OPENING[0] / 2;
+        let third = OPENING.iter().sum::<usize>() + WRITE_CHUNK;
+        let (second_written, second_acked) = pty.send(vec![b'x'; second]);
+        let (third_written, third_acked) = pty.send(vec![b'x'; third]);
+        pty.take();
+        let mut out = 0;
+        let mut sizes = OPENING.iter();
+        while out < second + third {
+            let piece = *sizes.next().unwrap_or(&WRITE_CHUNK);
+            assert_eq!(pty.piece(), piece.min(second + third - out));
+            // Each piece begins only once the one before is counted.
+            assert_eq!(first_written.load(Ordering::Relaxed), 10);
+            assert_eq!(second_written.load(Ordering::Relaxed), out.min(second));
+            assert_eq!(
+                third_written.load(Ordering::Relaxed),
+                out.saturating_sub(second)
+            );
+            assert_eq!(pty.flow.written.load(Ordering::Relaxed), 10 + out as u64);
+            pty.take();
+            out += piece;
+        }
+        for acked in [second_acked, third_acked] {
+            assert!(matches!(
+                acked.recv_timeout(Duration::from_secs(30)),
+                Ok(Ok(()))
+            ));
+        }
+        assert_eq!(third_written.load(Ordering::Relaxed), third);
+        pty.finish();
+    }
+
+    /// A send is acknowledged once its own last byte is out, whatever is
+    /// queued behind it in the same burst (#944). It was told only when the
+    /// whole burst was out, so a key the application had read already ran
+    /// out its deadline, and failed, over the replies after it, which the
+    /// application did not read. A write error still reaches every sender
+    /// whose bytes are not out.
+    #[test]
+    fn a_send_is_acknowledged_when_its_own_bytes_are_out() {
+        const WATCHDOG: Duration = Duration::from_secs(30);
+
+        let pty = Stepped::start();
+        let (_, first) = pty.send(vec![b'x'; 10]);
+        assert_eq!(pty.piece(), 10);
+        // One burst from here on: a key, and more behind it than a piece.
+        let (_, key) = pty.send(b"A".to_vec());
+        let (behind_written, behind) = pty.send(vec![b'r'; 100_000]);
+        let (last_written, last) = pty.send(b"B".to_vec());
+        pty.take();
+        assert!(matches!(first.recv_timeout(WATCHDOG), Ok(Ok(()))));
+
+        // The piece that holds the key goes out, and the next one blocks.
+        let piece = pty.piece();
+        assert!(key.try_recv().is_err(), "the key is not out yet");
+        pty.take();
+        pty.piece();
+        assert!(
+            matches!(key.try_recv(), Ok(Ok(()))),
+            "the key is out, and only what is queued behind it is held up"
+        );
+        assert!(behind.try_recv().is_err());
+        assert_eq!(behind_written.load(Ordering::Relaxed), piece - 1);
+
+        // The terminal goes away under the rest.
+        pty.finish();
+        assert!(matches!(behind.recv_timeout(WATCHDOG), Ok(Err(_))));
+        assert!(matches!(last.recv_timeout(WATCHDOG), Ok(Err(_))));
+        assert_eq!(last_written.load(Ordering::Relaxed), 0);
+    }
+
+    /// An empty string is sent as soon as its turn comes: it has no last
+    /// byte to wait for.
+    #[test]
+    fn an_empty_send_is_acknowledged() {
+        let pty = Stepped::start();
+        for _ in 0..2 {
+            let (_, empty) = pty.send(Vec::new());
+            assert!(matches!(
+                empty.recv_timeout(Duration::from_secs(30)),
+                Ok(Ok(()))
+            ));
+        }
+        pty.finish();
+    }
+
+    /// A terminal's input queue, where a write into a full one blocks:
+    /// `room` bytes go in at once, and what comes after them a piece at a
+    /// time, as the test lets it.
+    #[cfg(unix)]
+    struct Queue {
+        room: usize,
+        held_up: std::sync::mpsc::Sender<()>,
+        read: std::sync::mpsc::Receiver<()>,
+    }
+
+    #[cfg(unix)]
+    impl std::io::Write for Queue {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.room >= buf.len() {
+                self.room -= buf.len();
+            } else {
+                let _ = self.held_up.send(());
+                self.read
+                    .recv()
+                    .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    impl super::PtyInput for Queue {}
+
+    /// Input that goes in says that the application reads only once the
+    /// terminal could take it for no other reason (#919): after it was held
+    /// up, or past what any input queue holds. What an empty queue takes at
+    /// once says nothing, and with a deadline of 150 ms or less a program
+    /// that never read was reported as reading slowly.
+    #[cfg(unix)]
+    #[test]
+    fn only_input_that_had_to_wait_shows_the_application_reading() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        use super::{write_burst, InputFlow, HELD_UP, QUEUE_HOLDS};
 
         const WATCHDOG: Duration = Duration::from_secs(30);
-        let (tx, rx) = mpsc::channel::<WriteRequest>();
-        let (began_tx, began) = mpsc::channel();
-        let (release, release_rx) = mpsc::channel();
-        let ever = Arc::new(AtomicU64::new(0));
-        let writer = {
-            let ever = Arc::clone(&ever);
-            std::thread::spawn(move || {
-                let mut pty = SteppedWriter {
-                    began: began_tx,
-                    release: release_rx,
-                };
-                let none = AtomicUsize::new(0);
-                writer_loop(
-                    &mut pty,
-                    &rx,
-                    &none,
-                    &AtomicUsize::new(0),
-                    &AtomicBool::new(false),
-                    &ever,
+        // Any reading seen at all counts.
+        const EVER: Duration = Duration::from_secs(3600);
+
+        for (room, seen_at_once) in [(QUEUE_HOLDS / 2, false), (2 * QUEUE_HOLDS, true)] {
+            let (held_up_tx, held_up) = mpsc::channel();
+            let (read, read_rx) = mpsc::channel();
+            let flow = Arc::new(InputFlow::default());
+            let began = Instant::now();
+            let writer = {
+                let flow = Arc::clone(&flow);
+                std::thread::spawn(move || {
+                    let mut pty = Queue {
+                        room,
+                        held_up: held_up_tx,
+                        read: read_rx,
+                    };
+                    let mut burst = burst_of([vec![b'x'; 3 * QUEUE_HOLDS]]);
+                    write_burst(&mut pty, &mut burst, &flow, &AtomicBool::new(false), |_| ())
+                })
+            };
+            held_up.recv_timeout(WATCHDOG).expect("the queue fills");
+            // A machine too busy to run the writer thread for as long as
+            // that holds a piece up as well, and there is no telling then.
+            if seen_at_once || began.elapsed() < HELD_UP {
+                assert_eq!(
+                    flow.reading(EVER).is_some(),
+                    seen_at_once,
+                    "{room} bytes went in, and nothing has been held up yet"
                 );
-            })
-        };
-        let send = |bytes: usize| {
-            let written = Arc::new(AtomicUsize::new(0));
-            let request = WriteRequest {
-                bytes: vec![b'x'; bytes],
+            }
+            // Held up for long enough to show, and let on by a read.
+            std::thread::sleep(HELD_UP);
+            read.send(()).expect("the writer is running");
+            held_up.recv_timeout(WATCHDOG).expect("and is full again");
+            assert!(flow.reading(EVER).is_some());
+            drop(read);
+            assert!(writer.join().expect("no panic").is_err());
+        }
+    }
+
+    /// A burst queued behind input the application left unread goes out in
+    /// small pieces from its first on (#919). Linux takes a large one in past
+    /// what it has room for, and then nothing until as much has been read:
+    /// two seconds without a sign, of an application reading a byte every
+    /// millisecond. Such a reader takes its byte out of a full queue a moment
+    /// before the kernel fills it up again, so the count need not be exact.
+    #[test]
+    fn a_burst_behind_unread_input_begins_with_a_small_piece() {
+        use super::{write_burst, InputFlow, PtyInput, OPENING, UNREAD_COUNT_CAP, WRITE_CHUNK};
+
+        struct Behind {
+            unread: usize,
+            pieces: Vec<usize>,
+        }
+
+        impl std::io::Write for Behind {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.pieces.push(buf.len());
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl PtyInput for Behind {
+            fn unread(&mut self) -> usize {
+                self.unread
+            }
+        }
+
+        for (unread, first) in [
+            (0, OPENING[0]),
+            (100, OPENING[0]),
+            (UNREAD_COUNT_CAP - 1000, WRITE_CHUNK),
+            (UNREAD_COUNT_CAP - 1, WRITE_CHUNK),
+            (UNREAD_COUNT_CAP, WRITE_CHUNK),
+        ] {
+            let pieces = Vec::new();
+            let mut pty = Behind { unread, pieces };
+            let mut burst = burst_of([vec![b'x'; 5000]]);
+            let going_on = std::sync::atomic::AtomicBool::new(false);
+            let flow = InputFlow::default();
+            write_burst(&mut pty, &mut burst, &flow, &going_on, |_| ()).expect("nothing fails");
+            assert_eq!(pty.pieces[0], first, "behind {unread} bytes");
+        }
+    }
+
+    /// The application counts as reading for twice as long as its last read
+    /// took to make room, or for as long as the caller calls late (#919): one
+    /// that takes a byte every millisecond makes room every half second, and
+    /// may be late for the next. So may one that slept for 30 ms and then for
+    /// 340, as a macOS runner makes of 20 and 20.
+    #[test]
+    fn a_slow_reader_counts_as_reading_until_its_next_read_is_overdue() {
+        let lately = super::LATELY;
+        let flow = super::InputFlow::default();
+        assert_eq!(flow.reading(lately), None, "never seen to read");
+        for (ago, took, reading) in [
+            (100, 1, true),
+            (340, 30, true),
+            (2_000, 1, false),
+            (2_000, 1_500, true),
+            (4_000, 1_500, false),
+        ] {
+            let seen = Instant::now() - Duration::from_millis(ago);
+            flow.saw_a_read(seen, Duration::from_millis(took));
+            assert_eq!(
+                flow.reading(lately).is_some(),
+                reading,
+                "read {ago} ms ago, after {took} ms"
+            );
+        }
+    }
+
+    /// Every key, chord and report termlens types, every reply it gives and
+    /// a few forms only a test types by hand, each whole.
+    fn whole_keys() -> Vec<Vec<u8>> {
+        use crate::keys::{mouse_legacy, mouse_sgr, mouse_urxvt, mouse_utf8};
+        use crate::Key;
+
+        let mut keys: Vec<Vec<u8>> = [
+            Key::Char('j'),
+            Key::Char('é'),
+            Key::Char('日'),
+            Key::Char('🦀'),
+            Key::Enter,
+            Key::BackTab,
+            Key::Delete,
+            Key::Up,
+            Key::F(1),
+            Key::F(5),
+            Key::Ctrl('c'),
+            Key::Alt('x'),
+            Key::Alt('é'),
+            Key::Alt(']'),
+            Key::Alt('['),
+        ]
+        .iter()
+        .map(|key| key.encode())
+        .collect();
+        keys.push(Key::Up.ctrl().shift().encode());
+        keys.push(Key::PageDown.alt().encode());
+        for (col, row) in [(1, 1), (94, 94)] {
+            // As far as a string can hold the X10 form: ASCII.
+            keys.push(mouse_legacy(0, col, row));
+        }
+        for (col, row) in [(1, 1), (95, 200), (999, 999)] {
+            keys.push(mouse_utf8(35, col, row));
+            keys.push(mouse_sgr(64, col, row, false));
+            keys.push(mouse_urxvt(3, col, row));
+        }
+        for written in [
+            "\x1bOA",                           // Up under DECCKM
+            "\x1bO5P",                          // Ctrl-F1, as older xterms sent it
+            "\x1b\x1b[A",                       // Alt-Up, as rxvt sends it
+            "\x1b\x1bOP",                       // Alt-F1, the same way
+            "\x1b[[A",                          // F1 on the Linux console
+            "\x1b[200~",                        // the start of a paste
+            "\x1b[201~",                        // and its end
+            "\x1b[I",                           // focus
+            "\x1b[97;5:3u",                     // a kitty key release
+            "\x1b[?62;4;22c",                   // the reply to DA1
+            "\x1b[?2026;2$y",                   // to DECRQM
+            "\x1bP1+r544e=787465726d\x1b\\",    // to XTGETTCAP
+            "\x1b]11;rgb:0000/0000/0000\x1b\\", // to a colour query
+            "\x1b]11;rgb:0000/0000/0000\x07",   // the same, ended by BEL
+            "\x1b_Gi=31;OK\x1b\\",              // to a kitty graphics query
+        ] {
+            keys.push(written.as_bytes().to_vec());
+        }
+        keys
+    }
+
+    /// Where the pieces of `burst` end when nothing holds them up.
+    fn piece_ends(burst: &super::Burst) -> Vec<usize> {
+        let mut sizes = super::OPENING.iter();
+        let mut ends = vec![0];
+        while ends[ends.len() - 1] < burst.bytes.len() {
+            let size = *sizes.next().unwrap_or(&super::WRITE_CHUNK);
+            ends.push(burst.piece_end(ends[ends.len() - 1], size));
+        }
+        ends
+    }
+
+    fn burst_of(requests: impl IntoIterator<Item = Vec<u8>>) -> super::Burst {
+        let mut burst = super::Burst::default();
+        for bytes in requests {
+            burst.push(super::WriteRequest {
+                bytes,
                 ack: None,
                 replies: 0,
                 reply_bytes: 0,
-                written: Some(Arc::clone(&written)),
-            };
-            (request, written)
-        };
-        // The first piece of a first send blocks; two more sends queue
-        // behind it and go out together, as one burst.
-        let (first, first_written) = send(10);
-        tx.send(first).expect("the writer is running");
-        assert_eq!(began.recv_timeout(WATCHDOG), Ok(10));
-        let (second, second_written) = send(WRITE_CHUNK / 2);
-        let (third, third_written) = send(2 * WRITE_CHUNK);
-        tx.send(second).expect("the writer is running");
-        tx.send(third).expect("the writer is running");
-        release.send(()).expect("the writer is running");
-        // Each piece begins only once the one before is counted.
-        assert_eq!(began.recv_timeout(WATCHDOG), Ok(WRITE_CHUNK));
-        assert_eq!(first_written.load(Ordering::Relaxed), 10);
-        assert_eq!(ever.load(Ordering::Relaxed), 10);
-        release.send(()).expect("the writer is running");
-        assert_eq!(began.recv_timeout(WATCHDOG), Ok(WRITE_CHUNK));
-        assert_eq!(second_written.load(Ordering::Relaxed), WRITE_CHUNK / 2);
-        assert_eq!(third_written.load(Ordering::Relaxed), WRITE_CHUNK / 2);
-        release.send(()).expect("the writer is running");
-        assert_eq!(began.recv_timeout(WATCHDOG), Ok(WRITE_CHUNK / 2));
-        assert_eq!(third_written.load(Ordering::Relaxed), 3 * WRITE_CHUNK / 2);
-        release.send(()).expect("the writer is running");
-        drop(tx);
-        writer
-            .join()
-            .expect("the writer ends when its queue closes");
-        assert_eq!(third_written.load(Ordering::Relaxed), 2 * WRITE_CHUNK);
-        let total = 10 + WRITE_CHUNK / 2 + 2 * WRITE_CHUNK;
-        assert_eq!(ever.load(Ordering::Relaxed), total as u64);
+                written: None,
+            });
+        }
+        burst
+    }
+
+    /// No piece ends inside an escape sequence, a mouse report or a
+    /// character, whichever key falls where a piece is full and however far
+    /// into it (#916). Cut every 1024 bytes, a burst of arrow keys reached
+    /// the application with an ESC as the last byte of a read.
+    #[test]
+    fn no_piece_ends_inside_a_key() {
+        let keys = whole_keys();
+        // A run of each key by itself, with the end of the first piece
+        // moved through all of the key's bytes, and a mix of them all.
+        let mut runs: Vec<Vec<Vec<u8>>> = Vec::new();
+        for key in &keys {
+            for before in 0..key.len() {
+                let mut run = vec![b"x".to_vec(); before];
+                run.extend(vec![key.clone(); 6000 / key.len()]);
+                runs.push(run);
+            }
+        }
+        for step in 1..keys.len() {
+            let mixed = (0..2000).map(|n| keys[n * step % keys.len()].clone());
+            runs.push(mixed.collect());
+        }
+        for run in runs {
+            let mut between = vec![0];
+            for key in &run {
+                between.push(between[between.len() - 1] + key.len());
+            }
+            // As one string, as a request for each key, and as strings of
+            // seven keys, which the pieces also have to go between.
+            let strings = [
+                vec![run.concat()],
+                run.clone(),
+                run.chunks(7).map(<[Vec<u8>]>::concat).collect(),
+            ];
+            for requests in strings {
+                let burst = burst_of(requests);
+                for end in piece_ends(&burst) {
+                    assert!(
+                        between.binary_search(&end).is_ok(),
+                        "a piece ends inside a key: {:?} | {:?}",
+                        String::from_utf8_lossy(&burst.bytes[end.saturating_sub(12)..end]),
+                        String::from_utf8_lossy(&burst.bytes[end..][..12])
+                    );
+                }
+            }
+        }
+    }
+
+    /// A mouse report whose bytes are no UTF-8, which the X10 encoding gives
+    /// past column 95, is not cut either: a request that fits a piece never
+    /// is. And what is longer than a piece still goes out: a long reply in a
+    /// piece of its own, and a string without an end, or bytes that are no
+    /// text at all, cut where the piece is full.
+    #[test]
+    fn a_piece_leaves_short_requests_whole_and_never_stalls() {
+        use super::{OPENING, WRITE_CHUNK};
+        use crate::keys::mouse_legacy;
+
+        // Three reports a request, as a drag sends them, 18 bytes each.
+        let drag = [
+            mouse_legacy(0, 162, 136),
+            mouse_legacy(32, 170, 140),
+            mouse_legacy(3, 222, 222),
+        ]
+        .concat();
+        for before in 0..drag.len() {
+            let mut requests = vec![vec![b'x'; before]];
+            requests.extend(vec![drag.clone(); 400]);
+            for end in piece_ends(&burst_of(requests)) {
+                assert!(
+                    end == 0 || end.checked_sub(before).is_some_and(|n| n % drag.len() == 0),
+                    "a piece ends inside a drag, at {end} with {before} before it"
+                );
+            }
+        }
+
+        // A reply longer than a piece, past the opening.
+        let opening: usize = OPENING.iter().sum();
+        let reply = format!("\x1bP1+r{}\x1b\\", "a".repeat(WRITE_CHUNK));
+        let text = "x".repeat(opening) + &reply + &"x".repeat(1000);
+        let ends = piece_ends(&burst_of([text.into_bytes()]));
+        assert!(ends.contains(&opening) && ends.contains(&(opening + reply.len())));
+
+        for endless in [
+            b"\x1b]"
+                .iter()
+                .copied()
+                .chain([b'y'; 9000])
+                .collect::<Vec<u8>>(),
+            b"\x1b[".iter().copied().chain([b'1'; 9000]).collect(),
+            vec![0x80; 9000],
+            vec![0x1b; 9000],
+        ] {
+            let len = endless.len();
+            let ends = piece_ends(&burst_of([endless]));
+            assert_eq!(ends[ends.len() - 1], len);
+            assert!(
+                ends.windows(2).all(|w| w[1] > w[0]),
+                "every piece holds something: {ends:?}"
+            );
+            assert!(ends.len() <= 2 * len / WRITE_CHUNK, "{ends:?}");
+        }
     }
 
     /// Replies queued behind a blocked send stay on the reply budget until
@@ -7937,8 +9121,8 @@ mod tests {
                     &rx,
                     &pending,
                     &queued,
+                    &super::InputFlow::default(),
                     &AtomicBool::new(false),
-                    &std::sync::atomic::AtomicU64::new(0),
                 );
             })
         };
@@ -8097,6 +9281,46 @@ mod tests {
             dropped.recv_timeout(WATCHDOG).is_ok(),
             "the drop did not return in {WATCHDOG:?}"
         );
+    }
+
+    /// What a drop reads of `/proc/<pid>/stat`: the process's group, if it
+    /// is in the child's session, and whether it still runs. The command
+    /// name before those fields is the process's own to choose.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stat_line_tells_the_group_and_whether_the_process_runs() {
+        use super::group_in_session;
+
+        for (stat, expected) in [
+            (
+                &b"77 (app) S 42 77 42 34816 77 4194304\n"[..],
+                Some((77, true)),
+            ),
+            (b"77 (app) R 42 42 42 34816 77 4194304\n", Some((42, true))),
+            // Stopped is not over: a stopped job goes on when continued.
+            (b"77 (app) T 42 77 42 34816 77 4194304\n", Some((77, true))),
+            (b"77 (app) Z 42 77 42 0 -1 4228108\n", Some((77, false))),
+            (b"77 (app) X 42 77 42 0 -1 4228108\n", Some((77, false))),
+            // A name with spaces, parentheses, a line break, and a byte
+            // that is not UTF-8.
+            (b"77 (a) Z 1 (b) S 42 77 42 0\n", Some((77, true))),
+            (b"77 (\xff\n)) S 42 77 42 0\n", Some((77, true))),
+            // Another session, and a kernel thread's.
+            (b"77 (app) S 42 77 43 34816 77 4194304\n", None),
+            (b"2 (kthreadd) S 0 0 0 0 -1 2129984\n", None),
+            // Cut short.
+            (b"77 (app) S 42 77\n", None),
+            (b"77 (app", None),
+            (b"", None),
+        ] {
+            assert_eq!(
+                group_in_session(stat, 42),
+                expected,
+                "{}",
+                stat.escape_ascii()
+            );
+        }
+        assert_eq!(group_in_session(b"2 (kthreadd) S 0 0 0 0 -1\n", 0), None);
     }
 
     /// A reply to a cursor or size query costs the same on any grid. Each
@@ -8273,6 +9497,33 @@ mod tests {
         assert_eq!(panic_detail(&*literal), "static message");
         let formatted = super::panic::catch_unwind(|| panic!("{} {}", "formatted", 7)).unwrap_err();
         assert_eq!(panic_detail(&*formatted), "formatted 7");
+    }
+
+    /// The case of a variable's name counts on Unix, where `Path` is another
+    /// variable than `PATH`, and not on Windows, where it is the usual
+    /// spelling of the same one (#949).
+    #[test]
+    fn a_variable_is_found_by_the_platform_s_own_rule() {
+        use super::{same_variable, variable};
+
+        for (key, name, on_unix, on_windows) in [
+            ("PATH", "PATH", true, true),
+            ("Path", "PATH", false, true),
+            ("path", "PATH", false, true),
+            ("Term", "TERM", false, true),
+            ("PATHEXT", "PATH", false, false),
+            ("PAT", "PATH", false, false),
+            ("", "PATH", false, false),
+        ] {
+            assert_eq!(same_variable(key.as_ref(), name, false), on_unix, "{key}");
+            assert_eq!(same_variable(key.as_ref(), name, true), on_windows, "{key}");
+        }
+
+        let envs = [("Path", "a"), ("PATH", "b"), ("PATH", "c"), ("path", "d")]
+            .map(|(key, value)| (key.into(), value.into()));
+        let last = if cfg!(windows) { "d" } else { "c" };
+        assert_eq!(variable(&envs, "PATH"), Some(last.as_ref()));
+        assert_eq!(variable(&envs, "TERM"), None);
     }
 
     /// One column panics on a wide character and one row panics on a wrap,

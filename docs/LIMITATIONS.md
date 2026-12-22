@@ -417,15 +417,28 @@ CHANGELOG entry.
 
 - **A reply the terminal's own input queue cannot hold may not arrive.**
   termlens no longer drops answers of its own accord, but the tty input
-  queue is small (~1 KB on macOS; on Linux, about 13.8 KB in raw mode and
-  4 KB in canonical mode), so an application that asks thousands of
-  questions without reading has to read as it asks — as it would against a
-  real terminal. In raw mode, the mode of an application that reads its
-  replies, a full queue blocks the write on both platforms, and the replies
-  stuck behind it are counted and named in the next wait's error. Only a
-  canonical-mode application on Linux loses replies silently: there the
-  kernel discards what does not fit, so that loss is undetectable and goes
-  unreported.
+  queue is small (~1 KB on macOS; on Linux, 11 to 20 KB in raw mode,
+  depending on how the input comes in, and 4 KB in canonical mode), so an
+  application that asks thousands of questions without reading has to read
+  as it asks — as it would against a real terminal. In raw mode, the mode
+  of an application that reads its replies, a full queue blocks the write
+  on both platforms, and the replies stuck behind it are counted and named
+  in the next wait's error. Only a canonical-mode application on Linux
+  loses replies silently: there the kernel discards what does not fit, so
+  that loss is undetectable and goes unreported.
+- **Off Linux and macOS a line prompt is edited by bytes** (Unix). The
+  terminal driver erases a whole character only with `IUTF8` set on the
+  PTY, which `libc` does not have for illumos, so Backspace after a typed
+  `é` leaves half of it in the line the program reads (#924).
+- **A very slow reader can pass for one that has stopped.** A send that
+  gives up says whether the application was reading its input, which
+  termlens can tell only from the terminal taking more in. On Linux a full
+  queue does so after about 300 bytes have been read, and then after every
+  512, so an application that reads less in the whole wait is said not to
+  be reading: at a byte every millisecond, with a deadline under half a
+  second. A long send that directly follows another can need 2,048 bytes
+  read. The other Unixes are not measured. Either way the rest of the send
+  stays queued, and reaches the application as it reads.
 - **A timeout names the input the application left unread on Linux and
   macOS only.** The count is the terminal's own, the slave's `FIONREAD`,
   so it is what a read would return at once: in raw mode every byte
@@ -518,6 +531,11 @@ CHANGELOG entry.
   drop's hang-up ends it and the kernel reaps it at once, and the group is
   killed all the same, since a member still running keeps the group's id
   from being reused (#774).
+- **A hang-up handler has 200 ms at the drop** (Unix). `Drop` hangs the
+  program and its helpers up and kills what still runs 200 ms later, so a
+  program that saves its state on SIGHUP and needs longer is cut off in
+  the middle. Have it quit and `wait_exit` for it before the drop. A
+  helper that ignores the hang-up makes the drop take those 200 ms (#920).
 - **Off Linux, a job in a process group of its own outlives the drop.** A
   shell with job control (an interactive one, or `sh` after `set -m`)
   starts each job in a group of its own in the program's session. On

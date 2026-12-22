@@ -18,7 +18,7 @@ mod common;
 
 /// ~1000 cursor-position queries generate ~6 KB of replies from a child
 /// that never reads its input: past macOS's tty input queue, though within
-/// the ~13.8 KB Linux takes in raw mode (see `docs/DESIGN.md` §1).
+/// the 11 KB or more Linux takes in raw mode (see `docs/DESIGN.md` §1).
 fn flood() -> termlens::Result<Terminal> {
     let queries = r"\e[6n".repeat(1000);
     common::spawn_emit(
@@ -33,8 +33,10 @@ fn flood() -> termlens::Result<Terminal> {
 
 #[test]
 fn a_child_that_never_reads_its_replies_cannot_wedge_the_drain() {
-    let start = Instant::now();
     let mut t = flood().expect("spawn");
+    // Not before the spawn: the first one in this process builds the
+    // fixture, and its cargo waits while another one holds the lock.
+    let start = Instant::now();
 
     // The child's own output must keep arriving: the drain is alive.
     t.wait_until(|s| s.contains("DONE"))
@@ -61,7 +63,7 @@ fn a_child_that_never_reads_its_replies_cannot_wedge_the_drain() {
 /// terminal input queue **blocks**, on Linux as on macOS, so the replies are
 /// visibly stuck in our writer and counted. But how much the queue holds
 /// differs: this flood's ~6 KB overflows macOS's, while Linux's raw-mode
-/// queue takes about 13.8 KB, so there nothing is stuck and nothing is
+/// queue takes 11 KB or more, so there nothing is stuck and nothing is
 /// named. (In canonical mode Linux's `n_tty` **discards** what does not fit
 /// its 4 KB buffer, and that loss is invisible.) The assertion is scoped to
 /// where this flood overflows the queue.
@@ -248,6 +250,250 @@ fn a_send_to_an_application_reading_slowly_says_how_far_it_got() -> termlens::Re
         }
         other => panic!("the application cannot take it all in time: {other:?}"),
     }
+    Ok(())
+}
+
+/// Why the send of `text` to `app` gave up at `deadline`, as its error says.
+#[cfg(unix)]
+fn why_a_send_gives_up(app: &[&str], deadline: Duration, text: &str) -> termlens::Result<Box<str>> {
+    let mut t = common::spawn_emit(Terminal::builder().timeout(deadline), app)?;
+    t.wait_until_for(|s| s.contains("ready"), Duration::from_secs(10))?;
+    match t.send_str(text) {
+        Err(Error::Write { what, .. }) => Ok(what),
+        other => panic!("{} bytes cannot all go in: {other:?}", text.len()),
+    }
+}
+
+/// A send says that the application is not reading whenever it reads
+/// nothing, however short the deadline (#919). The input queue takes the
+/// first bytes in at once, whoever reads, and with a deadline of 150 ms or
+/// less that counted as the application reading, slowly: twenty times in
+/// twenty at 50 ms.
+#[cfg(unix)]
+#[test]
+fn a_send_to_an_application_that_never_reads_says_so_at_any_deadline() -> termlens::Result<()> {
+    let app = ["--raw-mode", "ready", "--idle"];
+    for deadline in [0, 50, 50, 50, 150, 500] {
+        let deadline = Duration::from_millis(deadline);
+        let what = why_a_send_gives_up(&app, deadline, &"x".repeat(100_000))?;
+        assert!(
+            what.contains("the application is not reading its input"),
+            "{deadline:?}: {what}"
+        );
+    }
+    // Without raw mode, where whole lines wait to be read.
+    let what = why_a_send_gives_up(
+        &["ready", "--idle"],
+        Duration::from_millis(50),
+        &"xxxxxxx\r".repeat(20_000),
+    )?;
+    assert!(
+        what.contains("the application is not reading its input"),
+        "{what}"
+    );
+    Ok(())
+}
+
+/// A send to an application that reads a byte every millisecond says that
+/// it reads slowly (#919). Linux lets a write into a full queue on only once
+/// 16 KB or more have been read, so at that rate nothing went in for the
+/// last quarter of the wait, and with the default deadline of 5 s ten sends
+/// of ten said "not reading its input" of an application that had read 4,700
+/// bytes meanwhile. The deadline here is shorter, which is harder: about
+/// 1,400 bytes are read in it.
+///
+/// Linux only: how finely the queue tells what was read is measured there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_send_to_an_application_reading_a_byte_at_a_time_says_it_is_reading() -> termlens::Result<()> {
+    const SLOWLY: &str =
+        "the application is reading its input more slowly than the deadline allows";
+    let app = ["--raw-mode", "ready", "--sip", "1ms"];
+    let what = why_a_send_gives_up(&app, Duration::from_millis(1500), &"x".repeat(100_000))?;
+    assert!(what.contains(SLOWLY), "{what}");
+
+    // And one that begins with the queue already full: this first send is
+    // about as much as it holds, and is in after a second, or not at all.
+    let mut t = common::spawn_emit(
+        Terminal::builder().timeout(Duration::from_millis(1500)),
+        &app,
+    )?;
+    t.wait_until_for(|s| s.contains("ready"), Duration::from_secs(10))?;
+    let _ = t.send_str(&"x".repeat(20_600));
+    for text in ["x".repeat(60_000), "x".to_owned()] {
+        match t.send_str(&text) {
+            Err(Error::Write { what, .. }) => assert!(what.contains(SLOWLY), "{what}"),
+            other => panic!("{} bytes cannot all go in: {other:?}", text.len()),
+        }
+    }
+    Ok(())
+}
+
+/// A send succeeds as soon as its own bytes are in, whatever is queued
+/// behind them (#944). The application asks where the cursor is 4,000 times,
+/// which is more answers than the input queue holds, and 20,000 times more
+/// while the test's key waits its turn. It then reads the first answers and
+/// the key, and nothing else. The writer had the key and the answers behind
+/// it in one burst, and told the send only when all of it was out: the send
+/// ran out its deadline, and failed, with its key on the screen.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn a_send_does_not_wait_for_the_replies_behind_it() -> termlens::Result<()> {
+    const DEADLINE: Duration = Duration::from_secs(10);
+    let first = r"\e[6n".repeat(4_000);
+    let more = r"\e[6n".repeat(10_000);
+    let mut t = common::spawn_emit(
+        Terminal::builder().timeout(DEADLINE),
+        &[
+            "--raw-mode",
+            "--raw",
+            &first,
+            "ready ",
+            // The key is typed in here, and waits behind the first answers.
+            "--sleep",
+            "1s",
+            "--raw",
+            &more,
+            "--raw",
+            &more,
+            "--skip",
+            // ESC [ 1 ; 1 R, 4,000 times.
+            "24000",
+            "--read",
+            "1",
+            "--idle",
+        ],
+    )?;
+    t.wait_until(|s| s.contains("ready"))?;
+    let start = Instant::now();
+    t.send(termlens::Key::Char('A'))?;
+    let took = start.elapsed();
+    t.wait_until(|s| s.contains("ready A"))?;
+    assert!(
+        took < DEADLINE / 2,
+        "the key was in long before the send returned, after {took:?}"
+    );
+    Ok(())
+}
+
+/// A send queued behind another says so, and does not claim that the
+/// application took none of it in for want of reading (#944). "0 of 1 bytes
+/// were written in 1s, and it was still taking them in" said nothing of the
+/// 200,000 bytes before it.
+#[cfg(unix)]
+#[test]
+fn a_send_behind_another_says_how_much_is_ahead_of_it() -> termlens::Result<()> {
+    const N: usize = 200_000;
+    let mut t = common::spawn_emit(
+        Terminal::builder().timeout(Duration::from_millis(500)),
+        &["--raw-mode", "ready", "--idle"],
+    )?;
+    t.wait_until_for(|s| s.contains("ready"), Duration::from_secs(10))?;
+    t.send_str(&"x".repeat(N))
+        .expect_err("nothing is read, and this is past what the queue holds");
+    match t.send(termlens::Key::Enter) {
+        Err(Error::Write { what, .. }) => {
+            let ahead: usize = what
+                .split(" bytes of input queued ahead of them")
+                .next()
+                .and_then(|head| head.rsplit(' ').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("no count of the bytes ahead: {what}"));
+            // All of them on macOS, whose queue is full with the first piece,
+            // and a piece counts once it is in.
+            assert!((N / 2..=N).contains(&ahead), "{ahead} of {N}: {what}");
+        }
+        other => panic!("the key waits behind the string: {other:?}"),
+    }
+    Ok(())
+}
+
+/// A wait says that a reply waits behind input the application is reading,
+/// and not that the application is not reading (#942). A send that gives up
+/// leaves the rest of its bytes queued, and the reply to what the
+/// application asks meanwhile comes after them. The send's own error said
+/// that the application was reading slowly, and the wait's, right after it,
+/// that it was not reading its input, while it read 50 KB.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn a_reply_behind_a_slow_send_does_not_say_the_application_stopped_reading() -> termlens::Result<()>
+{
+    let mut t = common::spawn_emit(
+        Terminal::builder().timeout(Duration::from_secs(1)),
+        &[
+            "--raw-mode",
+            "ready",
+            "--skip",
+            "10000",
+            "--csi",
+            "6n",
+            "asked",
+            "--loop",
+            "--skip",
+            "1000",
+            "--sleep",
+            "20ms",
+        ],
+    )?;
+    t.wait_until_for(|s| s.contains("ready"), Duration::from_secs(10))?;
+    t.send_str(&"x".repeat(300_000))
+        .expect_err("a second is enough for a fifth of it");
+    t.wait_until_for(|s| s.contains("asked"), Duration::from_secs(10))?;
+    // One that a busy machine keeps from reading for half a second is not
+    // told from one that has stopped, so it has a few tries.
+    let mut said = Vec::new();
+    for _ in 0..3 {
+        let wait = t
+            .wait_until_for(|s| s.contains("never"), Duration::from_millis(500))
+            .expect_err("the predicate can never hold")
+            .to_string();
+        if wait.contains(
+            "the application is still reading the input sent to it \
+             (1 terminal reply waits behind what it has not read yet)",
+        ) {
+            assert!(!wait.contains("not reading its input"), "{wait}");
+            return Ok(());
+        }
+        said.push(wait);
+    }
+    panic!("no wait said that the application reads: {said:#?}");
+}
+
+/// An application that asks and never reads the answers is still named as
+/// the one not reading (#942): with 30 KB of them, past what any input queue
+/// holds, some cannot be delivered.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn replies_nobody_reads_say_the_application_is_not_reading() -> termlens::Result<()> {
+    let mut t = common::spawn_emit(
+        Terminal::builder().timeout(Duration::from_secs(10)),
+        &[
+            "--raw-mode",
+            "--raw",
+            &r"\e[6n".repeat(5_000),
+            "asked",
+            "--idle",
+        ],
+    )?;
+    t.wait_until(|s| s.contains("asked"))?;
+    let wait = t
+        .wait_until_for(|s| s.contains("never"), Duration::from_millis(200))
+        .expect_err("the predicate can never hold")
+        .to_string();
+    assert!(
+        wait.contains("the application is not reading its input (")
+            && wait.contains(" terminal replies could not be delivered)"),
+        "{wait}"
+    );
     Ok(())
 }
 

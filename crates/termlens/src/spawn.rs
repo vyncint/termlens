@@ -19,14 +19,13 @@
 //!
 //! Whatever this path is not sure of goes to the PTY layer unchanged: a
 //! process whose children the kernel reaps (std would panic reporting the
-//! failure), a working directory that is not one with no `HOME` in the
-//! child's environment to fall back to (the PTY layer reads the passwd
-//! entry), a program that does not resolve (the PTY layer says why, in the
+//! failure), a program that does not resolve (the PTY layer says why, in the
 //! words termlens has always reported), a slave device it cannot name or
 //! open. Windows always goes there, because ConPTY reports a failed
 //! `CreateProcess` directly.
 
 use std::ffi::OsString;
+use std::path::Path;
 
 use portable_pty::{Child, CommandBuilder, PtyPair};
 
@@ -43,6 +42,10 @@ pub(crate) const NOT_INHERITED: [&str; 2] = ["COLUMNS", "LINES"];
 /// Start `cmd` on the slave side of `pair`, with `env` set on top of the
 /// inherited environment less [`NOT_INHERITED`], or on top of nothing when
 /// `env_clear` is set. Later entries in `env` win.
+///
+/// `cmd` names the directory to run in. One that is not there is an error,
+/// though the builder has looked: it can go away in between, and the PTY
+/// layer runs the child in its home directory then, without a word (#935).
 pub(crate) fn spawn_child(
     pair: &PtyPair,
     mut cmd: CommandBuilder,
@@ -58,6 +61,16 @@ pub(crate) fn spawn_child(
     }
     for (key, value) in env {
         cmd.env(key, value);
+    }
+    if let Some(dir) = cmd.get_cwd().map(Path::new) {
+        let problem = match std::fs::metadata(dir) {
+            Ok(found) if found.is_dir() => None,
+            Ok(_) => Some("it is not a directory".to_owned()),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(problem) = problem {
+            return Err(format!("cannot enter {}: {problem}", dir.display()));
+        }
     }
     #[cfg(unix)]
     if let Some(spawned) = unix::spawn(pair.master.as_ref(), &cmd, env_clear, env) {
@@ -80,7 +93,7 @@ mod unix {
     use std::ffi::{CString, OsStr, OsString};
     use std::io::{self, Read};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     use std::os::unix::process::CommandExt;
     use std::path::{Component, Path, PathBuf};
     use std::process::Command;
@@ -106,14 +119,8 @@ mod unix {
         }
         let argv = cmd.get_argv();
         let program = argv.first()?;
-        // Where the PTY layer runs the child: the working directory, or the
-        // child's HOME when that is not a directory. Without a HOME it reads
-        // the passwd entry, which is left to it.
-        let dir = match cmd.get_cwd().map(Path::new).filter(|dir| dir.is_dir()) {
-            Some(dir) => dir.to_owned(),
-            None => PathBuf::from(cmd.get_env("HOME")?.to_str()?),
-        };
-        let resolved = resolve(program, &dir, cmd.get_env("PATH"))?;
+        let dir = Path::new(cmd.get_cwd()?);
+        let resolved = resolve(program, dir, cmd.get_env("PATH"))?;
         // A second handle on the slave, by name, because the PTY layer does
         // not expose its own. O_NOCTTY keeps the device from becoming this
         // process's controlling terminal; std adds O_CLOEXEC.
@@ -130,7 +137,7 @@ mod unix {
         command
             .arg0(program)
             .args(&argv[1..])
-            .current_dir(&dir)
+            .current_dir(dir)
             .stdin(stdin)
             .stdout(stdout)
             .stderr(slave);
@@ -203,7 +210,7 @@ mod unix {
         }
         Some(match command.spawn() {
             Ok(child) => Ok(Box::new(child)),
-            Err(error) => Err(explain(&error, &resolved, &dir)),
+            Err(error) => Err(explain(&error, &resolved, dir)),
         })
     }
 
@@ -318,19 +325,15 @@ mod unix {
                      is its #! interpreter or its dynamic loader"
                 ),
             },
-            // execve(2) refuses a directory with `EACCES`, not `EISDIR`, and
-            // "Permission denied" sends the reader to a mode `chmod +x`
-            // cannot fix. Say what the PTY layer says for `./dir` and `/usr`:
-            // it is a directory (#839).
-            Some(libc::EACCES) if program.is_dir() => {
-                format!("cannot execute {shown}: it is a directory")
-            }
-            Some(libc::EACCES) => match interpreter(program) {
-                Ok(Some(interpreter)) if !runnable(dir, &interpreter) => format!(
-                    "cannot execute {shown}: its #! interpreter {interpreter:?} is not an \
-                     executable file"
-                ),
-                _ => format!("cannot execute {shown}: {error}"),
+            Some(libc::EACCES) => match no_regular_file(program) {
+                Some(kind) => format!("cannot execute {shown}: it is {kind}"),
+                None => match interpreter(program) {
+                    Ok(Some(interpreter)) if !runnable(dir, &interpreter) => format!(
+                        "cannot execute {shown}: its #! interpreter {interpreter:?} is not \
+                         an executable file"
+                    ),
+                    _ => format!("cannot execute {shown}: {error}"),
+                },
             },
             Some(
                 libc::ENOENT
@@ -343,6 +346,26 @@ mod unix {
                 | libc::ENAMETOOLONG,
             ) => format!("cannot execute {shown}: {error}"),
             _ => error.to_string(),
+        }
+    }
+
+    /// What `file` is, if it is there and not a regular file, the one kind
+    /// execve(2) runs. It refuses the others with `EACCES`, a directory
+    /// included (not `EISDIR`), and "Permission denied" sends the reader to
+    /// a mode `chmod +x` cannot fix (#839). Nor is there a `#!` line to look
+    /// for in one: opening a named pipe waits for a writer (#951).
+    fn no_regular_file(file: &Path) -> Option<&'static str> {
+        let kind = std::fs::metadata(file).ok()?.file_type();
+        if kind.is_file() {
+            None
+        } else if kind.is_dir() {
+            Some("a directory")
+        } else if kind.is_fifo() {
+            Some("a named pipe")
+        } else if kind.is_socket() {
+            Some("a socket")
+        } else {
+            Some("not a regular file")
         }
     }
 
@@ -366,7 +389,12 @@ mod unix {
     /// cannot be read, which may be either.
     fn interpreter(file: &Path) -> io::Result<Option<PathBuf>> {
         let mut head = Vec::with_capacity(512);
-        std::fs::File::open(file)?
+        // Without waiting, should a named pipe have taken the file's place
+        // since it was looked at: this runs under the lifecycle lock (#951).
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(file)?
             .take(512)
             .read_to_end(&mut head)?;
         let Some(rest) = head.strip_prefix(b"#!") else {
@@ -561,6 +589,32 @@ read _"#;
         drop(pair.master);
         drop(teardown);
         String::from_utf8_lossy(&seen).replace("\r\n", "\n")
+    }
+
+    /// A working directory that is gone by the time of the spawn is an error
+    /// (#935). The builder has found it there before, and the PTY layer runs
+    /// the child in its home directory when it is not, without a word; so
+    /// did termlens's own spawn.
+    #[test]
+    fn a_working_directory_that_is_gone_is_an_error() {
+        let gone = std::env::temp_dir().join(format!("termlens-gone-{}", std::process::id()));
+        for dir in [gone, "/dev/null".into()] {
+            let (pair, _lifecycle) =
+                crate::terminal::open_pty(PtySize::default()).expect("a PTY opens");
+            let mut cmd = CommandBuilder::new("sh");
+            cmd.args(["-c", "exit 0"]);
+            cmd.cwd(&dir);
+            match super::spawn_child(&pair, cmd, false, &[]) {
+                Err(reason) => assert!(
+                    reason.starts_with(&format!("cannot enter {}: ", dir.display())),
+                    "{reason}"
+                ),
+                Ok(mut child) => {
+                    let _ = child.wait();
+                    panic!("the child ran somewhere else than in {}", dir.display());
+                }
+            }
+        }
     }
 
     /// termlens's own spawn starts the child the PTY layer would have

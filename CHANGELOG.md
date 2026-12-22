@@ -152,6 +152,21 @@ reads that marker.
   a screen now times out saying the screen did not hold still: wait on
   what the application shows with `wait_until`, or on frames with
   `wait_frame`. (#899)
+- `signal` fails with `Error::Input` for a program that has already
+  exited, as it did once `wait_exit` had returned, and as `send` and
+  `resize` do. It said `Ok` and did nothing, so a test of a clean shutdown
+  passed for a program that had quit by itself before the signal, whether
+  or not it handles one. A test that signals a program which may have
+  ended should expect the error, or call `wait_exit` instead. (#925)
+- A line typed at a prompt is edited by characters on Linux and macOS.
+  The PTY was opened without `iutf8`, which xterm sets in UTF-8 mode, and
+  kitty and tmux always, so the terminal driver took each byte for a
+  character: after `a`, `é`, Backspace, `b` and Enter the screen showed
+  `ab`, and the program read `a`, `0xC3`, `b`, which Rust's `read_line`
+  refuses as invalid UTF-8. On Linux Ctrl-W stopped at an accent, and
+  Ctrl-U cleared a column too many for each. A program that reads keys in
+  raw mode sees no difference. A test that shows `stty -a` should expect
+  `iutf8` where it had `-iutf8`. (#924)
 - Sixel data that is wrapped or malformed is read as xterm's parser reads
   it. White space may stand inside a number: `!5 ~` repeats five times,
   not once, and `"1;1;10; 45` declares 10x45. A byte after a repeat that
@@ -352,13 +367,17 @@ reads that marker.
   fails saying the application "is not reading its input". The writer
   handed a send to `write(2)` in one piece, which says nothing until all
   of it is in, so an application still taking bytes in at the deadline
-  looked exactly like one that had stopped. It now writes 1 KiB at a
-  time, and a send that gives up while the application is still taking
-  bytes in says it "is reading its input more slowly than the deadline
-  allows", with how many of its bytes were written. On Windows, where
-  ConPTY takes input in whether or not the application reads it, such a
-  send says only that the input was still going in, and how much went.
-  (#907)
+  looked exactly like one that had stopped. It now writes a piece at a
+  time, on Linux whenever the terminal has room for one, and a send that
+  gives up on an application it saw read says it "is reading its input
+  more slowly than the deadline allows", with how many of its bytes were
+  written. One that reads less than about 300 bytes in the whole wait
+  still passes for one that does not read (LIMITATIONS). A piece ends
+  between two keys, never inside an escape sequence, a mouse report or a
+  character, so a send that reaches the application in more than one read
+  is not cut there. On Windows, where ConPTY takes input in whether or
+  not the application reads it, such a send says only that the input was
+  still going in, and how much went. (#907, #916, #919)
 - `record()` and `resize()` no longer build a snapshot of the whole grid
   to read its size. Each built one under the lock the reader needs, when
   the grid had changed since the last: at 1000x1000 in a debug build a
@@ -375,6 +394,50 @@ reads that marker.
   read has done the same, and the screen returned shows that frame's
   picture. An update left open, never ended or drawn across several reads,
   is waited for as before. (#907)
+- A send succeeds as soon as its own bytes are written, whatever is queued
+  behind them. The writer takes everything queued at once and told each
+  send of it only when all of it was out, so a key the application had
+  read, and drawn, failed at the deadline when more query replies were
+  queued behind it than the application read. A send that gives up behind
+  other input now says how many bytes of it are ahead of its own. (#944)
+- A wait that times out while the reply to a query is queued behind input
+  the application is still reading, such as the rest of a send that gave
+  up, says so. It said that the application "is not reading its input",
+  while it read 50 KB of it. An application that does not read is named as
+  before, and one reply is no longer "1 terminal replies". (#942)
+- `click`, `drag`, `mouse_move`, `mouse_down`, `mouse_up`, `scroll` and
+  their `_with` forms no longer build a snapshot of the whole grid to
+  check the position against its size. Each built one, under the lock the
+  reader needs, when anything had been drawn since the last: at 1000x1000
+  in a debug build a click took half a second. (#945)
+- `Drop` gives a program's `SIGHUP` handler its 200 ms also when a shell
+  started the program (`sh -c 'app; true'`, a wrapper script). The grace
+  ended as the child exited, and the child is then the shell, which dies
+  of the hang-up at once, so the program was killed within milliseconds,
+  in the middle of saving its state. The grace now lasts until nothing the
+  hang-up reached is left running. A drop with a helper that ignores the
+  hang-up takes the whole 200 ms, and off Linux a job in a process group
+  of its own is still not waited for, nor killed. (#920)
+- `spawn` of a path to a named pipe fails at once and says what the path
+  is. It never returned: when the system refuses a program, `spawn` looks
+  into the file for a `#!` line to say why, and opening a named pipe waits
+  for a writer. Every other spawn and drop in the process waited with it.
+  A socket, or anything else that is no regular file, is named too, where
+  the error read "Permission denied". (#951)
+- A child inherits the test process's working directory also when that
+  directory has been deleted, as a child of `std::process::Command` does.
+  It ran in its `$HOME` without a word, where a program that reads its
+  configuration from the working directory finds the developer's own, and
+  one that writes there writes into it. A `current_dir(dir)` that goes away
+  between the builder's check and the start of the program is an error, as
+  one that was never there is. (#935)
+- On Windows a builder that clears the environment and passes `Path` on
+  finds a program by its bare name. Windows spells the variable that way,
+  and so does `std::env::vars_os()`, but the builder looked for `PATH` to
+  the letter and refused: "env_clear() removed PATH, so nothing can
+  resolve it". A `TERM` spelled another way is found as well, and named in
+  a recording's header. Elsewhere the case of a name counts, as before.
+  (#949)
 - `termlens render` and `diff` name the file's own line when a saved
   screen does not parse. They dropped an insta header and blank lines
   before the screen and counted from below them, so for an insta snapshot

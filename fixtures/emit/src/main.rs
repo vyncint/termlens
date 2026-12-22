@@ -16,8 +16,8 @@
 //! two writes says so with two steps. `--wait` at EOF exits 0: a harness that
 //! closed the terminal has finished with it.
 //!
-//! Fixture rules: **no timing but the explicit `--sleep`, the 2s of
-//! `--read-quiet`, and the 10 ms poll `--idle` waits for SIGTERM with; std,
+//! Fixture rules: **no timing but the explicit `--sleep` and `--sip`, the 2s
+//! of `--read-quiet`, and the 10 ms poll `--idle` waits for SIGTERM with; std,
 //! plus `libc` on Unix for the terminal-mode, ioctl and signal steps and
 //! nothing else.** A dependency with behaviour of its own
 //! would make this a second thing the suite tests; a clock would make it a
@@ -64,6 +64,7 @@ enum Step {
     NoIcrnl,
     Read(usize),
     Skip(usize),
+    Sip(Duration),
     ReadHex(usize),
     ReadQuiet(usize),
     ReadCount(usize, u8),
@@ -193,6 +194,7 @@ fn parse(args: impl Iterator<Item = String>) -> (Vec<Step>, Option<usize>) {
             "--no-icrnl" => Step::NoIcrnl,
             "--read" => Step::Read(count("--read", &next("--read"))),
             "--skip" => Step::Skip(count("--skip", &next("--skip"))),
+            "--sip" => Step::Sip(duration(&next("--sip"))),
             "--read-hex" => Step::ReadHex(count("--read-hex", &next("--read-hex"))),
             "--read-quiet" => Step::ReadQuiet(count("--read-quiet", &next("--read-quiet"))),
             "--read-count" => {
@@ -332,6 +334,7 @@ fn run(
             Step::Skip(n) => {
                 read_exact(stdin, *n)?;
             }
+            Step::Sip(pause) => tty::sip(stdin, *pause)?,
             Step::ReadHex(n) => out.write_all(hex(&read_exact(stdin, *n)?).as_bytes())?,
             Step::ReadQuiet(n) => out.write_all(&legible(&tty::read_quiet(stdin, *n)?))?,
             Step::ReadCount(n, which) => {
@@ -392,8 +395,11 @@ fn main() {
 /// `stty`, `python3 -c 'fcntl.ioctl…'`, `kill -TERM $$` and `trap` to do.
 #[cfg(unix)]
 mod tty {
-    use std::io::{self, BufRead};
+    use std::fs::File;
+    use std::io::{self, BufRead, Read};
+    use std::os::fd::AsFd;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     static TERM_RECEIVED: AtomicBool = AtomicBool::new(false);
 
@@ -456,6 +462,29 @@ mod tty {
         Ok(out)
     }
 
+    /// One byte per read until EOF, a read every `pause`, straight from the
+    /// descriptor: `stdin` is buffered and reads up to 8 KiB ahead.
+    ///
+    /// Each read is due `pause` after the last one was due, not after it was
+    /// done: on a busy machine a sleep ends late, and the rate would fall
+    /// with it. Time spent waiting for input is not made up for.
+    pub(super) fn sip(_stdin: &mut impl BufRead, pause: Duration) -> io::Result<()> {
+        let mut bytes = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+        let mut due = Instant::now();
+        loop {
+            let asked = Instant::now();
+            if bytes.read(&mut [0u8; 1])? == 0 {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now - asked > pause {
+                due = now;
+            }
+            due += pause;
+            std::thread::sleep(due.saturating_duration_since(now));
+        }
+    }
+
     /// `TIOCGWINSZ`, as `COLSxROWS px WIDTHxHEIGHT`.
     pub(super) fn winsize() -> io::Result<String> {
         // SAFETY: a zeroed winsize is a valid value for the ioctl to fill.
@@ -506,8 +535,16 @@ mod tty {
 #[cfg(not(unix))]
 mod tty {
     use std::io::{self, BufRead};
+    use std::time::Duration;
 
     pub(super) fn raw_mode(_no_icrnl: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn sip(stdin: &mut impl BufRead, pause: Duration) -> io::Result<()> {
+        while stdin.read(&mut [0u8; 1])? > 0 {
+            std::thread::sleep(pause);
+        }
         Ok(())
     }
 

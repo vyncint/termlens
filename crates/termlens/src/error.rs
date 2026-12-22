@@ -124,8 +124,9 @@ pub enum Error {
     /// Typed input or control the child cannot receive — e.g. a mouse
     /// click while the application never enabled mouse tracking (sending
     /// it anyway would feed the app bytes it would misparse as garbage
-    /// keys), or a signal to a child that has already been reaped (its
-    /// pid may belong to someone else by now).
+    /// keys), or a signal to a child that has already exited (it would do
+    /// nothing, and once the child is reaped its pid may belong to someone
+    /// else).
     #[error("input not receivable: {0}")]
     Input(String),
 

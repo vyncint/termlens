@@ -264,6 +264,55 @@ fn a_program_with_a_directory_part_that_cannot_run_names_the_os_s_reason() -> te
     Ok(())
 }
 
+/// A path to a named pipe is refused at once, and the error says what the
+/// path is (#951). `execve` refuses one with `EACCES`, and `spawn` looked
+/// into the file for a `#!` line to explain that: opening a pipe waits for a
+/// writer, so it never returned, and every other spawn and drop in the
+/// process waited with it for the lifecycle lock. A pipe without its execute
+/// bits gets there only by a name such as `sub/pipe`.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_is_refused_at_once_and_named_as_one() -> termlens::Result<()> {
+    let dir = helper_dir("named-pipe")?;
+    std::fs::create_dir_all(dir.join("sub"))?;
+    let absolute = dir.join("absolute");
+    for (mode, pipe, program) in [
+        ("755", "absolute", absolute.as_path()),
+        ("755", "dotted", std::path::Path::new("./dotted")),
+        ("755", "sub/runnable", std::path::Path::new("sub/runnable")),
+        ("644", "sub/plain", std::path::Path::new("sub/plain")),
+    ] {
+        let pipe = dir.join(pipe);
+        let made = std::process::Command::new("mkfifo")
+            .args(["-m", mode])
+            .arg(&pipe)
+            .status()?;
+        assert!(made.success(), "mkfifo: {made}");
+        let (done, outcome) = std::sync::mpsc::channel();
+        let (at, name) = (dir.clone(), program.to_owned());
+        std::thread::spawn(move || {
+            let spawned = Terminal::builder().current_dir(at).spawn(&name);
+            let _ = done.send(spawned.map(drop).map_err(|error| error.to_string()));
+        });
+        // A spawn that hangs would never answer, so how long this waits only
+        // has to be more than a busy machine takes to answer.
+        let Ok(outcome) = outcome.recv_timeout(Duration::from_secs(20)) else {
+            // Opening the other end lets go of the spawn, and of the lock
+            // every other test in this binary needs.
+            let _ = std::fs::OpenOptions::new().write(true).open(&pipe);
+            panic!("the spawn of {} did not return", program.display());
+        };
+        let given = outcome.expect_err("a named pipe is no program");
+        assert!(
+            given.contains("cannot execute") && given.ends_with("it is a named pipe"),
+            "{}, mode {mode}: {given}",
+            program.display()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// A child that ignores the hang-up is gone all the same once `drop`
 /// returns: it gets the hang-up's grace, then SIGKILL. `drop` now stops the
 /// child itself, outside the lifecycle lock (#589), and must still not
@@ -511,6 +560,92 @@ fn drop_stops_a_hangup_ignoring_job_an_interactive_shell_started() -> termlens::
     Ok(())
 }
 
+/// A program that saves its state as its terminal closes: its hang-up
+/// handler takes 20 ms, and then writes a file named `saved`. It ignores a
+/// second hang-up meanwhile, the kernel's own as the session leader exits.
+#[cfg(unix)]
+const SAVES_ON_HUP: &str = "trap 'trap \"\" HUP; sleep 0.02; echo state > saved; exit 0' HUP; \
+     echo up; while :; do sleep 0.01; done\n";
+
+/// Whether the program saves its state after `hang_up`: once in five tries,
+/// since on a machine too busy to run it the handler can need more than the
+/// 200 ms a drop gives it.
+#[cfg(unix)]
+fn saves_on(
+    dir: &std::path::Path,
+    start: &str,
+    hang_up: impl Fn(Terminal) -> termlens::Result<()>,
+) -> termlens::Result<bool> {
+    let saved = dir.join("saved");
+    std::fs::write(dir.join("app.sh"), SAVES_ON_HUP)?;
+    for _ in 0..5 {
+        let mut t = sh_in(dir, start)?;
+        t.wait_until(|s| s.contains("up"))?;
+        hang_up(t)?;
+        // Off Linux a job in a group of its own is not waited for, but not
+        // killed either.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if saved.exists() {
+                std::fs::remove_file(&saved)?;
+                return Ok(true);
+            }
+            std::thread::yield_now();
+        }
+    }
+    Ok(false)
+}
+
+/// A program that saves its state as its terminal closes gets to, however
+/// it was started (#920). When a shell started it, the shell is the child:
+/// it dies of the hang-up at once, and the grace meant for the handler ended
+/// with it. Everything left in the group, and since #835 in the session's
+/// other groups, was killed within milliseconds, the program in the middle
+/// of its handler.
+#[cfg(unix)]
+#[test]
+fn drop_lets_a_hangup_handler_finish_however_the_program_was_started() -> termlens::Result<()> {
+    let dir = helper_dir("hup-handler")?;
+    for start in [
+        "exec sh app.sh",
+        "sh app.sh; true",
+        "set -m; sh app.sh; true",
+    ] {
+        assert!(
+            saves_on(&dir, start, |t| {
+                drop(t);
+                Ok(())
+            })?,
+            "the program started with `{start}` was killed in its hang-up handler"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The same when the shell is dead by the time of the drop. The kernel
+/// hung the program up as the shell exited, and a drop right after killed
+/// it without any grace at all.
+#[cfg(unix)]
+#[test]
+fn drop_lets_a_hangup_handler_finish_after_the_shell_died() -> termlens::Result<()> {
+    let dir = helper_dir("hup-handler-orphan")?;
+    let saved = saves_on(&dir, "sh app.sh; true", |mut t| {
+        let pid = t.pid().expect("a pid");
+        t.signal(Signal::Hup)?;
+        let deadline = Instant::now() + GROUP_DEADLINE;
+        while !exited_unreaped(pid) {
+            assert!(Instant::now() < deadline, "the shell did not exit");
+            std::thread::yield_now();
+        }
+        drop(t);
+        Ok(())
+    })?;
+    assert!(saved, "the program was killed in its hang-up handler");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// The process group of `pid`, as `ps` reports it.
 #[cfg(unix)]
 fn process_group(pid: &str) -> String {
@@ -712,6 +847,40 @@ fn signal_after_reap_is_a_typed_error_not_a_stray_kill() {
     );
 }
 
+/// A signal to a program that has exited by itself is refused before
+/// anything has waited for the exit, too (#925). The program is a zombie
+/// then, and `kill(2)` succeeds and does nothing, so `signal` said `Ok`: a
+/// test of a clean shutdown passed for a program that had quit on its own,
+/// with no handler at all.
+#[test]
+#[cfg(unix)]
+fn a_signal_to_a_program_that_already_exited_is_refused() -> termlens::Result<()> {
+    let mut t = emit(&["up", "--exit", "0"])?;
+    match t.wait_until(|_| false) {
+        Err(Error::Eof { .. }) => {}
+        other => panic!("the program exits, and the terminal closes: {other:?}"),
+    }
+    // The terminal closes a moment before the program is a zombie, and until
+    // then a signal is rightly delivered.
+    let start = Instant::now();
+    let err = loop {
+        match t.signal(Signal::Term) {
+            Err(err) => break err,
+            Ok(()) => assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "a signal to a program that exited long ago is said to be delivered"
+            ),
+        }
+        std::thread::yield_now();
+    };
+    assert!(matches!(err, Error::Input(_)), "got: {err}");
+    assert!(err.to_string().contains("already exited"), "{err}");
+    // The refusal took nothing: the exit is still there to be waited for.
+    let status = t.wait_exit()?;
+    assert_eq!(status.code(), Some(0), "status: {status}");
+    Ok(())
+}
+
 #[test]
 fn wait_until_for_overrides_the_default_timeout_upward() -> termlens::Result<()> {
     // Builder default far below the app's readiness; only the per-call
@@ -899,6 +1068,28 @@ fn a_panicking_child_puts_its_message_on_the_screen() -> termlens::Result<()> {
         "what the alternate screen held went with it: {s}"
     );
     assert_eq!(t.wait_exit()?.code(), Some(101));
+    Ok(())
+}
+
+/// Windows spells `PATH` as `Path`, which is how `std::env::vars_os()` gives
+/// it, and ignores the case of a variable's name. The builder looked for
+/// `PATH` to the letter, so one that cleared the environment and passed
+/// `Path` on was refused, and told that it had removed PATH (#949).
+#[cfg(windows)]
+#[test]
+fn a_bare_name_is_found_along_path_however_it_is_spelled() -> termlens::Result<()> {
+    let (own, path) = std::env::vars_os()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+        .expect("this process has a Path");
+    for name in [own, "Path".into(), "path".into(), "PATH".into()] {
+        let mut t = Terminal::builder()
+            .timeout(Duration::from_secs(10))
+            .env_clear()
+            .env(&name, &path)
+            .args(["/c", "echo done"])
+            .spawn("cmd.exe")?;
+        t.wait_until(|s| s.contains("done"))?;
+    }
     Ok(())
 }
 

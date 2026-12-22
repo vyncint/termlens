@@ -159,16 +159,54 @@ terminal looked at between them, because nothing else ends a write the
 application exits under: Linux leaves a master write asleep when the other
 side closes. Such a send fails as the terminal closes and names the exit,
 rather than blaming a program that is gone for not reading (#770). How much
-of it went is not said, since a blocked `write(2)` reports no count. For
-that reason the writer hands `write(2)` at most 1 KiB at a time: a send
-written in one piece said nothing until all of it was in, so one to an
-application reading slowly failed blaming it for not reading at all. A
-send that gives up while the writer still got further in the last quarter
-of the wait says the application reads more slowly than the deadline
-allows, and how many of its bytes were written. Not on Windows: ConPTY
-takes input in whether or not the application reads it (a program that
-never read took 800 KB in a second), so there the send says only that the
-input was still going in, and how much went.
+of it went is not said, since what went in may never have been read.
+
+**The writer hands `write(2)` a piece at a time, cut between two keys.** A
+blocked write reports no count, so a send written in one piece said nothing
+until all of it was in, and one to an application reading slowly failed
+blaming it for not reading at all (#907). A piece ends where a key, a mouse
+report, a query's reply or a character ends, never inside one: an
+application whose read comes between two pieces gets the first alone, and
+cut every 1 KiB a burst of arrow keys reached it with an ESC as the last
+byte of a read, which many a program takes for the Escape key (#916). The
+first pieces of a burst are the large ones, 2 KiB and 1.5 KiB, so that a
+send still arrives in the reads it would, and the rest are 256 bytes. Where
+an application lets more pile up than one read can find (4,095 bytes on
+Linux) the kernel cuts at that place, wherever it falls, as it does in a
+real terminal. Each send is acknowledged as soon as its own last byte is
+out, whatever is queued behind it in the same burst: a key the application
+had read already ran out its deadline, and failed, over the replies after
+it (#944).
+
+**What a send that gives up says of the application rests on when it was
+last seen to read.** That is when input went in that a full queue could
+take for no other reason. What an empty queue takes in at once says nothing:
+counted as progress, it made a program that never read one that reads
+slowly, at any deadline of 150 ms or less (#919).
+
+- On Linux the thread polls the master for room and writes when there is
+  some, since a write that blocks there is let on only once 16 to 20 KB
+  more have been read: at a byte every millisecond, long past the default
+  deadline. Nobody is woken as room appears, so it looks again and again,
+  at most 50 ms apart. The queue counts as full once a read would find
+  4,095 bytes (the slave's `FIONREAD`) and there is still no room, or after
+  50 ms without room, which is the rule in canonical mode, where the count
+  is of whole lines. With pieces of the sizes above a full queue has room
+  again after 300 bytes have been read, and then after every 512 (measured
+  on Linux 7.0).
+- On the other Unixes the write blocks. One held up for 50 ms, or past what
+  any queue holds (4 KB on macOS), counts as one into a full queue.
+- On Windows ConPTY takes input in whether or not the application reads it
+  (a program that never read took 800 KB in a second), so there the send
+  says only that the input was still going in, and how much went.
+
+The application counts as reading for a quarter of the deadline after it
+was seen to, for twice as long as that read took to make room, or for half a
+second (no longer than the send waited), whichever is longest. An idle macOS
+runner left up to 340 ms between two reads of an application that sleeps for
+20 ms after each. The send then says that it reads more slowly than the
+deadline allows, how many of its bytes were written and, when none were, how
+many are queued ahead of them.
 
 The thread writes through a duplicate of the master, so that the PTY
 layer's own writer can stay with the terminal and close under the
@@ -196,7 +234,7 @@ full output buffer, and the harness would deadlock itself with no test
 input involved.
 
 **The queue is unbounded, capped on undelivered reply *bytes*, and the writer
-coalesces everything queued into one `write(2)`.** That shape is the third
+coalesces everything queued into one burst.** That shape is the third
 attempt, and the two it replaced are worth recording, because each was a
 plausible invariant that turned out to be the wrong one.
 
@@ -223,15 +261,19 @@ A discard is now rare, which moves the diagnosis: an application that
 genuinely never reads leaves its answers *stuck in a blocked write* rather
 than dropped, so both are counted — a lock-free pending count the writer
 clears only once bytes are actually out — and the next wait's error names the
-total.
+total. An application seen to read in the last half second is not said to
+be one that does not: its replies wait behind input it is still
+reading, such as the rest of a send that gave up, and the error says that
+(#942).
 
 **How much of that is knowable depends on the terminal mode, and one mode
 on Linux hides it.** In raw (non-canonical) mode, which is the mode of every
 application that reads its replies, a write into a full terminal input queue
 blocks, on Linux as on macOS: the stuck replies stay in our writer, so they
 are counted, and the next wait's error names them. Measured on Linux 7.0, a
-raw-mode application that never read took about 2,300 six-byte replies
-(13.8 KB) before the write blocked, and once it did read, every reply
+raw-mode application that never read took 1,800 to 3,200 six-byte replies
+(11 to 19 KB) before its queue was full, the fewest where each came in by
+itself, or 19,499 bytes of one long send; and once it did read, every reply
 arrived. In canonical mode Linux's `n_tty` driver instead *discards* input
 once its buffer (`N_TTY_BUF_SIZE`, 4 KB) is full: the write succeeds, the
 kernel throws the bytes away, and nothing distinguishes that from delivery.
@@ -311,8 +353,14 @@ it with `std::process::Command`:
   are looked up in the working directory alone. Any other relative name is
   searched for along the child's `PATH`, each entry taken from the working
   directory. A candidate must pass `access(X_OK)` and must not be a
-  directory. `argv[0]` is the name as given. A working directory that is
-  not a directory gives way to the child's `HOME`, as in portable-pty.
+  directory. `argv[0]` is the name as given.
+- **The working directory** is the test process's unless the builder names
+  one, and a child is never started anywhere else. portable-pty gives way
+  to the child's `HOME` when the directory it is handed is not there; here
+  that is an error, on every platform, also for one deleted since the
+  builder looked. The test process's own directory can be deleted while it
+  is in it. It has no name then, and is handed over as `.`, so the child
+  inherits it as `std::process::Command`'s does (#935).
 - **The environment** is the same: the inherited one unless `env_clear`,
   less `COLUMNS` and `LINES` (§5), plus the `SHELL` that portable-pty fills
   in from the login shell when the process has none, then termlens's pins
@@ -334,10 +382,13 @@ own spawn fails that test instead of drifting apart from this one.
 The error names the culprit where the kernel's errno would point at the
 wrong file. `ENOENT` for a script that is plainly there means a missing
 `#!` interpreter, which is named. For a binary it means a missing loader.
-`EACCES` from an interpreter that cannot be run names the interpreter. A
-failure before the exec, such as a NUL in an argument or a directory that
-cannot be entered, reads as std reports it, with the directory named in the
-second case.
+`EACCES` from an interpreter that cannot be run names the interpreter.
+`EACCES` for a path that is not a regular file says what the path is, a
+directory (#839) or a named pipe, and such a path is never opened to look
+for a `#!` line: opening a named pipe waits for a writer, and the spawn
+holds the lifecycle lock (#951). A failure before the exec, such as a NUL
+in an argument or a directory that cannot be entered, reads as std reports
+it, with the directory named in the second case.
 
 Reporting the exec has a price. std's `spawn` now returns only once the
 exec has happened, so a spawn holds the lifecycle lock about a quarter of a
@@ -345,14 +396,12 @@ millisecond longer on Linux. On a machine whose security software inspects
 every exec, it is held for the length of that inspection.
 
 The slave is opened by name (`tty_name`, `O_NOCTTY`), because portable-pty
-does not expose its own handle. Four cases still go to portable-pty
+does not expose its own handle. Three cases still go to portable-pty
 unchanged:
 
 - a process whose children the kernel reaps, because SIGCHLD is ignored
   or carries `SA_NOCLDWAIT`. std panics when it cannot reap a failed exec,
   and every wait fails there anyway;
-- a working directory that is not one, with no UTF-8 `HOME` in the child's
-  environment; portable-pty then reads the passwd entry;
 - a program that does not resolve. portable-pty's diagnosis is what
   termlens has always reported, word for word. A name with a directory part
   (`target/debug/app`) is the exception: it is a file in the working
@@ -589,17 +638,30 @@ On Unix `Drop` stops the child's process group, not the child alone
 the group's id, and a member that ignores SIGHUP, a `nohup`ed helper or a
 background job that traps it, ignores the kernel's hang-up as the session
 leader exits too and would run on, on a PTY nobody holds. The group is
-hung up; a child that has exited, or that outlives `HANGUP_GRACE`, is
-followed by SIGKILL to the group; then the child is reaped. A group id is
-safe to signal only while the child is unreaped, since its zombie holds
-the id, so `Drop` reaps nothing before the last signal (it polls the exit
-with `waitid(WNOWAIT)`), and signals nothing once the child is reaped:
-after `wait_exit`, or where the kernel reaped it before the drop. One the
-kernel reaps during it, where SIGCHLD is ignored and the hang-up ends the
-child, is the exception: the group is killed all the same, since POSIX
-reuses no process group id while a member of the group exists, and a
-member that ignored the hang-up is what the kill is for (#774). `signal`
-still reaches the child alone.
+hung up; whatever is left of it once `HANGUP_GRACE` is over gets SIGKILL;
+then the child is reaped. A group id is safe to signal only while the
+child is unreaped, since its zombie holds the id, so `Drop` reaps nothing
+before the last signal (it polls the exit with `waitid(WNOWAIT)`), and
+signals nothing once the child is reaped: after `wait_exit`, or where the
+kernel reaped it before the drop. One the kernel reaps during it, where
+SIGCHLD is ignored and the hang-up ends the child, is the exception: the
+group is killed all the same, since POSIX reuses no process group id while
+a member of the group exists, and a member that ignored the hang-up is
+what the kill is for (#774). `signal` still reaches the child alone.
+
+The grace is for a program's SIGHUP handler, which may save its state, so
+it lasts until nothing in the group is left running, not until the child
+has exited (#920). Where a shell started the program (`sh -c 'app; true'`,
+a wrapper script), the shell is the child and dies of the hang-up at once,
+and the kill used to follow within milliseconds. On Linux the drop polls
+the state in `/proc/<pid>/stat` of the processes it found in the session
+before the hang-up, zombies left out, and once those are gone it scans
+again for what they started meanwhile. When it found the child alone there
+is nothing to wait for, and the second scan is spared. Elsewhere there is
+no such list, so the child is reaped as soon as it has exited and the
+group asked for with signal 0 until it is empty; from then on it is the
+other members that hold its id. A member that ignores the hang-up makes
+the drop take the whole grace.
 
 On Linux the other process groups of the child's session are hung up and
 killed with it (#835). A shell with job control, every interactive one
@@ -613,8 +675,8 @@ lives. The scan reads every process's `stat`, about 2 ms with 500
 processes, so the second is skipped when the first found no other group:
 a first job started during the hang-up grace then outlives the drop.
 macOS would list the session through `sysctl` with `KERN_PROC_SESSION`;
-that is not done, and elsewhere such a job outlives the drop
-(LIMITATIONS).
+that is not done, and elsewhere such a job is neither waited for nor
+killed, and outlives the drop (LIMITATIONS).
 
 ### `screen()` is the live grid, frames or no frames
 
@@ -1598,3 +1660,13 @@ hazard they do not have while making the tests that need it work for a
 reason invisible at the call site. It is a heuristic either way — it works
 by making the application's read boundary fall between two writes, and a
 slow enough poll loop can still merge them.
+
+A program that reads whole lines, a `[y/N]` prompt or a wizard, leaves
+their editing to the terminal driver, which takes a byte for a character
+unless the PTY has `IUTF8` set. Backspace after `é` then left the first of
+its two bytes, and the program read a line that is not UTF-8, while the
+screen looked right. So on Linux and macOS termlens sets the flag as it
+opens the PTY, before the child can read it, as xterm does in UTF-8 mode
+and kitty and tmux always do (#924); portable-pty does not. What termlens
+types is always UTF-8, so nothing about it is optional. `stty -a` in the
+child lists `iutf8`, and is otherwise what portable-pty gives.
