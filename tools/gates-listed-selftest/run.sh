@@ -24,6 +24,9 @@
 #     them under RUSTUP_TOOLCHAIN set to Cargo.toml's rust-version
 #   - a gate CI no longer runs, still listed in §1
 #
+# And required-green must need every job of ci.yml (#946). One it did not
+# need could fail on a pull request that still merged.
+#
 # Usage: tools/gates-listed-selftest/run.sh
 set -euo pipefail
 
@@ -36,7 +39,7 @@ status=0
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 
-# `expect <label> <zero|nonzero> <ci> <doc>`
+# `expect <label> <zero|nonzero> <ci> <doc> [text the log must hold]`
 expect() {
   label=$1
   want=$2
@@ -44,6 +47,12 @@ expect() {
   "$gate" "$3" "$4" > "$scratch/out.log" 2>&1 || got=$?
   case "$want:$got" in
     zero:0 | nonzero:[1-9]*)
+      if [ -n "${5:-}" ] && ! grep -Fq -- "$5" "$scratch/out.log"; then
+        printf '  FAIL  %-58s exit %s, but the log lacks "%s"\n' "$label" "$got" "$5" >&2
+        sed 's/^/        /' "$scratch/out.log" >&2
+        status=1
+        return
+      fi
       printf '  ok    %-58s exit %s\n' "$label" "$got" ;;
     *)
       printf '  FAIL  %-58s exit %s, expected %s\n' "$label" "$got" "$want" >&2
@@ -92,6 +101,24 @@ sed 's/^\(    needs: \[fmt, \)clippy, /\1/' "$ci" > "$scratch/ci.yml"
 expect "§7 naming a job required-green does not need fails" nonzero "$scratch/ci.yml" "$doc"
 sed 's/`commit-policy` (DCO/`commit-policy` and `nightly` (DCO/' "$doc" > "$scratch/CONTRIBUTING.md"
 expect "a name after commit-policy in §7 is not a job" zero "$ci" "$scratch/CONTRIBUTING.md"
+
+# A copy of the fmt job under another name, which nothing needs (#946); and
+# the same with its key in quotes. Needed and named, it passes.
+fmt_job="$(awk '/^  [^ #]/ { inside = /^  fmt:/ } inside && NF' "$ci")"
+with_job() {
+  { sed '/^  required-green:/,$d' "$ci"
+    printf '%s\n\n' "${fmt_job/  fmt:/  $1:}"
+    sed -n '/^  required-green:/,$p' "$ci"; } > "$scratch/ci.yml"
+}
+with_job orphan
+expect "a job required-green does not need fails" nonzero "$scratch/ci.yml" "$doc" \
+  '`orphan`'
+with_job '"orphan"'
+expect "...and with its key in quotes" nonzero "$scratch/ci.yml" "$doc" '`orphan`'
+with_job another
+sed 's/^\(    needs: \[fmt, \)/\1another, /' "$scratch/ci.yml" > "$scratch/needed.yml"
+sed 's/^- Required checks: /&`another`, /' "$doc" > "$scratch/CONTRIBUTING.md"
+expect "one it needs and §7 names passes" zero "$scratch/needed.yml" "$scratch/CONTRIBUTING.md"
 
 # What CI gives a step is part of the gate (#858).
 sed "s/^RUSTDOCFLAGS='-D warnings' cargo doc/cargo doc/" "$doc" > "$scratch/CONTRIBUTING.md"

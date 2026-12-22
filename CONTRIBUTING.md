@@ -98,7 +98,8 @@ so the bug cannot sit here unnoticed again. It compares each line whole,
 with the toolchain and `RUSTDOCFLAGS` CI gives the step, and both ways: a
 gate CI runs that is missing here fails it, and so does a gate listed here
 that CI no longer runs. The same job holds §7's list
-of required checks to the jobs `required-green` needs.
+of required checks to the jobs `required-green` needs, and those to every
+job there is.
 
 The integration tests spawn real PTYs and small fixture apps from
 `fixtures/`; there is nothing to install beyond a Rust toolchain

@@ -300,6 +300,11 @@ reads that marker.
   feature-isolation gate it was a race. A new gate,
   `.github/scripts/check-grep-pipes.sh`, keeps the pipe out of this
   repository's scripts. (#937)
+- The gates-listed check fails a job of `ci.yml` that `required-green`
+  does not need. The ruleset on `main` asks for `required-green`, so
+  such a job could fail on a pull request that merged all the same.
+  Every job is needed today; nothing would have said so of a new one.
+  (#946)
 
 ## [0.11.12] - 2026-12-06
 
