@@ -208,6 +208,59 @@ fn resize_and_wait_times_out_naming_the_resize_when_nothing_repaints() -> termle
     Ok(())
 }
 
+/// A program hears of a new size only once it looks for events. Before that
+/// `SIGWINCH` is ignored and nothing keeps it, which a test that resizes
+/// right after the first screen runs into now and then: 40 times in 5,133
+/// runs of a ratatui program on a busy machine (#1014). This one looks only
+/// after its first key, so here the resize is lost every time.
+///
+/// Every wait after it says so, and once a key has had an effect the next
+/// resize arrives.
+#[cfg(unix)]
+#[test]
+fn a_resize_that_came_too_early_is_named_as_a_reason() -> termlens::Result<()> {
+    const APP: &str = r#"printf 'first screen'; read -r key
+        trap 'printf "\r\033[Ksize: %s" "$(stty size)"' WINCH
+        printf 'listening'; while :; do sleep 0.02; done"#;
+    const EXPIRES: Duration = Duration::from_millis(300);
+    let mut t = Terminal::builder()
+        .size(40, 6)
+        .timeout(Duration::from_secs(30))
+        .args(["-c", APP])
+        .spawn("/bin/sh")?;
+    t.wait_until(|s| s.contains("first screen"))?;
+
+    let lost = |result: termlens::Result<()>, size: &str| match result {
+        Err(error @ termlens::Error::Timeout { .. }) => {
+            let message = error.to_string();
+            assert!(
+                message.contains("no output has been read since the resize")
+                    && message.contains(&format!("the resize to {size}"))
+                    && message.contains("press a key and wait for its effect before you resize"),
+                "{message}"
+            );
+        }
+        other => panic!("nobody heard of the resize, so the wait must time out: {other:?}"),
+    };
+    let waited = t.resize_and_wait_for(50, 6, |s| s.contains("6 50"), EXPIRES);
+    lost(waited.map(drop), "50x6");
+    t.resize(52, 6)?;
+    lost(t.wait_until_for(|s| s.contains("6 52"), EXPIRES), "52x6");
+    let waited = t.snapshot_after_for(|s| s.contains("6 52"), EXPIRES);
+    lost(waited.map(drop), "52x6");
+
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("listening"))?;
+    t.resize_and_wait(60, 6, |s| s.contains("6 60"))?;
+
+    // Output has come since, so a wait that fails now does not blame it.
+    match t.wait_until_for(|s| s.contains("never"), EXPIRES) {
+        Err(error) => assert!(!error.to_string().contains("resize"), "{error}"),
+        Ok(()) => panic!("the program never writes that"),
+    }
+    Ok(())
+}
+
 /// `resize-echo` told what to do when resized (`--on-resize`, see its
 /// module header), at 80x24 and with its first screen drawn.
 fn spawn_resize_echo(on_resize: &str) -> termlens::Result<Terminal> {

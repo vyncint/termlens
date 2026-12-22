@@ -33,6 +33,16 @@ reads that marker.
 
 ### Fixed
 
+- The README's way to test a resize returned a half-drawn screen where the
+  program draws its size first: 82 times in 100 with a small ratatui program.
+  README, SKILL.md and the rustdoc of `resize_and_wait` now show two ways:
+  one for a snapshot of the new layout, one for a single fact. (#1013)
+- A wait that fails after a resize names a second possible reason: the
+  resize may have come before the application looked for events for the first
+  time, and then it is lost. `wait_until`, `snapshot_after` and
+  `assert_screen_snapshot!` say so too when nothing has been read since the
+  last resize. The documents say what to do before the first resize: press a
+  key and wait for its effect. (#1014)
 - Unhandled OSC entries now show DEL as `^?` and C1 controls as `\xNN` (#1012).
 
 ## [0.11.15] - 2026-12-22

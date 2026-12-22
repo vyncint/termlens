@@ -851,6 +851,21 @@ the one painted *before* the key. Name what the key changes, exactly as
 rule 1 asks. The frame you get carries its own `repaints()`, so how far
 behind the live screen it is can be checked rather than assumed.
 
+### The resize that nobody hears
+
+An application hears of a new size only once it has a handler for
+`SIGWINCH`. Before that the signal is ignored, which is its default, and
+nothing keeps it. crossterm installs the handler at the first `event::poll`
+or `event::read`, a moment after the first screen in most programs, and a
+test that waits for that screen and resizes at once can fall into the gap.
+The program then never draws at the new size, and the wait fails after its
+full time: 40 of 5,133 runs of a ratatui program on a busy machine, and none
+of 5,959 where the test first pressed a key and waited for its effect
+(#1014). So do that before the first resize. A timeout with nothing read
+since the resize names this as a possible reason. The fixtures close the gap
+themselves (#292), as any such program can: one `event::poll(Duration::ZERO)?`
+before the first draw.
+
 ### The resize stale-frame trap
 
 Rule 1 has one non-obvious failure mode after `resize`. The emulated
@@ -888,10 +903,13 @@ repainted (#788). The counts it compares against, of reads and of printed
 characters, and the grid the resize left are taken under the lock that
 resizes, as the frame cursor is, so no read falls between them. After a
 no-op resize the screen as it is answers, as for `wait_frame`. It does not
-make the rule above optional. A repaint read half drawn can leave old text
-below the rows drawn so far, and what is drawn after the resize is not always
-drawn for it: an application that paints on its own can paint the old layout
-before it handles `SIGWINCH`.
+make the rule above optional. It returns the first screen the predicate holds
+on, and the rest of the repaint may still be on its way: with a program that
+draws its size first, `contains("60x15")` alone gave a complete screen 18
+times in 100, and with the text of the last row in the predicate too, or with
+`resize` and `snapshot_after`, 100 times (#1013). And what is drawn after the
+resize is not always drawn for it: an application that paints on its own can
+paint the old layout before it handles `SIGWINCH`.
 
 On Windows the stale frame comes back as output that draws. ConPTY repaints
 the screen itself after a resize, with the text from before it, so output
