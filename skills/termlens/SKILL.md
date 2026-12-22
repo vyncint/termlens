@@ -119,7 +119,8 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
    the user's terminal in the alternate screen fails the test. `Drop` kills
    and reaps whatever is left, so a failing test never leaks a process: on
    Unix the program's whole process group, unless `wait_exit` reaped the
-   program first. A helper that must outlive the terminal uses `setsid`.
+   program first. A helper that must outlive the terminal uses `setsid`,
+   and writes to a file: the PTY closes with the `Terminal`.
 
 8. **`wait_frame` only works for applications that emit DEC 2026
    synchronized updates.** Stock ratatui 0.30 with crossterm does **not**
@@ -432,7 +433,7 @@ included in `X`, and `terminal closed (EOF) while waiting for X` is
 | First line says | Meaning | Do |
 |---|---|---|
 | `timed out after 5s while waiting for the screen predicate to hold` | the predicate never became true | look at the embedded grid; the text is usually spelled differently, on another row, or scrolled off (the note says how many rows scrolled) |
-| `… note: N rows have scrolled off the top` | the text went into history | assert with `full_text()` / `scrollback_text()` |
+| `… note: N rows have scrolled off the top` | the text went into history | assert with `full_text()` / `scrollback_text()`; where the note says the history keeps only the newest of them, or none, raise `.scrollback(rows)` |
 | `… note: the application queried the terminal (^[[?u …) and received no answer` | the app is blocked on a probe termlens deliberately does not answer | the app needs a fallback; see [the questions termlens leaves unanswered](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md#waits-frames-and-queries) |
 | `terminal closed (EOF) while waiting for …` | the app exited before the predicate held | check `wait_exit()` first, or the app crashed — the final screen shows why |
 | ``failed to send Char('x') to `…` (the child is gone (exit code 7) and the terminal is closed)`` | input was sent after the child exited | check `wait_exit()` first and inspect the screen embedded under `--- screen at the failed write ---` |
@@ -467,7 +468,7 @@ included in `X`, and `terminal closed (EOF) while waiting for X` is
 | `.current_dir(path)` | default: the test process's directory |
 | `.scrollback(rows)` | history retained (default 1000, text only) |
 | `.scrollback_styles(true)` | retain scrolled rows as cells too, so `scrollback_cell` keeps a masked-field assertion alive after it scrolls (measured cost in the rustdoc) |
-| `.record_budget(cells)` | how much `record()` retains, in cells (frames × grid size), before dropping the oldest frames; default 2,000,000, about a thousand 80x24 frames — `Recording::dropped()` counts what went. The images the frames keep are bounded by `capture_graphics` too |
+| `.record_budget(cells)` | how much `record()` retains, in cells (frames × grid size), before dropping the oldest frames; default 2,000,000, about a thousand 80x24 frames — `Recording::dropped()` counts what went. Rows the app scrolls out of the history between frames count too, two or three cells for 80 columns, and their width besides with `scrollback_styles`. The images the frames keep are bounded by `capture_graphics` too |
 | `.spawn(program) -> Result<Terminal>` | program is a path or a name on `PATH` |
 
 **Wait** (the waits all return `termlens::Result`, all embed the screen on failure, all have a `_for(…, timeout)` twin; the last two rows are about frames over time rather than waits):

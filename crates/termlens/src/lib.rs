@@ -112,9 +112,12 @@
 mod emu;
 mod error;
 mod graphics;
+mod intake;
 mod keys;
+mod output;
 mod screen;
 mod spawn;
+mod stillness;
 mod terminal;
 mod utf8;
 mod wait;

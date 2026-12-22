@@ -126,8 +126,9 @@ cargo insta review            # inspect and accept/reject each diff
   ratatui application, and carries its own test: the same `draw` through
   the PTY and through `TestBackend`, diffed cell by cell.
 - `docs/DESIGN.md` — the architecture in four layers, wait semantics, and the
-  snapshot format spec. **Read this before touching `wait.rs`, `terminal.rs`,
-  or the emulator.**
+  snapshot format spec. **Read this before touching `wait.rs`,
+  `stillness.rs`, `intake.rs`, `output.rs`, `terminal.rs`, or the
+  emulator.**
 - `docs/STABILITY.md` — what 1.0 means: three decisions (Windows, backend,
   styled history) with their measurements, and what the promise covers.
   `docs/BACKENDS.md` is the emulator comparison behind the second.
@@ -147,8 +148,9 @@ cargo insta review            # inspect and accept/reject each diff
 
 - Every feature or bug fix lands with tests. No exceptions; a test harness
   that is itself untested is a liability.
-- Anything touching wait semantics or timing (`wait.rs`, the reader thread,
-  `wait_idle`) must pass the **stress workflow** (`stress.yml` — the suite in
+- Anything touching wait semantics or timing (`wait.rs`, `stillness.rs`, the
+  reader thread, which takes its output from `intake.rs` and `output.rs`)
+  must pass the **stress workflow** (`stress.yml` — the suite in
   a 100-iteration loop on Ubuntu, macOS and Windows, sharded across five
   `--test-threads` values). Trigger it from the Actions tab on your branch,
   or ask a maintainer to. So must a change to how the child is started

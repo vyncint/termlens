@@ -1,5 +1,6 @@
 //! The largest grid termlens accepts, painted whole and waited through
-//! (#854), and watched for stillness while it never holds still (#893).
+//! (#854), and watched for stillness while it never holds still (#893), and
+//! a large one whose reader is never idle (#910).
 //!
 //! A file of its own, whose tests take turns, so that no other test
 //! competes with one for the CPU: the claims are about what one wait costs,
@@ -287,5 +288,123 @@ fn output_that_never_pauses_but_changes_no_cell_settles_however_costly_its_snaps
     let screen = t.wait_stable_for(quiet, Duration::from_secs(30))?;
     assert_eq!(screen.row_text(0).trim_end(), "noisy");
     assert!(screen.bells() > 0, "the screen handed back is current");
+    Ok(())
+}
+
+/// Every call returns on time beside a reader that is never idle (#910).
+/// The application redraws a counter a hundred times a second, a DEC 2026
+/// update each, and committing one snapshots this grid, which takes a debug
+/// build longer than that. So the reader always has output waiting when it
+/// lets go of the state that every wait, a send, `screen()` and a resize
+/// need, and it had the state back a few microseconds later, before a
+/// thread asleep on it could run: a wait of a second returned after up to
+/// fourteen, and `screen()` after twelve.
+///
+/// A call now waits for one read to be applied, a few snapshots. The margin
+/// is far more than that, and grows with what a snapshot costs here.
+#[test]
+fn every_call_returns_on_time_beside_a_reader_that_is_never_idle() -> termlens::Result<()> {
+    const ROUNDS: usize = 5;
+    let _turn = one_at_a_time();
+    let deadline = Duration::from_millis(300);
+    let never = Duration::from_millis(100);
+    let mut late = Vec::new();
+    for round in 0..ROUNDS {
+        let mut t = common::spawn_emit(
+            termlens::Terminal::builder()
+                .size(300, 100)
+                .timeout(Duration::from_secs(60)),
+            &[
+                "--raw-mode",
+                "ready",
+                "--wait",
+                "--loop",
+                "--raw",
+                r"\e[?2026h\e[10;5Htick\e[H\e[?2026l",
+                "--sleep",
+                "5ms",
+                "--raw",
+                r"\e[?2026h\e[10;5Htock\e[H\e[?2026l",
+                "--sleep",
+                "5ms",
+            ],
+        )?;
+        t.wait_until(|s| s.contains("ready"))?;
+        // The resizes make this a snapshot, not the last one again.
+        t.resize(299, 100)?;
+        t.resize(300, 100)?;
+        let at = Instant::now();
+        drop(t.screen());
+        let margin = Duration::from_millis(500) + 20 * at.elapsed();
+        t.send(termlens::Key::Enter)?;
+        // The output backs up in this time, as it does in a longer test.
+        std::thread::sleep(Duration::from_millis(300));
+
+        let mut time = |call: &str, by: Duration, run: &mut dyn FnMut(&mut termlens::Terminal)| {
+            let at = Instant::now();
+            run(&mut t);
+            let took = at.elapsed();
+            if took > by + margin {
+                late.push(format!("round {round}: {call} took {took:.2?}"));
+            }
+        };
+        time("screen()", Duration::ZERO, &mut |t| drop(t.screen()));
+        time("wait_until", deadline, &mut |t| {
+            let waited = t.wait_until_for(|s| s.contains("never there"), deadline);
+            assert!(matches!(waited, Err(termlens::Error::Timeout { .. })));
+        });
+        time("wait_idle", deadline, &mut |t| {
+            let waited = t.wait_idle_for(never, deadline);
+            assert!(matches!(waited, Err(termlens::Error::Timeout { .. })));
+        });
+        // The picture it is compared by may be one the two updates share.
+        time("wait_stable", deadline, &mut |t| {
+            drop(t.wait_stable_for(never, deadline));
+        });
+        time("send", Duration::ZERO, &mut |t| {
+            t.send(termlens::Key::Enter).expect("the queue has room");
+        });
+        time("resize", Duration::ZERO, &mut |t| {
+            t.resize(299, 100).expect("the size is a valid one");
+        });
+        time("screen()", Duration::ZERO, &mut |t| drop(t.screen()));
+    }
+    assert!(late.is_empty(), "{late:#?}");
+    Ok(())
+}
+
+/// `wait_exit` returns with the last screen the program drew, however far
+/// the reader is behind when it exits (#921).
+///
+/// It gave the PTY half a second after the exit to reach EOF. A frame costs
+/// a snapshot, about 40 ms of this grid in a debug build, and with a
+/// recorder attached every frame is taken. The program writes its 40 frames
+/// into the PTY and exits, some ten of them to a read, so the reader is four
+/// reads behind then, and the screen after `wait_exit` was one of the second.
+#[test]
+fn wait_exit_has_the_last_screen_however_far_the_reader_is_behind() -> termlens::Result<()> {
+    const FRAMES: usize = 40;
+    let _turn = one_at_a_time();
+    let (cols, rows) = (400, 150);
+    let line = "x".repeat(380);
+    let mut frames = String::new();
+    for n in 1..=FRAMES {
+        frames.push_str(&format!(r"\e[?2026h\e[Hframe {n} {line}\e[?2026l"));
+    }
+    let mut t = common::spawn_emit(
+        termlens::Terminal::builder()
+            .size(cols, rows)
+            // Four frames are kept.
+            .record_budget(4 * usize::from(cols) * usize::from(rows))
+            .timeout(Duration::from_secs(120)),
+        &["--wait", "--raw", &frames, "--raw", r"\e[H\e[KTHE END"],
+    )?;
+    let recorder = t.record();
+    t.send(termlens::Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    assert_eq!(t.screen().row_text(0).trim_end(), "THE END");
+    let recording = recorder.stop()?;
+    let taken = recording.len() as u64 + recording.dropped();
+    assert_eq!(taken, FRAMES as u64, "every frame was taken");
     Ok(())
 }

@@ -923,6 +923,16 @@ impl Screen {
         self
     }
 
+    /// The same with other counts of bells rung and flashed: those there are
+    /// by now, on a screen a terminal still shows inside a DEC 2026 update.
+    pub(crate) fn with_bells(mut self, (bells, visual_bells): (u64, u64)) -> Self {
+        if (self.state.bells, self.state.visual_bells) != (bells, visual_bells) {
+            let state = Arc::make_mut(&mut self.state);
+            (state.bells, state.visual_bells) = (bells, visual_bells);
+        }
+        self
+    }
+
     /// Number of columns (the screen's width).
     #[must_use]
     pub fn cols(&self) -> u16 {
@@ -1462,6 +1472,37 @@ impl Screen {
         &self.state.scrollback[row]
     }
 
+    /// The retained history's text, for a test to tell its rows apart by
+    /// where they are stored.
+    #[cfg(test)]
+    pub(crate) fn history_text(&self) -> &HistoryRows<Arc<str>> {
+        &self.state.scrollback
+    }
+
+    /// What this keeps in memory of the history and `later`, a later screen
+    /// of the same terminal, does not, as the number of cells that take as
+    /// much: a row's width where styles are retained, and two or three for
+    /// the text of 80 columns (#922).
+    pub(crate) fn history_beyond(&self, later: &Self) -> usize {
+        // The row's place in its chunk and the counts of its allocation,
+        // two words each.
+        let words = 4 * std::mem::size_of::<usize>();
+        let text = |row: &Arc<str>| (row.len() + words).div_ceil(std::mem::size_of::<Cell>());
+        let rows = self.state.scrollback.let_go_by(&later.state.scrollback);
+        let styled = match (&self.state.scrollback_cells, &later.state.scrollback_cells) {
+            (Some(rows), Some(later)) => rows.let_go_by(later).map(|row| row.len()).sum(),
+            _ => 0,
+        };
+        rows.map(text).sum::<usize>() + styled
+    }
+
+    /// How many rows have scrolled off the top of the main screen and are
+    /// not back on it, retained or not: what the note of a failed wait gives
+    /// (#955).
+    pub(crate) fn rows_scrolled_off(&self) -> u64 {
+        self.state.scrollback.scrolled_off()
+    }
+
     /// How many rows have scrolled off the top and are still retained.
     ///
     /// Zero when nothing has scrolled — or when the terminal was built with
@@ -1629,7 +1670,8 @@ impl Screen {
     /// and then scrolled away in the same burst can never succeed, and the
     /// screen embedded in the timeout will not show the text either. The
     /// timeout therefore says how many rows have scrolled off whenever any
-    /// have.
+    /// have, and how many of them are kept
+    /// ([`TerminalBuilder::scrollback`](crate::TerminalBuilder::scrollback)).
     ///
     /// The same trap one row lower: a line long enough to **wrap** is two
     /// rows here, and a needle spanning the wrap is not found even though a

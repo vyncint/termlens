@@ -1,5 +1,6 @@
-//! How many synchronized-update frames a stretch of output completes, read
-//! without feeding it to anything (#900).
+//! How many synchronized-update frames a stretch of output completes, and
+//! whether it ends the update that is open, read without feeding it to
+//! anything (#900, #918).
 //!
 //! The reader keeps the newest frames in a ring (`FRAME_HISTORY` in
 //! `terminal.rs`), and a frame the ring evicts before the read that
@@ -53,19 +54,26 @@ const DIGITS_2026: &[u8] = b"2026";
 /// starting where processing stops at a frame end: in ground state, with
 /// no update open.
 pub(super) fn frame_ends_ahead(bytes: &[u8]) -> u64 {
-    let mut scan = Scan {
-        state: State::Ground,
-        open: false,
-        plain: None,
-        digits: 0,
-        bang: false,
-        passing: PassingChar::default(),
-        ends: 0,
-    };
+    let mut scan = Scan::new(false);
     for &b in bytes {
         scan.step(b);
     }
     scan.ends
+}
+
+/// Whether the tracker ends the update that is open on `bytes`, with a frame
+/// or without, starting where processing stops at a Begin: in ground state. A
+/// `false` may be wrong, for the reasons above, and a `true` never is.
+pub(super) fn update_ends_in(bytes: &[u8]) -> bool {
+    let mut scan = Scan::new(true);
+    for &b in bytes {
+        scan.step(b);
+        if !scan.open {
+            // Ended for certain, or by something that may have.
+            break;
+        }
+    }
+    scan.ended
 }
 
 struct Scan {
@@ -83,10 +91,27 @@ struct Scan {
     bang: bool,
     /// The character arriving inside the escape that is open.
     passing: PassingChar,
+    /// How many updates a plain End has ended.
     ends: u64,
+    /// One known to be open has ended for certain: with a plain End, or
+    /// without a frame, by a hard reset.
+    ended: bool,
 }
 
 impl Scan {
+    fn new(open: bool) -> Self {
+        Self {
+            state: State::Ground,
+            open,
+            plain: None,
+            digits: 0,
+            bang: false,
+            passing: PassingChar::default(),
+            ends: 0,
+            ended: false,
+        }
+    }
+
     fn step(&mut self, b: u8) {
         self.state = match self.state {
             State::Ground => {
@@ -170,6 +195,7 @@ impl Scan {
             0x00..=0x1f | 0x7f..=0xff => State::Esc,
             // RIS ends any open update without a frame.
             b'c' => {
+                self.ended |= self.open;
                 self.open = false;
                 State::Ground
             }
@@ -184,6 +210,7 @@ impl Scan {
             b'l' if plain => {
                 if self.open {
                     self.ends += 1;
+                    self.ended = true;
                 }
                 self.open = false;
             }
@@ -198,7 +225,7 @@ impl Scan {
 
 #[cfg(test)]
 mod tests {
-    use super::frame_ends_ahead;
+    use super::{frame_ends_ahead, update_ends_in};
     use crate::emu::{Emulator, Stop, Vt100Emulator};
 
     /// The frame ends the emulator reports on `stream`, each with the
@@ -215,6 +242,57 @@ mod tests {
             }
         }
         ends
+    }
+
+    /// Where the emulator has read a Begin on `stream`, each with whether it
+    /// goes on to end that update, with a frame or without.
+    fn updates(stream: &[u8]) -> Vec<(usize, bool)> {
+        let mut emu = Vt100Emulator::new(6, 20, 0, 0, false);
+        let mut updates: Vec<(usize, bool)> = Vec::new();
+        for (at, &b) in stream.iter().enumerate() {
+            emu.process(&[b]);
+            if emu.updates_begun() > updates.len() as u64 {
+                updates.push((at + 1, false));
+            }
+            if let (false, Some((_, ended))) = (emu.in_sync_update(), updates.last_mut()) {
+                *ended = true;
+            }
+        }
+        updates
+    }
+
+    /// The update open at a Begin: whether the rest of the read ends it. A
+    /// hard reset does too. Not claimed there, 40,000 updates each ended by
+    /// one took a stillness wait 20 s on 300x100, a snapshot for each, where
+    /// they had taken 2.4 (#918).
+    #[test]
+    fn the_end_of_the_open_update_is_seen_ahead() {
+        for (rest, ends) in [
+            ("frame\x1b[?2026l", true),
+            ("frame\x1b[2J\x1b[?25h\x1b[?2026lmore", true),
+            ("\x1b[?2026h\x1b[?2026l", true),
+            ("x\x1bcmore", true),
+            ("\x1b]0;title\x1bcmore", true),
+            ("frame", false),
+            ("frame\x1b[?2026", false),
+            ("frame\x1b", false),
+            ("frame\x1b]0;c", false),
+            ("frame\x1b[c\x1b[!p", false),
+        ] {
+            let stream = format!("\x1b[?2026h{rest}");
+            assert_eq!(updates(stream.as_bytes()), [(8, ends)], "{rest:?}");
+            assert_eq!(update_ends_in(rest.as_bytes()), ends, "{rest:?}");
+        }
+        // Ended in a spelling it does not read, which it does not claim,
+        // whatever ends the updates after it.
+        for rest in [
+            "x\x1b[?2026;25l\x1b[?2026hy\x1b[?2026l",
+            "x\x1b[?2026;25l\x1b[?2026hy\x1bc",
+        ] {
+            let stream = format!("\x1b[?2026h{rest}");
+            assert_eq!(updates(stream.as_bytes())[0], (8, true), "{rest:?}");
+            assert!(!update_ends_in(rest.as_bytes()), "{rest:?}");
+        }
     }
 
     #[test]
@@ -275,7 +353,8 @@ mod tests {
 
     /// The bound holds on any stream: from every frame end, the frames
     /// counted ahead are never more than the frames the emulator goes on
-    /// to complete.
+    /// to complete; and from every Begin, an end is seen ahead only where
+    /// the emulator goes on to end that update.
     #[test]
     fn the_count_never_exceeds_the_frames_completed() {
         const PIECES: &[&str] = &[
@@ -347,6 +426,12 @@ mod tests {
                 "{stream:?}: counted more frames than {}",
                 ends.len()
             );
+            for (at, ended) in updates(bytes) {
+                assert!(
+                    ended || !update_ends_in(&bytes[at..]),
+                    "{stream:?}: the update begun by byte {at} never ends"
+                );
+            }
             for (done, &at) in ends.iter().enumerate() {
                 let later = (ends.len() - done - 1) as u64;
                 assert!(

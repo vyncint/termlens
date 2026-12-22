@@ -494,8 +494,6 @@ fn one_frame_cannot_satisfy_two_waits() -> termlens::Result<()> {
     Ok(())
 }
 
-/// The burst is observable in emission order, which means out of order it
-/// is *not*: a frame already returned is behind the cursor.
 /// A timeout after a burst longer than the bound says how many frames left
 /// the ring unseen: "20 complete frames observed" alone reads as twenty
 /// frames the predicate rejected, when only the newest eight were offered
@@ -536,6 +534,108 @@ fn a_timeout_after_a_long_burst_says_how_many_frames_were_dropped() -> termlens:
     Ok(())
 }
 
+/// Those are the frames no wait was offered. One that timed out was offered
+/// frames too, without returning any, and the next counted them as gone
+/// "before a wait could see them", from the last frame returned (#953).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
+fn a_timeout_counts_only_the_frames_no_wait_was_offered() -> termlens::Result<()> {
+    /// Once `shown` is up: how many frames a wait that takes none is
+    /// offered, and the first line of its error.
+    fn offered(t: &mut Terminal, shown: &str) -> termlens::Result<(usize, String)> {
+        t.wait_until(|s| s.contains(shown))?;
+        let mut frames = std::collections::BTreeSet::new();
+        let err = t
+            .wait_frame_for(
+                |s| {
+                    frames.insert(s.row_text(0));
+                    false
+                },
+                Duration::from_millis(200),
+            )
+            .unwrap_err()
+            .to_string();
+        let line = err.lines().next().unwrap_or_default().to_owned();
+        Ok((frames.len(), line))
+    }
+    let burst = |frames: std::ops::RangeInclusive<u32>| -> String {
+        frames
+            .map(|n| format!(r"\e[?2026h\e[HFRAME {n:02}\e[?2026l"))
+            .collect()
+    };
+    let mut t = emit(
+        Terminal::builder().timeout(Duration::from_secs(30)),
+        &[
+            "--raw",
+            &burst(1..=8),
+            "--wait",
+            "--raw",
+            &burst(9..=16),
+            "--wait",
+            "--raw",
+            &burst(17..=36),
+            "--wait",
+            "--raw",
+            &burst(37..=38),
+            "--wait",
+            "--raw",
+            &burst(39..=58),
+            "--wait",
+        ],
+    )?;
+
+    // Sixteen frames in two bursts, each offered to a wait in time.
+    let (frames, line) = offered(&mut t, "FRAME 08")?;
+    assert_eq!(frames, 8, "{line}");
+    assert!(line.ends_with("(8 complete frames observed)"), "{line}");
+    t.send(Key::Enter)?;
+    let (frames, line) = offered(&mut t, "FRAME 16")?;
+    assert_eq!(frames, 8, "{line}");
+    assert!(line.ends_with("(16 complete frames observed)"), "{line}");
+
+    // Twenty in one: twelve of them no wait can be offered, and the next
+    // timeout says so again, since what it waits for may have been there.
+    t.send(Key::Enter)?;
+    for _ in 0..2 {
+        let (frames, line) = offered(&mut t, "FRAME 36")?;
+        assert_eq!(frames, 8, "{line}");
+        assert!(
+            line.contains("(36 complete frames observed; 12 of them left the ring"),
+            "{line}"
+        );
+    }
+
+    // A resize puts them behind the cursor, and so does a frame returned.
+    t.resize(100, 30)?;
+    t.send(Key::Enter)?;
+    let (frames, line) = offered(&mut t, "FRAME 38")?;
+    assert_eq!(frames, 2, "{line}");
+    assert!(
+        line.ends_with("(2 complete frames since the resize to 100x30, 38 in total)"),
+        "{line}"
+    );
+    t.send(Key::Enter)?;
+    let (frames, line) = offered(&mut t, "FRAME 58")?;
+    assert_eq!(frames, 8, "{line}");
+    assert!(
+        line.contains("58 in total; 12 of them left the ring"),
+        "{line}"
+    );
+    t.wait_frame(|s| s.contains("FRAME 52"))?;
+    let (frames, line) = offered(&mut t, "FRAME 58")?;
+    assert_eq!(frames, 6, "{line}");
+    assert!(
+        line.ends_with("(6 complete frames since the last one returned, 58 in total)"),
+        "{line}"
+    );
+    Ok(())
+}
+
+/// The burst is observable in emission order, which means out of order it
+/// is *not*: a frame already returned is behind the cursor.
 #[test]
 #[cfg_attr(
     windows,

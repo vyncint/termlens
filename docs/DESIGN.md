@@ -34,11 +34,25 @@ child.
 **The reader thread** is the linchpin. It drains the PTY *continuously*, not
 just inside `wait_*` calls, so a chatty program can never fill the kernel
 PTY buffer and deadlock, and no output is lost "between" waits. It owns
-nothing but a reader handle and the shared `Monitor<EmuState>` (mutex +
-condvar): every chunk is fed to the emulator under the lock, then waiters
-are notified. On EOF (child exited and released the terminal — reported as
-0-read on macOS, EIO on Linux) it sets the `eof` flag and exits. It is
-never joined: a grandchild holding the PTY open must not hang `Drop`.
+nothing but a duplicate of the master and the shared `Monitor<EmuState>`
+(the state's mutex, and who waits for it): every chunk is fed to the
+emulator under the lock, then waiters are notified. On EOF (child exited and
+released the terminal — reported as 0-read on macOS, EIO on Linux) it sets
+the `eof` flag and exits. It is never joined: nothing it is in the middle of
+may hang `Drop`.
+
+It ends with the terminal too, whoever still has the PTY open. A `read(2)`
+already asleep cannot be ended from outside, so on Unix the thread waits for
+output in `poll(2)` (`select(2)` on macOS) and looks every 50 ms whether the
+terminal was dropped; if so it takes in what is there, no more than a PTY
+holds, and exits, and the writer thread after it (`output.rs`). It used to
+sleep in the read, and a helper that had left the program's group with
+`setsid` and kept its terminal then kept two threads, two descriptors and the
+PTY for as long as it ran, and a core busy if it wrote on (#917). For the same
+reason no read is made to find the end of the output where `poll` tells it, a
+hang-up with nothing left to read, found twice in a row: a program can let go
+of its terminal and open it again, and if it does so in between, that read
+sleeps until it writes.
 
 ### The reader answers queries
 
@@ -449,7 +463,8 @@ creates it without `PSEUDOCONSOLE_PASSTHROUGH_MODE`. Measured with
 - **Child exit is not EOF.** The output pipe stays open until the console is
   closed, whoever has exited. Every liveness decision reads EOF off the
   master on Unix, so on Windows the reaped child plus the drain grace is the
-  signal instead (`EXIT_CLOSES_THE_TERMINAL`, `ExitWatch`).
+  signal instead, once the reader has caught up with the output
+  (`EXIT_CLOSES_THE_TERMINAL`, `ExitWatch`).
 
 Each test a row above makes impossible is `#[cfg_attr(windows, ignore)]`
 with that row as its reason; `docs/LIMITATIONS.md` carries the user-facing
@@ -469,6 +484,28 @@ force its deadline on the whole suite. There
 is deliberately no unbounded wait: a hung TUI in CI must produce a readable
 failure, not a 6-hour job timeout. On expiry the error **embeds the full
 screen dump** — a CI log alone answers "what was the app showing?".
+
+A wait looks at its deadline under the state lock, the one the reader
+applies output under, and `screen()`, `resize` and a send take it too. The
+reader takes it again as soon as it has read more, and a `Mutex` is not
+fair: the thread that just let go of it wins against one asleep on it. An
+application that kept the reader busy, on a 300x100 grid in a debug build
+with a hundred small updates a second, kept a one-second wait for up to
+fourteen (#910). So the monitor (`wait.rs`) counts the threads that want the
+state, the ones a change has just woken included, and the reader lets them
+have it first. It stands back for 5 ms at first, since a machine too busy
+to run them by then still needs its PTY drained, and for longer, up to
+80 ms, each time it has passed them over. The hand-over costs a flood of
+output 3 to 7% in a release build.
+
+A predicate runs with that lock held, so nothing one can reach may take it.
+A `Recorder` can be reached, since a test may end the recording with the
+screen it waited for, and it took the lock to leave the terminal: such a
+wait hung past every deadline (#914). A recording has a lock of its own,
+which the reader takes with the state's held and never the other way
+round, and with the frames it keeps what `stop` says of a recording that
+has none. The terminal holds it weakly, so it is gone when the `Recorder`
+is.
 
 - `wait_until(pred)` — re-evaluates `pred` on a fresh snapshot whenever the
   reader delivers bytes (condvar notification), with a 50ms poll cap as a
@@ -490,8 +527,9 @@ screen dump** — a CI log alone answers "what was the app showing?".
   evaluates every screen it stops on, and the last before its deadline.
   Fails fast with `Error::Eof` the moment the PTY closes while `pred` is
   false: more waiting can never succeed. When rows
-  have scrolled into history, both errors say how many and point at
-  `full_text` — a content predicate cannot see them and neither can the
+  have scrolled off the top, both errors say how many, and how many of them
+  the history kept (#955), and point at `full_text`, or at `scrollback(n)`
+  for the rest — a content predicate cannot see them and neither can the
   embedded screen, so text printed and then scrolled away in one burst
   otherwise reads as text the application never printed. The note is
   conditional on purpose: the predicate is an arbitrary closure, so the
@@ -561,22 +599,9 @@ screen dump** — a CI log alone answers "what was the app showing?".
   **This is a heuristic**: silence is evidence of a finished render, not
   proof. Prefer `wait_until` on visible content, or `wait_frame` where the
   app uses synchronized output.
-- `wait_stable(quiet)` — resolves when the **picture** has not changed for
-  `quiet` — no cell, cursor or size differs between snapshots — under the
-  same mid-sequence and open-update conditions as `wait_idle`, and returns
-  the screen that held still. One kind of update does not hold it: one
-  begun in the last read, which completed a frame of the picture that held
-  still, once a later read than the first such the wait found has done the
-  same. An application repainting one picture in updates without a pause
-  is inside one at almost every read end, and the wait, which settled only
-  where it found the stream between two, timed out on it; inside an update
-  a terminal shows the last frame, and the screen returned shows that
-  frame's picture. An update left open, never ended or drawn across
-  several reads, holds it as before: no later read completes a frame. The
-  later read is what tells the two apart: without it, an update left open
-  after a run of frames, begun in the read that ended the last, settled a
-  300x300 wait in one run of five. What resets the clock is the
-  difference:
+- `wait_stable(quiet)` — resolves when the **picture on display** has not
+  changed for `quiet`, no cell, cursor or size, and returns the screen that
+  held still. What resets the clock is the difference:
   bytes for `wait_idle`, changes here. A bell, a cell rewritten with the
   glyph already in it, a query answered — output that changes nothing —
   keeps `wait_idle` from ever seeing silence and is invisible here.
@@ -594,38 +619,93 @@ screen dump** — a CI log alone answers "what was the app showing?".
   still settle. `wait_idle` does not count as silent while the reader
   holds any. Snapshots are spaced as `wait_until`'s evaluations are, once
   one costs 5 ms or more, so a paint of a large grid can be waited
-  through. Between two snapshots the reader watches for change (#899):
-  each look keeps a copy of the picture, every row as vt100 renders it
-  and a few rows cell by cell, and at the end of every read outside an
-  open synchronized update the reader compares the live picture with it.
-  A difference marks the next look changed even when that look finds the
-  picture as it was, so a picture that changes and changes back between
-  snapshots no longer reads as still, while a repaint of the same picture
-  compares equal and settles. A row renders from its own cells, without
-  the wrap carried from the row above, so an unchanged picture never
-  compares different. Every read compares the size, the cursor, and,
-  cell by cell, the cursor's row and the last rows a change was found
-  in. The whole picture, up to the first row that differs, is compared
-  only once three times what the last whole comparison cost has passed,
-  so comparing takes at most a quarter of the reader's time. A look that
-  found the picture changing copies every row only at the first whole
-  comparison after it, if the cheap one has found nothing by then: in
-  output that changes at every read, a paint, the cheap comparison finds
-  the next change first, and copying the whole grid at every look slowed
-  a settle through a 1000x1000 paint by a fifth. Compared at
-  every read, a 300x300 grid in a debug build slowed the reader until
-  its reads of output that never pauses were all full, all one length,
-  and all ended inside the same escape sequence, so the wait never found
-  the stream outside one. A change made and undone within one read, or away from the rows
-  compared at every read and between two whole comparisons, is not seen
-  (LIMITATIONS).
+  through.
+
+  What is on display is not always the grid. While a DEC 2026 update is
+  open a terminal shows the screen from before it began, and that is what
+  the wait looks at, compares and returns (#918). An application that
+  repaints without a pause is inside one at almost any moment, and where
+  an update is several reads long the grid is half painted at nearly every
+  look: judged by it, a 120x200 screen repainted sixty times a second never
+  settled. The emulator stops at each Begin, and while a wait watches, the
+  reader keeps the screen of that moment: the last frame, where nothing was
+  drawn since, or a snapshot, unless the same read ends the update too. The
+  bells rung inside it are counted on that screen, as no terminal holds
+  them back. To settle inside an update the wait must have seen the
+  application go on ending them, with a frame completed since the picture
+  was first found still for long enough. One begun before that and never
+  ended looks exactly like the next of them until no frame follows, and is
+  waited for until the deadline. A timeout, here and in `wait_idle`, blames
+  an open update only if it may be such a one: open for `quiet`, or with no
+  update ended since the wait began.
+
+  Between two snapshots the reader watches for change (#899). Each look
+  leaves it a copy of the picture, every row as vt100 renders it and a few
+  rows cell by cell, and before it applies more output the reader compares
+  what has been on display until then with it. A picture that changes and
+  changes back between two looks is seen that way, while a repaint of the
+  same one compares equal. But most ends of a read are the middle of a
+  larger repaint, since one gives no more than the PTY holds, 4,095 bytes
+  on Linux, and a wait that took each for a change never settled on an
+  unchanging screen of 120x40 redrawn on a timer (#909). So there are two
+  kinds (`stillness.rs`). Where the application *paused*, nothing having
+  come for 2 ms, or for a moment behind a query whose reply it may be
+  waiting for, it has left on display what is there, and another picture is
+  a change. Anywhere else another may be the first part of a repaint, or
+  one of two pictures in turn, faster than there is ever a pause. The
+  pauses tell which. The picture has held still if no other was there for
+  `quiet`, or if its pauses make up seven tenths of the time from the first
+  of them, `quiet` or longer, to the end of the last. Two pictures in equal
+  turns never reach that, even if the reader misses every pause of the
+  other: two turns of one and one of the other between them are two thirds,
+  and more turns are less.
+
+  How long the application paused must not depend on the reader. So while
+  a wait watches, it takes in all there is, up to 64 KB, before it applies
+  any of it, and again (`poll`, with no time to wait) behind every 512
+  bytes it applies and every look that held it up (`intake.rs`). Each piece
+  of output is then known to have come after the last time there was none,
+  however long it lay there before it was applied. Asked for only once a
+  whole read was applied, a picture shown for 6 ms was missed in a debug
+  build at 120x40, and the wait settled on the one before it. Windows reads
+  a pipe that cannot be asked, and there a
+  pause is a read that had to wait for as long. After a pause the whole
+  picture is compared. In the middle of output only the size, the cursor
+  and, cell by cell, the cursor's row and the last rows a change was found
+  in are, and the whole, up to the first row that differs, once three times
+  what the last whole comparison cost has passed. Compared at every read, a
+  300x300 grid in a debug build slowed the reader until its reads of output
+  that never pauses were all full, all one length, and all ended inside the
+  same escape sequence, so the wait never found the stream outside one. A
+  row renders from its own cells, without the wrap carried from the row
+  above, so an unchanged picture never compares different. A frame
+  completed and replaced within one read is not compared, whether or not a
+  recorder has it built (#926). What the watch does not see is in
+  LIMITATIONS.
 - `snapshot_after(pred)` — `wait_until(pred)`, then `wait_stable` with a
   fixed 100ms window, returning the settled screen: rules 1–3 below as one
   call, for the common case of "wait for the app to show X, then snapshot
   the whole screen". Both halves run under the deadline, each on its own.
 - `wait_exit()` — polls `try_wait` on a capped backoff ladder (1→20ms),
-  then grace-drains the PTY (≤500ms) so the final screen is complete
-  before returning. Idempotent via a cached status.
+  then waits until the screen shows all that the child wrote. EOF says so,
+  right after the exit where nothing else has the PTY open. A descendant
+  that does holds it back, and gets 500ms (`DRAIN_GRACE`) for output of its
+  own. After that the wait lasts, up to its deadline, until the reader has
+  once caught up with the PTY: all the child wrote is in there by the time
+  it is reaped. The grace alone returned the screen of some moment before
+  the end where the reader was further behind, as it is by seconds with many
+  frames on a large grid in a debug build (#921). The reader says that it
+  takes bytes in before it does, so bytes that are neither in the PTY, which
+  `poll` tells, nor held are on the screen. On Windows nothing tells what is
+  in the PTY. There the reader has caught up once nothing has come for 50 ms,
+  or once two of its reads that far apart have come back with room to spare:
+  conhost draws some sixty times a second, so by then it has drawn what the
+  child wrote last.
+  A descendant that writes on and on never lets it, so the wait also ends
+  once as much has been applied as can have been written by the reap: what
+  the reader had taken in, and what a PTY and one read hold (`on_its_way`).
+  Where the deadline cuts it short, the next call goes on waiting. Idempotent
+  via a cached status.
 
 `Drop` kills + reaps the child unconditionally (unless already reaped):
 tests never leak zombies, including on panic. A child the kernel reaped,
@@ -704,7 +784,7 @@ matching a way of waiting:
 | you waited with | use |
 |---|---|
 | `wait_frame` | the `Screen` it returns — the matched frame, complete by construction |
-| `wait_until` | `wait_idle` or `wait_stable` after it (neither settles while an update is open, but for `wait_stable` inside one begun as a frame of the still picture ended: use the `Screen` it returns), then `screen()` |
+| `wait_until` | `wait_stable` after it, and the `Screen` it returns: inside an open update that is the screen from before it, as a terminal shows; or `wait_idle`, which does not return inside one, then `screen()` |
 | `snapshot_after` | the `Screen` it returns — predicate, then stillness, in one call |
 | neither | a predicate naming the last thing the app paints, so its truth implies the repaint finished |
 
@@ -907,6 +987,25 @@ resize had left narrow (#671). Now each row is read once, whole. Measured
 on 50,000 lines through an 80x24 screen, release build, end to end: 40 ms
 with retention off and 84 ms with the default 1,000-row history, which
 re-reading the window had taken to 90 ms.
+
+That count also says how many rows have scrolled off in all, which the note
+of a failed wait gives beside the number kept (#955). `RowLog` adds up the
+rows it drops at the bound and those vt100 had dropped before they could be
+copied, every one with `scrollback(0)`, and a `Screen` carries the sum with
+its history. A row that a taller screen pulls back leaves the count, being on
+the screen again. ED 3 and RIS take nothing from it, as they take nothing
+from the copy, and rows that scroll off the alternate screen are never in it,
+since no history is kept of that.
+
+A recording is a snapshot for every frame, each with the history as it
+stood, so a row the terminal has dropped lasts for as long as a frame has
+it. The rows that only the frames still hold count against `record_budget`
+with the frames' cells, as the cells that take as much memory (#922): a row
+of 80 columns is 80 cells where styles are kept, 4 to 6 KB, and two or three
+as text, 0.1 KB. That is found at each frame without a look at the rest of
+the history: the log counts the rows it lets go of (`RowLog`), a row that has
+left never comes back, and so the rows let go of since the last frame are
+those that no later frame can have.
 
 History is text unless the builder asks for styles (`scrollback_styles`),
 in which case the scrolled rows are captured as cells too and the shadow
