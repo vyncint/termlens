@@ -17,6 +17,15 @@ reads that marker.
 
 ## [Unreleased]
 
+### Fixed
+
+- A panic over a wrong argument names the line that made the call, not a
+  line inside termlens: `send` and `send_after` with a key that has no
+  encoding, `Screen::row_text` with a row off the screen, `rect_text` and
+  `mask_rect` with a backwards range, and `mask_matching` and
+  `mask_matches` with a fill that is not one column wide. `send` and
+  `send_after` now document their panic. (#999)
+
 ## [0.11.16] - 2026-12-23
 
 ### Changed
