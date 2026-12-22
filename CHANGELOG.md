@@ -17,6 +17,16 @@ reads that marker.
 
 ## [Unreleased]
 
+### Added
+
+- The documentation now shows the two `Cargo.toml` lines that lift the
+  large-screen limits of debug builds without running tests with
+  `--release` — `[profile.dev.package.termlens]` and
+  `[profile.dev.package.vt100]`, each with `opt-level = 3`, in the
+  workspace root: in `docs/LIMITATIONS.md` beside the limits they lift,
+  in the README under "Waiting without flakes", in the rustdoc of
+  `TerminalBuilder::size`, and in `skills/termlens/SKILL.md`. (#981)
+
 ## [0.11.15] - 2026-12-22
 
 The release after 0.11.12: there is no 0.11.13 and no 0.11.14.

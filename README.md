@@ -158,6 +158,24 @@ The three rules for race-free waits — one predicate per instant, wait on
 the last thing painted, settle before whole-screen snapshots — are
 [docs/DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md) §2.
 
+On a large screen, `wait_stable` and its siblings have limits in a debug
+build that a release build does not — a repaint that keeps the reader
+busy may not settle, and a picture shown briefly between longer showings
+of another may be missed ([docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md)
+has the figures). A project need not run its tests with `--release` to
+lift them: Cargo can optimize single dependencies, in the `Cargo.toml`
+of the workspace root —
+
+```toml
+[profile.dev.package.termlens]
+opt-level = 3
+[profile.dev.package.vt100]
+opt-level = 3
+```
+
+This holds for `cargo test` too, whose profile inherits from `dev`, and
+the project's own code stays unoptimized.
+
 ## Snapshots that survive volatile content
 
 A clock in the title bar or a PID in the status line would break a snapshot
