@@ -17,6 +17,31 @@ reads that marker.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `GraphicsTransmission` is `#[non_exhaustive]`, like
+  `GraphicsProtocol`, `GraphicsAction` and `GraphicsFormat` (#984). It came
+  later than the three (#429) and missed the attribute, so a kitty
+  transmission medium kitty added would have broken every exhaustive
+  `match` on it without a minor release noticing. A `match` outside the
+  crate now needs a `_` arm; none of the 21 public projects using termlens
+  (2026-12-22) matches on it, and a `match` inside the crate needs
+  nothing.
+
+  Its JSON spelling follows the other three at the same time: they carry
+  `rename_all = "snake_case"` and `GraphicsTransmission` did not, so a
+  payload was written with `"transmission":"File"` where every neighbouring
+  enum wrote lowercase. It now writes `"file"`, `"temp_file"` and
+  `"shared_memory"`, and the spellings 0.11 wrote still read through serde
+  aliases on all five variants, so a payload 0.11 wrote reads as it
+  always did.
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `match transmission { GraphicsTransmission::Direct => …, GraphicsTransmission::File => …, GraphicsTransmission::TempFile => …, GraphicsTransmission::SharedMemory => …, GraphicsTransmission::Other(v) => … }` | add a `_` arm (the variant list can grow in a minor release) |
+  | `"transmission":"File"` in a stored payload document | reads unchanged; new documents write `"file"` |
+  | `"transmission":"TempFile"` / `"SharedMemory"` | reads unchanged; new documents write `"temp_file"` / `"shared_memory"` |
+
 ## [0.11.15] - 2026-12-22
 
 The release after 0.11.12: there is no 0.11.13 and no 0.11.14.
