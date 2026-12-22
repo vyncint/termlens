@@ -402,6 +402,13 @@ impl PtyInput for PtyWriter {
     }
 }
 
+/// How long ago, at least, the application may last have read its input and
+/// still count as reading it ([`InputFlow::reading`]). One that slept for
+/// 20 ms between two reads left up to 340 ms between them on an idle macOS
+/// runner, whose sleeps took 50 to 115 ms in the median. With 100 allowed,
+/// one wait in ten said that it was not reading its input.
+const LATELY: Duration = Duration::from_millis(500);
+
 /// How the input gets into the terminal, as the writer thread sees it. A
 /// send that gives up, and a wait that finds replies undelivered, say from
 /// this what became of the input.
@@ -2311,7 +2318,7 @@ impl EmuState {
         };
         if undelivered == 0 {
             String::new()
-        } else if waiting > 0 && self.flow.reading(ACK_FLOOR).is_some() {
+        } else if waiting > 0 && self.flow.reading(LATELY).is_some() {
             let wait = if waiting == 1 { "waits" } else { "wait" };
             let dropped = match self.replies_dropped {
                 0 => String::new(),
@@ -5253,7 +5260,9 @@ impl Terminal {
                 } else {
                     String::new()
                 };
-                Err(match self.flow.reading((waited / 4).max(ACK_FLOOR)) {
+                // Not from before the send, where its deadline is short.
+                let lately = (waited / 4).max(LATELY.min(waited));
+                Err(match self.flow.reading(lately) {
                     Some(ago) => still_going_in(written, bytes.len(), &ahead, waited, ago),
                     None => format!(
                         "the application is not reading its input, and the PTY buffer is \
@@ -8862,14 +8871,16 @@ mod tests {
     /// The application counts as reading for twice as long as its last read
     /// took to make room, or for as long as the caller calls late (#919): one
     /// that takes a byte every millisecond makes room every half second, and
-    /// a deadline of a second leaves a window of a quarter.
+    /// may be late for the next. So may one that slept for 30 ms and then for
+    /// 340, as a macOS runner makes of 20 and 20.
     #[test]
     fn a_slow_reader_counts_as_reading_until_its_next_read_is_overdue() {
-        let lately = Duration::from_millis(250);
+        let lately = super::LATELY;
         let flow = super::InputFlow::default();
         assert_eq!(flow.reading(lately), None, "never seen to read");
         for (ago, took, reading) in [
             (100, 1, true),
+            (340, 30, true),
             (2_000, 1, false),
             (2_000, 1_500, true),
             (4_000, 1_500, false),

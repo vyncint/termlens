@@ -201,10 +201,12 @@ slowly, at any deadline of 150 ms or less (#919).
   says only that the input was still going in, and how much went.
 
 The application counts as reading for a quarter of the deadline after it
-was seen to, or for twice as long as that read took to make room, whichever
-is longer. The send then says that it reads more slowly than the deadline
-allows, how many of its bytes were written and, when none were, how many are
-queued ahead of them.
+was seen to, for twice as long as that read took to make room, or for half a
+second (no longer than the send waited), whichever is longest. An idle macOS
+runner left up to 340 ms between two reads of an application that sleeps for
+20 ms after each. The send then says that it reads more slowly than the
+deadline allows, how many of its bytes were written and, when none were, how
+many are queued ahead of them.
 
 The thread writes through a duplicate of the master, so that the PTY
 layer's own writer can stay with the terminal and close under the
@@ -259,8 +261,8 @@ A discard is now rare, which moves the diagnosis: an application that
 genuinely never reads leaves its answers *stuck in a blocked write* rather
 than dropped, so both are counted — a lock-free pending count the writer
 clears only once bytes are actually out — and the next wait's error names the
-total. An application seen to read in the last tenth of a second is not
-said to be one that does not: its replies wait behind input it is still
+total. An application seen to read in the last half second is not said to
+be one that does not: its replies wait behind input it is still
 reading, such as the rest of a send that gave up, and the error says that
 (#942).
 

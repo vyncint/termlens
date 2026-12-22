@@ -445,19 +445,24 @@ fn a_reply_behind_a_slow_send_does_not_say_the_application_stopped_reading() -> 
     t.send_str(&"x".repeat(300_000))
         .expect_err("a second is enough for a fifth of it");
     t.wait_until_for(|s| s.contains("asked"), Duration::from_secs(10))?;
-    let wait = t
-        .wait_until_for(|s| s.contains("never"), Duration::from_millis(500))
-        .expect_err("the predicate can never hold")
-        .to_string();
-    assert!(
-        wait.contains(
+    // One that a busy machine keeps from reading for half a second is not
+    // told from one that has stopped, so it has a few tries.
+    let mut said = Vec::new();
+    for _ in 0..3 {
+        let wait = t
+            .wait_until_for(|s| s.contains("never"), Duration::from_millis(500))
+            .expect_err("the predicate can never hold")
+            .to_string();
+        if wait.contains(
             "the application is still reading the input sent to it \
-             (1 terminal reply waits behind what it has not read yet)"
-        ),
-        "{wait}"
-    );
-    assert!(!wait.contains("not reading its input"), "{wait}");
-    Ok(())
+             (1 terminal reply waits behind what it has not read yet)",
+        ) {
+            assert!(!wait.contains("not reading its input"), "{wait}");
+            return Ok(());
+        }
+        said.push(wait);
+    }
+    panic!("no wait said that the application reads: {said:#?}");
 }
 
 /// An application that asks and never reads the answers is still named as
