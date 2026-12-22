@@ -712,6 +712,40 @@ fn signal_after_reap_is_a_typed_error_not_a_stray_kill() {
     );
 }
 
+/// A signal to a program that has exited by itself is refused before
+/// anything has waited for the exit, too (#925). The program is a zombie
+/// then, and `kill(2)` succeeds and does nothing, so `signal` said `Ok`: a
+/// test of a clean shutdown passed for a program that had quit on its own,
+/// with no handler at all.
+#[test]
+#[cfg(unix)]
+fn a_signal_to_a_program_that_already_exited_is_refused() -> termlens::Result<()> {
+    let mut t = emit(&["up", "--exit", "0"])?;
+    match t.wait_until(|_| false) {
+        Err(Error::Eof { .. }) => {}
+        other => panic!("the program exits, and the terminal closes: {other:?}"),
+    }
+    // The terminal closes a moment before the program is a zombie, and until
+    // then a signal is rightly delivered.
+    let start = Instant::now();
+    let err = loop {
+        match t.signal(Signal::Term) {
+            Err(err) => break err,
+            Ok(()) => assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "a signal to a program that exited long ago is said to be delivered"
+            ),
+        }
+        std::thread::yield_now();
+    };
+    assert!(matches!(err, Error::Input(_)), "got: {err}");
+    assert!(err.to_string().contains("already exited"), "{err}");
+    // The refusal took nothing: the exit is still there to be waited for.
+    let status = t.wait_exit()?;
+    assert_eq!(status.code(), Some(0), "status: {status}");
+    Ok(())
+}
+
 #[test]
 fn wait_until_for_overrides_the_default_timeout_upward() -> termlens::Result<()> {
     // Builder default far below the app's readiness; only the per-call

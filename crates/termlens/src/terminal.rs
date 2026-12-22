@@ -6270,9 +6270,12 @@ impl Terminal {
     ///
     /// # Errors
     ///
-    /// [`Error::Input`] when the child has already been reaped (its pid may
-    /// have been reused — signaling it would be misdirected) or reports no
-    /// pid; [`Error::Io`] when `kill(2)` itself fails.
+    /// [`Error::Input`] when the child has already exited, or reports no
+    /// pid; [`Error::Io`] when `kill(2)` itself fails. A signal does nothing
+    /// to a child that has exited, and reported as delivered it let a test
+    /// of a clean shutdown pass for a program that had quit by itself
+    /// before (#925). Once the child is reaped, its pid may be another
+    /// process's too.
     #[cfg(unix)]
     pub fn signal(&mut self, signal: Signal) -> Result<()> {
         if let Some(status) = &self.exit_status {
@@ -6281,8 +6284,19 @@ impl Terminal {
                 self.command_desc
             )));
         }
+        // Asked, and not reaped: its status is `wait_exit`'s to report, and
+        // its zombie holds its group's id for `Drop`.
         if !self.reaped_elsewhere {
-            self.reaped_elsewhere = self.pid().is_some_and(gone_unwaited);
+            match self.pid().map(child_state) {
+                Some(ChildState::Exited) => {
+                    return Err(Error::Input(format!(
+                        "cannot deliver {signal:?} to `{}`: it already exited (wait_exit \
+                         has its status)",
+                        self.command_desc
+                    )))
+                }
+                state => self.reaped_elsewhere = state == Some(ChildState::Gone),
+            }
         }
         if self.reaped_elsewhere {
             return Err(Error::Input(format!(
@@ -6827,13 +6841,6 @@ fn child_state(pid: u32) -> ChildState {
         // Nothing says it is gone, so it is taken as running, as before.
         ChildState::Running
     }
-}
-
-/// Whether `pid`, our own child that no wait of ours has reaped, is gone all
-/// the same.
-#[cfg(unix)]
-fn gone_unwaited(pid: u32) -> bool {
-    child_state(pid) == ChildState::Gone
 }
 
 /// Who took the child's status, as best this process can tell.

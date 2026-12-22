@@ -144,6 +144,12 @@ reads that marker.
   a screen now times out saying the screen did not hold still: wait on
   what the application shows with `wait_until`, or on frames with
   `wait_frame`. (#899)
+- `signal` fails with `Error::Input` for a program that has already
+  exited, as it did once `wait_exit` had returned, and as `send` and
+  `resize` do. It said `Ok` and did nothing, so a test of a clean shutdown
+  passed for a program that had quit by itself before the signal, whether
+  or not it handles one. A test that signals a program which may have
+  ended should expect the error, or call `wait_exit` instead. (#925)
 
 ### Fixed
 
