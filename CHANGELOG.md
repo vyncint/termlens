@@ -277,6 +277,12 @@ reads that marker.
   and not at all without them. It said such a PNG never moves the cursor.
   kitty reads the size from the file, so the two agree only where the keys
   match it. (#968)
+- The `regex` methods fold a pattern in verbose mode (`(?x)`) to NFC
+  however it is laid out. With white space or a comment between a letter
+  and its accent, as in `(?x) caf e \u{301}`, the match still wants one
+  right after the other, but the pattern was used as written and matched
+  nothing on a row reading `café`. Korean letters written apart had the
+  same trouble. (#960)
 
 ## [0.11.12] - 2026-12-06
 
