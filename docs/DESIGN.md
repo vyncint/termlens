@@ -344,8 +344,14 @@ it with `std::process::Command`:
   are looked up in the working directory alone. Any other relative name is
   searched for along the child's `PATH`, each entry taken from the working
   directory. A candidate must pass `access(X_OK)` and must not be a
-  directory. `argv[0]` is the name as given. A working directory that is
-  not a directory gives way to the child's `HOME`, as in portable-pty.
+  directory. `argv[0]` is the name as given.
+- **The working directory** is the test process's unless the builder names
+  one, and a child is never started anywhere else. portable-pty gives way
+  to the child's `HOME` when the directory it is handed is not there; here
+  that is an error, on every platform, also for one deleted since the
+  builder looked. The test process's own directory can be deleted while it
+  is in it. It has no name then, and is handed over as `.`, so the child
+  inherits it as `std::process::Command`'s does (#935).
 - **The environment** is the same: the inherited one unless `env_clear`,
   less `COLUMNS` and `LINES` (§5), plus the `SHELL` that portable-pty fills
   in from the login shell when the process has none, then termlens's pins
@@ -381,14 +387,12 @@ millisecond longer on Linux. On a machine whose security software inspects
 every exec, it is held for the length of that inspection.
 
 The slave is opened by name (`tty_name`, `O_NOCTTY`), because portable-pty
-does not expose its own handle. Four cases still go to portable-pty
+does not expose its own handle. Three cases still go to portable-pty
 unchanged:
 
 - a process whose children the kernel reaps, because SIGCHLD is ignored
   or carries `SA_NOCLDWAIT`. std panics when it cannot reap a failed exec,
   and every wait fails there anyway;
-- a working directory that is not one, with no UTF-8 `HOME` in the child's
-  environment; portable-pty then reads the passwd entry;
 - a program that does not resolve. portable-pty's diagnosis is what
   termlens has always reported, word for word. A name with a directory part
   (`target/debug/app`) is the exception: it is a file in the working

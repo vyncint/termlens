@@ -19,14 +19,13 @@
 //!
 //! Whatever this path is not sure of goes to the PTY layer unchanged: a
 //! process whose children the kernel reaps (std would panic reporting the
-//! failure), a working directory that is not one with no `HOME` in the
-//! child's environment to fall back to (the PTY layer reads the passwd
-//! entry), a program that does not resolve (the PTY layer says why, in the
+//! failure), a program that does not resolve (the PTY layer says why, in the
 //! words termlens has always reported), a slave device it cannot name or
 //! open. Windows always goes there, because ConPTY reports a failed
 //! `CreateProcess` directly.
 
 use std::ffi::OsString;
+use std::path::Path;
 
 use portable_pty::{Child, CommandBuilder, PtyPair};
 
@@ -43,6 +42,10 @@ pub(crate) const NOT_INHERITED: [&str; 2] = ["COLUMNS", "LINES"];
 /// Start `cmd` on the slave side of `pair`, with `env` set on top of the
 /// inherited environment less [`NOT_INHERITED`], or on top of nothing when
 /// `env_clear` is set. Later entries in `env` win.
+///
+/// `cmd` names the directory to run in. One that is not there is an error,
+/// though the builder has looked: it can go away in between, and the PTY
+/// layer runs the child in its home directory then, without a word (#935).
 pub(crate) fn spawn_child(
     pair: &PtyPair,
     mut cmd: CommandBuilder,
@@ -58,6 +61,16 @@ pub(crate) fn spawn_child(
     }
     for (key, value) in env {
         cmd.env(key, value);
+    }
+    if let Some(dir) = cmd.get_cwd().map(Path::new) {
+        let problem = match std::fs::metadata(dir) {
+            Ok(found) if found.is_dir() => None,
+            Ok(_) => Some("it is not a directory".to_owned()),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(problem) = problem {
+            return Err(format!("cannot enter {}: {problem}", dir.display()));
+        }
     }
     #[cfg(unix)]
     if let Some(spawned) = unix::spawn(pair.master.as_ref(), &cmd, env_clear, env) {
@@ -106,14 +119,8 @@ mod unix {
         }
         let argv = cmd.get_argv();
         let program = argv.first()?;
-        // Where the PTY layer runs the child: the working directory, or the
-        // child's HOME when that is not a directory. Without a HOME it reads
-        // the passwd entry, which is left to it.
-        let dir = match cmd.get_cwd().map(Path::new).filter(|dir| dir.is_dir()) {
-            Some(dir) => dir.to_owned(),
-            None => PathBuf::from(cmd.get_env("HOME")?.to_str()?),
-        };
-        let resolved = resolve(program, &dir, cmd.get_env("PATH"))?;
+        let dir = Path::new(cmd.get_cwd()?);
+        let resolved = resolve(program, dir, cmd.get_env("PATH"))?;
         // A second handle on the slave, by name, because the PTY layer does
         // not expose its own. O_NOCTTY keeps the device from becoming this
         // process's controlling terminal; std adds O_CLOEXEC.
@@ -130,7 +137,7 @@ mod unix {
         command
             .arg0(program)
             .args(&argv[1..])
-            .current_dir(&dir)
+            .current_dir(dir)
             .stdin(stdin)
             .stdout(stdout)
             .stderr(slave);
@@ -203,7 +210,7 @@ mod unix {
         }
         Some(match command.spawn() {
             Ok(child) => Ok(Box::new(child)),
-            Err(error) => Err(explain(&error, &resolved, &dir)),
+            Err(error) => Err(explain(&error, &resolved, dir)),
         })
     }
 
@@ -582,6 +589,32 @@ read _"#;
         drop(pair.master);
         drop(teardown);
         String::from_utf8_lossy(&seen).replace("\r\n", "\n")
+    }
+
+    /// A working directory that is gone by the time of the spawn is an error
+    /// (#935). The builder has found it there before, and the PTY layer runs
+    /// the child in its home directory when it is not, without a word; so
+    /// did termlens's own spawn.
+    #[test]
+    fn a_working_directory_that_is_gone_is_an_error() {
+        let gone = std::env::temp_dir().join(format!("termlens-gone-{}", std::process::id()));
+        for dir in [gone, "/dev/null".into()] {
+            let (pair, _lifecycle) =
+                crate::terminal::open_pty(PtySize::default()).expect("a PTY opens");
+            let mut cmd = CommandBuilder::new("sh");
+            cmd.args(["-c", "exit 0"]);
+            cmd.cwd(&dir);
+            match super::spawn_child(&pair, cmd, false, &[]) {
+                Err(reason) => assert!(
+                    reason.starts_with(&format!("cannot enter {}: ", dir.display())),
+                    "{reason}"
+                ),
+                Ok(mut child) => {
+                    let _ = child.wait();
+                    panic!("the child ran somewhere else than in {}", dir.display());
+                }
+            }
+        }
     }
 
     /// termlens's own spawn starts the child the PTY layer would have

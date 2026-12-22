@@ -271,6 +271,13 @@ reads that marker.
   for a writer. Every other spawn and drop in the process waited with it.
   A socket, or anything else that is no regular file, is named too, where
   the error read "Permission denied". (#951)
+- A child inherits the test process's working directory also when that
+  directory has been deleted, as a child of `std::process::Command` does.
+  It ran in its `$HOME` without a word, where a program that reads its
+  configuration from the working directory finds the developer's own, and
+  one that writes there writes into it. A `current_dir(dir)` that goes away
+  between the builder's check and the start of the program is an error, as
+  one that was never there is. (#935)
 
 ## [0.11.12] - 2026-12-06
 

@@ -2601,7 +2601,9 @@ impl TerminalBuilder {
     /// relative program path or a directory-sensitive program behaves as it
     /// would under any other Rust process API, and no `cd … && …` through a
     /// shell is needed. (Before 0.9 the default was the PTY layer's
-    /// fallback, `$HOME`, while this text claimed otherwise: #215.)
+    /// fallback, `$HOME`, while this text claimed otherwise: #215.) That
+    /// holds for a directory that has been deleted too: the child inherits
+    /// it, and finds nothing in it.
     ///
     /// A relative `dir` is relative to the test process's working directory,
     /// as with `std::process::Command`, and a program named with a directory
@@ -2950,11 +2952,10 @@ impl TerminalBuilder {
             // of a runtime abort instead. `absolute` fails only on an empty
             // path or an unreadable cwd; the given path stands then.
             Some(dir) => cmd.cwd(std::path::absolute(dir).unwrap_or_else(|_| dir.clone())),
-            None => {
-                if let Ok(here) = std::env::current_dir() {
-                    cmd.cwd(here);
-                }
-            }
+            // One deleted while this process was in it has no name left, and
+            // is still there as `.`. The child inherits it, as `Command`'s
+            // does; with none set it ran in its $HOME (#935).
+            None => cmd.cwd(std::env::current_dir().unwrap_or_else(|_| ".".into())),
         }
         // Whatever the child is told TERM is, XTGETTCAP's `TN` reports the
         // same string — an application must not be able to get two different
