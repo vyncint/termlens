@@ -564,14 +564,15 @@ output 3 to 7% in a release build.
   look: judged by it, a 120x200 screen repainted sixty times a second never
   settled. The emulator stops at each Begin, and while a wait watches, the
   reader keeps the screen of that moment: the last frame, where nothing was
-  drawn since, or a snapshot, unless the same read ends the update too. To
-  settle inside an update the wait must have seen the application go on
-  ending them, with a frame completed since the picture was first found
-  still for long enough. One it begins and never ends looks exactly like
-  the next of them until no frame follows, and is waited for until the
-  deadline. A timeout, here and in `wait_idle`, blames an open update only
-  if it may be such a one: open for `quiet`, or with no update ended since
-  the wait began.
+  drawn since, or a snapshot, unless the same read ends the update too. The
+  bells rung inside it are counted on that screen, as no terminal holds
+  them back. To settle inside an update the wait must have seen the
+  application go on ending them, with a frame completed since the picture
+  was first found still for long enough. One begun before that and never
+  ended looks exactly like the next of them until no frame follows, and is
+  waited for until the deadline. A timeout, here and in `wait_idle`, blames
+  an open update only if it may be such a one: open for `quiet`, or with no
+  update ended since the wait began.
 
   Between two snapshots the reader watches for change (#899). Each look
   leaves it a copy of the picture, every row as vt100 renders it and a few
@@ -596,9 +597,13 @@ output 3 to 7% in a release build.
 
   How long the application paused must not depend on the reader. So while
   a wait watches, it takes in all there is, up to 64 KB, before it applies
-  any of it, and asks again (`poll`, with no time to wait) whenever its own
-  work or a look has held it up: a silence counts until the last time
-  nothing had come. Windows reads a pipe that cannot be asked, and there a
+  any of it, and again (`poll`, with no time to wait) behind every 512
+  bytes it applies and every look that held it up (`intake.rs`). Each piece
+  of output is then known to have come after the last time there was none,
+  however long it lay there before it was applied. Asked for only once a
+  whole read was applied, a picture shown for 6 ms was missed in a debug
+  build at 120x40, and the wait settled on the one before it. Windows reads
+  a pipe that cannot be asked, and there a
   pause is a read that had to wait for as long. After a pause the whole
   picture is compared. In the middle of output only the size, the cursor
   and, cell by cell, the cursor's row and the last rows a change was found
@@ -627,7 +632,10 @@ output 3 to 7% in a release build.
   frames on a large grid in a debug build (#921). The reader says that it
   takes bytes in before it does, so bytes that are neither in the PTY, which
   `poll` tells, nor held are on the screen. On Windows nothing tells what is
-  in the PTY; there the reader has caught up once it had to wait for output.
+  in the PTY. There the reader has caught up once nothing has come for 50 ms,
+  or once two of its reads that far apart have come back with room to spare:
+  conhost draws some sixty times a second, so by then it has drawn what the
+  child wrote last.
   A descendant that writes on and on never lets it, so the wait also ends
   once as much has been applied as can have been written by the reap: what
   the reader had taken in, and what a PTY and one read hold (`on_its_way`).

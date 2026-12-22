@@ -881,6 +881,16 @@ impl Screen {
         self
     }
 
+    /// The same with other counts of bells rung and flashed: those there are
+    /// by now, on a screen a terminal still shows inside a DEC 2026 update.
+    pub(crate) fn with_bells(mut self, (bells, visual_bells): (u64, u64)) -> Self {
+        if (self.state.bells, self.state.visual_bells) != (bells, visual_bells) {
+            let state = Arc::make_mut(&mut self.state);
+            (state.bells, state.visual_bells) = (bells, visual_bells);
+        }
+        self
+    }
+
     /// Number of columns (the screen's width).
     #[must_use]
     pub fn cols(&self) -> u16 {

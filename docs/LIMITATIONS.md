@@ -212,12 +212,16 @@ CHANGELOG entry.
     milliseconds, in a debug build on a machine with nothing to spare.
   - A picture shown for less than 2 ms between longer showings of another
     is not a change: 1 ms of `A` and 49 ms of `B`, in turn, settle on `B`.
+    Nor is one that came and went while more than 64 KB of output from
+    before it was still to be applied.
   - An unchanging screen whose repaints keep the reader busy for more than
     three tenths of the time may not settle: in a debug build, 200 KB every
     50 ms (a 200x50 screen with a 24-bit colour for every cell), or a plain
     300x100 screen every 16 ms.
-  - Nor does one repainted in pieces with 2 ms or more between them, where
-    what a piece leaves differs from the whole, the cursor's place included.
+  - Nor does one repainted in pieces with 2 ms or more between them, or
+    with a question in the middle whose answer the application waits for,
+    where what a piece leaves differs from the whole, the cursor's place
+    included.
   - In the middle of output only the size, the cursor, the cursor's row and
     the last rows a change was found in are always compared, and the whole
     picture as often as a quarter of the reader's time allows, at 300x300 in
@@ -483,7 +487,10 @@ CHANGELOG entry.
   Stop it before the program exits, or have it leave the group with
   `setsid` if it is meant to outlive the terminal (#714). Its terminal does
   not: the drop closes the PTY, as closing a terminal window does, so what
-  such a helper writes afterwards has to go elsewhere (#917). A program still
+  such a helper writes afterwards has to go elsewhere (#917). On macOS that
+  takes a test process with fewer than 1,024 files open, which is all its
+  `select(2)` can ask about: past that a dropped terminal such a helper
+  keeps open is closed as the helper writes or exits. A program still
   running at the drop is the other case: where SIGCHLD is ignored, the
   drop's hang-up ends it and the kernel reaps it at once, and the group is
   killed all the same, since a member still running keeps the group's id

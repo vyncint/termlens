@@ -61,7 +61,8 @@ pub(crate) enum Check<T> {
     Done(T),
     /// Nothing yet: look again on the next change or poll tick.
     Wait,
-    /// Nothing yet, and look again by this time even if nothing changes.
+    /// Nothing yet, and look again at this time: a look put off by its cost,
+    /// which nothing that changes before then brings forward.
     WaitUntil(Instant),
 }
 

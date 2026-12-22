@@ -183,7 +183,8 @@ pub(crate) trait Emulator: Send {
     }
 
     /// Whether feeding `bytes` would end the DEC 2026 update that is open,
-    /// read without feeding them. Asked where processing stopped at a
+    /// completing its frame or, by a hard reset, dropping it, read without
+    /// feeding them. Asked where processing stopped at a
     /// Begin, about the rest of the read: the screen that update hides need
     /// not be kept if it ends before anybody can look. `false` is always a
     /// right answer; `true` for an update that does not end never is.
@@ -214,6 +215,10 @@ pub(crate) trait Emulator: Send {
     /// With it, every row is, up to the first that differs, which costs
     /// about what copying every row does when none does.
     fn picture_changed(&mut self, whole: bool) -> bool;
+
+    /// How often the application has rung the bell, and flashed the screen
+    /// (`ESC g`), so far: the counts a snapshot carries, without one.
+    fn bells(&self) -> (u64, u64);
 
     /// How many printable characters the stream has written to the grid,
     /// ever: never reset, so two readings tell whether anything was drawn

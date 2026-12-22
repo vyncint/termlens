@@ -2458,7 +2458,7 @@ impl Emulator for Vt100Emulator {
     fn snapshot(&self) -> Screen {
         let unsupported = self.parser.callbacks().shapes();
         let unsupported_overflow = self.parser.callbacks().overflow();
-        let visual_bells = self.parser.callbacks().visual_bells();
+        let (bells, visual_bells) = self.bells();
         let screen = self.parser.screen();
         let (rows, cols) = size(screen);
         let mut cells: Vec<Cell> = Vec::with_capacity(usize::from(rows) * usize::from(cols));
@@ -2501,7 +2501,7 @@ impl Emulator for Vt100Emulator {
             mouse: self.tracker.mouse_protocol(),
             mouse_modes: self.tracker.mouse_tracking(),
             clipboard: self.tracker.clipboard(),
-            bells: self.tracker.bells(),
+            bells,
             focus_events: self.tracker.focus_events(),
             cursor_style: self.tracker.cursor_style(),
             links: self.tracker.links(),
@@ -2608,6 +2608,10 @@ impl Emulator for Vt100Emulator {
             self.hot_rows.truncate(HOT_ROWS);
         }
         change.is_some()
+    }
+
+    fn bells(&self) -> (u64, u64) {
+        (self.tracker.bells(), self.parser.callbacks().visual_bells())
     }
 
     fn printed(&self) -> u64 {

@@ -162,6 +162,38 @@ fn wait_stable_does_not_settle_inside_an_open_synchronized_update() -> termlens:
     Ok(())
 }
 
+/// An update begun before the picture has held still for long enough, and
+/// never ended, is waited for, whatever the application ended before it.
+/// What a terminal shows by then has held still since before it began, but
+/// that is so in the middle of any slow repaint.
+#[test]
+fn wait_stable_waits_for_an_update_begun_before_the_picture_was_still() -> termlens::Result<()> {
+    let still = r"\e[?2026hstill\r\e[?2026l";
+    let mut t = emit(&[
+        "--raw",
+        still,
+        "--sleep",
+        "50ms",
+        "--raw",
+        still,
+        "--sleep",
+        "50ms",
+        "--raw",
+        r"\e[?2026hhalf",
+        "--wait",
+    ])?;
+    t.wait_until(|s| s.contains("still"))?;
+    let (quiet, timeout) = (Duration::from_secs(1), Duration::from_millis(1600));
+    match t.wait_stable_for(quiet, timeout) {
+        Err(Error::Timeout { waiting_for, .. }) => assert!(
+            waiting_for.contains("unfinished DEC 2026 synchronized update"),
+            "{waiting_for}"
+        ),
+        other => panic!("expected a timeout, got {other:?}"),
+    }
+    Ok(())
+}
+
 /// The same frame repainted without a pause, each time in its own DEC 2026
 /// update, the cursor hidden: nothing on display ever changes, so the wait
 /// settles on it. It settled only where it found the stream between two
@@ -187,6 +219,26 @@ fn wait_stable_settles_on_one_frame_repainted_without_a_pause() -> termlens::Res
     let screen = t.wait_stable_for(Duration::from_millis(100), Duration::from_secs(5))?;
     assert_eq!(screen.row_text(0).trim_end(), "hello world", "{screen}");
     assert_eq!(screen.row_text(1).trim_end(), "go", "{screen}");
+    Ok(())
+}
+
+/// A picture replaced for good while the output goes on without a pause: no
+/// pause ever says that another is there, so once it has not been seen for
+/// `quiet` the wait looks, and settles on the one that replaced it.
+#[test]
+fn wait_stable_settles_on_what_replaced_the_picture_without_a_pause() -> termlens::Result<()> {
+    let mut t = emit(&[
+        "--raw",
+        r"\e[?25l\e[1;1Hone",
+        "--sleep",
+        "20ms",
+        "--loop",
+        "--raw",
+        r"\e[?2026h\e[1;1Htwo\e[?2026l",
+    ])?;
+    t.wait_until(|s| s.text().starts_with(['o', 't']))?;
+    let screen = t.wait_stable_for(Duration::from_millis(400), Duration::from_secs(8))?;
+    assert_eq!(screen.row_text(0).trim_end(), "two", "{screen}");
     Ok(())
 }
 
@@ -268,7 +320,8 @@ fn wait_stable_settles_on_a_large_screen_repainted_in_updates() -> termlens::Res
         for pause in [&["--sleep", "16ms"][..], &[]] {
             let steps = [&["--raw-mode", "--loop", "--raw", &repaint][..], pause].concat();
             let mut t = emit_on(60, 200, &steps)?;
-            t.wait_until(|s| s.contains("line 199"))?;
+            // Not on the grid, where the last line is there for a moment only.
+            t.wait_frame(|s| s.contains("line 199"))?;
             let settled = t.wait_stable_for(Duration::from_millis(100), Duration::from_secs(15));
             let screen = settled.unwrap_or_else(|e| panic!("{how}, {pause:?}: {e}"));
             assert_page(&screen, how);

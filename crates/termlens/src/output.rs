@@ -116,20 +116,30 @@ mod polled {
             events: filedescriptor::POLLIN,
             revents: 0,
         }];
-        match filedescriptor::poll(&mut master, Some(limit)) {
-            Ok(0) => Ok(Look::Nothing),
-            Ok(_) => {
-                let found = master[0].revents;
-                let hung_up = found & filedescriptor::POLLHUP != 0;
-                Ok(if hung_up && found & filedescriptor::POLLIN == 0 {
-                    Look::TheEnd
-                } else {
-                    Look::Something
-                })
-            }
-            Err(filedescriptor::Error::Poll(e)) => Err(e),
-            Err(e) => Err(io::Error::other(e)),
+        loop {
+            return match filedescriptor::poll(&mut master, Some(limit)) {
+                Ok(0) => Ok(Look::Nothing),
+                Ok(_) => {
+                    let found = master[0].revents;
+                    let hung_up = found & filedescriptor::POLLHUP != 0;
+                    Ok(if hung_up && found & filedescriptor::POLLIN == 0 {
+                        Look::TheEnd
+                    } else {
+                        Look::Something
+                    })
+                }
+                // A signal came first. One who can wait looks again anyway.
+                Err(e) if interrupted(&e) && limit.is_zero() => continue,
+                Err(e) if interrupted(&e) => Ok(Look::Nothing),
+                Err(e) => Err(io::Error::other(e)),
+            };
         }
+    }
+
+    /// Whether a signal ended a look, as `poll(2)` says it or as `select(2)`.
+    pub(super) fn interrupted(e: &filedescriptor::Error) -> bool {
+        use filedescriptor::Error::{Io, Poll};
+        matches!(e, Poll(e) | Io(e) if e.kind() == io::ErrorKind::Interrupted)
     }
 
     /// A PTY master, waited for before it is read.
@@ -188,7 +198,6 @@ mod polled {
                     Ok(true) => return Waited::Ready,
                     Ok(false) if dropped => return Waited::Dropped,
                     Ok(false) => {}
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     // A descriptor `select(2)` has no room for, past 1024.
                     // The read finds out, asleep if it has to be; once the
                     // terminal is dropped it no longer waits at all
@@ -258,7 +267,7 @@ mod tests {
         let (done, read) = mpsc::channel();
         thread::spawn(move || {
             let mut all = Vec::new();
-            let mut buf = [0; 8192];
+            let mut buf = [0; 1000];
             let dropped = loop {
                 if output.wait() == Waited::Dropped {
                     break true;
@@ -325,15 +334,28 @@ mod tests {
     }
 
     /// What was written before the drop is still read, for a recorder kept
-    /// past its terminal, up to more than a PTY holds.
+    /// past its terminal: several reads of it here, and not more than a
+    /// socket holds on macOS, where nobody reads yet.
     #[test]
     fn what_was_written_before_the_drop_is_still_read() {
         let (mut application, output, dropped) = pty();
-        application.write_all(&[b'x'; 20_000]).unwrap();
+        application.write_all(&[b'x'; 4500]).unwrap();
         dropped.store(true, Ordering::SeqCst);
         let (all, by_the_drop) = read_out(output).recv_timeout(WATCHDOG).unwrap();
-        assert_eq!((all.len(), by_the_drop), (20_000, true));
+        assert_eq!((all.len(), by_the_drop), (4500, true));
         drop(application);
+    }
+
+    /// A signal that a thread's look at the PTY ends with is no failure of
+    /// it, on macOS neither, where another error says so: the reader would
+    /// go on to a read, asleep past the drop (#917).
+    #[test]
+    fn a_look_a_signal_ends_has_not_failed() {
+        use filedescriptor::Error::{Io, Poll};
+        let error = io::Error::from_raw_os_error;
+        assert!(super::polled::interrupted(&Poll(error(libc::EINTR))));
+        assert!(super::polled::interrupted(&Io(error(libc::EINTR))));
+        assert!(!super::polled::interrupted(&Io(error(libc::EBADF))));
     }
 
     /// Open the application's end of the PTY of `master`, or open it again.

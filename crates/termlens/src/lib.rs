@@ -112,6 +112,7 @@
 mod emu;
 mod error;
 mod graphics;
+mod intake;
 mod keys;
 mod output;
 mod screen;

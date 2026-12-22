@@ -253,10 +253,11 @@ reads that marker.
   unfinished update: in a debug build at 80x24 without a pause in every run
   measured, and at 120x200 with sixty updates a second in most.
   A terminal shows the screen from before an update until it ends, so that
-  is now the picture the wait judges and returns. An update that is never
-  ended is still waited for, and only one that may be such, open for
-  `quiet` or with none ended since the wait began, is blamed in the timeout
-  of `wait_stable` and `wait_idle`. (#907, #918)
+  is now the picture the wait judges and returns. An update begun before
+  that has held still for `quiet`, and never ended, is still waited for, and
+  only one that may be such, open for `quiet` or with none ended since the
+  wait began, is blamed in the timeout of `wait_stable` and `wait_idle`.
+  (#907, #918)
 - Waits, sends, `screen()` and `resize` no longer block for seconds beside
   an application that keeps the reader busy. All of them take the lock the
   reader applies output under, and with more output already waiting the
