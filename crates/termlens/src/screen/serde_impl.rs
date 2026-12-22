@@ -331,9 +331,30 @@ impl Serialize for Screen {
     }
 }
 
+/// `error` with the control characters in its text written out. serde quotes
+/// the name of an unknown colour or mouse mode as the file has it, and an
+/// escape in there drives the terminal the message is printed on (#582).
+fn printable<E: serde::de::Error>(error: E) -> E {
+    let text = error.to_string();
+    if !text.contains(char::is_control) {
+        return error;
+    }
+    let mut shown = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            shown.extend(ch.escape_default());
+        } else {
+            shown.push(ch);
+        }
+    }
+    E::custom(shown)
+}
+
 impl<'de> Deserialize<'de> for Screen {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = deserializer.deserialize_struct("OwnedWire", FIELDS, WireVisitor)?;
+        let wire = deserializer
+            .deserialize_struct("OwnedWire", FIELDS, WireVisitor)
+            .map_err(printable)?;
         if wire.cols > MAX_DIMENSION || wire.rows > MAX_DIMENSION {
             return Err(D::Error::custom(format!(
                 "{}x{} is past the {MAX_DIMENSION}-per-axis limit of a terminal, \
