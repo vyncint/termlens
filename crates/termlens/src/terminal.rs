@@ -6387,14 +6387,14 @@ impl Terminal {
     /// Between two snapshots the reader watches the picture too, comparing
     /// what is on display with what the last snapshot showed whenever more
     /// output comes. Another picture is a change if the application left it
-    /// there, pausing for 2 ms or for a reply, even when the next snapshot
-    /// finds the first again: two pictures in turn, or a spinner whose cycle
-    /// has come round, are not still (#899). Another in the middle of its
-    /// output may be the first part of a repaint of the same one, so an
-    /// unchanging screen repainted on a timer settles however many reads a
-    /// repaint takes, once pauses with the picture there make up seven
-    /// tenths of the time (#909). What is still not seen, such as a change
-    /// made and undone within one read, is in `docs/LIMITATIONS.md`.
+    /// there, pausing for 2 ms, or for 25 on Windows, or for a reply, even
+    /// when the next snapshot finds the first again: two pictures in turn, or
+    /// a spinner whose cycle has come round, are not still (#899). Another in
+    /// the middle of its output may be the first part of a repaint of the
+    /// same one, so an unchanging screen repainted on a timer settles however
+    /// many reads a repaint takes, once pauses with the picture there make up
+    /// seven tenths of the time (#909). What is still not seen, such as a
+    /// change made and undone within one read, is in `docs/LIMITATIONS.md`.
     ///
     /// # Errors
     ///

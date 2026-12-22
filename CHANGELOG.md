@@ -148,12 +148,12 @@ reads that marker.
   and two pictures drawn in turn could settle at any size. While one
   waits, the reader now compares what is on display with the picture the
   wait last looked at. Another one that the application left there, pausing
-  for 2 ms or for a reply, is a change; one in the middle of its output may
-  be the first part of a repaint, so an unchanging screen still settles,
-  however many reads a repaint of it takes. A wait that settled on such
-  a screen now times out saying the screen did not hold still: wait on
-  what the application shows with `wait_until`, or on frames with
-  `wait_frame`. (#899, #909, #926, #943)
+  for 2 ms (25 ms on Windows) or for a reply, is a change; one in the
+  middle of its output may be the first part of a repaint, so an unchanging
+  screen still settles, however many reads a repaint of it takes. A wait
+  that settled on such a screen now times out saying the screen did not
+  hold still: wait on what the application shows with `wait_until`, or on
+  frames with `wait_frame`. (#899, #909, #926, #943)
 - `signal` fails with `Error::Input` for a program that has already
   exited, as it did once `wait_exit` had returned, and as `send` and
   `resize` do. It said `Ok` and did nothing, so a test of a clean shutdown
