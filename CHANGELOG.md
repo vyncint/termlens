@@ -35,6 +35,31 @@ reads that marker.
 
 - Unhandled OSC entries now show DEL as `^?` and C1 controls as `\xNN` (#1012).
 
+### Security
+
+Three points about saved screens and files that may come from somebody else,
+such as a snapshot in a pull request:
+
+- An error message no longer hands control characters to the terminal. For
+  a JSON screen with an unknown colour or mouse mode, `termlens render` and
+  `termlens diff` quoted that name as the file has it, and they printed the
+  name of a file as it is. An escape sequence in either could change the
+  terminal or make up a line of output. Such characters are now written
+  out, as `\u{1b}`, and so they are in the error that reading a `Screen`
+  with serde gives. A message about a line quotes its first 80 characters
+  rather than all of it. (#1038)
+- `termlens render --out PATH` no longer deletes a file it did not make.
+  When a write failed, 0.11.15 looked `PATH` up again to remove the new
+  file. If a link had been put there in the meantime, the file it pointed
+  at was removed. The new file is now removed by the name it was made
+  under. A file that is there already is opened as the shell's `>` does it,
+  so that Linux refuses another user's file in a directory such as `/tmp`
+  (`fs.protected_regular`). (#1038)
+- A saved screen with thousands of variation selectors (U+FE0F) in one cell
+  is read in no time. The cell was measured again at each of them, so 6 KB
+  took ten seconds, and twice as much eight times as long. Every screen
+  reads as before. (#1038)
+
 ## [0.11.15] - 2026-12-22
 
 The release after 0.11.12: there is no 0.11.13 and no 0.11.14.
