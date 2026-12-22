@@ -1704,6 +1704,22 @@ impl SeqTracker {
         }
     }
 
+    /// Whether any question put before `b` is stepped can have an answer
+    /// other than no: [`withholds`](Self::withholds),
+    /// [`osc_ending`](Self::osc_ending), [`cuts_string`](Self::cuts_string),
+    /// [`misread_csi`](Self::misread_csi) and
+    /// [`omitted_params`](Self::omitted_params). None can outside a
+    /// sequence, where most bytes are, nor at a byte that only goes on with
+    /// a CSI, so asking this first spares those bytes the five calls.
+    #[inline]
+    pub(crate) fn asks_before(&self, b: u8) -> bool {
+        match self.state {
+            State::Ground => false,
+            State::Csi => (0x40..=0x7e).contains(&b),
+            _ => true,
+        }
+    }
+
     pub(crate) fn mid_sequence(&self) -> bool {
         self.state != State::Ground || self.utf8_remaining > 0
     }
@@ -3752,6 +3768,67 @@ mod tests {
         let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
         t.feed(bytes);
         t
+    }
+
+    /// `asks_before` stands in front of the five questions put before a
+    /// step, so it must say yes at every byte one of them has an answer to.
+    /// Every byte is tried in every kind of sequence, and text and the
+    /// parameters of a CSI, which are most of what is fed, are not asked.
+    #[test]
+    fn every_byte_a_question_has_an_answer_to_is_asked_about() {
+        let long_osc = [b"\x1b]2;".as_slice(), &[b'x'; OSC_CAPTURE_MAX]].concat();
+        let mut answers = [0; 5];
+        for before in [
+            b"".as_slice(),
+            b"text",
+            b"\xe6\x9d",
+            b"\x1b",
+            b"\x1b(",
+            b"\x1b[",
+            b"\x1b[1",
+            b"\x1b[;",
+            b"\x1b[1;",
+            b"\x1b[4:",
+            b"\x1b[2 ",
+            b"\x1b[4:3 ",
+            b"\x1b[?1049",
+            b"\x1b[?1049$",
+            b"\x1b]",
+            b"\x1b]1;name",
+            &long_osc,
+            b"\x1bP",
+            b"\x1bP$q",
+            b"\x1bP1q#0",
+            b"\x1bPtext\x1b",
+            b"\x1b_Ga=t",
+            b"\x1b^text",
+            b"\x1bXtext\x1b",
+        ] {
+            let t = fed(before);
+            for b in 0..=u8::MAX {
+                let answered = [
+                    t.withholds(b),
+                    t.osc_ending(b).is_some(),
+                    t.cuts_string(b),
+                    t.misread_csi(b).is_some(),
+                    t.omitted_params(b).is_some(),
+                ];
+                for (count, yes) in answers.iter_mut().zip(answered) {
+                    *count += usize::from(yes);
+                }
+                assert!(
+                    t.asks_before(b) || !answered.contains(&true),
+                    "{:?} then {b:#04x}: {answered:?}",
+                    String::from_utf8_lossy(&before[..before.len().min(20)])
+                );
+            }
+        }
+        assert!(
+            !answers.contains(&0),
+            "a question never answered: {answers:?}"
+        );
+        assert!(!fed(b"text").asks_before(b'x'));
+        assert!(!fed(b"\x1b[38;5").asks_before(b';'));
     }
 
     /// Every event a `BEL` byte can be, and only one of them is a bell.

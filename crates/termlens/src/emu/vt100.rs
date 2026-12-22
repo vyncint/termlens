@@ -562,6 +562,68 @@ impl Vt100Emulator {
         }
     }
 
+    /// Settle what `bytes[i]` does to the sequence it is in before the
+    /// tracker steps it, which may leave that sequence, with the bytes from
+    /// `fed` on not yet fed. Returns what is used after the step: the
+    /// intermediates of a CSI vt100 would misread (#764), and the parameters
+    /// left out of one (#827).
+    ///
+    /// Apart from `process`, which calls it only for the bytes
+    /// [`SeqTracker::asks_before`] names: each question is a call in a debug
+    /// build, and most bytes are text. Out of line, since inlined it made a
+    /// release build 3 to 6% slower.
+    #[inline(never)]
+    fn before_step(
+        &mut self,
+        bytes: &[u8],
+        i: usize,
+        fed: &mut usize,
+    ) -> (Option<[u8; 2]>, Option<u32>) {
+        let byte = bytes[i];
+        // The body of an OSC string past the tracker's bound is cut out
+        // of what both parsers are fed, so neither holds more of it than
+        // the tracker does (#694), and so is a 0x9C byte in a DCS, which
+        // vte would end the DCS at and the tracker does not. Only the
+        // first byte of a run feeds anything; the rest find nothing owed.
+        if self.tracker.withholds(byte) {
+            self.feed_staged(&bytes[*fed..i]);
+            *fed = i + 1;
+        }
+        // What only the tracker reads of an `OSC` is told to the record
+        // between the bytes before the one that ends the string and
+        // that byte, which is where vte dispatches it: an `OSC` with
+        // more parameters than vte keeps, which the tracker reads whole
+        // (#762), and an `OSC 1`, whose icon name vt100 hands to the
+        // callback that also gets the icon half of every `OSC 0` (#760).
+        // The feed is split for those two alone.
+        let (cut, icon_name) = self.tracker.osc_ending(byte).map_or((None, false), |osc| {
+            (CutOsc::of(osc), osc.starts_with(b"1;"))
+        });
+        if cut.is_some() || icon_name {
+            self.feed_staged(&bytes[*fed..i]);
+            let record = self.parser.callbacks_mut();
+            if let Some(cut) = cut {
+                record.expect_cut_osc(cut);
+            }
+            if icon_name {
+                record.expect_icon_name();
+            }
+            self.feed_staged(&bytes[i..=i]);
+            *fed = i + 1;
+        }
+        // A DCS-class string this byte cuts short is put on record
+        // between the bytes before it and what it goes on to do (#934).
+        if self.tracker.cuts_string(byte) {
+            self.feed_staged(&bytes[*fed..i]);
+            *fed = i;
+            self.record_string();
+        }
+        (
+            self.tracker.misread_csi(byte),
+            self.tracker.omitted_params(byte),
+        )
+    }
+
     /// Put the DCS-class string the tracker has just read, or is about to
     /// see cut short, on the record: nothing carried it out (#934). What
     /// came before it has been fed, so the record stays in stream order.
@@ -2219,48 +2281,13 @@ impl Emulator for Vt100Emulator {
                     }
                 }
             }
-            // The body of an OSC string past the tracker's bound is cut out
-            // of what both parsers are fed, so neither holds more of it than
-            // the tracker does (#694), and so is a 0x9C byte in a DCS, which
-            // vte would end the DCS at and the tracker does not. Only the
-            // first byte of a run feeds anything; the rest find nothing owed.
-            if self.tracker.withholds(byte) {
-                self.feed_staged(&bytes[fed..i]);
-                fed = i + 1;
-            }
-            // What only the tracker reads of an `OSC` is told to the record
-            // between the bytes before the one that ends the string and
-            // that byte, which is where vte dispatches it: an `OSC` with
-            // more parameters than vte keeps, which the tracker reads whole
-            // (#762), and an `OSC 1`, whose icon name vt100 hands to the
-            // callback that also gets the icon half of every `OSC 0` (#760).
-            // The feed is split for those two alone.
-            let (cut, icon_name) = self.tracker.osc_ending(byte).map_or((None, false), |osc| {
-                (CutOsc::of(osc), osc.starts_with(b"1;"))
-            });
-            if cut.is_some() || icon_name {
-                self.feed_staged(&bytes[fed..i]);
-                let record = self.parser.callbacks_mut();
-                if let Some(cut) = cut {
-                    record.expect_cut_osc(cut);
-                }
-                if icon_name {
-                    record.expect_icon_name();
-                }
-                self.feed_staged(&bytes[i..=i]);
-                fed = i + 1;
-            }
-            // A DCS-class string this byte cuts short is put on record
-            // between the bytes before it and what it goes on to do (#934).
-            if self.tracker.cuts_string(byte) {
-                self.feed_staged(&bytes[fed..i]);
-                fed = i;
-                self.record_string();
-            }
-            // Asked before the step, which leaves the sequence, and used
-            // after it (#764).
-            let misread = self.tracker.misread_csi(byte);
-            let omitted = self.tracker.omitted_params(byte);
+            // What a byte does to the sequence it is in, for the few that
+            // may do something to one.
+            let (misread, omitted) = if self.tracker.asks_before(byte) {
+                self.before_step(bytes, i, &mut fed)
+            } else {
+                (None, None)
+            };
             // Asked before the step, because whether this byte is a character
             // at all depends on the state the tracker is in before it — and
             // a designation's own final byte must not be drawn.
