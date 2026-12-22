@@ -667,8 +667,13 @@ is.
   of output is then known to have come after the last time there was none,
   however long it lay there before it was applied. Asked for only once a
   whole read was applied, a picture shown for 6 ms was missed in a debug
-  build at 120x40, and the wait settled on the one before it. Windows reads
-  a pipe that cannot be asked, and there a
+  build at 120x40, and the wait settled on the one before it. What comes
+  without a pause in between is applied as one read, up to the 8 KB one can
+  bring: the reader takes the lock and compares for each, and with one for
+  every ten bytes written it fell behind a page that did not change, which
+  took half a second to settle. And a look ends with a read of less than
+  512 bytes, since an application that writes a byte at a time has always
+  written one more. Windows reads a pipe that cannot be asked, and there a
   pause is a read that had to wait for as long. After a pause the whole
   picture is compared. In the middle of output only the size, the cursor
   and, cell by cell, the cursor's row and the last rows a change was found

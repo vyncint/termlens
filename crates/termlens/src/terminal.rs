@@ -10351,7 +10351,12 @@ mod tests {
                     Seen::Nothing,
                 ),
                 (
-                    "the same drawn again in three",
+                    "the same drawn again in two, which join",
+                    &[Read("\x1b[H\x1b[2Jone"), Read("\r\ntwo")],
+                    Seen::Nothing,
+                ),
+                (
+                    "the same drawn again in three, the last while the reader is busy",
                     &[Read("\x1b[H\x1b[2J"), Read("one\r\n"), Read("two")],
                     Seen::Passing,
                 ),
@@ -10372,7 +10377,7 @@ mod tests {
                 ),
                 (
                     "a question in the middle that nobody waits on",
-                    &[Read("\x1b[H\x1b[2Jone\x1b[6n"), Read("\r\ntwo")],
+                    &[Read("\x1b[H\x1b[2J"), Read("one\x1b[6n"), Read("\r\ntwo")],
                     Seen::Passing,
                 ),
                 (
@@ -10504,6 +10509,144 @@ mod tests {
                     assert!(watch.moved, "{what}, waits already: {waits_already}");
                 }
             }
+        }
+
+        /// What an application writes a little at a time is applied together,
+        /// unless it paused in between. With a lock, a comparison and a turn
+        /// for the waiter for every few bytes the reader fell behind, and a
+        /// page that did not change was not found still.
+        #[test]
+        fn what_is_written_a_little_at_a_time_is_applied_together() {
+            let applied = Arc::new(AtomicUsize::new(0));
+            let shared = state_of(Box::new(CountingEmulator {
+                inner: Box::new(Vt100Emulator::new(4, 20, 0, 0, false)),
+                snapshots: Arc::default(),
+                applied: Arc::clone(&applied),
+                pace: std::time::Duration::ZERO,
+            }));
+            look_at(&shared);
+            // Ten bytes at a time, all while the reader applies the first 3000.
+            let first: &'static str = Box::leak("\x07".repeat(3000).into());
+            let writes = (0..100).map(|n| (n * 30, "0123456\x07\r\n"));
+            let output = Timed {
+                comes: std::iter::once((0, first)).chain(writes).collect(),
+                applied,
+                waits: None,
+            };
+            read_out(output, &shared);
+            let state = shared.lock();
+            assert_eq!((state.reads, state.bytes_read), (2, 4000));
+        }
+
+        /// Reads that join make a piece like one read: no longer than one can
+        /// be, inside a character at its end if the last of them ended there,
+        /// and counted once among what the reader holds.
+        #[test]
+        fn reads_that_join_are_as_one_read() {
+            const PIECES: usize = 3 * READ_AT_ONCE;
+
+            /// Gives 3000 bytes a read at most, and what is beyond `PIECES` only
+            /// once it is waited for.
+            struct Bytes {
+                shared: Arc<Monitor<EmuState>>,
+                left: VecDeque<u8>,
+                may_go_on: bool,
+                split: Arc<Mutex<Vec<bool>>>,
+            }
+
+            impl Output for Bytes {
+                fn wait(&mut self) -> Waited {
+                    let split = self.shared.lock().utf8_pending;
+                    self.split.lock().unwrap().push(split);
+                    self.may_go_on = self.left.len() == 1;
+                    Waited::Ready
+                }
+
+                fn more(&mut self) -> Option<bool> {
+                    Some(self.may_go_on || self.left.len() > 1)
+                }
+
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    let kept = usize::from(!self.may_go_on);
+                    let read = (self.left.len() - kept).min(3000).min(buf.len());
+                    for (at, byte) in buf.iter_mut().zip(self.left.drain(..read)) {
+                        *at = byte;
+                    }
+                    Ok(read)
+                }
+            }
+
+            let shared = Arc::new(showing(""));
+            look_at(&shared);
+            let split = Arc::new(Mutex::new(Vec::new()));
+            // An accent, whose second byte comes behind a wait.
+            let mut text = vec![7; PIECES - 1];
+            text.extend("\u{e9}".as_bytes());
+            let output = Bytes {
+                shared: Arc::clone(&shared),
+                left: text.into(),
+                may_go_on: false,
+                split: Arc::clone(&split),
+            };
+            read_out(output, &shared);
+            assert_eq!(*split.lock().unwrap(), [true]);
+            assert_eq!(shared.input_counts(), (4, 4));
+            let mut state = shared.lock();
+            assert_eq!((state.reads, state.bytes_read), (4, PIECES as u64 + 1));
+            assert_eq!(state.snapshot().row_text(0).trim_end(), "\u{e9}");
+        }
+
+        /// The reader is not kept from applying what it has by an application
+        /// that writes a byte at a time, and so always has one more when the
+        /// reader looks. It took in 64 KB of them first, which left the screen
+        /// a fifth of a second behind.
+        #[test]
+        fn a_byte_at_a_time_does_not_keep_the_reader_from_applying() {
+            struct Bytes {
+                taken: usize,
+                applied: Arc<AtomicUsize>,
+                ahead: Arc<AtomicUsize>,
+            }
+
+            impl Output for Bytes {
+                fn wait(&mut self) -> Waited {
+                    Waited::Ready
+                }
+
+                fn more(&mut self) -> Option<bool> {
+                    Some(true)
+                }
+
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    if self.taken == 2000 {
+                        return Ok(0);
+                    }
+                    self.taken += 1;
+                    let ahead = self.taken - self.applied.load(Ordering::SeqCst);
+                    self.ahead.fetch_max(ahead, Ordering::SeqCst);
+                    buf[0] = 7;
+                    Ok(1)
+                }
+            }
+
+            let applied = Arc::new(AtomicUsize::new(0));
+            let ahead = Arc::new(AtomicUsize::new(0));
+            let shared = state_of(Box::new(CountingEmulator {
+                inner: Box::new(Vt100Emulator::new(4, 20, 0, 0, false)),
+                snapshots: Arc::default(),
+                applied: Arc::clone(&applied),
+                pace: std::time::Duration::ZERO,
+            }));
+            look_at(&shared);
+            let output = Bytes {
+                taken: 0,
+                applied,
+                ahead: Arc::clone(&ahead),
+            };
+            read_out(output, &shared);
+            assert_eq!(shared.lock().bytes_read, 2000);
+            let ahead = ahead.load(Ordering::SeqCst);
+            assert!(ahead < 20, "{ahead} bytes ahead of the screen");
         }
 
         /// The screen a terminal goes on showing inside an update has the

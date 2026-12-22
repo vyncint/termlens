@@ -24,7 +24,8 @@ const READ_AHEAD: usize = 64 * 1024;
 /// ([`Silence::PAUSE`]).
 const LOOK_EVERY: usize = 512;
 
-/// What one read took out of the PTY.
+/// Output to apply at once: what the application wrote without a pause, up to
+/// what one read takes in.
 pub(crate) struct Piece<'a, S> {
     /// It counts as held until this has applied it.
     pub(crate) taken: Taken<'a, S>,
@@ -43,8 +44,8 @@ pub(crate) struct Piece<'a, S> {
 /// The output on its way from the PTY to the screen.
 ///
 /// The reader applies it one [`Piece`] at a time. While a stillness wait
-/// watches, all that is there is taken in before any of it is applied, and
-/// what comes meanwhile at once ([`catch_up`](Self::catch_up)): when the
+/// watches, what is there is taken in before any of it is applied, and what
+/// comes meanwhile soon after ([`catch_up`](Self::catch_up)): when the
 /// application paused, and for how long, is then its own doing, and not that
 /// of a reader with its hands full (#909). Otherwise the next read waits until
 /// the last is applied, so that an application is held up by a slow reader as
@@ -117,14 +118,21 @@ impl<'a, S> Intake<'a, S> {
         Some(piece)
     }
 
-    /// For a stillness wait, take in all that has come by now, without
-    /// waiting for any. Says whether that emptied the PTY.
+    /// For a stillness wait, take in what has come by now, without waiting
+    /// for any. Says whether there is nothing left.
     pub(crate) fn catch_up(&mut self) -> bool {
         while self.watched() && !self.at_eof && self.ahead < READ_AHEAD {
             // From before the look: what comes after it was not there yet.
             let now = Instant::now();
             match self.output.more() {
-                Some(true) => self.read(true, Some(self.quiet_until)),
+                Some(true) => {
+                    // What comes after so little is being written just now,
+                    // and is for the next look, which is soon. An application
+                    // that writes a byte at a time would keep this one going.
+                    if self.read(true, Some(self.quiet_until)) < LOOK_EVERY {
+                        break;
+                    }
+                }
                 Some(false) => {
                     self.quiet_until = now;
                     return true;
@@ -165,17 +173,27 @@ impl<'a, S> Intake<'a, S> {
         self.watching.load(Ordering::SeqCst)
     }
 
-    /// Read once. `ready` says that this does not have to wait, and `came`
-    /// when the output came, if not just now.
-    fn read(&mut self, ready: bool, came: Option<Instant>) {
+    /// Read once, and return how many bytes that was. `ready` says that this
+    /// does not have to wait, and `came` when the output came, if not just now.
+    fn read(&mut self, ready: bool, came: Option<Instant>) -> usize {
+        // Without a pause in between it joins the last piece while that has
+        // room. Each is applied under a lock of its own, with a comparison and
+        // a turn for whoever waits, and an application that writes a few bytes
+        // at a time would have the reader do little else.
+        let room = match (came, self.pieces.back()) {
+            (Some(came), Some(last)) if came < self.silence.pause_from() => {
+                READ_AT_ONCE.saturating_sub(last.read)
+            }
+            _ => 0,
+        };
         // Said before anything leaves the PTY: at every moment what the
         // application wrote is there, or held, or applied, and a look at the
-        // first two tells whether it all is (`output_is_in`, #921). Not so
-        // ahead of a read that may wait for output, which would count as held
-        // all the while.
-        let taken = ready.then(|| self.monitor.take());
+        // first two tells whether it all is (`output_is_in`, #921). The piece
+        // it joins says so already. Not so ahead of a read that may wait for
+        // output, which would count as held all the while.
+        let taken = (ready && room == 0).then(|| self.monitor.take());
         let mut chunk = Vec::new();
-        let read = self.read_into(&mut chunk);
+        let read = self.read_into(&mut chunk, if room == 0 { READ_AT_ONCE } else { room });
         self.bytes_taken.fetch_add(read as u64, Ordering::SeqCst);
         self.at_eof = read == 0;
         let now = Instant::now();
@@ -187,24 +205,34 @@ impl<'a, S> Intake<'a, S> {
         };
         self.quiet_until = now;
         if self.at_eof && chunk.is_empty() {
-            return;
+            return read;
         }
         self.ahead += chunk.len();
-        self.pieces.push_back(Piece {
-            taken: taken.unwrap_or_else(|| self.monitor.take()),
-            read,
-            chunk,
-            utf8_pending: self.sanitizer.pending(),
-            pause,
-            emptied: (!ready && (1..READ_AT_ONCE).contains(&read)).then_some(now),
-        });
+        let utf8_pending = self.sanitizer.pending();
+        match self.pieces.back_mut().filter(|_| room > 0) {
+            Some(last) => {
+                last.read += read;
+                last.chunk.append(&mut chunk);
+                last.utf8_pending = utf8_pending;
+            }
+            None => self.pieces.push_back(Piece {
+                taken: taken.unwrap_or_else(|| self.monitor.take()),
+                read,
+                chunk,
+                utf8_pending,
+                pause,
+                emptied: (!ready && (1..READ_AT_ONCE).contains(&read)).then_some(now),
+            }),
+        }
+        read
     }
 
-    /// Read what is there onto the end of `chunk`, as valid UTF-8, and return
-    /// how many bytes that was in the PTY: none at the end of the output.
-    fn read_into(&mut self, chunk: &mut Vec<u8>) -> usize {
+    /// Read what is there, `room` bytes at most, onto the end of `chunk`, as
+    /// valid UTF-8, and return how many bytes that was in the PTY: none at the
+    /// end of the output.
+    fn read_into(&mut self, chunk: &mut Vec<u8>, room: usize) -> usize {
         loop {
-            match self.output.read(&mut self.buf) {
+            match self.output.read(&mut self.buf[..room]) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 // Any hard error is the end of the output too. Whatever the
                 // sanitizer still holds was never completed.

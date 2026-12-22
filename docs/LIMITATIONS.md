@@ -233,12 +233,14 @@ CHANGELOG entry.
   screen, and counts only as time that screen was not there (#909). From
   that follows what is not seen, and what does not settle:
   - A change made and undone within one read is not seen: the bytes of a
-    read are applied together, so an application that draws a picture and
-    its replacement in one write, in DEC 2026 frames or not, shows only the
-    second, with a recorder attached or without (#926). Two pictures in
-    turn faster than the reader follows can give it the same one at the end
-    of every read, and settle now and then: whole 80x24 screens every few
-    milliseconds, in a debug build on a machine with nothing to spare.
+    read are applied together, and with them those of the next ones if there
+    was no pause in between, up to 8 KB. So an application that draws a
+    picture and its replacement in one write, in DEC 2026 frames or not,
+    shows only the second, with a recorder attached or without (#926). Two
+    pictures in turn faster than the reader follows can give it the same one
+    at the end of every read, and settle now and then: whole 80x24 screens
+    every few milliseconds, in a debug build on a machine with nothing to
+    spare.
   - A picture shown for less than 2 ms between longer showings of another
     is not a change: 1 ms of `A` and 49 ms of `B`, in turn, settle on `B`.
     Nor is one that came and went while more than 64 KB of output from

@@ -263,7 +263,7 @@ impl<S> Monitor<S> {
     /// The inputs taken in and applied, applied read first: what is taken
     /// is counted before it is applied, so read in this order the first is
     /// never behind the second.
-    fn input_counts(&self) -> (u64, u64) {
+    pub(crate) fn input_counts(&self) -> (u64, u64) {
         let applied = self.applied.load(Ordering::SeqCst);
         (self.taken.load(Ordering::SeqCst), applied)
     }
