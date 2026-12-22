@@ -69,17 +69,17 @@ such as a snapshot in a pull request:
   out, as `\u{1b}`, and so they are in the error that reading a `Screen`
   with serde gives. A message about a line quotes its first 80 characters
   rather than all of it. (#1038)
-- `termlens render --out PATH` no longer deletes a file it did not make.
-  When a write failed, 0.11.15 looked `PATH` up again to remove the new
-  file. If a link had been put there in the meantime, the file it pointed
-  at was removed. The new file is now removed by the name it was made
-  under. A file that is there already is opened as the shell's `>` does it,
-  so that Linux refuses another user's file in a directory such as `/tmp`
-  (`fs.protected_regular`). (#1038)
+- A write that fails in `termlens render --out PATH` no longer deletes the
+  file that a link points at. 0.11.15 looked `PATH` up again to remove its
+  own unfinished file, and if a link had been put there in the meantime, the
+  file it pointed at was removed. The unfinished file is now removed by the
+  name it was made under. A file that is there already is opened as the
+  shell's `>` does it, so that Linux refuses another user's file in a
+  directory such as `/tmp` (`fs.protected_regular`). (#1038)
 - A saved screen with thousands of variation selectors (U+FE0F) in one cell
   is read in no time. The cell was measured again at each of them, so 6 KB
-  took ten seconds, and twice as much eight times as long. Every screen
-  reads as before. (#1038)
+  took ten seconds, and twice as much eight times as long. A screen that a
+  terminal can show reads as before. (#1038)
 
 ## [0.11.15] - 2026-12-22
 

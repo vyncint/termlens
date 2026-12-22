@@ -34,23 +34,18 @@ fn readme_example_compiles_and_runs() -> termlens::Result<()> {
 }
 
 /// The README's two ways to test a resize, with its own lines, against a
-/// program that draws its size first and the rest of the screen a moment
-/// later (#1013). `resize_and_wait` with the size alone returned the screen
-/// without that rest every time.
+/// program that draws its size first and the rest of the screen one round
+/// trip later (#1013). `resize_and_wait` with the size alone returned the
+/// screen without that rest.
 #[cfg(unix)]
 #[test]
 fn the_readmes_ways_to_test_a_resize_see_the_whole_new_screen() -> termlens::Result<()> {
-    const APP: &str = r#"draw() {
-            set -- $(stty size)
-            printf '\033[2J\033[Hsize: %sx%s' "$2" "$1"; sleep 0.05; printf '\r\nq quits'
-        }
-        trap draw WINCH; draw; while :; do sleep 0.02; done"#;
     let mut t = Terminal::builder()
         .size(40, 5)
         .timeout(Duration::from_secs(30))
-        .args(["-c", APP])
-        .spawn("/bin/sh")?;
-    t.wait_until(|s| s.contains("40x5") && s.contains("q quits"))?;
+        .args(["--on-resize", "in-two-parts"])
+        .spawn(util::fixture_bin("resize-echo"))?;
+    t.wait_until(|s| s.contains("40x5") && s.contains("press q to quit"))?;
 
     let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"))?;
     let readme = readme.replace("\\|", "|");
@@ -66,7 +61,7 @@ fn the_readmes_ways_to_test_a_resize_see_the_whole_new_screen() -> termlens::Res
     t.resize(60, 14)?;
     #[cfg(feature = "insta")]
     termlens::assert_screen_snapshot!(t, after = |s| s.contains("60x14"), @r"
-    size: 60x14  cursor: 1,7
+    size: 60x14  cursor: hidden
     size: 60x14
     q quits
 

@@ -334,14 +334,25 @@ impl Serialize for Screen {
 /// `error` with the control characters in its text written out. serde quotes
 /// the name of an unknown colour or mouse mode as the file has it, and an
 /// escape in there drives the terminal the message is printed on (#582).
+///
+/// An error with nothing to write out is handed on as it is, with the place
+/// that it knows. A format such as TOML shows that place in lines of its own,
+/// so a line break is written out only inside the name, where it could make
+/// up a line of output.
 fn printable<E: serde::de::Error>(error: E) -> E {
     let text = error.to_string();
-    if !text.contains(char::is_control) {
+    // The last `expected` is serde's own, whatever the name holds.
+    let name = text.find("unknown variant `").unwrap_or(text.len())
+        ..text.rfind("`, expected ").unwrap_or(0);
+    let written_out = |at: usize, ch: char| {
+        ch.is_control() && (name.contains(&at) || !matches!(ch, '\n' | '\r' | '\t'))
+    };
+    if !text.char_indices().any(|(at, ch)| written_out(at, ch)) {
         return error;
     }
     let mut shown = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch.is_control() {
+    for (at, ch) in text.char_indices() {
+        if written_out(at, ch) {
             shown.extend(ch.escape_default());
         } else {
             shown.push(ch);
@@ -1004,6 +1015,50 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for Capped<T> {
 mod tests {
     use super::*;
     use crate::screen::Style;
+
+    /// An error as a format makes it: the text, and whether that format still
+    /// has the place it was made with.
+    #[derive(Debug)]
+    struct Placed(String, bool);
+
+    impl fmt::Display for Placed {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for Placed {}
+
+    impl serde::de::Error for Placed {
+        fn custom<T: fmt::Display>(text: T) -> Self {
+            Placed(text.to_string(), false)
+        }
+    }
+
+    /// TOML shows the line of the file in a message of several lines, and
+    /// such an error keeps them, and the place it knows. A line break inside
+    /// the name is the file's own and is written out, with every other
+    /// control character, wherever it stands.
+    #[test]
+    fn an_error_of_several_lines_keeps_them() {
+        let of = |shown: &str, name: &str| {
+            format!(
+                "TOML parse error at line 2, column 6\n  |\n2 | \tfg = \"{shown}\"\n  |  ^^^^\n\
+                 unknown variant `{name}`, expected `default` or `indexed`"
+            )
+        };
+        let plain = of("nope", "nope");
+        let kept = printable(Placed(plain.clone(), true));
+        assert_eq!((kept.0, kept.1), (plain, true));
+
+        let shown = r"a\n::error::`, expected \u001b[2J";
+        let hostile = of(shown, "a\n::error::`, expected \u{1b}[2J");
+        let written = printable(Placed(hostile, true));
+        assert_eq!(written.0, of(shown, r"a\n::error::`, expected \u{1b}[2J"));
+
+        let elsewhere = printable(Placed("one\n\u{1b}[2J two".into(), true));
+        assert_eq!(elsewhere.0, "one\n\\u{1b}[2J two");
+    }
 
     fn cell() -> String {
         serde_json::to_string(&Cell::new("x".into(), Style::default(), false, false)).unwrap()
