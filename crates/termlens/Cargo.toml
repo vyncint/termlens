@@ -70,9 +70,6 @@ serde_json = { workspace = true, optional = true }
 filedescriptor.workspace = true
 libc.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-filedescriptor.workspace = true
-
 [dev-dependencies]
 insta.workspace = true
 anyhow.workspace = true

@@ -39,7 +39,7 @@ import json, os, re, sys
 metadata, consumer = sys.argv[1:]
 packages = json.load(open(metadata, encoding="utf-8"))["packages"]
 package = next(p for p in packages if p["name"] == "termlens")
-pins = []
+pins = {}
 for dep in package["dependencies"]:
     if dep["kind"] == "dev":
         continue
@@ -48,7 +48,11 @@ for dep in package["dependencies"]:
     if req is None:
         sys.exit('::error::%s asks for %s "%s", whose lowest version this script cannot tell'
                  % (package["name"], dep["name"], dep["req"]))
-    pins.append((dep["name"], ".".join(part or "0" for part in req.groups())))
+    # One may be declared for more than one target. Cargo resolves for all of
+    # them at once, so the highest of those versions is the lowest there is.
+    version = tuple(int(part or 0) for part in req.groups())
+    pins[dep["name"]] = max(version, pins.get(dep["name"], version))
+pins = [(name, "%d.%d.%d" % version) for name, version in pins.items()]
 with open(consumer + "/Cargo.toml", "w", encoding="utf-8") as out:
     out.write('[package]\nname = "consumer"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n')
     out.write("\n[dependencies]\ntermlens = { path = %s, features = %s }\n" % (
