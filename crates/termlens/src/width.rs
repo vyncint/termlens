@@ -15,6 +15,15 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// change the width of the cell it joins.
 pub(crate) const VS16: char = '\u{FE0F}';
 
+/// The most bytes a cell of a live screen holds: vt100's `CONTENT_BYTES`.
+///
+/// A cell of a saved screen can be longer, and a file may say anything. A
+/// selector is measured with the whole of the cell it joins, so a cell of
+/// nothing but selectors took the square of its length and more: 15 KB of
+/// them, minutes. No cell of a live screen has a selector past this length,
+/// so one there is not measured.
+pub(crate) const CELL_BYTES: usize = 22;
+
 /// How many columns `text` takes when drawn on one row from the cursor,
 /// laid out exactly as the emulator lays it out.
 ///
@@ -37,7 +46,7 @@ pub(crate) fn columns(text: &str) -> usize {
             cell_width = width;
         } else if !cell.is_empty() {
             cell.push(c);
-            if c == VS16 {
+            if c == VS16 && cell.len() <= CELL_BYTES {
                 let widened = if cell.width() > 1 { 2 } else { 1 };
                 total = total - cell_width + widened;
                 cell_width = widened;
@@ -82,6 +91,19 @@ mod tests {
         // Nothing before it in the run: it joins a cell this text did not
         // start, and costs nothing here.
         assert_eq!(columns("\u{301}x"), 1);
+    }
+
+    /// `diff` measures the cells of a JSON screen this way, and one that a
+    /// file holds has no bound.
+    #[test]
+    fn a_long_run_of_selectors_is_measured_in_no_time() {
+        let began = std::time::Instant::now();
+        assert_eq!(columns(&format!("a{}b", "\u{fe0f}".repeat(30_000))), 2);
+        assert_eq!(
+            columns(&format!("\u{2764}{}b", "\u{fe0f}".repeat(30_000))),
+            3
+        );
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

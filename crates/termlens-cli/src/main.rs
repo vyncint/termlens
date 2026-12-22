@@ -23,7 +23,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -154,10 +154,36 @@ fn emit(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> ExitCode {
 
 /// One diagnostic shape for every failure of the tool itself.
 fn fail(message: &str) -> ExitCode {
+    // An error may quote a file's content, and an escape sequence in there
+    // would drive the terminal this is printed on (#582). The line breaks
+    // are the message's own: `shown` has taken them out of a file's name.
+    let message = spelled(message, |c| c.is_control() && c != '\n');
     // Best effort: a closed or full stderr loses the message, not the
     // exit code (#594).
     let _ = report(&format!("termlens: {message}"));
     ExitCode::from(2)
+}
+
+/// A file's name as a message gives it. A line break in one would start a
+/// line of its own, which reads like another message.
+fn shown(name: &str) -> Cow<'_, str> {
+    spelled(name, char::is_control)
+}
+
+/// `text` with each character that `is` picks written out, as `\u{1b}`.
+fn spelled(text: &str, is: impl Fn(char) -> bool) -> Cow<'_, str> {
+    if !text.contains(&is) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Write one line to stderr. `eprintln!` panics when the write fails — a
@@ -248,7 +274,7 @@ fn load(path: &str) -> Result<Screen, String> {
 /// that one operand will never be read before it waits on the other (#715).
 struct Source<'a> {
     /// What a diagnostic calls it.
-    name: &'a str,
+    name: Cow<'a, str>,
     input: Box<dyn Read + 'a>,
     /// A regular file's length; 0 for standard input, a pipe or a device
     /// (`/dev/zero`), which are bounded by the read itself.
@@ -282,20 +308,21 @@ fn size(limit: usize) -> String {
 fn open(path: &str, limit: usize) -> Result<Source<'_>, String> {
     if path == STDIN {
         return Ok(Source {
-            name: STDIN_NAME,
+            name: STDIN_NAME.into(),
             input: Box::new(io::stdin().lock()),
             len: 0,
             head: None,
         });
     }
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let name = shown(path);
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{name}: {e}"))?;
     let (len, head) = match file.metadata() {
         // A regular file's head is read here: the read waits on nobody, and
         // it says whether the length is a bound. A text-format file past the
         // bound is then refused before the rest is read, and one inside it
         // is read into a buffer of its own size.
         Ok(meta) if meta.is_file() => {
-            let head = Head::read(&mut file).map_err(|e| format!("{path}: {e}"))?;
+            let head = Head::read(&mut file).map_err(|e| format!("{name}: {e}"))?;
             (meta.len(), Some(head))
         }
         // A directory opens like a file on Unix and refuses its first read.
@@ -304,15 +331,15 @@ fn open(path: &str, limit: usize) -> Result<Source<'_>, String> {
         // printed. Where a directory can be read, it is no screen either way.
         Ok(meta) if meta.is_dir() => match (&file).read(&mut [0; 1]) {
             Ok(_) => (0, None),
-            Err(e) => return Err(format!("{path}: {e}")),
+            Err(e) => return Err(format!("{name}: {e}")),
         },
         _ => (0, None),
     };
     if len > limit as u64 && head.as_ref().is_some_and(|head| head.json().is_none()) {
-        return Err(too_large(path, limit, ""));
+        return Err(too_large(&name, limit, ""));
     }
     Ok(Source {
-        name: path,
+        name,
         input: Box::new(file),
         len: usize::try_from(len).unwrap_or(usize::MAX),
         head,
@@ -329,6 +356,7 @@ fn read(source: Source<'_>, limit: usize) -> Result<Screen, String> {
         len,
         head,
     } = source;
+    let name = name.as_ref();
     let head = match head {
         Some(head) => head,
         None => Head::read(&mut input).map_err(|e| format!("{name}: {e}"))?,
@@ -1439,7 +1467,7 @@ fn render(args: &[String]) -> ExitCode {
         Some(STDIN) | None => emit(write),
         Some(path) => match write_out(Path::new(path), &write) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(e) => fail(&format!("{path}: {e}")),
+            Err(e) => fail(&format!("{}: {e}", shown(path))),
         },
     }
 }
@@ -1469,41 +1497,73 @@ fn render_to(out: impl Write, write: Rendering<'_>) -> io::Result<()> {
 /// A device or a pipe (`/dev/stdout`, a process substitution) holds nothing
 /// a failed write could spoil, and is written as the rendering comes.
 fn write_out(path: &Path, write: Rendering<'_>) -> io::Result<()> {
-    let open = |create| {
-        OpenOptions::new()
+    // From before a new file is there: no run that is ended leaves an empty
+    // one behind. Making it waits for nobody.
+    let held = HeldSignals::hold();
+    let Some((file, made)) = make(path)? else {
+        // Opening what is there can wait, for a pipe's reader.
+        drop(held);
+        // `create` although it is there, as the shell's `>` does: Linux then
+        // refuses another user's file in a directory such as `/tmp`.
+        let file = OpenOptions::new()
             .write(true)
-            .create(create)
+            .create(true)
             .truncate(false)
-            .open(path)
-    };
-    let old = match open(false) {
+            .open(path)?;
         // Windows has no metadata for a device such as `NUL`.
-        Ok(file) if !file.metadata().is_ok_and(|meta| meta.is_file()) => {
+        if !file.metadata().is_ok_and(|meta| meta.is_file()) {
             return render_to(file, write);
         }
-        Ok(file) => Some(file),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    // Not before the first `open`, which waits for a pipe's reader.
-    let _held = HeldSignals::hold();
-    if let Some(file) = old {
+        let _held = HeldSignals::hold();
         return rewrite(&file, write);
+    };
+    // `NUL` again, should Windows take it for a new file.
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return render_to(file, write);
     }
-    let file = open(true)?;
     let written = rewrite(&file, write);
     drop(file);
     if written.is_err() {
-        // Through a symbolic link that pointed nowhere, the file made is
-        // the one it points at, and the link stays.
-        let made = if path.is_symlink() {
-            std::fs::canonicalize(path)
-        } else {
-            Ok(path.to_path_buf())
-        };
-        let _ = made.and_then(std::fs::remove_file);
+        // By the name it was made under. Looking `path` up again, through a
+        // link that somebody had put there in the meantime, removed the file
+        // that link pointed at.
+        let _ = std::fs::remove_file(&made);
     }
     written
+}
+
+/// A new, empty file at `path` and the name it was made under, or `None`
+/// where something is there already. It takes the place of nothing and
+/// follows no link but one that leads to nothing: the file such a link
+/// names is the one to make, and the link stays.
+fn make(path: &Path) -> io::Result<Option<(File, PathBuf)>> {
+    let new = |at: PathBuf| {
+        let file = OpenOptions::new().write(true).create_new(true).open(&at);
+        match file {
+            Ok(file) => Ok(Some((file, at))),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    let made = new(path.to_owned())?;
+    let nothing = || std::fs::metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    if made.is_none() && nothing() {
+        return new(pointed_at(path));
+    }
+    Ok(made)
+}
+
+/// Where the symbolic links at `path` lead, whether anything is there or not.
+fn pointed_at(path: &Path) -> PathBuf {
+    let mut at = path.to_owned();
+    // As many as Linux follows.
+    for _ in 0..40 {
+        let Ok(to) = std::fs::read_link(&at) else {
+            break;
+        };
+        at = at.parent().unwrap_or(Path::new("")).join(to);
+    }
+    at
 }
 
 /// Make a rendering the whole of `file`, a regular file opened for writing
@@ -1653,9 +1713,9 @@ impl HeldSignals {
     }
 }
 
-#[cfg(unix)]
 impl Drop for HeldSignals {
     fn drop(&mut self) {
+        #[cfg(unix)]
         Self::mask(Some(self.before), &[]);
     }
 }
@@ -2117,7 +2177,7 @@ mod tests {
             }
         }
         Source {
-            name: "t",
+            name: "t".into(),
             input: Box::new(Owned {
                 data: bytes,
                 at: 0,
@@ -2453,5 +2513,26 @@ mod tests {
             let expected = kept.unwrap_or(&text);
             assert_eq!(strip_inspect_trailer(&text), expected, "{text:?}");
         }
+    }
+
+    /// A write that fails removes the file this run made, under the name it
+    /// was made with. Looking the name up again led through a link somebody
+    /// had put there meanwhile, and deleted the file it pointed at.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_never_leads_to_what_somebody_linked_there_meanwhile() {
+        let dir = std::env::temp_dir().join(format!("termlens-swapped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (out, other) = (dir.join("out.svg"), dir.join("other"));
+        std::fs::write(&other, "kept").unwrap();
+        let written = super::write_out(&out, &|_| {
+            std::fs::remove_file(&out)?;
+            std::os::unix::fs::symlink(&other, &out)?;
+            Err(std::io::ErrorKind::StorageFull.into())
+        });
+        let after = std::fs::read_to_string(&other);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(written.is_err());
+        assert_eq!(after.expect("the other file is there"), "kept");
     }
 }

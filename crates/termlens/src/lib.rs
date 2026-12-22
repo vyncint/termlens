@@ -194,6 +194,7 @@ pub use insta;
 /// termlens::assert_screen_snapshot!(t, after = |s| s.contains("Ready")); // wait for it, then settle
 /// termlens::assert_screen_snapshot!(t.screen());                         // a Screen you already hold
 /// termlens::assert_screen_snapshot!(t, @"");                             // inline, filled by `cargo insta review`
+/// termlens::assert_screen_snapshot!(t, after = |s| s.contains("Ready"), styles = false, @"");
 /// # Ok(())
 /// # }
 /// ```
@@ -211,7 +212,7 @@ pub use insta;
 ///    ([`wait_stable`](Terminal::wait_stable)); with `after = pred` it waits
 ///    for the predicate first and then for the stillness
 ///    ([`snapshot_after`](Terminal::snapshot_after)). Name the *last* thing
-///    the application paints, and rule 2 of `docs/DESIGN.md` §2 is met.
+///    the application paints; `docs/DESIGN.md` §2 says why.
 /// 2. **Snapshot the styles, not only the text.** A TUI regression is as often
 ///    a colour as a character — a highlight on the wrong row, a masked field
 ///    printed in clear — and the text rendering cannot see either. Styles are
@@ -229,8 +230,8 @@ pub use insta;
 /// (`after =` is refused: an instant has nothing to wait for). Failures come
 /// from insta unchanged; review them with `cargo insta review`. The macro
 /// uses `?`, so the test returns [`Result`], as every test should: a failed
-/// wait then ends it with its description and the screen printed (the
-/// harness shows the error's `Debug` form, which carries both).
+/// wait then ends it with its message and the screen printed ([`Error`]
+/// shows how that looks).
 ///
 /// `insta::assert_snapshot!(t.screen())` remains the low-level spelling for
 /// a screen already waited for by hand.
@@ -238,75 +239,58 @@ pub use insta;
 #[cfg_attr(docsrs, doc(cfg(feature = "insta")))]
 #[macro_export]
 macro_rules! assert_screen_snapshot {
-    ($source:expr $(,)?) => {
-        $crate::assert_screen_snapshot!($source, styles = true)
+    ($source:expr $(, @$inline:literal)? $(,)?) => {
+        $crate::assert_screen_snapshot!($source, styles = true $(, @$inline)?)
     };
-    ($source:expr, @$inline:literal $(,)?) => {{
-        use $crate::SnapshotSource as _;
-        let __screen = ($source).screen_for_snapshot(::core::option::Option::None)?;
-        $crate::insta::assert_snapshot!(__screen.with_styles(), stringify!($source), @$inline)
-    }};
-    ($source:expr, styles = $styles:expr $(,)?) => {{
-        use $crate::SnapshotSource as _;
-        let __screen = ($source).screen_for_snapshot(::core::option::Option::None)?;
-        // The caller's expression, not this macro's binding, is what the
-        // snapshot records as its `expression` (#851).
-        if $styles {
-            $crate::insta::assert_snapshot!(
-                ::core::option::Option::None::<::std::string::String>,
-                __screen.with_styles(),
-                stringify!($source)
-            );
-        } else {
-            $crate::insta::assert_snapshot!(
-                ::core::option::Option::None::<::std::string::String>,
-                __screen,
-                stringify!($source)
-            );
-        }
-    }};
+    ($source:expr, styles = $styles:expr $(, @$inline:literal)? $(,)?) => {
+        $crate::assert_screen_snapshot!(
+            @capture $source, ::core::option::Option::None, $styles $(, @$inline)?
+        )
+    };
     // A predicate named by a bare binding is called through a closure,
     // which borrows it only as far as calling it needs: shared when it only
     // reads, so the binding need not be `mut` (#852), mutably when it is an
     // `FnMut`. Either way the binding is the caller's again afterwards, as
     // 0.11.11's `&mut` borrow left it, so one predicate can serve several
     // snapshots and be called after them.
-    ($source:expr, after = $after:ident $(,)?) => {
-        $crate::assert_screen_snapshot!($source, after = $after, styles = true)
-    };
-    ($source:expr, after = $after:ident, styles = $styles:expr $(,)?) => {
+    ($source:expr, after = $after:ident $(, styles = $styles:expr)? $(, @$inline:literal)? $(,)?) => {
         $crate::assert_screen_snapshot!(
             $source,
-            after = |__screen: &$crate::Screen| -> bool { $after(__screen) },
-            styles = $styles
+            after = |__screen: &$crate::Screen| -> bool { $after(__screen) }
+            $(, styles = $styles)? $(, @$inline)?
         )
     };
-    ($source:expr, after = $after:expr $(,)?) => {
-        $crate::assert_screen_snapshot!($source, after = $after, styles = true)
+    ($source:expr, after = $after:expr $(, @$inline:literal)? $(,)?) => {
+        $crate::assert_screen_snapshot!($source, after = $after, styles = true $(, @$inline)?)
     };
-    ($source:expr, after = $after:expr, styles = $styles:expr $(,)?) => {{
-        use $crate::SnapshotSource as _;
+    ($source:expr, after = $after:expr, styles = $styles:expr $(, @$inline:literal)? $(,)?) => {{
         // Any other expression is evaluated once, into a temporary the
         // snapshot borrows; the `dyn` type is what a closure literal takes
         // its parameter type from.
         let __after: &mut dyn ::core::ops::FnMut(&$crate::Screen) -> bool = &mut $after;
-        let __screen = ($source).screen_for_snapshot(::core::option::Option::Some(__after))?;
-        // The caller's expression, not this macro's binding, is what the
-        // snapshot records as its `expression` (#851).
-        if $styles {
-            $crate::insta::assert_snapshot!(
-                ::core::option::Option::None::<::std::string::String>,
-                __screen.with_styles(),
-                stringify!($source)
-            );
-        } else {
-            $crate::insta::assert_snapshot!(
-                ::core::option::Option::None::<::std::string::String>,
-                __screen,
-                stringify!($source)
-            );
-        }
+        $crate::assert_screen_snapshot!(
+            @capture $source, ::core::option::Option::Some(__after), $styles $(, @$inline)?
+        )
     }};
+    (@capture $source:expr, $after:expr, $styles:expr $(, @$inline:literal)?) => {{
+        use $crate::SnapshotSource as _;
+        let __screen = ($source).screen_for_snapshot($after)?;
+        // Choose the display before calling insta so it sees a single
+        // inline literal even when the style choice is made at runtime.
+        let __styled = __screen.with_styles();
+        let __value: &dyn ::core::fmt::Display = if $styles { &__styled } else { &__screen };
+        $crate::assert_screen_snapshot!(@assert __value, stringify!($source) $(, @$inline)?)
+    }};
+    (@assert $value:expr, $expression:expr, @$inline:literal) => {
+        $crate::insta::assert_snapshot!($value, $expression, @$inline)
+    };
+    (@assert $value:expr, $expression:expr) => {
+        $crate::insta::assert_snapshot!(
+            ::core::option::Option::None::<::std::string::String>,
+            $value,
+            $expression
+        )
+    };
 }
 
 /// Spawn one of this package's binaries under the harness defaults.
@@ -331,11 +315,12 @@ macro_rules! assert_screen_snapshot {
 /// let mut t = termlens::bin!("myapp", timeout(Duration::from_secs(30)), args(["--fast"]))?;
 /// ```
 ///
-/// `CARGO_BIN_EXE_<name>` is set by Cargo for the integration tests of the
-/// package that owns the binary, so this works from that package's `tests/`
-/// and a misspelled name is a compile error naming the variable rather than
-/// a spawn failure at run time. The examples above are not compiled as
-/// doctests for the same reason: this crate has no binary called `myapp`.
+/// The test has to be in a file under `tests/`, not in `src/`, and in the
+/// package the program belongs to: Cargo says where the program is, in
+/// `CARGO_BIN_EXE_<name>`, only to integration tests and benchmarks.
+/// Anywhere else, and for a misspelled name, this is a compile error that
+/// says so. The examples above are not compiled as doctests for the same
+/// reason.
 /// To spawn a program that is not one of your own binaries, or with
 /// different defaults, use [`Terminal::builder`] directly — the macro adds
 /// nothing else.
@@ -347,6 +332,19 @@ macro_rules! bin {
             .env_clear()
             .timeout(::std::time::Duration::from_secs(5))
             $(.$method $args)*
-            .spawn(::std::env!(::std::concat!("CARGO_BIN_EXE_", $name)))
+            .spawn(::std::env!(
+                ::std::concat!("CARGO_BIN_EXE_", $name),
+                // Cargo's own advice for a missing variable, `std::env::var`,
+                // leads nowhere here (#1016).
+                ::std::concat!(
+                    "termlens::bin!(\"",
+                    $name,
+                    "\") finds no program of that name. Two usual reasons: the test is not in \
+                     a file under tests/ (it cannot be in src/), or this package has no \
+                     program called \"",
+                    $name,
+                    "\". For any other program use Terminal::builder().spawn(path)."
+                )
+            ))
     };
 }

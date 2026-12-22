@@ -1296,10 +1296,10 @@ impl Screen {
     /// # }
     /// ```
     ///
-    /// (`no_run` because the doctest suite also runs on Windows, where
-    /// ConPTY drops the sequence before termlens sees it and the record is
-    /// the console's — the behaviour is pinned in `tests/unsupported.rs`,
-    /// which is `ignore`d there with that reason.)
+    /// On Windows the record is the console's: ConPTY drops such a sequence
+    /// before termlens sees it.
+    // `no_run` for that reason: the doctest suite also runs on Windows. The
+    // behaviour is pinned in `tests/unsupported.rs`, which is `ignore`d there.
     #[must_use]
     pub fn unsupported(&self) -> Unsupported<'_> {
         Unsupported {
@@ -3099,12 +3099,15 @@ impl fmt::Display for ScreenWithStyles<'_> {
 impl fmt::Debug for Screen {
     /// Deliberately compact: the header plus the rendered text, as
     /// [`Display`](fmt::Display) writes them, inside `Screen(…)`. The
-    /// derived alternative — thousands of [`Cell`]s on one line — makes
-    /// `Err(Error::Timeout { .. })` in a `Result`-returning test unreadable
-    /// (and long enough that CI log pipelines drop the line entirely). Use
-    /// [`Screen::cell`] to inspect individual cells.
+    /// derived alternative — thousands of [`Cell`]s on one line — would be
+    /// unreadable, and long enough that CI log pipelines drop the line
+    /// entirely. Use [`Screen::cell`] to inspect individual cells.
+    ///
+    /// The text has lines of its own, so that it can be copied out of a log
+    /// into `termlens render`: a `)` behind the last row was read as part of
+    /// it (#1001).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Screen({self})")
+        write!(f, "Screen(\n{self}\n)")
     }
 }
 

@@ -3913,3 +3913,54 @@ fn render_walks_the_lines_after_the_grid() {
         );
     }
 }
+
+/// Neither what a saved screen holds nor what a file is called reaches the
+/// terminal of whoever reads it as an escape, in an error message no more
+/// than in a rendering (#582).
+#[test]
+fn no_message_carries_an_escape_from_a_file_or_its_name() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("escapes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let good = with_stdin(
+        &["render", "--json", "-"],
+        std::fs::read(data("before.snap")).unwrap(),
+    );
+    let good = String::from_utf8(good.stdout).unwrap();
+    assert!(good.contains(r#""fg": "default""#), "{good:.300}");
+    let bad = good.replacen(
+        r#""fg": "default""#,
+        r#""fg": "\u001b]0;not the title\u0007""#,
+        1,
+    );
+    let screen = dir.join("screen.json");
+    std::fs::write(&screen, bad).unwrap();
+    let mut files = vec![screen];
+    if cfg!(unix) {
+        files.push(dir.join("missing \x1b[2J.snap"));
+        files.push(dir.join("missing\ntermlens: forged.snap"));
+    }
+    let before = data("before.snap");
+    let mut runs = Vec::new();
+    for file in &files {
+        let file = file.to_str().unwrap();
+        runs.push(vec!["render", "--text", file]);
+        runs.push(vec!["diff", file, &before]);
+    }
+    if cfg!(unix) {
+        runs.push(vec!["inspect", "/missing \x1b[2J"]);
+    }
+    for args in runs {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_termlens"))
+            .args(&args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr:?}");
+        assert!(
+            !stderr.trim_end_matches('\n').contains(char::is_control),
+            "{args:?}: {stderr:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

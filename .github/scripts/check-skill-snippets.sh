@@ -6,8 +6,9 @@
 # compiles teaches the wrong API to everyone who installed it. Every fenced
 # block tagged exactly ```rust must be a complete integration test that
 # compiles in a consumer package owning a binary called `myapp` — the shape
-# the recipes are written for. Blocks tagged ```rust,ignore are fragments and
-# are skipped; ```toml, ```sh and ```text are never Rust.
+# the recipes are written for — and one called `hello`, the program of the
+# README's Quick start. Blocks tagged ```rust,ignore are fragments and are
+# skipped; ```toml, ```sh and ```text are never Rust.
 #
 # README.md is held to the same tags, with one difference: its blocks are
 # mostly fragments of a test, so a block without `#[test]` is compiled as the
@@ -23,9 +24,10 @@
 # A tag is skipped only by saying ,ignore. All of this holds for a fence of
 # tildes too: ~~~rust is compiled and ~~~rust,no_run fails (#860).
 #
-# Compiles, does not run: the stub `myapp` here is `fn main() {}`, and the
+# Compiles, does not run: the stubs here are `fn main() {}`, and the
 # recipes' runtime claims are exercised against a real application when the
-# skill is written, not on every push.
+# skill is written, not on every push. The Quick start is run, by
+# check-quick-start.sh.
 #
 # `SNIPPETS_EXTRACT_ONLY=1` stops after the extraction and prints where the
 # snippet files are: for tools/snippet-gate-selftest/ only, which checks the
@@ -58,6 +60,10 @@ publish = false
 name = "myapp"
 path = "src/main.rs"
 
+[[bin]]
+name = "hello"
+path = "src/hello.rs"
+
 [dev-dependencies]
 termlens = { path = "$root/crates/termlens", features = [$2] }
 insta = "1"
@@ -66,6 +72,7 @@ $3
 [workspace]
 EOF
   echo 'fn main() {}' > "$1/src/main.rs"
+  echo 'fn main() {}' > "$1/src/hello.rs"
 }
 
 # `extract <markdown> <tests dir>`: one file per compiled block, and an

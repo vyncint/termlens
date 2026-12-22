@@ -874,3 +874,21 @@ fn write_corpus() -> termlens::Result<()> {
     write("text-of-styled", s.to_string(), &s);
     Ok(())
 }
+
+/// A project that loads a screen with `serde_json` prints the error it gets.
+/// It quotes a name it does not know, which may hold an escape.
+#[cfg(feature = "serde")]
+#[test]
+fn an_unknown_name_is_quoted_with_its_controls_written_out() {
+    let screen = Screen::parse("size: 2x1  cursor: 0,0\nab\n").unwrap();
+    let good = serde_json::to_string(&screen).unwrap();
+    for (name, at) in [("fg", r#""fg":"default""#), ("mouse", r#""mouse":"none""#)] {
+        assert!(good.contains(at), "{good}");
+        let bad = good.replacen(at, &format!(r#""{name}":"\u001b]0;title\u0007\n""#), 1);
+        let error = serde_json::from_str::<Screen>(&bad).unwrap_err();
+        let text = error.to_string();
+        assert!(!text.contains(char::is_control), "{text:?}");
+        assert!(text.contains(r"\u{1b}]0;title\u{7}\n"), "{text:?}");
+        assert!(error.is_data() && error.column() > 1, "{text:?}");
+    }
+}

@@ -38,6 +38,60 @@ fn a_terminal_is_settled_and_snapshotted_with_styles() -> termlens::Result<()> {
 }
 
 #[test]
+fn inline_snapshots_wait_and_honor_the_style_choice() -> termlens::Result<()> {
+    let mut t = emit(&["--raw", r"\e[1mReady\e[0m", "--wait"])?;
+    let needle = String::from("Ready");
+    let ready = move |s: &Screen| s.contains(&needle);
+    termlens::assert_screen_snapshot!(t, after = ready, @"
+    size: 30x3  cursor: 0,5
+    Ready
+
+
+
+    styles:
+    0: 0-4 bold
+    ");
+    termlens::assert_screen_snapshot!(t, after = ready, styles = false, @"
+    size: 30x3  cursor: 0,5
+    Ready
+    ");
+    termlens::assert_screen_snapshot!(t, after = |s| s.contains("Ready"), @"
+    size: 30x3  cursor: 0,5
+    Ready
+
+
+
+    styles:
+    0: 0-4 bold
+    ");
+    let mut calls = 0;
+    termlens::assert_screen_snapshot!(t, after = |s| {
+        calls += 1;
+        s.contains("Ready")
+    }, styles = false, @"
+    size: 30x3  cursor: 0,5
+    Ready
+    ");
+    assert!(calls > 0);
+    termlens::assert_screen_snapshot!(t.screen(), styles = false, @"
+    size: 30x3  cursor: 0,5
+    Ready
+    ");
+    termlens::assert_screen_snapshot!(t.screen(), @"
+    size: 30x3  cursor: 0,5
+    Ready
+
+
+
+    styles:
+    0: 0-4 bold
+    ");
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+#[test]
 fn a_named_predicate_is_borrowed_and_can_serve_again() -> termlens::Result<()> {
     fn fixed(screen: &Screen) -> bool {
         screen.contains("ready")

@@ -778,6 +778,10 @@ fn a_wait_frame_timeout_after_a_resize_names_the_resize() -> termlens::Result<()
         "the resize is what the application has not repainted since: {msg}"
     );
     assert!(
+        msg.contains("press a key and wait for its effect before you resize"),
+        "the resize may have come too early (#1014): {msg}"
+    );
+    assert!(
         !msg.contains("last returned") && !msg.contains("this input"),
         "no frame was returned and nothing was typed: {msg}"
     );

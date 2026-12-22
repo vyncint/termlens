@@ -377,20 +377,26 @@ fn osc_shape(params: &[&[u8]], dropped: bool) -> String {
     // title and the grid do (#761). The two are the same length, so the
     // cut below falls where it would have.
     let lossy = String::from_utf8_lossy(&content);
-    let text = super::vt100::restore_replacement(&lossy);
+    let restored = super::vt100::restore_replacement(&lossy);
+    let text = escape_controls(&restored);
     format!("^[]{}", clipped(&text, !dropped && total == content.len()))
 }
 
 /// The entry of a DCS, APC, PM or SOS string: `^[`, its introducer and its
 /// content, clipped as an OSC's is. `head` is the start of a content of
 /// `len` bytes, longer than an entry keeps where it is not the whole.
-///
-/// vte drops the controls in an OSC, and these strings may hold any, which
-/// the entry writes out: C0 and DEL in caret form and C1 by number, as
-/// [`unhandled_control`](Callbacks::unhandled_control) lists them.
 fn string_shape(introducer: u8, head: &[u8], len: u64) -> String {
-    let mut text = String::new();
-    for c in String::from_utf8_lossy(head).chars() {
+    let text = escape_controls(&String::from_utf8_lossy(head));
+    let whole = u64::try_from(head.len()).is_ok_and(|kept| kept == len);
+    format!("^[{}{}", char::from(introducer), clipped(&text, whole))
+}
+
+/// Write control characters out so an entry never prints raw controls to
+/// a terminal: C0 and DEL in caret form and C1 by number, as
+/// [`unhandled_control`](Callbacks::unhandled_control) lists them (#1012).
+fn escape_controls(raw: &str) -> String {
+    let mut text = String::with_capacity(raw.len());
+    for c in raw.chars() {
         match c {
             '\0'..='\x1f' | '\x7f' => {
                 text.push('^');
@@ -400,8 +406,7 @@ fn string_shape(introducer: u8, head: &[u8], len: u64) -> String {
             _ => text.push(c),
         }
     }
-    let whole = u64::try_from(head.len()).is_ok_and(|kept| kept == len);
-    format!("^[{}{}", char::from(introducer), clipped(&text, whole))
+    text
 }
 
 /// The first [`MAX_STRING_SHAPE`] bytes of a string's content as an entry
@@ -1276,5 +1281,16 @@ mod tests {
             (super::super::vt100::nz(4), super::super::vt100::nz(20)),
             "the request is recorded, not honoured"
         );
+    }
+
+    #[test]
+    fn osc_escapes_del_and_c1_controls_like_other_strings() {
+        // vte drops C0 controls in an OSC but keeps DEL (0x7f) and UTF-8 C1
+        // controls (U+0080..=U+009f), which would otherwise be printed raw (#1012).
+        assert_eq!(
+            shapes(b"\x1b]777;a\x7fb\xc2\x9bc\x07"),
+            ["^[]777;a^?b\\x9bc"]
+        );
+        assert_eq!(string_shape(b'_', b"a\x7fb\xc2\x9bc", 6), "^[_a^?b\\x9bc");
     }
 }

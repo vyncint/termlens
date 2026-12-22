@@ -271,6 +271,33 @@ CHANGELOG entry.
     a debug build about every 20 ms. A change elsewhere that is undone
     sooner, without a pause, can be missed.
 
+  The limits above that name a debug build — two pictures in turn
+  settling now and then, the 8 ms picture that is not a change, how far
+  behind the returned picture can be, the repaints that may not settle,
+  and the 20 ms between whole-picture comparisons at 300x300 — are
+  reader speed, not rules, and a project need not run its tests with
+  `--release` to lift them. Cargo can optimize single dependencies: in
+  the `Cargo.toml` of the workspace root,
+
+  ```toml
+  [profile.dev.package.termlens]
+  opt-level = 3
+  [profile.dev.package.vt100]
+  opt-level = 3
+  ```
+
+  This holds for `cargo test` too, whose profile inherits from `dev`,
+  and the project's own code stays unoptimized. Measured with termlens
+  0.11.15 on an Intel Core i5-13500 under Linux, `wait_stable_for(100 ms,
+  1 s)` settled 12 times in 12 on a cleared-and-redrawn 120x40 screen of
+  96 KB pausing 33 ms, on a plain 300x100 screen pausing 20 ms and on a
+  plain 300x200 screen pausing 40 ms, where without the setting it
+  settled 0, 5 and 0 times; and two 120x40 pictures of 60 KB shown in
+  turn for 60 ms and 8 ms, which should not settle, settled 0 times
+  instead of 12. The first build of a small test program took 5.6 s
+  instead of 3.3 s; building again after a change to the program took
+  0.1 s either way.
+
   Where an application animates, wait on what it shows with `wait_until`,
   or on complete frames with `wait_frame`.
 - Some questions stay deliberately unanswered — kitty's `CSI ? u`, DECRQSS,
