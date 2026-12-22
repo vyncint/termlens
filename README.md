@@ -148,6 +148,16 @@ returns either the thing you asked for or a timeout carrying the screen.
 | `wait_idle(quiet)` | no **bytes** for `quiet`, not mid-sequence, no update open | output silence is itself the fact; a heuristic, and documented as one |
 | `wait_exit()` | the process ended; returns its `ExitStatus` | the end of every test |
 
+**To test a resize**, first show that the application is listening: press a
+key and wait for its effect. With crossterm, an application hears of a new
+size only once it looks for events, a moment after its first screen, and a
+resize before that is lost. Then:
+
+| You want | Write |
+| --- | --- |
+| a snapshot of the new layout | `t.resize(60, 14)?;`<br>`termlens::assert_screen_snapshot!(t, after = \|s\| s.contains("60x14"));` |
+| one fact about the new layout | `t.resize_and_wait(60, 14, \|s\| s.contains("60x14") && s.contains("q quits"))?;`<br>with the text that is drawn last. The wait returns the first screen on which the condition is true, and the rest of the picture may still be on its way. |
+
 Every wait has a `_for(…, timeout)` twin for one slow step. Input calls are
 bounded too: typing into an application that has stopped reading, or into a
 child that has exited, is an error carrying the screen rather than a hang.
@@ -293,7 +303,7 @@ termlens assertion that does:
 | Invisible to `TestBackend` | The assertion that sees it |
 | --- | --- |
 | raw-mode entry and exit, the alternate screen | `t.wait_until(\|s\| s.alternate_screen())`, and `!alternate_screen()` after `q` |
-| a resize reaching the application | `t.resize_and_wait(60, 14, \|s\| s.contains("60x14"))?` |
+| a resize reaching the application | `t.resize_and_wait(60, 14, \|s\| s.contains("60x14") && s.contains("q quits"))?` |
 | output outside ratatui — a `println!`, a logger, a panic | `s.contains("panicked")`, or a snapshot of the whole grid |
 | a torn frame, in an application that emits DEC 2026 synchronized updates (stock ratatui does not) | `wait_frame` returns complete DEC 2026 frames only |
 | capability probes and the modes they turn on | `answer_queries` replies as a terminal would; `s.mouse_mode()`, `s.bracketed_paste()` say what was asked for |

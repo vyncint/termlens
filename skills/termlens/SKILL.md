@@ -300,7 +300,7 @@ presses rather than one `Alt-j` chord.
 
 ```rust
 use std::time::Duration;
-use termlens::Color;
+use termlens::{Color, Key};
 
 #[test]
 fn honours_no_color_at_a_custom_size() -> termlens::Result<()> {
@@ -315,13 +315,25 @@ fn honours_no_color_at_a_custom_size() -> termlens::Result<()> {
 
     assert_eq!(s.size(), (100, 30), "{s}");
 
-    // A resize, and a wait that cannot pass on the screen the resize left
-    // behind: the predicate is asked only once the app has drawn after it,
-    // and a cursor hide or a query alone is not drawing. On Windows ConPTY
-    // repaints the old screen after a resize, so there name something only
-    // the new layout has.
+    // Before the first resize, show that the app is listening: a key, and
+    // its effect. With crossterm it hears of a new size only once it looks
+    // for events, a moment after its first screen, and a resize before that
+    // is lost.
+    t.send(Key::Char('j'))?;
+    t.wait_until(|s| s.contains("> Beta"))?;
+
+    // One fact about the new layout. The predicate is asked only once the
+    // app has drawn after the resize, so the old screen cannot pass it, and
+    // the first screen it holds on comes back: name the text drawn last, or
+    // the rest may still be missing. On Windows ConPTY repaints the old
+    // screen after a resize, so there name something only the new layout has.
     let narrow = t.resize_and_wait(60, 30, |s| s.contains("Ready"))?;
     assert_eq!(narrow.size(), (60, 30), "{narrow}");
+
+    // A snapshot of the new layout: here the app shows its size, and the
+    // macro waits until the picture holds still.
+    t.resize(70, 20)?;
+    termlens::assert_screen_snapshot!(t, after = |s| s.contains("70x20"));
 
     // With NO_COLOR the title is drawn in the default colour, not cyan.
     let (row, col) = s.find("myapp").expect("title is on screen");
@@ -450,6 +462,7 @@ included in `X`, and `terminal closed (EOF) while waiting for X` is
 | `timed out after 5s while waiting for the screen predicate to hold` | the predicate never became true | look at the embedded grid; the text is usually spelled differently, on another row, or scrolled off (the note says how many rows scrolled) |
 | `… note: N rows have scrolled off the top` | the text went into history | assert with `full_text()` / `scrollback_text()`; where the note says the history keeps only the newest of them, or none, raise `.scrollback(rows)` |
 | `… note: the application queried the terminal (^[[?u …) and received no answer` | the app is blocked on a probe termlens deliberately does not answer | the app needs a fallback; see [the questions termlens leaves unanswered](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md#waits-frames-and-queries) |
+| `… no output has been read since the resize …` | the app does not repaint when resized, or the resize came before it looked for events for the first time and is lost | press a key and wait for its effect, then resize; for an app that never repaints, `wait_until` on the screen as it is |
 | `terminal closed (EOF) while waiting for …` | the app exited before the predicate held | check `wait_exit()` first, or the app crashed — the final screen shows why |
 | ``failed to send Char('x') to `…` (the child is gone (exit code 7) and the terminal is closed)`` | input was sent after the child exited | check `wait_exit()` first and inspect the screen embedded under `--- screen at the failed write ---` |
 | ``failed to send … to `…` (the application is not reading its input, and the PTY buffer is full — a write into it was still blocked after 5s; …)`` | the child is alive but has stopped draining terminal input; the unwritten bytes stay queued, so do not retry the send | wait for the application to draw the state that is ready for input before typing |
@@ -495,7 +508,7 @@ included in `X`, and `terminal closed (EOF) while waiting for X` is
 | `wait_stable(quiet)` | `Screen` | the picture unchanged for `quiet`; bells and no-op repaints do not reset it |
 | `wait_idle(quiet)` | `()` | no *bytes* for `quiet` — a weaker, older sibling of `wait_stable` |
 | `wait_frame(\|s\| bool)` | `Screen` | complete DEC 2026 frames only (rule 8) |
-| `resize_and_wait(cols, rows, \|s\| bool)` | `Screen` | a resize: the predicate is asked only once the app has drawn after it (a printable character, or a changed cell; a cursor hide, a mode or a query alone does not count), so on Linux and macOS the old screen at the new size cannot pass it. On Windows ConPTY repaints the old screen after a resize, so there, and where the app paints on its own, name what only the new layout has |
+| `resize_and_wait(cols, rows, \|s\| bool)` | `Screen` | a resize: the predicate is asked only once the app has drawn after it (a printable character, or a changed cell; a cursor hide, a mode or a query alone does not count), so on Linux and macOS the old screen at the new size cannot pass it. The first screen it holds on comes back, and the rest may still be on its way: name the text drawn last. On Windows ConPTY repaints the old screen after a resize, so there, and where the app paints on its own, name what only the new layout has |
 | `wait_exit()` | `ExitStatus` | the child's exit; `success()`, `code() -> Option<u32>`, `signal() -> Option<&str>` |
 | `wait_until_matches(&Regex)` | `Screen` | feature `regex`: a pattern over a row of the screen — the expect-style wait, on the grid |
 | `record()` … `.stop()` | `Recording` | every complete DEC 2026 frame with its time; `frames()`, `duration()` (to the last frame), `write_asciicast(path)` for a file `asciinema` plays — its header carries when recording began, what was recorded and the child's `TERM` |
@@ -568,6 +581,8 @@ directory (see §9b).
 | `t.wait_frame(…)` against a ratatui app | `t.snapshot_after(…)` unless the app emits synchronized updates |
 | `t.click(3, 4)?` as the first thing after spawn | `t.wait_until(\|s\| s.mouse_mode() != MouseMode::None)?;` first |
 | `t.resize(100, 30)?; t.wait_until(\|s\| s.contains("Ready"))?;` | `t.resize_and_wait(100, 30, \|s\| s.contains("Ready"))?;` — the plain wait passes on the old screen, which has the new size at once, and this one waits for the app to draw again; on Windows name what only the new layout has, since ConPTY repaints the old screen after a resize |
+| `t.resize(100, 30)?` right after the first screen | a key with a visible effect first: `t.send(Key::Char('j'))?; t.wait_until(\|s\| s.contains("> Beta"))?;` — an app that does not look for events yet never hears of the resize |
+| `let s = t.resize_and_wait(100, 30, \|s\| s.contains("100x30"))?; insta::assert_snapshot!(s);` | `t.resize(100, 30)?; termlens::assert_screen_snapshot!(t, after = \|s\| s.contains("100x30"));` — the first screen with the new size can be half drawn |
 | `.timeout(Duration::from_secs(60))` to stop a flake | find the race (rules 2 and 3); use `_for` on the one slow step |
 | `insta::assert_snapshot!(t.screen().text())` | `insta::assert_snapshot!(t.screen())` or `.with_styles()` |
 | `assert!(t.screen().contains("done"))` after the app printed a lot | `t.screen().full_text().contains("done")` — it scrolled |
