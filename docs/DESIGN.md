@@ -633,11 +633,12 @@ is.
   bells rung inside it are counted on that screen, as no terminal holds
   them back. To settle inside an update the wait must have seen the
   application go on ending them, with a frame completed since the picture
-  was first found still for long enough. One begun before that and never
-  ended looks exactly like the next of them until no frame follows, and is
-  waited for until the deadline. A timeout, here and in `wait_idle`, blames
-  an open update only if it may be such a one: open for `quiet`, or with no
-  update ended since the wait began.
+  was first found still for long enough, and no other seen since then, not
+  even in passing. One begun before that and never ended looks exactly like
+  the next of them until no frame follows, and is waited for until the
+  deadline. A timeout, here and in `wait_idle`, blames an open update only
+  if it may be such a one: open for `quiet`, or with no update ended since
+  the wait began.
 
   Between two snapshots the reader watches for change (#899). Each look
   leaves it a copy of the picture, every row as vt100 renders it and a few

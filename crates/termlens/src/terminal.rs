@@ -1895,6 +1895,18 @@ const BEGIN_LEN: usize = 8;
 /// for a stillness wait come: they take at most a quarter of its time.
 const WATCH_SPACING: u32 = 3;
 
+/// What a stillness wait notes when it first finds the picture still for long
+/// enough, for the looks after that. Over with that stillness.
+#[derive(Default)]
+struct Noted {
+    /// The bytes the reader held (#893), owed until applied.
+    owed: Owed,
+    /// The frames completed by then, inside an update.
+    frames: Option<u64>,
+    /// When the reader had last seen another picture in passing.
+    strayed: Option<Instant>,
+}
+
 /// Ends a stillness wait's [`Watch`] when the wait does, under the lock it
 /// already holds; on an unwind, which leaves it unended, by taking the
 /// lock when dropped. Left armed, the reader would go on comparing every
@@ -6446,12 +6458,7 @@ impl Terminal {
         let mut taken: Option<(Instant, Duration)> = None;
         // Since when one has waited for a pause, after another picture.
         let mut moved_since: Option<Instant> = None;
-        // The bytes the reader held when the picture was found still (#893),
-        // owed until applied: see `Owed`.
-        let mut owed = Owed::default();
-        // The frames completed when the picture was first found still for
-        // long enough inside an update.
-        let mut repainted = None;
+        let mut noted = Noted::default();
         loop {
             self.exit_watch
                 .tick(&mut self.child, &mut self.exit_status, &mut guard);
@@ -6529,8 +6536,7 @@ impl Terminal {
                         }
                     } else {
                         guard.found(true);
-                        owed.clear();
-                        repainted = None;
+                        noted = Noted::default();
                         moved_since = None;
                         looked = Some((shown, guard.last_activity));
                         seen_generation = guard.generation;
@@ -6540,6 +6546,15 @@ impl Terminal {
                 taken = Some((Instant::now(), now.elapsed()));
             }
             let left = settles_in(&guard, &looked);
+            // Another picture in passing ends the stillness this was noted
+            // of, whether or not the wait came by while it was there.
+            let strayed = guard.watch.as_ref().and_then(|watch| watch.strayed);
+            if noted.strayed != strayed {
+                noted = Noted {
+                    strayed,
+                    ..Noted::default()
+                };
+            }
             // While this wait holds the lock nothing can be applied, so
             // time can pass with the picture unchanged and bytes waiting: a
             // snapshot of a large grid outlasted `quiet`, and that alone
@@ -6563,12 +6578,12 @@ impl Terminal {
             let settled = still
                 && if guard.in_open_update() {
                     let frames = guard.frames_seen;
-                    let went_on = frames > *repainted.get_or_insert(frames);
-                    self.shared.input_settled(&mut owed) && went_on
+                    let went_on = frames > *noted.frames.get_or_insert(frames);
+                    self.shared.input_settled(&mut noted.owed) && went_on
                 } else {
                     !guard.emu.mid_sequence()
                         && !guard.utf8_pending
-                        && self.shared.input_settled(&mut owed)
+                        && self.shared.input_settled(&mut noted.owed)
                 };
             if let (true, Some((screen, _))) = (settled, &looked) {
                 let screen = screen.clone();

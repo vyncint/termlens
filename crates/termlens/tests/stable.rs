@@ -465,6 +465,45 @@ fn only_an_update_that_is_never_ended_is_blamed_for_a_timeout() -> termlens::Res
     Ok(())
 }
 
+/// Inside an update a wait settles once the application has ended one since
+/// the picture was first found still for long enough. That holds only while
+/// no other is seen, not even in the middle of the output: an End ahead of
+/// one says nothing of an update begun behind it, and the wait settled
+/// inside such an update, which is never ended.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY keeps DEC 2026 to itself, so no update reaches the emulator (#149)"
+)]
+fn an_update_ended_before_another_picture_does_not_settle_the_wait() -> termlens::Result<()> {
+    // More than is applied at once, so that `two` is on display in between.
+    let bells = r"\x07".repeat(12_000);
+    let rest = format!(r"\e[?2026l\e[Htwo{bells}\e[Hone\e[?2026h\e[2J\e[Hhalf");
+    let mut t = emit(&[
+        "--raw-mode",
+        "--raw",
+        r"\e[Hone",
+        // The wait begins ahead of the update, and sees what is on display.
+        "--sleep",
+        "60ms",
+        "--raw",
+        r"\e[?2026h",
+        "--sleep",
+        "800ms",
+        "--raw",
+        &rest,
+        "--wait",
+    ])?;
+    t.wait_until(|s| s.contains("one"))?;
+    match t.wait_stable_for(Duration::from_millis(500), Duration::from_millis(2500)) {
+        Err(Error::Timeout { waiting_for, .. }) => {
+            assert!(waiting_for.contains("unfinished DEC 2026"), "{waiting_for}");
+        }
+        other => panic!("settled inside an update that is never ended: {other:?}"),
+    }
+    Ok(())
+}
+
 /// A terminal that went quiet inside an escape sequence, or a character,
 /// the application never finished is neither idle nor settled, and the
 /// timeout says why (#772). Both waits refused rightly, then said only
