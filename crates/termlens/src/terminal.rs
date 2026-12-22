@@ -1131,7 +1131,7 @@ impl Recording {
 
     /// The recording as an [asciicast v2] document: a header line, then one
     /// output event per frame at its timestamp, each a full repaint —
-    /// clear, home, then the frame through [`Screen::to_ansi`], then the
+    /// home, clear, then the frame through [`Screen::to_ansi`], then the
     /// frame's cursor moved into place and shown or hidden as the test saw
     /// it — which is what the format expects and what `asciinema play` and
     /// `agg` render.
@@ -2392,9 +2392,10 @@ impl TerminalBuilder {
     /// Two limits hold and are not papered over: history is bounded by this
     /// length, so a longer run drops its oldest rows; and a
     /// [`resize`](Terminal::resize) does not reflow, so rows captured at one
-    /// width keep that width. History is text only — no styles, no cell
-    /// addressing — which is what keeps a snapshot cheap enough to take on
-    /// every wait.
+    /// width keep that width. History is kept as text, without styles or
+    /// cell addressing, unless
+    /// [`scrollback_styles(true)`](Self::scrollback_styles) asks for them;
+    /// what they cost is given there.
     #[must_use]
     pub fn scrollback(mut self, rows: usize) -> Self {
         self.scrollback = rows;

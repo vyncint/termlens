@@ -325,6 +325,24 @@ reads that marker.
   files, and no gate asked for them. The compatibility test now fails when
   a release in the CHANGELOG has none. Those of 0.10.2 and 0.10.3, which
   had been left out, are there now, and read as they should. (#936)
+- Some statements in the docs did not hold. `SKILL.md` offered chords on
+  any key: only the arrow, navigation and function keys have them, and
+  `ctrl`, `alt` and `shift` panic on the others. The README gave the
+  `insta` feature as the reason for Rust 1.85, but the library needs it
+  without that feature too, because `vt100` does. The rustdoc said that
+  history is text only, which is not so with `scrollback_styles(true)`,
+  that xterm writes the clipboard and the primary selection when `OSC 52`
+  names none, where it writes the one it is configured to use and cut
+  buffer 0, and that a frame of an asciicast clears the screen before it
+  moves home, not after. (#969)
+- `cargo install termlens-cli --locked` installs serde_json 1.0.157 and
+  serde 1.0.230. With 0.11.12 it installs serde_json 1.0.154, which has
+  three advisories (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659), and serde 1.0.229, which was yanked. The command
+  does not reach the code they are about: two need serde_json's
+  `raw_value` feature, which is off, and one a map with `bool` keys. To
+  be rid of both versions, install this release, or leave `--locked` out.
+  (#903, #969)
 
 ## [0.11.12] - 2026-12-06
 

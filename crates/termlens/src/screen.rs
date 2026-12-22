@@ -450,7 +450,8 @@ impl Clipboard {
     /// worth catching.
     ///
     /// Empty means the application named none, in which case a real
-    /// terminal picks its default (xterm: clipboard *and* primary).
+    /// terminal picks its default (xterm: `s0`, which is the selection it
+    /// is configured to use, and cut buffer 0).
     #[must_use]
     pub fn targets(&self) -> &str {
         &self.targets
@@ -1420,9 +1421,12 @@ impl Screen {
     /// The retained history as text: one line per scrolled-off row, oldest
     /// first, trailing whitespace stripped, joined with `\n`.
     ///
-    /// Empty when nothing has scrolled. History is text only — a scrolled
-    /// row has no [`Style`] and no [`cell`](Self::cell) addressing, which
-    /// is what keeps a snapshot cheap enough to take on every wait.
+    /// Empty when nothing has scrolled. This is the text alone. A terminal
+    /// built with
+    /// [`scrollback_styles(true)`](crate::TerminalBuilder::scrollback_styles)
+    /// keeps the cells of a scrolled row too, and
+    /// [`scrollback_cell`](Self::scrollback_cell) gives each with its
+    /// [`Style`].
     ///
     /// Each row keeps the width it was captured at. A
     /// [`resize`](crate::Terminal::resize) does not reflow history, so

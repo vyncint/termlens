@@ -13,9 +13,9 @@ edition = "2021"
 # Minimum supported Rust version. Checked by the `msrv` CI job, which reads
 # this field; bumping it is a minor (not patch) change per our SemVer policy.
 #
-# 1.85 is dictated by the default `insta` feature's tree (insta -> tempfile ->
-# getrandom 0.4). The core library itself only needs what portable-pty/vt100
-# need (~1.70); we declare what CI can actually verify with the lockfile.
+# The core library needs 1.85, since its backend, vt100 0.18.1, declares it.
+# So does the default `insta` feature's tree (insta -> tempfile -> getrandom
+# 0.4). We declare what CI can actually verify with the lockfile.
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/vyncint/termlens"
