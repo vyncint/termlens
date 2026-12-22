@@ -248,6 +248,14 @@ reads that marker.
   check the position against its size. Each built one, under the lock the
   reader needs, when anything had been drawn since the last: at 1000x1000
   in a debug build a click took half a second. (#945)
+- `Drop` gives a program's `SIGHUP` handler its 200 ms also when a shell
+  started the program (`sh -c 'app; true'`, a wrapper script). The grace
+  ended as the child exited, and the child is then the shell, which dies
+  of the hang-up at once, so the program was killed within milliseconds,
+  in the middle of saving its state. The grace now lasts until nothing the
+  hang-up reached is left running. A drop with a helper that ignores the
+  hang-up takes the whole 200 ms, and off Linux a job in a process group
+  of its own is still not waited for, nor killed. (#920)
 
 ## [0.11.12] - 2026-12-06
 

@@ -622,17 +622,30 @@ On Unix `Drop` stops the child's process group, not the child alone
 the group's id, and a member that ignores SIGHUP, a `nohup`ed helper or a
 background job that traps it, ignores the kernel's hang-up as the session
 leader exits too and would run on, on a PTY nobody holds. The group is
-hung up; a child that has exited, or that outlives `HANGUP_GRACE`, is
-followed by SIGKILL to the group; then the child is reaped. A group id is
-safe to signal only while the child is unreaped, since its zombie holds
-the id, so `Drop` reaps nothing before the last signal (it polls the exit
-with `waitid(WNOWAIT)`), and signals nothing once the child is reaped:
-after `wait_exit`, or where the kernel reaped it before the drop. One the
-kernel reaps during it, where SIGCHLD is ignored and the hang-up ends the
-child, is the exception: the group is killed all the same, since POSIX
-reuses no process group id while a member of the group exists, and a
-member that ignored the hang-up is what the kill is for (#774). `signal`
-still reaches the child alone.
+hung up; whatever is left of it once `HANGUP_GRACE` is over gets SIGKILL;
+then the child is reaped. A group id is safe to signal only while the
+child is unreaped, since its zombie holds the id, so `Drop` reaps nothing
+before the last signal (it polls the exit with `waitid(WNOWAIT)`), and
+signals nothing once the child is reaped: after `wait_exit`, or where the
+kernel reaped it before the drop. One the kernel reaps during it, where
+SIGCHLD is ignored and the hang-up ends the child, is the exception: the
+group is killed all the same, since POSIX reuses no process group id while
+a member of the group exists, and a member that ignored the hang-up is
+what the kill is for (#774). `signal` still reaches the child alone.
+
+The grace is for a program's SIGHUP handler, which may save its state, so
+it lasts until nothing in the group is left running, not until the child
+has exited (#920). Where a shell started the program (`sh -c 'app; true'`,
+a wrapper script), the shell is the child and dies of the hang-up at once,
+and the kill used to follow within milliseconds. On Linux the drop polls
+the state in `/proc/<pid>/stat` of the processes it found in the session
+before the hang-up, zombies left out, and once those are gone it scans
+again for what they started meanwhile. When it found the child alone there
+is nothing to wait for, and the second scan is spared. Elsewhere there is
+no such list, so the child is reaped as soon as it has exited and the
+group asked for with signal 0 until it is empty; from then on it is the
+other members that hold its id. A member that ignores the hang-up makes
+the drop take the whole grace.
 
 On Linux the other process groups of the child's session are hung up and
 killed with it (#835). A shell with job control, every interactive one
@@ -646,8 +659,8 @@ lives. The scan reads every process's `stat`, about 2 ms with 500
 processes, so the second is skipped when the first found no other group:
 a first job started during the hang-up grace then outlives the drop.
 macOS would list the session through `sysctl` with `KERN_PROC_SESSION`;
-that is not done, and elsewhere such a job outlives the drop
-(LIMITATIONS).
+that is not done, and elsewhere such a job is neither waited for nor
+killed, and outlives the drop (LIMITATIONS).
 
 ### `screen()` is the live grid, frames or no frames
 

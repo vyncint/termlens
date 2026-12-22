@@ -480,6 +480,11 @@ CHANGELOG entry.
   drop's hang-up ends it and the kernel reaps it at once, and the group is
   killed all the same, since a member still running keeps the group's id
   from being reused (#774).
+- **A hang-up handler has 200 ms at the drop** (Unix). `Drop` hangs the
+  program and its helpers up and kills what still runs 200 ms later, so a
+  program that saves its state on SIGHUP and needs longer is cut off in
+  the middle. Have it quit and `wait_exit` for it before the drop. A
+  helper that ignores the hang-up makes the drop take those 200 ms (#920).
 - **Off Linux, a job in a process group of its own outlives the drop.** A
   shell with job control (an interactive one, or `sh` after `set -m`)
   starts each job in a group of its own in the program's session. On

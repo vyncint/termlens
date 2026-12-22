@@ -511,6 +511,92 @@ fn drop_stops_a_hangup_ignoring_job_an_interactive_shell_started() -> termlens::
     Ok(())
 }
 
+/// A program that saves its state as its terminal closes: its hang-up
+/// handler takes 20 ms, and then writes a file named `saved`. It ignores a
+/// second hang-up meanwhile, the kernel's own as the session leader exits.
+#[cfg(unix)]
+const SAVES_ON_HUP: &str = "trap 'trap \"\" HUP; sleep 0.02; echo state > saved; exit 0' HUP; \
+     echo up; while :; do sleep 0.01; done\n";
+
+/// Whether the program saves its state after `hang_up`: once in five tries,
+/// since on a machine too busy to run it the handler can need more than the
+/// 200 ms a drop gives it.
+#[cfg(unix)]
+fn saves_on(
+    dir: &std::path::Path,
+    start: &str,
+    hang_up: impl Fn(Terminal) -> termlens::Result<()>,
+) -> termlens::Result<bool> {
+    let saved = dir.join("saved");
+    std::fs::write(dir.join("app.sh"), SAVES_ON_HUP)?;
+    for _ in 0..5 {
+        let mut t = sh_in(dir, start)?;
+        t.wait_until(|s| s.contains("up"))?;
+        hang_up(t)?;
+        // Off Linux a job in a group of its own is not waited for, but not
+        // killed either.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if saved.exists() {
+                std::fs::remove_file(&saved)?;
+                return Ok(true);
+            }
+            std::thread::yield_now();
+        }
+    }
+    Ok(false)
+}
+
+/// A program that saves its state as its terminal closes gets to, however
+/// it was started (#920). When a shell started it, the shell is the child:
+/// it dies of the hang-up at once, and the grace meant for the handler ended
+/// with it. Everything left in the group, and since #835 in the session's
+/// other groups, was killed within milliseconds, the program in the middle
+/// of its handler.
+#[cfg(unix)]
+#[test]
+fn drop_lets_a_hangup_handler_finish_however_the_program_was_started() -> termlens::Result<()> {
+    let dir = helper_dir("hup-handler")?;
+    for start in [
+        "exec sh app.sh",
+        "sh app.sh; true",
+        "set -m; sh app.sh; true",
+    ] {
+        assert!(
+            saves_on(&dir, start, |t| {
+                drop(t);
+                Ok(())
+            })?,
+            "the program started with `{start}` was killed in its hang-up handler"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The same when the shell is dead by the time of the drop. The kernel
+/// hung the program up as the shell exited, and a drop right after killed
+/// it without any grace at all.
+#[cfg(unix)]
+#[test]
+fn drop_lets_a_hangup_handler_finish_after_the_shell_died() -> termlens::Result<()> {
+    let dir = helper_dir("hup-handler-orphan")?;
+    let saved = saves_on(&dir, "sh app.sh; true", |mut t| {
+        let pid = t.pid().expect("a pid");
+        t.signal(Signal::Hup)?;
+        let deadline = Instant::now() + GROUP_DEADLINE;
+        while !exited_unreaped(pid) {
+            assert!(Instant::now() < deadline, "the shell did not exit");
+            std::thread::yield_now();
+        }
+        drop(t);
+        Ok(())
+    })?;
+    assert!(saved, "the program was killed in its hang-up handler");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// The process group of `pid`, as `ps` reports it.
 #[cfg(unix)]
 fn process_group(pid: &str) -> String {

@@ -6859,8 +6859,9 @@ fn reaped_elsewhere_cause() -> &'static str {
     "something else reaped it"
 }
 
-/// How long a hung-up child has to exit on its own before it is killed:
-/// portable-pty's own grace, kept so a program's SIGHUP handler still runs.
+/// How long a hung-up child, and whatever else the hang-up reached, has to
+/// exit on its own before it is killed: portable-pty's own grace, kept so a
+/// program's SIGHUP handler still runs.
 #[cfg(unix)]
 const HANGUP_GRACE: Duration = Duration::from_millis(200);
 
@@ -6882,7 +6883,7 @@ fn stop_child(child: &mut PtyChild, deadline: Instant) {
     }
 }
 
-/// Hang up the process group the child leads, give the child
+/// Hang up the process group the child leads, give everything in it
 /// [`HANGUP_GRACE`] to go, then kill the group, and reap the child (#714).
 ///
 /// The child is a session and group leader (`setsid` in `spawn`), so its
@@ -6892,15 +6893,23 @@ fn stop_child(child: &mut PtyChild, deadline: Instant) {
 /// on a PTY nobody holds. The kernel's own hangup, as the session leader
 /// exits, goes to the same group and such a member ignores it.
 ///
+/// The grace runs until nothing is left running, not until the child is
+/// gone (#920). When a shell started the program, the shell is the child,
+/// and dies of the hang-up at once: the kill that followed cut the program
+/// off in the middle of its `SIGHUP` handler, its state unsaved. A child
+/// that had exited before the stop is the same case, since the kernel hung
+/// the rest up only then.
+///
 /// The group id is safe to signal while the child is unreaped, or while
 /// anything else is in the group: POSIX reuses no process group id while a
-/// member of the group exists. So the child is never reaped before the last
-/// signal: its exit is polled with `WNOWAIT`, and an exited child is a
-/// zombie that holds the id. A child found reaped elsewhere before the stop
-/// began, where the kernel reaps children itself, ends it: nothing is
+/// member of the group exists. So on Linux the child is not reaped before
+/// the last signal: its exit is polled with `WNOWAIT`, and an exited child
+/// is a zombie that holds the id. A child found reaped elsewhere before the
+/// stop began, where the kernel reaps children itself, ends it: nothing is
 /// signalled, since the group may have emptied long ago and its id gone to
 /// another (#630). One the kernel reaps during the stop, as the hang-up
-/// ends it, does not: the group is killed all the same (#774).
+/// ends it, does not: what is left of the group is killed all the same
+/// (#774).
 ///
 /// This is portable-pty's `kill` sequence, aimed at the group, with the
 /// exit polled from 1 ms where portable-pty slept in fixed 50 ms steps, so a
@@ -6908,45 +6917,106 @@ fn stop_child(child: &mut PtyChild, deadline: Instant) {
 /// rather than fifty (#589).
 #[cfg(unix)]
 fn stop_group(child: &mut PtyChild, id: u32, pid: libc::pid_t, deadline: Instant) {
-    let group = -pid;
     // `Drop` has not reaped the child, and only this thread reaps it.
-    let mut state = child_state(id);
-    // The other groups of the child's session, found while the child holds
-    // the session's id; a child reaped elsewhere before the stop returns
-    // below without signalling anything, as it did (#630).
-    let others = if state == ChildState::Gone {
-        Vec::new()
-    } else {
-        session_groups(pid)
-    };
-    if state == ChildState::Running {
-        let _ = send_signal(group, libc::SIGHUP);
-        for &other in &others {
-            let _ = send_signal(-other, libc::SIGHUP);
-        }
-        state = settled_by(id, (Instant::now() + HANGUP_GRACE).min(deadline));
-        if state == ChildState::Gone {
-            // The hang-up ended the child and the kernel reaped it (SIGCHLD
-            // ignored), so no zombie holds the id. A member that ignored the
-            // hang-up still does, while it lives, and it is what this kill is
-            // for; an emptied group's id is taken again only once the pid
-            // space has wrapped, and this comes a poll step after the reap,
-            // the window `send_signal` accepts. Stopping here left that
-            // member running where the default disposition killed it (#774).
-            let _ = send_signal(group, libc::SIGKILL);
-            kill_session_groups(pid, &others);
-            return;
-        }
-    }
-    if state == ChildState::Gone {
+    if child_state(id) == ChildState::Gone {
         return;
     }
-    // Exited and unreaped, or still running after the grace: either way the
-    // group id is still the child's. Whatever in the group ignored the
-    // hangup, the child's or the kernel's, is killed, and the child reaped.
+    let group = -pid;
+    // Found while the child holds the session's id.
+    let members = session_members(pid);
+    let others = other_groups(pid, &members);
+    let _ = send_signal(group, libc::SIGHUP);
+    for &other in &others {
+        let _ = send_signal(-other, libc::SIGHUP);
+    }
+    let grace = (Instant::now() + HANGUP_GRACE).min(deadline);
+    if settled_by(id, grace) != ChildState::Running && rest_gone_by(child, pid, &members, grace) {
+        // Nothing is left to kill, and nothing but the child's zombie, if
+        // the kernel left one, holds the group's id.
+        reaped_by(child, deadline);
+        return;
+    }
+    // Whatever is left ignored the hang-up, the drop's or the kernel's, or
+    // took too long. It holds the group's id, or the child does, running or
+    // unreaped. Where the kernel has reaped the child (SIGCHLD ignored) and
+    // no other member was known of, neither may: an emptied group's id is
+    // taken again only once the pid space has wrapped, and this comes a poll
+    // step after the reap, the window `send_signal` accepts. Stopping there
+    // left a member running where the default disposition killed it (#774).
     let _ = send_signal(group, libc::SIGKILL);
     kill_session_groups(pid, &others);
     reaped_by(child, deadline);
+}
+
+/// Wait until nothing in the session of the child, which is no longer
+/// running itself, runs any more, or `deadline` passes; whether the session
+/// is known to be empty then, the child aside.
+///
+/// `members` are those found before the hang-up. When none was running,
+/// nothing is waited for and nothing known, and the scan that would tell is
+/// spared: it reads every process's `stat`, about 2 ms with 500 processes,
+/// and most drops have a child alone. Otherwise the session is scanned again
+/// once those are gone, for what they started meanwhile.
+///
+/// A zombie found by that scan is not waited for, but the session is not
+/// called empty either: `stat` reports a process as one when its main thread
+/// has ended and others run on, and such a process still has to be killed.
+#[cfg(target_os = "linux")]
+fn rest_gone_by(
+    _child: &mut PtyChild,
+    sid: libc::pid_t,
+    members: &[Member],
+    deadline: Instant,
+) -> bool {
+    let mut running: Vec<Member> = members.iter().copied().filter(|m| m.running).collect();
+    if running.is_empty() {
+        return false;
+    }
+    let mut backoff = INITIAL_BACKOFF;
+    loop {
+        running.retain(|m| session_member(m.pid, sid).is_some_and(|now| now.running));
+        if running.is_empty() {
+            let left = session_members(sid);
+            running = left.iter().copied().filter(|m| m.running).collect();
+            if running.is_empty() {
+                return left.is_empty();
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        thread::sleep(backoff.min(deadline - now));
+        backoff = next_backoff(backoff);
+    }
+}
+
+/// Wait until nothing is left in the group of the child, which is no longer
+/// running, or `deadline` passes; whether nothing is.
+///
+/// There is no list of the members here, and `kill` counts the zombie the
+/// child is for one. So the child is reaped first, which lets go of the
+/// group's id: from then on whatever else is in the group holds it, and once
+/// nothing is, nothing more is signalled.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn rest_gone_by(
+    child: &mut PtyChild,
+    pid: libc::pid_t,
+    _members: &[Member],
+    deadline: Instant,
+) -> bool {
+    reaped_by(child, deadline);
+    let mut backoff = INITIAL_BACKOFF;
+    // Signal 0 asks whether there is anything to signal, and sends nothing.
+    while send_signal(-pid, 0).is_ok() {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        thread::sleep(backoff.min(deadline - now));
+        backoff = next_backoff(backoff);
+    }
+    true
 }
 
 /// Kill the process groups of the child's session other than its own.
@@ -6969,7 +7039,7 @@ fn kill_session_groups(sid: libc::pid_t, first: &[libc::pid_t]) {
     if first.is_empty() {
         return;
     }
-    for group in session_groups(sid) {
+    for group in other_groups(sid, &session_members(sid)) {
         // A group id read from the session a moment ago: it names a group
         // while a member lives, and POSIX reuses no group id until then. One
         // that emptied between the scan and this call frees its id in a
@@ -6978,56 +7048,87 @@ fn kill_session_groups(sid: libc::pid_t, first: &[libc::pid_t]) {
     }
 }
 
-/// The process groups in session `sid` other than the one its leader leads,
-/// read from `/proc/<pid>/stat`, whose fields after the command name are
-/// state, ppid, pgrp and session (proc(5)). The session's id is the child's
-/// pid, which no other process can take while the child is unreaped or a
-/// member of the session lives: Linux frees a pid only once nothing uses it
-/// as a process, group or session id.
-///
-/// Elsewhere it is empty: macOS lists a session's processes through
-/// `sysctl` with `KERN_PROC_SESSION`, which is not done yet, and a job in a
-/// group of its own outlives the drop there (docs/LIMITATIONS.md).
-#[cfg(target_os = "linux")]
-fn session_groups(sid: libc::pid_t) -> Vec<libc::pid_t> {
+/// The process groups `members`, of session `sid`, are in, other than the
+/// one the session's leader leads.
+#[cfg(unix)]
+fn other_groups(sid: libc::pid_t, members: &[Member]) -> Vec<libc::pid_t> {
     let mut groups = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return groups;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.parse::<libc::pid_t>().ok()) else {
-            continue;
-        };
-        // Gone since the listing, or another user's under hidepid: neither
-        // is a member this process could signal.
-        let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        // The command name is parenthesised and may itself hold `)`, so
-        // the fields start after the last one.
-        let Some(close) = stat.iter().rposition(|&b| b == b')') else {
-            continue;
-        };
-        let tail = String::from_utf8_lossy(&stat[close + 1..]);
-        let mut fields = tail.split_ascii_whitespace().skip(2);
-        let (Some(pgrp), Some(session)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        let (Ok(pgrp), Ok(session)) = (pgrp.parse::<libc::pid_t>(), session.parse::<libc::pid_t>())
-        else {
-            continue;
-        };
-        if session == sid && pgrp > 0 && pgrp != sid && !groups.contains(&pgrp) {
-            groups.push(pgrp);
+    for member in members {
+        if member.group != sid && !groups.contains(&member.group) {
+            groups.push(member.group);
         }
     }
     groups
 }
 
+/// A process in the child's session, other than the child.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Member {
+    pid: libc::pid_t,
+    group: libc::pid_t,
+    /// Whether it still runs, as far as `stat` tells. A zombie does not: it
+    /// waits for its own parent, and has nothing left to save.
+    running: bool,
+}
+
+/// The processes in session `sid` other than its leader, read from
+/// `/proc/<pid>/stat`. The session's id is the child's pid, which no other
+/// process can take while the child is unreaped or a member of the session
+/// lives: Linux frees a pid only once nothing uses it as a process, group or
+/// session id.
+///
+/// Elsewhere it is empty: macOS lists a session's processes through
+/// `sysctl` with `KERN_PROC_SESSION`, which is not done yet, and a job in a
+/// group of its own outlives the drop there (docs/LIMITATIONS.md).
+#[cfg(target_os = "linux")]
+fn session_members(sid: libc::pid_t) -> Vec<Member> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter_map(|pid| session_member(pid, sid))
+        .collect()
+}
+
 #[cfg(all(unix, not(target_os = "linux")))]
-fn session_groups(_sid: libc::pid_t) -> Vec<libc::pid_t> {
+fn session_members(_sid: libc::pid_t) -> Vec<Member> {
     Vec::new()
+}
+
+/// `pid`, if it is in session `sid` and does not lead it.
+#[cfg(target_os = "linux")]
+fn session_member(pid: libc::pid_t, sid: libc::pid_t) -> Option<Member> {
+    // Gone since it was listed, or another user's under hidepid: neither is
+    // a member this process could signal.
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let (group, running) = group_in_session(&stat, sid)?;
+    (pid != sid).then_some(Member {
+        pid,
+        group,
+        running,
+    })
+}
+
+/// The process group of the process `stat` tells of, and whether it still
+/// runs, if it is in session `sid`. The fields after the command name are
+/// state, ppid, pgrp and session (proc(5)).
+#[cfg(target_os = "linux")]
+fn group_in_session(stat: &[u8], sid: libc::pid_t) -> Option<(libc::pid_t, bool)> {
+    // The command name is parenthesised and may itself hold `)`, so the
+    // fields start after the last one.
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let mut fields = std::str::from_utf8(&stat[close + 1..])
+        .ok()?
+        .split_ascii_whitespace();
+    // A zombie, or a process being taken away: X, and x before Linux 3.13.
+    let running = !matches!(fields.next()?, "Z" | "X" | "x");
+    let group = fields.nth(1)?.parse().ok()?;
+    let session: libc::pid_t = fields.next()?.parse().ok()?;
+    (session == sid && group > 0).then_some((group, running))
 }
 
 /// Poll `id`, our own unreaped child, until it is no longer running or
@@ -7233,15 +7334,17 @@ impl Drop for Terminal {
     /// joined here — a grandchild holding the PTY open must not hang Drop.
     ///
     /// On Unix the whole process group the child leads is stopped: it is
-    /// hung up, and whatever in it outlives the hangup is killed, a helper
-    /// that ignores `SIGHUP` included (#714). That takes the child unreaped,
-    /// so after `wait_exit`, or where the kernel reaped the child itself
-    /// (SIGCHLD ignored) before the drop, nothing is signalled: the group's
-    /// id may be another process's by then. Where SIGCHLD is ignored and the
-    /// hangup itself ends the child, the kernel reaps it at once, and the
-    /// group is killed all the same: a member still running keeps its id
-    /// from being reused (#774). A helper meant to outlive the terminal has
-    /// to leave the group, with `setsid`.
+    /// hung up, and whatever in it still runs 200 ms later is killed, a
+    /// helper that ignores `SIGHUP` included (#714). So a program's `SIGHUP`
+    /// handler has that long to save its state, whether the program is the
+    /// child or a shell started it (#920). Stopping the group takes the
+    /// child unreaped, so after `wait_exit`, or where the kernel reaped the
+    /// child itself (SIGCHLD ignored) before the drop, nothing is signalled:
+    /// the group's id may be another process's by then. Where SIGCHLD is
+    /// ignored and the hangup itself ends the child, the kernel reaps it at
+    /// once, and the group is killed all the same: a member still running
+    /// keeps its id from being reused (#774). A helper meant to outlive the
+    /// terminal has to leave the group, with `setsid`.
     ///
     /// Closing the master and writer descriptors runs under the
     /// process-wide PTY lifecycle lock: on macOS, letting a master close
@@ -9055,6 +9158,46 @@ mod tests {
             dropped.recv_timeout(WATCHDOG).is_ok(),
             "the drop did not return in {WATCHDOG:?}"
         );
+    }
+
+    /// What a drop reads of `/proc/<pid>/stat`: the process's group, if it
+    /// is in the child's session, and whether it still runs. The command
+    /// name before those fields is the process's own to choose.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stat_line_tells_the_group_and_whether_the_process_runs() {
+        use super::group_in_session;
+
+        for (stat, expected) in [
+            (
+                &b"77 (app) S 42 77 42 34816 77 4194304\n"[..],
+                Some((77, true)),
+            ),
+            (b"77 (app) R 42 42 42 34816 77 4194304\n", Some((42, true))),
+            // Stopped is not over: a stopped job goes on when continued.
+            (b"77 (app) T 42 77 42 34816 77 4194304\n", Some((77, true))),
+            (b"77 (app) Z 42 77 42 0 -1 4228108\n", Some((77, false))),
+            (b"77 (app) X 42 77 42 0 -1 4228108\n", Some((77, false))),
+            // A name with spaces, parentheses, a line break, and a byte
+            // that is not UTF-8.
+            (b"77 (a) Z 1 (b) S 42 77 42 0\n", Some((77, true))),
+            (b"77 (\xff\n)) S 42 77 42 0\n", Some((77, true))),
+            // Another session, and a kernel thread's.
+            (b"77 (app) S 42 77 43 34816 77 4194304\n", None),
+            (b"2 (kthreadd) S 0 0 0 0 -1 2129984\n", None),
+            // Cut short.
+            (b"77 (app) S 42 77\n", None),
+            (b"77 (app", None),
+            (b"", None),
+        ] {
+            assert_eq!(
+                group_in_session(stat, 42),
+                expected,
+                "{}",
+                stat.escape_ascii()
+            );
+        }
+        assert_eq!(group_in_session(b"2 (kthreadd) S 0 0 0 0 -1\n", 0), None);
     }
 
     /// A reply to a cursor or size query costs the same on any grid. Each
