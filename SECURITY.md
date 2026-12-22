@@ -18,6 +18,8 @@ What the project does continuously, enforced by required CI on every change:
   which signals the child and the process group it leads, and only while
   the child is unreaped (#714), or just after the kernel reaped it during
   the stop, while a member of the group still holds the group's id (#774).
+  On Linux, `Drop` also signals other process groups it finds in the
+  child's session (#835).
   `ioctl(2)` with `FIONREAD` asks how many bytes of input the application
   left unread, through a descriptor of the slave opened for that one call,
   so a wait's timeout can say so (#790); it writes one `int`.
@@ -69,8 +71,9 @@ Resource-exhaustion notes for the paranoid: every buffer a child's output
 can reach is bounded, and a hostile child can at worst waste its own test's
 time budget. The reader uses a fixed 8 KiB buffer; every wait is
 deadline-bounded; retained scrollback is capped at the configured length
-(1000 rows by default, `scrollback(0)` to disable) and held as text rather
-than cells; at most 8 completed frames and 512 frame timings are retained; a
+(1000 rows by default, `scrollback(0)` to disable) and stored as text, with cells
+kept too when `scrollback_styles(true)` is set. At most 8 completed frames
+and 512 frame timings are retained. A
 captured `OSC 52` payload is dropped past 64 KiB; an OSC string is kept to
 its first 64 KiB, and the rest of its body never reaches the emulator, which
 otherwise holds an unterminated one whole; the attribute rewriters hold at
@@ -82,6 +85,13 @@ which kitty itself gives up on an escape that is still arriving; `OSC 8`
 hyperlinks are held to the most recent 64 spans with a 4 KiB label each; and
 the set of distinct unanswered queries kept for diagnostics is capped, with
 the remainder counted.
+
+A recording drops its oldest frames to stay within `record_budget`
+(default 2 million cells). The terminal keeps the newest picture data
+within `capture_graphics` (default 4 MiB), up to 512 pictures. The same
+byte budget applies across a recording's frames, counting shared images
+once. The command-line tool refuses text screens larger than 1 GiB.
+JSON input has no such size limit.
 
 **Decoding** is the one place where a child's bytes choose an allocation
 rather than merely filling one, so it has a ceiling of its own: no image is

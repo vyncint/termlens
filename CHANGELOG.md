@@ -31,6 +31,9 @@ reads that marker.
   in the README under "Waiting without flakes", in the rustdoc of
   `TerminalBuilder::size`, and in `skills/termlens/SKILL.md`. (#981)
 
+- The documentation now explains what a failed test can disclose in
+  logs and artifacts, including text hidden by SGR 8. (#1011)
+
 ### Fixed
 
 - Unhandled OSC entries now show DEL as `^?` and C1 controls as `\xNN` (#1012).

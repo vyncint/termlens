@@ -6,6 +6,20 @@ cell diff against the `.snap` beside each) and every screen the library
 wrote to `TERMLENS_ARTIFACT_DIR`, rendered as text in the step summary and
 as SVG/HTML in an uploaded artifact.
 
+**Check the text summary as well as the pictures.** SVG and HTML leave
+SGR 8 text blank. The summary, test errors and ANSI renderings still
+contain the hidden characters. GitHub may mask a secret in the job log
+while leaving it intact in an uploaded artifact. Use dummy credentials.
+
+If you share the original JSON screens, check clipboard writes (OSC 52),
+titles, link destinations and unsupported sequences too. Input errors and
+recording headers can reveal command-line arguments.
+
+When a test prints untrusted screens to the job log, a row can start with
+a runner command such as `::error::` or `::add-mask::`. Print
+`::stop-commands::TOKEN` before the output and `::TOKEN::` afterwards,
+each on its own line, with a new random token for each run.
+
 ```yaml
 - run: cargo test
   env:

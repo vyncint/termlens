@@ -276,6 +276,18 @@ artifact `name:` of its own: upload-artifact refuses a second artifact of
 the same name in one run, so with one name only one failing leg's screens
 are kept.
 
+**Use test data you can publish.** A password drawn with SGR 8 looks
+blank in SVG and HTML, but its characters survive in plain text, failure
+messages and ANSI output. Screen JSON can also contain clipboard writes
+(OSC 52), the window title, link destinations and unsupported sequences.
+Input diagnostics and recording headers can include the command line.
+GitHub's secret masking in logs does not extend to uploaded artifacts.
+
+The GitHub Actions runner can interpret a row starting with `::error::`
+or `::add-mask::` as a workflow command. Before printing untrusted rows,
+emit `::stop-commands::TOKEN` on its own line, then `::TOKEN::` on a new
+line afterwards. Use a fresh, unpredictable token for each run.
+
 ## Comparison
 
 | Tool | Real PTY | Screen grid | Snapshots | Notes |
