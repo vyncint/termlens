@@ -894,6 +894,8 @@ const DEFAULT_RECORD_BUDGET: usize = 2_000_000;
 struct RecordingState {
     started: Instant,
     frames: VecDeque<(Duration, Screen)>,
+    /// The frames' cells, and as many as take the memory of the history rows
+    /// that only the frames still hold ([`Screen::history_beyond`]).
     cells: usize,
     budget: usize,
     /// The image data the frames hold, each payload once: the frames share
@@ -948,6 +950,13 @@ impl RecordingState {
     fn push(&mut self, frame: Screen) {
         self.frame_seen = true;
         self.cells += usize::from(frame.cols()) * usize::from(frame.rows());
+        // The history this frame holds is the terminal's own, and costs
+        // nothing yet. What the terminal has let go of since the last frame,
+        // that one still holds: such a row is gone from every later frame,
+        // and lasts until the last that has it is dropped (#922).
+        if let Some((_, last)) = self.frames.back() {
+            self.cells += last.history_beyond(&frame);
+        }
         self.hold_images(&frame, true);
         self.frames.push_back((self.started.elapsed(), frame));
         // Oldest first, on both bounds, and never the frame just pushed: a
@@ -964,6 +973,9 @@ impl RecordingState {
         {
             if let Some((_, gone)) = self.frames.pop_front() {
                 self.cells -= usize::from(gone.cols()) * usize::from(gone.rows());
+                if let Some((_, next)) = self.frames.front() {
+                    self.cells -= gone.history_beyond(next);
+                }
                 self.hold_images(&gone, false);
                 self.dropped += 1;
             }
@@ -1142,10 +1154,10 @@ impl Recording {
         self.frames.is_empty()
     }
 
-    /// Frames dropped to stay within [`TerminalBuilder::record_budget`], or
-    /// within [`TerminalBuilder::capture_graphics`] for the image data the
-    /// frames keep — the oldest ones, so the recording is honest about being
-    /// a tail.
+    /// Frames dropped to stay within [`TerminalBuilder::record_budget`], for
+    /// their cells and the history rows that only they still hold, or within
+    /// [`TerminalBuilder::capture_graphics`] for the image data they keep —
+    /// the oldest ones, so the recording is honest about being a tail.
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.dropped
@@ -2520,7 +2532,9 @@ impl TerminalBuilder {
     /// scrolled rows as cells — one `Cell` per column instead of one string
     /// per row. Measured on 20,000 lines through an 80x24 screen with the
     /// default 1,000-row history, release build: about 70 ms text-only,
-    /// about 90 ms styled, on a workload well past what a test drives.
+    /// about 90 ms styled, on a workload well past what a test drives. In
+    /// memory a row of 80 columns takes 4 to 6 KB as cells and 0.1 KB as
+    /// text.
     ///
     /// A snapshot shares the retained history, styled or not, rather than
     /// copying it (#856): one refcount while no row has scrolled since the
@@ -2575,12 +2589,21 @@ impl TerminalBuilder {
     /// [`capture_graphics`](Self::capture_graphics), not by this: the
     /// oldest frames are dropped for whichever bound is passed first.
     ///
-    /// A frame holds the [`scrollback`](Self::scrollback) history too,
-    /// shared and not counted here (#856). Frames with no row scrolled
-    /// between them hold one copy of it; a frame after a scroll adds one
-    /// pointer per 256 rows of history and at most 255 rows of its own,
-    /// about 6 KiB at 32,000 rows. Each frame used to hold an index of the
-    /// whole history, 16 bytes a row.
+    /// A frame holds the [`scrollback`](Self::scrollback) history too, which
+    /// it shares with the terminal and the other frames (#856). A row that
+    /// the terminal has dropped since then lasts for as long as a frame has
+    /// it, so it counts against this budget, once however many frames share
+    /// it, as the cells that take as much memory (#922): two or three for 80
+    /// columns of text, and its width besides with
+    /// [`scrollback_styles`](Self::scrollback_styles). Of an application
+    /// that scrolls 200 rows before each 80x24 frame, the default budget has
+    /// room for about 800 frames, and for about 110 with styles.
+    ///
+    /// A row is counted once the next frame completes without it. So the
+    /// history the newest frame holds, which was the terminal's own as it
+    /// completed, is not, and neither is each frame's index of the history:
+    /// one pointer per 256 rows and one for each of the newest 255 at most,
+    /// about 6 KiB at 32,000 rows, and twice that with styles.
     #[must_use]
     pub fn record_budget(mut self, cells: usize) -> Self {
         self.record_budget = cells;
@@ -7062,8 +7085,8 @@ mod tests {
 
     use super::{
         cells_between, check_mouse_in_grid, check_size, history_note, paced_until, panic_detail,
-        reader_loop, EmuState, Graphics, Monitor, ReadOnly, Responder, Scroll, ScrollChord,
-        PACE_FROM,
+        reader_loop, EmuState, Graphics, Monitor, ReadOnly, RecordingState, Responder, Scroll,
+        ScrollChord, Vt100Emulator, PACE_FROM,
     };
     use crate::emu::{Emulator, InputModes, KittyLoad, ModeState, MouseEncoding, Processed, Query};
     use crate::screen::{Cell, Style, TermState};
@@ -7656,6 +7679,123 @@ mod tests {
             }));
         });
         snapshots
+    }
+
+    /// An application that scrolls `lines` rows before each of its DEC 2026
+    /// updates, on 80 columns.
+    #[derive(Debug)]
+    struct Scrolled {
+        rows: u16,
+        lines: usize,
+        updates: usize,
+        scrollback: usize,
+        styled: bool,
+        /// Whether the grid is 20 rows taller for every other update.
+        resized: bool,
+    }
+
+    impl Scrolled {
+        /// Record it with room for 1,000 cells an update, about half of what
+        /// the grids alone are, and check the budget against what the
+        /// recording holds: its grids, and the history rows that go with it.
+        /// A row the terminal has too outlives it.
+        fn check(&self) {
+            use std::collections::HashMap;
+            use std::fmt::Write as _;
+            use std::sync::Weak;
+
+            let budget = 1000 * self.updates;
+            let capture = crate::graphics::DEFAULT_CAPTURE;
+            let mut emu = Vt100Emulator::new(self.rows, 80, self.scrollback, capture, self.styled);
+            let mut recording = RecordingState::new(budget, capture);
+            let mut seen: HashMap<*const u8, Weak<str>> = HashMap::new();
+            for n in 0..self.updates {
+                if self.resized {
+                    emu.set_size(self.rows + if n % 2 == 0 { 20 } else { 0 }, 80);
+                }
+                let mut wire = String::from("\x1b[?2026h");
+                for i in 0..self.lines {
+                    write!(wire, "line {i:05} of update {n:03} {:>50}\r\n", "x").unwrap();
+                }
+                wire.push_str("\x1b[?2026l");
+                let mut rest = wire.as_bytes();
+                while !rest.is_empty() {
+                    rest = &rest[emu.process(rest).consumed..];
+                }
+                let frame = emu.snapshot();
+                for row in frame.history_text().iter() {
+                    seen.insert(row.as_ptr(), Arc::downgrade(row));
+                }
+                recording.push(frame);
+            }
+            let alive = || seen.values().filter(|row| row.strong_count() > 0).count();
+            let (frames, dropped) = (recording.frames.len(), recording.dropped);
+            let counted = recording.cells;
+            let sizes = recording.frames.iter().map(|(_, frame)| frame.size());
+            let grids: usize = sizes.map(|(c, r)| usize::from(c) * usize::from(r)).sum();
+            let before = alive();
+            drop(recording);
+            let only_here = before - alive();
+            // 75 characters and the four words around them, in cells of 48
+            // bytes, and 80 cells besides where the styles are kept.
+            let row = 3 + if self.styled { 80 } else { 0 };
+            let held = grids + only_here * row;
+
+            let what = format!("{self:?}: {frames} frames, {only_here} rows only they hold");
+            assert!(held <= budget, "{what}: {held} cells held of {budget}");
+            assert!(frames > 1 && dropped > 0, "{what}");
+            assert_eq!(frames as u64 + dropped, self.updates as u64, "{what}");
+            if self.resized {
+                assert!(counted >= held, "{what}: {counted} counted of {held}");
+            } else {
+                assert_eq!(counted, held, "{what}");
+            }
+            // And no frame was dropped that there was room for: with its
+            // grid, and the rows let go of since the one after it, which go
+            // 256 at a time.
+            let rows = self.lines.min(self.scrollback) + 256;
+            let next = 80 * usize::from(self.rows + 20) + rows * row;
+            assert!(counted + next > budget, "{what}: only {counted} counted");
+        }
+    }
+
+    /// The history rows that only a recording still holds count against its
+    /// budget (#922). A frame holds the history as it was, so of an
+    /// application that scrolls the frames kept all it had ever scrolled off,
+    /// past any budget: with styles, 80 cells a row.
+    #[test]
+    fn a_recording_is_held_to_its_budget_by_the_history_it_keeps() {
+        for styled in [false, true] {
+            Scrolled {
+                rows: 24,
+                lines: 200,
+                updates: 100,
+                scrollback: 1000,
+                styled,
+                resized: false,
+            }
+            .check();
+        }
+    }
+
+    /// Each row once, however the frames share the history: with more rows
+    /// between two frames than it has room for, with a history that ends in
+    /// the middle of a chunk, and with resizes that take rows back out of it.
+    #[test]
+    fn a_history_row_is_counted_while_only_a_recording_holds_it() {
+        for (lines, scrollback, resized) in [(100, 10, false), (40, 300, false), (40, 300, true)] {
+            for styled in [false, true] {
+                Scrolled {
+                    rows: 24,
+                    lines,
+                    updates: 40,
+                    scrollback,
+                    styled,
+                    resized,
+                }
+                .check();
+            }
+        }
     }
 
     /// A recording that ended is off the terminal's list by the next one,

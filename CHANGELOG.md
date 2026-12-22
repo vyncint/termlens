@@ -155,6 +155,20 @@ reads that marker.
   of the drop, as it was with echo on: the helper's reads end and its writes
   fail with `EIO`. A test whose helper writes to the terminal after the drop
   should have it write to a file. (#917)
+- A recording counts the scrolled-off rows that only its frames still
+  hold against `record_budget`, each once, as the cells that take as much
+  memory: two or three for 80 columns of text, and the row's width
+  besides with `scrollback_styles`. Every frame keeps the scrollback as
+  it was, so the recording of an application that scrolls kept each row
+  the terminal had dropped since, whatever the budget. With 200 lines
+  scrolled before each of 400 updates at 80x24 and styles retained, it
+  took 588 MB, and now takes 231 MB, as it does after 1,000. The oldest
+  frames are dropped for it, and `Recording::dropped()` counts them: at
+  that rate the default budget has room for about 800 frames, or 110 with
+  styles, where it had for 1,041. A recording with no more rows scrolled
+  off than `scrollback` keeps holds the frames it did. A test that
+  expects every frame of a longer one should give `record_budget` more.
+  (#922)
 
 ### Fixed
 

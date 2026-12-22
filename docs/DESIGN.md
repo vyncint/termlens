@@ -887,6 +887,16 @@ on 50,000 lines through an 80x24 screen, release build, end to end: 40 ms
 with retention off and 84 ms with the default 1,000-row history, which
 re-reading the window had taken to 90 ms.
 
+A recording is a snapshot for every frame, each with the history as it
+stood, so a row the terminal has dropped lasts for as long as a frame has
+it. The rows that only the frames still hold count against `record_budget`
+with the frames' cells, as the cells that take as much memory (#922): a row
+of 80 columns is 80 cells where styles are kept, 4 to 6 KB, and two or three
+as text, 0.1 KB. That is found at each frame without a look at the rest of
+the history: the log counts the rows it lets go of (`RowLog`), a row that has
+left never comes back, and so the rows let go of since the last frame are
+those that no later frame can have.
+
 History is text unless the builder asks for styles (`scrollback_styles`),
 in which case the scrolled rows are captured as cells too and the shadow
 parser keeps the same history, read at the same offset, so the

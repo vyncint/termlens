@@ -1405,6 +1405,30 @@ impl Screen {
         &self.state.scrollback[row]
     }
 
+    /// The retained history's text, for a test to tell its rows apart by
+    /// where they are stored.
+    #[cfg(test)]
+    pub(crate) fn history_text(&self) -> &HistoryRows<Arc<str>> {
+        &self.state.scrollback
+    }
+
+    /// What this keeps in memory of the history and `later`, a later screen
+    /// of the same terminal, does not, as the number of cells that take as
+    /// much: a row's width where styles are retained, and two or three for
+    /// the text of 80 columns (#922).
+    pub(crate) fn history_beyond(&self, later: &Self) -> usize {
+        // The row's place in its chunk and the counts of its allocation,
+        // two words each.
+        let words = 4 * std::mem::size_of::<usize>();
+        let text = |row: &Arc<str>| (row.len() + words).div_ceil(std::mem::size_of::<Cell>());
+        let rows = self.state.scrollback.let_go_by(&later.state.scrollback);
+        let styled = match (&self.state.scrollback_cells, &later.state.scrollback_cells) {
+            (Some(rows), Some(later)) => rows.let_go_by(later).map(|row| row.len()).sum(),
+            _ => 0,
+        };
+        rows.map(text).sum::<usize>() + styled
+    }
+
     /// How many rows have scrolled off the top and are still retained.
     ///
     /// Zero when nothing has scrolled — or when the terminal was built with
