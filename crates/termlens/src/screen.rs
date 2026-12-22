@@ -1239,8 +1239,11 @@ impl Screen {
     /// them is not what a terminal would show — as an [`Unsupported`] view:
     /// distinct shapes, first seen first, in the form the timeout messages
     /// use (`^[[20h` for `CSI 20 h`), at most 32 retained, with
-    /// [`overflow`](Unsupported::overflow) counting the rest. An SGR is
-    /// listed with its parameters as the application wrote them, empty
+    /// [`overflow`](Unsupported::overflow) counting the rest. A sequence is
+    /// listed by the numbers in it: `CSI 021 m` is `^[[21m`, and one past
+    /// 65535 is 65535. An SGR that has a `:` in it, or a colour termlens
+    /// writes in another form for its backend, such as `58;5;3`, is listed
+    /// with its parameters as the application wrote them, empty
     /// sub-parameters and all.
     ///
     /// Empty for an application that uses only what the emulator renders,

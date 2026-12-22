@@ -6069,12 +6069,20 @@ mod tests {
     /// entry as `58:5:3`, the mixed form below as the colon form, and
     /// `58:2::255:0:0` as `^[[58:2:0:255:0:0m`. Whole and split at every
     /// byte, and with a control inside one.
+    ///
+    /// That is for an SGR with a `:` in it or a colour that is rewritten.
+    /// Any other is listed by the numbers vt100 read, as every other
+    /// sequence is, and the rustdoc of `Screen::unsupported` says which is
+    /// which (#969).
     #[test]
     fn an_sgr_is_listed_as_the_application_wrote_it() {
         let stream = concat!(
             "\x1b[58;5;3mA\x1b[58:5:3mB\x1b[1;58;2;1;2;3;4mC",
             "\x1b[38:2::1:2:3;53mD\x1b[58:2::255:0:0mE\x1b[9::1mF",
             "\x1b[;58;5;1mG\x1b[38;3:1;4mH\x1b[58;5\x07;7mI",
+            "\x1b[053:01mJ\x1b[058;05;3mK\x1b[38;7;053mL",
+            // By their numbers.
+            "\x1b[021mM\x1b[65536mN\x1b[38;05;01;053mO\x1b[;053mP\x1b[020hQ",
         );
         let (whole, bytewise) = whole_and_bytewise(2, 20, 0, stream.as_bytes());
         for emu in [whole, bytewise] {
@@ -6090,6 +6098,14 @@ mod tests {
                     "^[[;58;5;1m",
                     "^[[38;3:1;4m",
                     "^[[58;5;7m",
+                    "^[[053:01m",
+                    "^[[058;05;3m",
+                    "^[[38;7;053m",
+                    "^[[21m",
+                    "^[[65535m",
+                    "^[[38;5;1;53m",
+                    "^[[;53m",
+                    "^[[20h",
                 ]
             );
         }
