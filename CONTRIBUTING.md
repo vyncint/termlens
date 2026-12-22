@@ -87,7 +87,7 @@ tools/release-notes-selftest/run.sh                     # …and the release not
 tools/unsafe-gate-selftest/run.sh                       # …and the unsafe gate counts two blocks on one line, and fails an `unsafe impl`
 tools/minimal-versions-selftest/run.sh                  # …and the minimal-versions gate fails a requirement that is too low
 tools/grep-pipes-gate-selftest/run.sh                   # …and the grep-pipes gate finds such a pipe, broken over two lines too
-.github/scripts/check-semver.sh 0.11.15                 # …and the public API is compatible with the last published release
+.github/scripts/check-semver.sh 0.11.16                 # …and the public API is compatible with the last published release
 ```
 
 The list is written out here rather than left as a pointer because a first
