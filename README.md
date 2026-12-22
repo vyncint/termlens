@@ -37,44 +37,117 @@ through the real binary:
   a rejected key, an image that went out as pixels when it should have been
   text.
 
-Every wait is deadline-bounded, and every failure carries the screen: a CI
-log shows what the application was displaying, not `assertion failed:
+Every wait is deadline-bounded, and every failed wait carries the screen: a
+CI log shows what the application was displaying, not `assertion failed:
 false`.
 
 ## Quick start
 
+One small program and its test, from an empty folder:
+
 ```sh
-cargo add termlens --dev
-cargo add insta --dev    # used by the snapshot assertions below
+cargo new hello
+cd hello
+cargo add --dev termlens
+cargo install cargo-insta
 ```
 
+The last line is needed once: `cargo insta` shows snapshots and accepts them.
+
+`src/main.rs`, the program:
+
 ```rust
-use std::time::Duration;
-use termlens::{Key, Terminal};
+use std::io::{self, Write};
 
-#[test]
-fn quits_from_the_main_screen() -> termlens::Result<()> {
-    let mut t = Terminal::builder()
-        .size(80, 24)
-        .env_clear()                       // hermetic: no host env leaks in
-        .timeout(Duration::from_secs(5))   // every wait_* has this deadline
-        .spawn(env!("CARGO_BIN_EXE_myapp"))?;
-
-    // Wait for the app's ready marker, let the picture settle, then snapshot
-    // it with its styles — the three decisions every TUI snapshot needs.
-    termlens::assert_screen_snapshot!(t, after = |s| s.contains("Ready"));
-
-    t.send(Key::Char('q'))?;
-    assert!(t.wait_exit()?.success());
+fn main() -> io::Result<()> {
+    print!("What is your name? ");
+    io::stdout().flush()?;
+    let mut name = String::new();
+    io::stdin().read_line(&mut name)?;
+    println!("\x1b[1;32mHello, {}!\x1b[0m", name.trim());
     Ok(())
 }
 ```
 
-That builder chain is what every test of a package's own binary starts
-from, so it has a name: `termlens::bin!("myapp")` spawns
-`CARGO_BIN_EXE_myapp` at 80×24 with a cleared environment and a five-second
-deadline; builder calls after the name override any of it —
-`termlens::bin!("myapp", size(120, 40), env("NO_COLOR", "1"))?`.
+`tests/screen.rs`, the test. It has to be in `tests/`, not in `src/`:
+
+```rust
+use termlens::Key;
+
+#[test]
+fn greets_by_name() -> termlens::Result<()> {
+    // Starts the program `hello` of this package in a terminal of 40 columns and 4 rows.
+    let mut t = termlens::bin!("hello", size(40, 4))?;
+
+    t.wait_until(|s| s.contains("What is your name?"))?;
+    t.send_str("Ada")?;
+    t.send(Key::Enter)?;
+
+    // Wait for the answer, then compare the whole screen with the saved one.
+    termlens::assert_screen_snapshot!(t, after = |s| s.contains("Hello, Ada!"));
+
+    let status = t.wait_exit()?;
+    assert!(status.success(), "{status}");
+    Ok(())
+}
+```
+
+**The first `cargo test` is red: there is no saved screen yet.** It shows the
+screen it found, with its colours below the text:
+
+```text
+size: 40x4  cursor: 2,0
+What is your name? Ada
+Hello, Ada!
+
+
+
+styles:
+1: 0-10 fg=2 bold
+```
+
+Rows and columns count from 0: the cursor is in row 2, column 0, and in row 1
+the columns 0 to 10 have colour 2, which is green, and are bold.
+
+If that is what you want to see, accept it with `cargo insta review`. From
+then on `cargo test` is green, and it turns red when the screen changes.
+Commit the new file under `tests/snapshots/` together with the test.
+
+```mermaid
+flowchart LR
+  a["cargo test<br/>red: the screen is new"] --> b["cargo insta review<br/>look, then accept"]
+  b --> c["cargo test<br/>green"]
+  c --> d["you change<br/>the program"]
+  d --> e["cargo test<br/>red: shows the difference"]
+  e -->|"the new look is right"| b
+  e -->|"it is a mistake"| f["repair<br/>the program"]
+  f --> c
+```
+
+If the text that the test waits for is gone, the wait itself fails and shows
+the screen, and there is no snapshot to review. Correct the text in the test,
+or the program.
+
+What you will need next:
+
+| To | Write |
+| --- | --- |
+| press a key and wait for its effect | `t.wait_until(\|s\| s.contains("> First"))?;`<br>`t.send(Key::Down)?;`<br>`t.wait_until(\|s\| s.contains("> Second"))?;` |
+| give the program arguments | `termlens::bin!("hello", args(["--demo"]))?` |
+| use another size, and set a variable | `termlens::bin!("hello", size(120, 40), env("NO_COLOR", "1"))?` |
+| test a program that is not in your package | `termlens::Terminal::builder().arg("--version").spawn("git")?` |
+
+- **Wait for the program's first screen before you send the first key.** Until
+  the program has set up its terminal, keys go wrong on Linux and macOS: Enter
+  arrives as Ctrl+J, Backspace is lost, and Ctrl+C ends the program.
+- **`bin!` starts the program in a terminal of 80 columns and 24 rows and gives
+  every wait five seconds.** Any method of the builder can follow the name, such
+  as `timeout(Duration::from_secs(20))` or `current_dir("demo")`.
+- **`bin!` keeps your own variables away from the program.** It sees `TERM`,
+  `SHELL` and what you set with `env`, so no `PATH` and no `HOME`.
+  `Terminal::builder()` passes your variables on unless you call `env_clear()`.
+- **A test may end while the program is still running.** The program is stopped
+  with it.
 
 Optional features: `decode` (inline images as pixels), `regex` (patterns over
 screen rows), `serde` (a `Screen` as JSON). `insta` is on by default and
@@ -135,8 +208,9 @@ mechanics, and the reasoning behind each decision, are in
 
 ## Waiting without flakes
 
-PTYs are asynchronous. There is no `sleep` in termlens, and every wait
-returns either the thing you asked for or a timeout carrying the screen.
+PTYs are asynchronous. No wait in termlens is a sleep: each one returns what
+you asked for as soon as it is there. Otherwise it fails with an error that
+carries the screen, at the deadline or as soon as the program has ended.
 
 | Call | Resolves when | Reach for it when |
 | --- | --- | --- |
@@ -146,7 +220,7 @@ returns either the thing you asked for or a timeout carrying the screen.
 | `wait_stable(quiet)` | no cell, cursor or size change for `quiet`; returns the screen | settling after a resize, or without a predicate |
 | `resize_and_wait(cols, rows, pred)` | after the resize, the application has drawn (a printable character, or a changed cell) and `pred` holds; returns that screen | a resize: on Linux and macOS the old screen, still on the grid at the new size, cannot satisfy it, and output that draws nothing (a cursor hide, a query) does not count; on Windows ConPTY repaints the old screen after the resize, so name what only the new layout has |
 | `wait_idle(quiet)` | no **bytes** for `quiet`, not mid-sequence, no update open | output silence is itself the fact; a heuristic, and documented as one |
-| `wait_exit()` | the process ended; returns its `ExitStatus` | the end of every test |
+| `wait_exit()` | the process ended; returns its `ExitStatus` | the end of a test in which the program quits |
 
 **To test a resize**, first show that the application is listening: press a
 key and wait for its effect. With crossterm, an application hears of a new
@@ -194,12 +268,18 @@ it. Mask the **grid** instead — width, styles and cursor stay put:
 
 ```rust
 let s = t.snapshot_after(|s| s.contains("Ready"))?;
-insta::assert_snapshot!(s.mask_matching("12:34:56", '▒'));   // a literal…
-insta::assert_snapshot!(s.mask_rect(70.., ..1));              // …a rectangle…
-// …or a pattern, with the `regex` feature:
+// A place: from column 70 to the edge, in the first row.
+termlens::assert_screen_snapshot!(&s.mask_rect(70.., ..1));
+// A pattern, such as any time of day:
 let clock = regex::Regex::new(r"\d\d:\d\d:\d\d").expect("a valid pattern");
-insta::assert_snapshot!(s.mask_matches(&clock, '▒'));
+termlens::assert_screen_snapshot!(&s.mask_matches(&clock, '▒'));
+// A text the test knows, such as the folder it made for this run:
+termlens::assert_screen_snapshot!(&s.mask_matching("/tmp/demo-4711", '▒'));
 ```
+
+The pattern needs the feature and the crate of that name:
+`cargo add --dev termlens --features regex` and `cargo add --dev regex`. A
+mask that finds nothing changes nothing, so look at the first snapshot.
 
 `Screen::diff(&other)` reports what changed between two screens cell by
 cell — `changed_rows()`, `style_changes()`, and a rendering of only the rows
@@ -214,7 +294,7 @@ header — is also its input format. The `termlens` command reads a whole
 | Question | Accessors |
 | --- | --- |
 | What does the user see? | `text()`, `row_text(row)`, `cell(row, col)`, `contains`, `find`, `find_all`; with `regex`: `matches`, `find_match`, `wait_until_matches` |
-| Is it styled as claimed? | `cell(..).style()` — colours, bold/dim, italic, underline, reverse, **blink**, **conceal**, **strikethrough**; `find_all_styled(needle, pred)` finds text by its style (which `beta` is the selected one), `runs_where(pred)` the stretches a style covers, with their text |
+| Is it styled as claimed? | `cell(row, col).unwrap().style()` — colours, bold/dim, italic, underline, reverse, **blink**, **conceal**, **strikethrough**; `find_all_styled("beta", \|c\| c.style().reverse)` finds a text in one style (which `beta` is the selected one), `runs_where(\|c\| c.style().bold)` the stretches a style covers, with their text |
 | Where is the cursor, and what shape? | `cursor()`, `cursor_visible()`, `cursor_shape()`, `cursor_blink()` |
 | Which modes did the application turn on? | `alternate_screen()`, `bracketed_paste()`, `mouse_mode()`, `focus_events()`, `application_cursor()`, `insert_mode()` |
 | What did it tell the terminal out of band? | `title()`, `clipboard()` (`OSC 52`), `links()` (`OSC 8`) |
@@ -242,9 +322,9 @@ let bitmap = image.decode().expect("the payload decodes"); // DecodeError: no `?
 assert_eq!(bitmap.pixel(9, 9), Some([0x39, 0xd3, 0x53, 0xff]));
 ```
 
-**Scrollback is retained** (1,000 rows by default; text only unless
-`scrollback_styles(true)`), so pagers and log views that hand finished
-output back to the terminal stay testable.
+**Scrollback is retained** (1,000 rows, or as many as `scrollback(rows)`
+says; text only unless `scrollback_styles(true)`), so pagers and log views
+that hand finished output back to the terminal stay testable.
 
 ## Command line and CI
 
@@ -360,8 +440,8 @@ The short list; the full one, with the reason behind each entry, is
 - Terminal dimensions are 2–1000 cells per axis.
 - `wait_frame` needs the application to bracket repaints in DEC 2026
   synchronized updates; the last 8 completed frames are retained.
-- Scrollback is bounded (1,000 rows), text-only unless asked, and **not
-  reflowed** on resize.
+- Scrollback is bounded (1,000 rows, or as many as `scrollback(rows)` says),
+  text-only unless asked, and **not reflowed** on resize.
 - Graphics are captured and decodable, never composited onto the grid;
   PNG payloads are reported as unsupported rather than decoded.
 - Hyperlinks are recorded as spans, not attributed to cells.

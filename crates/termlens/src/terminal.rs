@@ -5611,14 +5611,15 @@ impl Terminal {
     ///    [`screen`](Self::screen) taken at that moment is half-painted —
     ///    including for an application that brackets every repaint
     ///    correctly. `wait_idle` will not declare idleness while an update
-    ///    is open. [`snapshot_after`](Self::snapshot_after) is rules 1–3
+    ///    is open. [`snapshot_after`](Self::snapshot_after) is all three
     ///    as one call: the predicate, then a settle, then the screen.
     ///
-    /// Applications that emit DEC 2026 synchronized updates get rule 3 for
-    /// free from [`wait_frame`](Self::wait_frame), which sees only complete
-    /// frames and hands back the one it matched — but not rule 1: a
-    /// predicate true of a frame you did not mean returns that frame
-    /// (`docs/DESIGN.md` §2, the note on `wait_frame` under the rules).
+    /// An application that emits DEC 2026 synchronized updates needs no
+    /// settling: [`wait_frame`](Self::wait_frame) sees only complete frames
+    /// and hands back the one it matched. The predicate still has to say
+    /// what you mean, since one that is also true of an earlier frame
+    /// returns that frame (`docs/DESIGN.md` §2, the note on `wait_frame`
+    /// under the rules).
     /// After a [`resize`](Self::resize), also see the stale-frame trap
     /// documented there.
     ///
@@ -7899,17 +7900,16 @@ impl Drop for Terminal {
     /// Closing the master and writer descriptors runs under the
     /// process-wide PTY lifecycle lock: on macOS, letting a master close
     /// overlap a concurrent `openpty()` can revoke the *other* terminal's
-    /// freshly recycled PTY device (see `PTY_LIFECYCLE` in this module).
+    /// freshly recycled PTY device.
     /// Stopping the child comes first and outside it: this terminal's
     /// master is still open then, so its device cannot be recycled under
     /// anyone, and every spawn in the binary used to wait out the child's
     /// shutdown (#589).
     ///
     /// Nothing after the stop may block either: an application that left
-    /// its input queue full would otherwise hold the lock forever (#628,
-    /// `unblock_teardown`).
+    /// its input queue full would otherwise hold the lock forever (#628).
     ///
-    /// The reap is bounded (`DROP_REAP_GRACE`). A child that cannot be
+    /// The reap is bounded, at two seconds. A child that cannot be
     /// reaped is a bad outcome; a test binary that never exits — which an
     /// unbounded `wait` here produced whenever the child was wedged — is a
     /// worse one, and unlike the first it cannot even be diagnosed.
@@ -7933,6 +7933,8 @@ impl Drop for Terminal {
         // lock (#589). Taking the PTY layer's writer out of the shared cell
         // closes its descriptor even though the reader thread keeps the
         // (now empty) cell alive.
+        //
+        // The lock itself, and why macOS needs it, is at `PTY_LIFECYCLE`.
         //
         // What orders them is `unblock_teardown` above, not each other. It
         // needs the master open, and it must come before the writer goes:

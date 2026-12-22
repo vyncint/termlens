@@ -109,6 +109,10 @@ jobs:
       # page too, and was not given to the gate (#947). The link selftest
       # fails when a file is missing here.
       - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md
+      # What the README tells a new user to do, on this system too (#1017);
+      # `skill` has the Linux run and the gate's selftest.
+      - run: .github/scripts/check-quick-start.sh
+        if: matrix.os == 'macos-latest'
       # The screens of whatever failed, in the step summary (#251). The
       # suite dogfoods the action with the CLI from this tree.
       # The same inputs the READMEs tell a consumer to pass (#654): the
@@ -225,6 +229,9 @@ jobs:
         with:
           toolchain: stable
       - run: cargo test --workspace --all-features
+      # What the README tells a new user to do, on this system too (#1017).
+      - run: .github/scripts/check-quick-start.sh
+        shell: bash
 
   # CONTRIBUTING §1 promises that every gate above is reproducible locally
   # and that the workflow is the source of truth when the two disagree. It
@@ -321,7 +328,7 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.msrv }}
         run: |
           rustc -vV
-          rustc -vV | grep -q "^release: ${MSRV}" \
+          grep -q "^release: ${MSRV}" <<<"$(rustc -vV)" \
             || { echo "::error::the msrv job is not running rustc ${MSRV}"; exit 1; }
       # --all-targets: tests and examples compile against the same floor,
       # so they are part of the claim. Passes at 1.85 today without a bump.
@@ -393,7 +400,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           labels="$(gh api --paginate "repos/${REPO}/issues/${PR}/labels" --jq '.[].name')"
-          if printf '%s\n' "$labels" | grep -qx breaking; then breaking=true; else breaking=false; fi
+          if grep -qx breaking <<<"$labels"; then breaking=true; else breaking=false; fi
           echo "BREAKING_LABEL=${breaking}"
           echo "BREAKING_LABEL=${breaking}" >> "$GITHUB_ENV"
       - run: .github/scripts/check-semver.sh 0.11.15
@@ -493,6 +500,12 @@ jobs:
         with:
           toolchain: stable
       - run: .github/scripts/check-skill-snippets.sh
+      # The Quick start is the first thing anybody does with termlens, and it
+      # named no file for its test and did not say that the first run is red
+      # (#1017). So it is followed as written, from an empty folder; on macOS
+      # and Windows too, in `test` and `windows`.
+      - run: tools/quick-start-gate-selftest/run.sh
+      - run: .github/scripts/check-quick-start.sh
 
   # Single stable job name for branch protection: require this one check and
   # matrix/job changes never break the required-checks configuration.
