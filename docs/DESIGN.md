@@ -1621,3 +1621,13 @@ hazard they do not have while making the tests that need it work for a
 reason invisible at the call site. It is a heuristic either way — it works
 by making the application's read boundary fall between two writes, and a
 slow enough poll loop can still merge them.
+
+A program that reads whole lines, a `[y/N]` prompt or a wizard, leaves
+their editing to the terminal driver, which takes a byte for a character
+unless the PTY has `IUTF8` set. Backspace after `é` then left the first of
+its two bytes, and the program read a line that is not UTF-8, while the
+screen looked right. So on Linux and macOS termlens sets the flag as it
+opens the PTY, before the child can read it, as xterm does in UTF-8 mode
+and kitty and tmux always do (#924); portable-pty does not. What termlens
+types is always UTF-8, so nothing about it is optional. `stty -a` in the
+child lists `iutf8`, and is otherwise what portable-pty gives.

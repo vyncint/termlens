@@ -150,6 +150,15 @@ reads that marker.
   passed for a program that had quit by itself before the signal, whether
   or not it handles one. A test that signals a program which may have
   ended should expect the error, or call `wait_exit` instead. (#925)
+- A line typed at a prompt is edited by characters on Linux and macOS.
+  The PTY was opened without `iutf8`, which xterm sets in UTF-8 mode, and
+  kitty and tmux always, so the terminal driver took each byte for a
+  character: after `a`, `é`, Backspace, `b` and Enter the screen showed
+  `ab`, and the program read `a`, `0xC3`, `b`, which Rust's `read_line`
+  refuses as invalid UTF-8. On Linux Ctrl-W stopped at an accent, and
+  Ctrl-U cleared a column too many for each. A program that reads keys in
+  raw mode sees no difference. A test that shows `stty -a` should expect
+  `iutf8` where it had `-iutf8`. (#924)
 
 ### Fixed
 

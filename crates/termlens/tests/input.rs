@@ -1577,3 +1577,62 @@ fn a_typed_tab_is_echoed_onto_the_next_tab_stop() -> termlens::Result<()> {
     assert!(t.wait_exit()?.success());
     Ok(())
 }
+
+/// A line typed at a prompt is edited by the terminal driver, a character
+/// at a time (#924). Without `IUTF8` on the PTY, which UTF-8 terminals set
+/// as they open one, the driver takes each byte for a character: Backspace
+/// after `é` took the second of its two bytes, the screen looked right, and
+/// the program read a line that is not UTF-8. On Linux Ctrl-W stopped at
+/// each accent, and Ctrl-U cleared a column of the prompt for each.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_line_prompt_is_edited_by_whole_characters() -> termlens::Result<()> {
+    let mut t = Terminal::builder()
+        .size(132, 30)
+        .timeout(Duration::from_secs(10))
+        .args([
+            "-c",
+            "stty -a; while :; do printf 'name? '; read -r line; printf 'read: '; \
+             printf %s \"$line\" | od -An -tx1 | tr -d ' \\n'; echo ' in hex'; done",
+        ])
+        .spawn("sh")?;
+    for (round, (text, erase, more, line)) in [
+        ("aé", Key::Backspace, "b", "ab"),
+        ("a漢", Key::Backspace, "b", "ab"),
+        ("x résumé", Key::Ctrl('w'), "y", "x y"),
+        ("né", Key::Ctrl('u'), "y", "y"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        t.wait_until(|s| s.text().matches("name?").count() == round + 1)?;
+        if round == 0 {
+            let settings = t.screen().text();
+            assert!(
+                settings.split([' ', ';', '\n']).any(|word| word == "iutf8"),
+                "{settings}"
+            );
+        }
+        t.send_str(text)?;
+        t.send(erase)?;
+        t.send_str(more)?;
+        t.send(Key::Enter)?;
+        t.wait_until(|s| s.text().matches("in hex").count() == round + 1)?;
+
+        let shown = t.screen().text();
+        let hex: String = line.bytes().map(|b| format!("{b:02x}")).collect();
+        let read = shown.lines().rfind(|row| row.starts_with("read:"));
+        assert_eq!(
+            read.map(str::trim_end),
+            Some(format!("read: {hex} in hex").as_str()),
+            "{text:?}, then {erase:?} and {more:?}:\n{shown}"
+        );
+        // The driver erases a column for a character, so a wide one leaves
+        // half of itself behind, here as in any terminal.
+        if !text.contains('漢') {
+            let prompt = format!("name? {line}");
+            assert!(shown.lines().any(|row| row.trim_end() == prompt), "{shown}");
+        }
+    }
+    Ok(())
+}

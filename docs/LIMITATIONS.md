@@ -379,6 +379,10 @@ CHANGELOG entry.
   canonical-mode application on Linux loses replies silently: there the
   kernel discards what does not fit, so that loss is undetectable and goes
   unreported.
+- **Off Linux and macOS a line prompt is edited by bytes** (Unix). The
+  terminal driver erases a whole character only with `IUTF8` set on the
+  PTY, which `libc` does not have for illumos, so Backspace after a typed
+  `é` leaves half of it in the line the program reads (#924).
 - **A very slow reader can pass for one that has stopped.** A send that
   gives up says whether the application was reading its input, which
   termlens can tell only from the terminal taking more in. On Linux a full

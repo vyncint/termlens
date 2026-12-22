@@ -10,7 +10,7 @@ issues in escape-sequence handling) are treated as security issues.
 
 What the project does continuously, enforced by required CI on every change:
 
-- **`unsafe` is confined to nine audited blocks, all Unix-only.** Four
+- **`unsafe` is confined to ten audited blocks, all Unix-only.** Four
   are single lines. `BorrowedFd::borrow_raw` borrows the PTY master's
   descriptor, which std then duplicates, close-on-exec, into the responder
   thread's second writer. `access(2)` resolves the program the way the PTY
@@ -26,13 +26,15 @@ What the project does continuously, enforced by required CI on every change:
   `WNOWAIT` whether a child has exited, or has already been reaped (#630),
   without reaping it. The seventh and eighth unblock teardown (#628): `fcntl(2)`
   sets the master descriptor non-blocking, and `tcflush(2)` flushes unread
-  slave input. The ninth is the `pre_exec` hook in `src/spawn.rs`, which
-  runs in the forked child before exec. It repeats portable-pty's own hook
-  step by step, with two changes: inherited descriptors are marked
-  close-on-exec rather than closed, so that a failed exec can be reported
-  (#563), and the umask step is left out because termlens never sets a
-  umask. Each block sits under its own `SAFETY` comment and carries its own
-  `#[allow(unsafe_code)]`.
+  slave input. The ninth, on Linux and macOS, reads a new PTY's settings
+  with `tcgetattr(3)` and writes them back with `tcsetattr(3)`, `IUTF8`
+  added, so that a line prompt is edited by characters (#924). The tenth is
+  the `pre_exec` hook in `src/spawn.rs`, which runs in the forked child
+  before exec. It repeats portable-pty's own hook step by step, with two
+  changes: inherited descriptors are marked close-on-exec rather than
+  closed, so that a failed exec can be reported (#563), and the umask step
+  is left out because termlens never sets a umask. Each block sits under
+  its own `SAFETY` comment and carries its own `#[allow(unsafe_code)]`.
   The workspace sets `unsafe_code = "warn"` and CI runs clippy with
   `-D warnings`, so a new block fails unless it carries that `#[allow]` as
   well: the attribute is what review has to see, not a count the lint

@@ -642,13 +642,20 @@ const PTY_OPEN_BACKOFF: Duration = Duration::from_millis(25);
 /// classifying an `anyhow` error by its text is guesswork, a permanent fault
 /// still reports its own message at the end, and the cost of being wrong is
 /// under two seconds on a spawn that was going to fail anyway.
+///
+/// On Linux and macOS the PTY is set to edit a line by characters, as UTF-8
+/// terminals set theirs (`edit_lines_as_utf8`).
 pub(crate) fn open_pty(size: PtySize) -> Result<(PtyPair, LifecycleGuard)> {
     let pty = native_pty_system();
     let mut last = String::new();
     for attempt in 0..PTY_OPEN_ATTEMPTS {
         let lifecycle = pty_lifecycle_guard();
         match pty.openpty(size) {
-            Ok(pair) => return Ok((pair, lifecycle)),
+            Ok(pair) => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                edit_lines_as_utf8(pair.master.as_ref());
+                return Ok((pair, lifecycle));
+            }
             Err(error) => {
                 drop(lifecycle);
                 last = error.to_string();
@@ -661,6 +668,38 @@ pub(crate) fn open_pty(size: PtySize) -> Result<(PtyPair, LifecycleGuard)> {
     Err(Error::Pty(format!(
         "openpty failed after {PTY_OPEN_ATTEMPTS} attempts: {last}"
     )))
+}
+
+/// Tell the terminal driver that what is typed is UTF-8 (`IUTF8`), before
+/// the child is there to read its settings (#924).
+///
+/// A program that reads whole lines leaves the editing to the driver, which
+/// without the flag takes a byte for a character: Backspace erased the last
+/// byte of an `\u{e9}`, and the program read the rest of it as a line that
+/// is not UTF-8. xterm sets the flag in UTF-8 mode, and kitty and tmux
+/// always do; the PTY layer does not. termlens sends UTF-8 and nothing else,
+/// so there is no terminal it would be wrong for.
+///
+/// `libc` has no such flag for illumos, which termlens builds for too. A
+/// driver that refuses it is left as it was: only the editing of a line
+/// depends on it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn edit_lines_as_utf8(master: &dyn portable_pty::MasterPty) {
+    let Some(fd) = master.as_raw_fd() else {
+        return;
+    };
+    // SAFETY: `fd` is the live master descriptor, owned by the master the
+    // caller holds for the whole of these calls. A zeroed termios is a valid
+    // value for tcgetattr to overwrite, tcsetattr only reads the one it
+    // filled, and neither keeps the pointer.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut attributes: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut attributes) == 0 {
+            attributes.c_iflag |= libc::IUTF8;
+            libc::tcsetattr(fd, libc::TCSANOW, &attributes);
+        }
+    }
 }
 
 /// The PTY layer's own writer, held by the terminal, and by a spawn until it
