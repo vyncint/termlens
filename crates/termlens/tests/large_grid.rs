@@ -291,6 +291,33 @@ fn output_that_never_pauses_but_changes_no_cell_settles_however_costly_its_snaps
     Ok(())
 }
 
+/// An unchanging page settles though its repaints come sooner than a look at
+/// it takes (#909). The application erases the first row, draws the others in
+/// more than is applied at once, and then the first again, every 25 ms. So
+/// the reader holds the start of the next repaint whenever the wait has
+/// looked, and sees another picture in every one. What it held is applied
+/// by the next look, and the page has held still by then. A wait that began
+/// again with each other picture in passing timed out here.
+#[test]
+fn a_page_repainted_sooner_than_a_look_at_it_takes_settles() -> termlens::Result<()> {
+    let _turn = one_at_a_time();
+    // A look at the whole grid takes about 50 ms in either build.
+    let n = if cfg!(debug_assertions) { 300 } else { 800 };
+    let rows = "unchanging ".repeat(12_000 / 11);
+    let repaint = format!(r"\e[1;1H\e[K\e[2;1H{rows}\e[1;1Hpage");
+    let mut t = common::spawn_emit(
+        termlens::Terminal::builder()
+            .size(n, n)
+            .timeout(Duration::from_secs(60)),
+        &["--raw-mode", "--loop", "--raw", &repaint, "--sleep", "25ms"],
+    )?;
+    t.wait_until(|s| s.row_text(0).trim_end() == "page")?;
+    let screen = t.wait_stable(Duration::from_millis(100))?;
+    assert_eq!(screen.row_text(0).trim_end(), "page");
+    assert!(screen.row_text(9).contains("unchanging"), "{screen}");
+    Ok(())
+}
+
 /// Every call returns on time beside a reader that is never idle (#910).
 /// The application redraws a counter a hundred times a second, a DEC 2026
 /// update each, and committing one snapshots this grid, which takes a debug

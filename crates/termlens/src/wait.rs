@@ -86,6 +86,12 @@ pub(crate) struct Expired;
 pub(crate) struct Owed(Option<u64>);
 
 impl Owed {
+    /// Forget what is owed: the state changed, and the stillness it was
+    /// owed for with it.
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+
     /// Whether a state found unchanged long enough has settled, given how
     /// much input the producer has `taken` in and how much of it it has
     /// `applied`: when nothing is held, or once what was held at the first
@@ -431,8 +437,8 @@ mod tests {
         assert!(!owed.settled(4, 3));
         assert!(!owed.settled(9, 3));
         assert!(owed.settled(9, 4));
-        // After a change nothing is, and what is held at the next look is.
-        owed = Owed::default();
+        // A change clears it, and what is held at the next look is owed.
+        owed.clear();
         assert!(!owed.settled(12, 9));
         assert!(!owed.settled(15, 11));
         assert!(owed.settled(15, 12));

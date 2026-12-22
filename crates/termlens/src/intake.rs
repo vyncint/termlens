@@ -20,7 +20,8 @@ pub(crate) const READ_AT_ONCE: usize = 8192;
 /// is far behind output that never pauses: what a wait found still with 64 KB
 /// to go was gone for a tenth of a second when that had been applied, in a
 /// debug build. With less the application's pauses are known too late: with
-/// 8 KB there an unchanging 200x50 page drawn every 8 ms did not settle.
+/// 8 KB there a wait settled on a 300x100 picture, 34 times in 36, although
+/// another was left on display for 15 ms again and again.
 const READ_AHEAD: usize = 16 * 1024;
 
 /// How much is applied between two looks for more, for a stillness wait: half
