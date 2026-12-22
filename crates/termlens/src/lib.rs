@@ -212,7 +212,7 @@ pub use insta;
 ///    ([`wait_stable`](Terminal::wait_stable)); with `after = pred` it waits
 ///    for the predicate first and then for the stillness
 ///    ([`snapshot_after`](Terminal::snapshot_after)). Name the *last* thing
-///    the application paints, and rule 2 of `docs/DESIGN.md` §2 is met.
+///    the application paints; `docs/DESIGN.md` §2 says why.
 /// 2. **Snapshot the styles, not only the text.** A TUI regression is as often
 ///    a colour as a character — a highlight on the wrong row, a masked field
 ///    printed in clear — and the text rendering cannot see either. Styles are
@@ -315,11 +315,11 @@ macro_rules! assert_screen_snapshot {
 /// let mut t = termlens::bin!("myapp", timeout(Duration::from_secs(30)), args(["--fast"]))?;
 /// ```
 ///
-/// `CARGO_BIN_EXE_<name>` is set by Cargo for the integration tests of the
-/// package that owns the binary, so this works from that package's `tests/`
-/// and a misspelled name is a compile error naming the variable rather than
-/// a spawn failure at run time. The examples above are not compiled as
-/// doctests for the same reason: this crate has no binary called `myapp`.
+/// The test has to be in a file under `tests/`, not in `src/`, and in the
+/// package the program belongs to: only there does Cargo say where the
+/// program is, in `CARGO_BIN_EXE_<name>`. Anywhere else, and for a
+/// misspelled name, this is a compile error that says so. The examples above
+/// are not compiled as doctests for the same reason.
 /// To spawn a program that is not one of your own binaries, or with
 /// different defaults, use [`Terminal::builder`] directly — the macro adds
 /// nothing else.
@@ -331,6 +331,19 @@ macro_rules! bin {
             .env_clear()
             .timeout(::std::time::Duration::from_secs(5))
             $(.$method $args)*
-            .spawn(::std::env!(::std::concat!("CARGO_BIN_EXE_", $name)))
+            .spawn(::std::env!(
+                ::std::concat!("CARGO_BIN_EXE_", $name),
+                // Cargo's own advice for a missing variable, `std::env::var`,
+                // leads nowhere here (#1016).
+                ::std::concat!(
+                    "termlens::bin!(\"",
+                    $name,
+                    "\") finds no program of that name. Two usual reasons: the test is not in \
+                     a file under tests/ (it cannot be in src/), or this package has no \
+                     program called \"",
+                    $name,
+                    "\". For any other program use Terminal::builder().spawn(path)."
+                )
+            ))
     };
 }

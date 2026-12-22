@@ -692,8 +692,8 @@ is.
   recorder has it built (#926). What the watch does not see is in
   LIMITATIONS.
 - `snapshot_after(pred)` — `wait_until(pred)`, then `wait_stable` with a
-  fixed 100ms window, returning the settled screen: rules 1–3 below as one
-  call, for the common case of "wait for the app to show X, then snapshot
+  fixed 100ms window, returning the settled screen: the three rules below as
+  one call, for the common case of "wait for the app to show X, then snapshot
   the whole screen". Both halves run under the deadline, each on its own.
 - `wait_exit()` — polls `try_wait` on a capped backoff ladder (1→20ms),
   then waits until the screen shows all that the child wrote. EOF says so,
@@ -837,18 +837,19 @@ the PTY. Three rules make such waits deterministic:
    `wait_idle` first — or `wait_stable`, which an application's bells and
    no-op repaints cannot keep from settling. That is a heuristic (silence
    ≠ proof of a finished render — see above), and it is the honest tool
-   for the job. `snapshot_after(pred)` is rules 1–3 as one call: the
+   for the job. `snapshot_after(pred)` is all three as one call: the
    predicate, the settle, and the screen it settled on.
 
-**A note on `wait_frame`: it removes the torn-frame race, not rule 1.**
+**A note on `wait_frame`: it removes the torn-frame race, and the predicate
+still has to say what you mean.**
 This is not a fourth rule, since it asks for nothing the three do not. An
 application that brackets its repaints in DEC 2026 synchronized updates
 lets `wait_frame` evaluate predicates only on complete frames, so half a
 row can never match — but a predicate true of frames you did not mean
 returns one of them. `send(key)` then `wait_frame(|s| s.contains("MENU"))`
 hands back the oldest not-yet-returned frame showing a menu, which can be
-the one painted *before* the key. Name what the key changes, exactly as
-rule 1 asks. The frame you get carries its own `repaints()`, so how far
+the one painted *before* the key. Name what the key changes, in that one
+predicate. The frame you get carries its own `repaints()`, so how far
 behind the live screen it is can be checked rather than assumed.
 
 ### The resize that nobody hears
@@ -868,11 +869,11 @@ before the first draw.
 
 ### The resize stale-frame trap
 
-Rule 1 has one non-obvious failure mode after `resize`. The emulated
-grid resizes immediately — but its *content* is still the old frame,
-merely clipped or padded to the new geometry (the backend reflows
-nothing), until the application handles SIGWINCH and repaints. Both halves of this predicate are true of
-the **stale** frame:
+One predicate for everything has a non-obvious failure mode after `resize`.
+The emulated grid resizes immediately — but its *content* is still the old
+frame, merely clipped or padded to the new geometry (the backend reflows
+nothing), until the application handles SIGWINCH and repaints. Both halves
+of this predicate are true of the **stale** frame:
 
 ```rust
 t.resize(50, 20)?;

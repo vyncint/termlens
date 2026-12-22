@@ -5,9 +5,9 @@ use termlens::{Key, Terminal};
 mod common;
 use common as util;
 
-/// Keep the README's first example compile-checked against a real fixture.
-/// The README uses `myapp`; this test uses the equivalent workspace fixture so
-/// Cargo can build and run it in CI.
+/// The line that the README's Quick start ends in, against a full-screen
+/// program. The Quick start itself is followed, word for word, by
+/// `.github/scripts/check-quick-start.sh`.
 #[test]
 fn readme_example_compiles_and_runs() -> termlens::Result<()> {
     let mut t = Terminal::builder()

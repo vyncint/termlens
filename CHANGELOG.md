@@ -54,7 +54,22 @@ reads that marker.
   `assert_screen_snapshot!` say so too when nothing has been read since the
   last resize. The documents say what to do before the first resize: press a
   key and wait for its effect. (#1014)
-- Unhandled OSC entries now show DEL as `^?` and C1 controls as `\xNN` (#1012).
+- `Screen::unsupported()` writes DEL as `^?` and C1 controls as `\xNN` in the
+  entry of an `OSC` it does not handle. They were handed on as they are, and
+  a terminal that prints the list acts on some of them. (#1012)
+- `termlens::bin!` in a test that is not under `tests/`, or with a name that
+  no program of the package has, says so in its compile error. Until now
+  Cargo's own advice came up, `std::env::var`, which leads nowhere there.
+  (#1016)
+- The README's Quick start is complete: a small program and its test with
+  their file names, a first run that is red, how to accept the snapshot, and
+  what to do next. CI follows it as written, from an empty folder, on Linux,
+  macOS and Windows. (#1017)
+- Eleven places in the documents contradicted each other or led nowhere:
+  "every failure carries the screen", which a plain `assert!` does not do; a
+  mask example that never matched a running clock; the third way in which a
+  wait ends, with the program; and "rule 1", which was one rule here and
+  another there. (#1018)
 
 ### Security
 

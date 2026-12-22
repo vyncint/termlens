@@ -1296,10 +1296,10 @@ impl Screen {
     /// # }
     /// ```
     ///
-    /// (`no_run` because the doctest suite also runs on Windows, where
-    /// ConPTY drops the sequence before termlens sees it and the record is
-    /// the console's — the behaviour is pinned in `tests/unsupported.rs`,
-    /// which is `ignore`d there with that reason.)
+    /// On Windows the record is the console's: ConPTY drops such a sequence
+    /// before termlens sees it.
+    // `no_run` for that reason: the doctest suite also runs on Windows. The
+    // behaviour is pinned in `tests/unsupported.rs`, which is `ignore`d there.
     #[must_use]
     pub fn unsupported(&self) -> Unsupported<'_> {
         Unsupported {
