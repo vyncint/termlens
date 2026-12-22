@@ -11,6 +11,7 @@ use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::graphics::GraphicsSeen;
+use crate::width::{char_columns, columns};
 pub(crate) use history::{HistoryRows, RowLog};
 
 mod diff;
@@ -1535,7 +1536,8 @@ impl Screen {
     /// The grid is searched first, with [`find`](Self::find)'s semantics
     /// (NFC on both sides, trailing whitespace trimmed, real columns); then
     /// history, oldest row first, with the same folding. A history column is
-    /// a display column of the row **as it was captured**: history is not
+    /// a display column of the row **as it was captured**, the one `find`
+    /// gave the needle while the row was on screen: history is not
     /// reflowed, so it does not survive a narrowing resize, and it is not a
     /// grid coordinate — nothing here promises one. Multi-row needles are
     /// searched on the grid only.
@@ -1567,8 +1569,16 @@ impl Screen {
             let Some(byte_off) = folded.find(needle.as_str()) else {
                 continue;
             };
-            // The columns the grid gave the text before the match (#580).
-            let col = crate::width::columns(&folded[..byte_off]);
+            // The columns the grid gave the text before the match (#580),
+            // which end at the cell the match starts in: a zero-width
+            // character is in the cell of the last one before it that has a
+            // width, and `find` reports that cell on the screen (#965).
+            let mut before = &folded[..byte_off];
+            if needle.starts_with(|c| char_columns(c) == Some(0)) {
+                let owner = before.rfind(|c| char_columns(c).is_some_and(|width| width > 0));
+                before = &before[..owner.unwrap_or(0)];
+            }
+            let col = columns(before);
             return Some(Location::History {
                 row,
                 col: u16::try_from(col).unwrap_or(u16::MAX),

@@ -6433,6 +6433,57 @@ mod tests {
         assert_eq!(s.scrollback_cell(0, 5).map(Cell::contents), Some("S"));
     }
 
+    /// A combining mark is in the cell of the character before it, and a
+    /// needle that starts with one is found at that cell on the screen. In
+    /// the history `locate` gave the column after it, the width of all the
+    /// text before the match (#965). Every part of a row is at the same
+    /// column in both.
+    #[test]
+    fn locate_gives_a_history_row_the_columns_find_gave_it_on_screen() {
+        use crate::screen::Location;
+        for line in [
+            "cafx\u{301} one",
+            // Two marks on one cell, on a wide character, on a blank.
+            "ax\u{301}\u{302}\u{301}b",
+            "\u{6771}\u{301}\u{4eac}\u{301}x",
+            "a \u{301}b",
+            // The selector that widens its cell, and a joiner.
+            "\u{2764}\u{fe0f} a\u{fe0f}b",
+            "\u{1f468}\u{200d}\u{1f469} b",
+            "plain text",
+        ] {
+            let mut emu = Vt100Emulator::new(2, 20, 9, crate::graphics::DEFAULT_CAPTURE, false);
+            feed_all(&mut emu, line.as_bytes());
+            let shown = emu.snapshot();
+            feed_all(&mut emu, b"\r\n\r\n");
+            let gone = emu.snapshot();
+            assert_eq!(gone.scrollback_text(), line);
+            let bounds: Vec<usize> = (0..=line.len())
+                .filter(|&at| line.is_char_boundary(at))
+                .collect();
+            for (n, &start) in bounds.iter().enumerate() {
+                for &end in &bounds[n + 1..] {
+                    let needle = &line[start..end];
+                    let (row, col) = shown.find(needle).expect("part of the row");
+                    assert_eq!(
+                        gone.locate(needle),
+                        Some(Location::History {
+                            row: usize::from(row),
+                            col
+                        }),
+                        "{needle:?} in {line:?}"
+                    );
+                }
+            }
+        }
+        let mut emu = Vt100Emulator::new(2, 12, 9, crate::graphics::DEFAULT_CAPTURE, false);
+        feed_all(&mut emu, "cafx\u{301} one\r\nb\r\n".as_bytes());
+        assert_eq!(
+            emu.snapshot().locate("\u{301} one"),
+            Some(Location::History { row: 0, col: 3 })
+        );
+    }
+
     #[test]
     fn a_selector_widened_emoji_survives_the_text_format() {
         // The grid gives `⚠️` two columns; the saved text reads back with

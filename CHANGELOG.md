@@ -245,6 +245,11 @@ reads that marker.
   window taller after such a clear should expect the screen's text to stay
   at the top, with blank rows below it. `scrollback_text()` keeps the lines
   it had, as before. (#954)
+- `Screen::locate` gives the column of the cell a match starts in when the
+  needle starts with a combining mark and the row is in the history, as
+  `find` gives it on the screen. It gave the column after that cell. A test
+  that pins such a history column should expect the one the needle had on
+  the screen. (#965)
 
 ### Fixed
 
