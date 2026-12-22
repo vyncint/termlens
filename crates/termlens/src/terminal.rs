@@ -29,7 +29,7 @@ use crate::keys::Input;
 use crate::keys::{mouse_legacy, mouse_sgr, mouse_urxvt, mouse_utf8};
 #[cfg(unix)]
 use crate::output::Polled;
-use crate::output::{Output, ReadOnly, Waited};
+use crate::output::{left_to_read, Output, ReadOnly, Waited, PTY_HOLDS};
 use crate::screen::{MouseMode, Screen};
 use crate::spawn::{spawn_child, PtyChild};
 use crate::stillness::{Silence, Watch};
@@ -38,10 +38,19 @@ use crate::wait::{
     deadline_after, next_backoff, Check, Expired, Monitor, Owed, INITIAL_BACKOFF, POLL_CAP,
 };
 
-/// How long `wait_exit` keeps draining PTY output after the child has been
-/// reaped, so the final screen is complete. Best effort: a grandchild
-/// holding the PTY open must not stall the wait.
+/// How long `wait_exit` waits for EOF once the child has been reaped, for
+/// what a descendant that has the PTY open still writes. After that it waits
+/// for output written by then alone: see [`Terminal::drain`].
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+/// More output than can have been on its way to the screen at any one time:
+/// in the PTY, and in the reader's hands.
+const ON_ITS_WAY: u64 = (PTY_HOLDS + READ_AHEAD + READ_AT_ONCE) as u64;
+
+/// How long the reader waits for output before the PTY counts as empty, where
+/// nothing says whether it is (Windows). Output that is there is read at once,
+/// and a console that draws hands it on some sixty times a second.
+const EMPTY: Duration = Duration::from_millis(10);
 
 /// Whether the child being reaped is what closes the terminal.
 ///
@@ -69,16 +78,33 @@ const QUIET_SLEEP: Duration = if EXIT_CLOSES_THE_TERMINAL {
 /// Watches the child from inside a wait, on the platform where nothing
 /// else will say it is gone: once it is reaped and [`DRAIN_GRACE`] has
 /// passed with the terminal still open, the terminal is marked closed and
-/// every wait sees the same EOF it would have seen on Unix.
+/// every wait sees the same EOF it would have seen on Unix. Not while the
+/// reader is still busy with what the child wrote: a wait for text among it
+/// would fail before the text is on the screen (#921).
 ///
 /// A no-op where EOF is real. `try_wait` is a non-blocking probe of the
 /// process handle, cheap enough for the poll-cap tick it rides on.
-#[derive(Default)]
 struct ExitWatch {
-    reaped_at: Option<Instant>,
+    shared: Arc<Monitor<EmuState>>,
+    reaped: Option<Reaped>,
+}
+
+/// When the child was first seen reaped, and how many bytes of output had
+/// been applied by then.
+#[derive(Clone, Copy)]
+struct Reaped {
+    at: Instant,
+    bytes_read: u64,
 }
 
 impl ExitWatch {
+    fn new(shared: Arc<Monitor<EmuState>>) -> Self {
+        Self {
+            shared,
+            reaped: None,
+        }
+    }
+
     fn tick(
         &mut self,
         child: &mut PtyChild,
@@ -97,8 +123,8 @@ impl ExitWatch {
         // From the first time anything saw the child reaped, kept on the
         // terminal: a watch made per wait restarted the grace at every wait,
         // so waits shorter than it never saw the terminal close (#593).
-        let reaped_at = *self.reaped_at.get_or_insert_with(Instant::now);
-        if reaped_at.elapsed() >= DRAIN_GRACE {
+        let reaped = self.reaped(state, Instant::now());
+        if reaped.at.elapsed() >= DRAIN_GRACE && self.output_is_in(state, None) {
             state.eof = true;
             // A wait that skips unchanged state must see this change: EOF
             // is a fact about the stream even when no byte carried it.
@@ -106,9 +132,41 @@ impl ExitWatch {
         }
     }
 
-    /// The child was reaped just now, by something other than a tick.
-    fn reaped(&mut self) {
-        self.reaped_at.get_or_insert_with(Instant::now);
+    /// When the child was first seen reaped: `at`, if nothing has said so
+    /// before.
+    fn reaped(&mut self, state: &EmuState, at: Instant) -> Reaped {
+        *self.reaped.get_or_insert(Reaped {
+            at,
+            bytes_read: state.bytes_read,
+        })
+    }
+
+    /// Whether the screen shows all that the child wrote, with the state held
+    /// and the child reaped, so that it writes no more. `left` says whether
+    /// there is output nobody has read yet, looked up with the state held:
+    /// `None` where nothing says.
+    ///
+    /// The reader can be seconds behind the PTY: it builds a snapshot for a
+    /// frame, costly on a large grid. Once it has caught up with it, at any
+    /// moment since the reap, the child's output is in, whatever a helper
+    /// that has the terminal open has written since (#921). One that writes
+    /// on and on never lets it catch up: the child's output is then what came
+    /// before the next [`ON_ITS_WAY`] bytes.
+    fn output_is_in(&self, state: &EmuState, left: Option<bool>) -> bool {
+        let Some(reaped) = self.reaped else {
+            return false;
+        };
+        // Said to be held before it leaves the PTY, so output that is
+        // neither left there nor held is applied.
+        let held = self.shared.input_held();
+        let caught_up = match left {
+            Some(left) => !left && !held,
+            None => {
+                state.waited_at.is_some_and(|at| at >= reaped.at)
+                    || (!held && state.last_activity.elapsed() >= EMPTY)
+            }
+        };
+        caught_up || state.bytes_read - reaped.bytes_read >= ON_ITS_WAY
     }
 }
 
@@ -1511,6 +1569,12 @@ struct EmuState {
     /// read than this cannot be what the application is blocked on: it
     /// produced output after asking.
     reads: u64,
+    /// The bytes of output applied so far, as they came from the PTY.
+    bytes_read: u64,
+    /// When the reader last had to wait for output for [`EMPTY`] or longer,
+    /// where nothing says whether there is any: it had applied all there was
+    /// by then.
+    waited_at: Option<Instant>,
     /// The emulator's [`printed`](Emulator::printed) count as of the last
     /// `process` call that returned, kept here as `last_input_modes` is, so
     /// that it can be read without calling into an emulator that may since
@@ -1618,6 +1682,8 @@ impl EmuState {
             replies_dropped: 0,
             replies_pending,
             reads: 0,
+            bytes_read: 0,
+            waited_at: None,
             since_frame: None,
             update: None,
             silence: None,
@@ -2943,12 +3009,13 @@ impl TerminalBuilder {
             write_tx,
             writer_busy,
             writer_written,
+            exit_watch: ExitWatch::new(Arc::clone(&shared)),
             shared,
             dropped,
             default_timeout: self.timeout,
             exit_status: None,
             reaped_elsewhere: false,
-            exit_watch: ExitWatch::default(),
+            drained: false,
             command_desc,
             frame_cursor: 0,
             frame_cursor_resize: None,
@@ -3416,7 +3483,7 @@ fn reader_loop(
     pending: &AtomicUsize,
     queued_bytes: &AtomicUsize,
 ) {
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; READ_AT_ONCE];
     // Invalid UTF-8 becomes U+FFFD here, once, so both parsers see the same
     // valid stream and a stray byte holds its column instead of vanishing
     // (#217). A character split across two reads is carried, not replaced.
@@ -3431,7 +3498,9 @@ fn reader_loop(
     };
     let mut broken: Option<Instant> = None;
     loop {
-        if output.wait() != Waited::Ready {
+        let waited = output.wait();
+        #[cfg(unix)]
+        if waited == Waited::Dropped {
             break;
         }
         // For a stillness wait, everything that is there is taken in before
@@ -3445,15 +3514,23 @@ fn reader_loop(
         let mut at_eof;
         // Whether there is more, as far as is known, and until when there
         // was not.
-        let mut more;
+        let mut more = (waited == Waited::Ready).then_some(true);
         loop {
+            // Said before anything leaves the PTY: at every moment what the
+            // application wrote is there, or held, or applied, and a look at
+            // the first two tells whether it all is (`all_applied`, #921).
+            // Not so ahead of a read that may wait for output, which would
+            // count as held all the while.
+            let taken = (more == Some(true)).then(|| shared.take());
             let mut bytes = Vec::new();
-            at_eof = read_into(&mut *output, &mut buf, &mut sanitizer, &mut bytes);
+            let read = read_into(&mut *output, &mut buf, &mut sanitizer, &mut bytes);
+            at_eof = read == 0;
             read_at = Instant::now();
             came.get_or_insert(read_at);
             ahead += bytes.len();
             if !(at_eof && bytes.is_empty()) {
-                pieces.push((shared.take(), bytes, sanitizer.pending()));
+                let taken = taken.unwrap_or_else(|| shared.take());
+                pieces.push((taken, read, bytes, sanitizer.pending()));
             }
             more = if watched && !at_eof {
                 output.more()
@@ -3476,8 +3553,11 @@ fn reader_loop(
         let mut pause = came
             .filter(|came| *came >= silence.pause_from())
             .map(|came| (silence.since, came));
+        let waited_at = came.filter(|came| {
+            waited == Waited::Unsaid && came.saturating_duration_since(silence.since) >= EMPTY
+        });
         let last = pieces.len();
-        for (n, (taken, chunk, utf8_pending)) in (1..).zip(pieces) {
+        for (n, (taken, read, chunk, utf8_pending)) in (1..).zip(pieces) {
             // The emulator stops at each DEC 2026 frame end and at
             // each query, so state read there (screen, cursor) is
             // exact — even when the same chunk already carries the
@@ -3486,6 +3566,8 @@ fn reader_loop(
             // is released; the state lock and the writer lock are never
             // held together.
             taken.apply(|state| {
+                state.bytes_read += read as u64;
+                state.waited_at = waited_at.or(state.waited_at);
                 // A panicked emulator is never fed again: its grid is in
                 // whatever state the panic left it. The loop still runs, so
                 // the PTY keeps draining and the child does not block
@@ -3643,18 +3725,21 @@ fn reader_loop(
     });
 }
 
-/// How much output the reader takes in before it applies any, for a stillness
-/// wait: more than a PTY holds.
-const READ_AHEAD: usize = 64 * 1024;
+/// How much the reader takes in with one read, at most.
+const READ_AT_ONCE: usize = 8192;
 
-/// Read what is there onto the end of `chunk`, as valid UTF-8. Whether that
-/// was the end of the output.
+/// How much output the reader takes in before it applies any, for a stillness
+/// wait.
+const READ_AHEAD: usize = PTY_HOLDS;
+
+/// Read what is there onto the end of `chunk`, as valid UTF-8, and return how
+/// many bytes that was in the PTY: none at the end of the output.
 fn read_into(
     output: &mut dyn Output,
     buf: &mut [u8],
     sanitizer: &mut Utf8Sanitizer,
     chunk: &mut Vec<u8>,
-) -> bool {
+) -> usize {
     loop {
         match output.read(buf) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -3662,11 +3747,11 @@ fn read_into(
             // sanitizer still holds was never completed.
             Ok(0) | Err(_) => {
                 chunk.extend(sanitizer.finish());
-                return true;
+                return 0;
             }
             Ok(n) => {
                 chunk.extend(sanitizer.feed(&buf[..n]));
-                return false;
+                return n;
             }
         }
     }
@@ -3804,6 +3889,9 @@ pub struct Terminal {
     /// Where nothing else says the child is gone, when it was first seen
     /// reaped — across waits, not per wait (#593).
     exit_watch: ExitWatch,
+    /// [`drain`](Self::drain) has run: what the child wrote is on the
+    /// screen, or the wait for it has ended.
+    drained: bool,
     command_desc: String,
     /// Index of the newest frame [`wait_frame`](Terminal::wait_frame) has
     /// already returned from this terminal. Each call looks only past it,
@@ -6047,9 +6135,18 @@ impl Terminal {
     /// Block until the child exits, then return its status. Idempotent:
     /// after the first success the cached status is returned.
     ///
-    /// After reaping, briefly (≤500ms) waits for the PTY to reach EOF so the
-    /// final screen is complete — best effort, in case descendants keep the
-    /// terminal open.
+    /// It returns once the screen shows all that the child wrote. The end of
+    /// the output says so, right after the exit where nothing else has the
+    /// terminal open. A descendant that keeps it open holds that back: then
+    /// the wait goes on for 500 ms, for what the descendant still writes, and
+    /// after that only while output written before is on its way to the
+    /// screen. On a large grid in a debug build that can take seconds (the
+    /// table under [`TerminalBuilder::size`]).
+    ///
+    /// A child that has exited is `Ok` even if the deadline passes in the
+    /// meantime, with the screen as far as it has come. On Windows nothing
+    /// says when the output has ended, so the wait takes the 500 ms there,
+    /// and longer only while more output is there each time some is read.
     ///
     /// # Errors
     ///
@@ -6071,21 +6168,20 @@ impl Terminal {
     }
 
     fn wait_exit_deadline(&mut self, timeout: Duration) -> Result<ExitStatus> {
+        let deadline = deadline_after(timeout);
         if let Some(status) = self.exit_status.clone() {
+            // Any wait reaps the child where it looks for the exit itself
+            // (Windows), and none but this one waits for its last output.
+            self.drain(deadline);
             return Ok(status);
         }
-        let deadline = deadline_after(timeout);
         let mut backoff = INITIAL_BACKOFF;
         loop {
             let polled = match self.child.try_wait() {
                 Err(error) if self.reaped_elsewhere || is_reaped_elsewhere(&error) => {
                     self.reaped_elsewhere = true;
                     // The final screen is as complete as it would have been.
-                    let _ = self
-                        .shared
-                        .wait_until(Instant::now() + DRAIN_GRACE, |state| {
-                            state.eof.then_some(())
-                        });
+                    self.drain(deadline);
                     return Err(Error::Io(io::Error::new(
                         error.kind(),
                         format!(
@@ -6100,17 +6196,7 @@ impl Terminal {
             if let Some(status) = polled {
                 let status = ExitStatus::from_pty(&status);
                 self.exit_status = Some(status.clone());
-                self.exit_watch.reaped();
-                let drained = self
-                    .shared
-                    .wait_until(Instant::now() + DRAIN_GRACE, |state| {
-                        state.eof.then_some(())
-                    });
-                // Where EOF was never going to come, the grace having passed
-                // with the child gone is the terminal closing.
-                if drained.is_err() && EXIT_CLOSES_THE_TERMINAL {
-                    self.shared.mutate(|state| state.eof = true);
-                }
+                self.drain(deadline);
                 return Ok(status);
             }
             let now = Instant::now();
@@ -6129,6 +6215,39 @@ impl Terminal {
             }
             thread::sleep(backoff.min(deadline - now));
             backoff = next_backoff(backoff);
+        }
+    }
+
+    /// Wait until the screen shows all that the child wrote, once it has been
+    /// reaped (#921).
+    ///
+    /// EOF says so. A descendant that has the terminal open holds that back,
+    /// and has [`DRAIN_GRACE`] for output of its own. After that the wait is
+    /// for the child's alone, up to `deadline`: see
+    /// [`ExitWatch::output_is_in`].
+    fn drain(&mut self, deadline: Instant) {
+        if std::mem::replace(&mut self.drained, true) {
+            return;
+        }
+        // Before the lock, which can take as long as the reader holds it.
+        let now = Instant::now();
+        let reaped = self.exit_watch.reaped(&self.shared.lock(), now);
+        let grace = reaped.at + DRAIN_GRACE;
+        let drained = self.shared.wait_paced(deadline.max(grace), |state| {
+            let left = || left_to_read(self.master.as_deref()?);
+            if state.eof {
+                Check::Done(())
+            } else if Instant::now() < grace {
+                Check::WaitUntil(grace)
+            } else if self.exit_watch.output_is_in(state, left()) {
+                Check::Done(())
+            } else {
+                Check::Wait
+            }
+        });
+        // Where no EOF was ever going to come, that is the terminal closing.
+        if drained.is_ok() && EXIT_CLOSES_THE_TERMINAL {
+            self.shared.mutate(|state| state.eof = true);
         }
     }
 
@@ -8444,8 +8563,10 @@ mod tests {
             fn wait(&mut self) -> Waited {
                 if self.says {
                     self.wait_for_more();
+                    Waited::Ready
+                } else {
+                    Waited::Unsaid
                 }
-                Waited::Ready
             }
 
             fn more(&mut self) -> Option<bool> {
@@ -8469,6 +8590,88 @@ mod tests {
             }
         }
 
+        /// A 20x4 terminal the application has drawn `text` on.
+        fn showing(text: &str) -> Monitor<EmuState> {
+            let mut emu = Vt100Emulator::new(4, 20, 0, crate::graphics::DEFAULT_CAPTURE, false);
+            crate::emu::Emulator::process(&mut emu, text.as_bytes());
+            Monitor::new(EmuState::new(
+                Box::new(emu),
+                Responder {
+                    respond: true,
+                    background: (0, 0, 0),
+                    foreground: (255, 255, 255),
+                    cell_size: None,
+                    graphics: Graphics::default(),
+                    term_name: "xterm-256color".into(),
+                },
+                Arc::new(AtomicUsize::new(0)),
+            ))
+        }
+
+        /// Run the reader over `output`, to its end.
+        fn read_out(output: impl Output + 'static, shared: &Monitor<EmuState>) {
+            let (replies, _written) = mpsc::channel::<WriteRequest>();
+            reader_loop(
+                Box::new(output),
+                shared,
+                &replies,
+                &AtomicUsize::new(0),
+                &AtomicUsize::new(0),
+            );
+        }
+
+        /// Output the reader takes in counts as held before it leaves the
+        /// PTY, so that `all_applied`, which looks at the PTY and then at
+        /// what is held, cannot find it at neither (#921). A read that may
+        /// have to wait for it is not announced: nothing is held then.
+        #[test]
+        fn output_counts_as_held_before_it_leaves_the_pty() {
+            struct Asks {
+                shared: Arc<Monitor<EmuState>>,
+                says: bool,
+                reads: VecDeque<&'static [u8]>,
+                held: Arc<Mutex<Vec<bool>>>,
+            }
+
+            impl Output for Asks {
+                fn wait(&mut self) -> Waited {
+                    if self.says {
+                        Waited::Ready
+                    } else {
+                        Waited::Unsaid
+                    }
+                }
+
+                fn more(&mut self) -> Option<bool> {
+                    self.says.then_some(!self.reads.is_empty())
+                }
+
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    self.held.lock().unwrap().push(self.shared.input_held());
+                    let read = self.reads.pop_front().unwrap_or_default();
+                    buf[..read.len()].copy_from_slice(read);
+                    Ok(read.len())
+                }
+            }
+
+            for (says, watched) in [(true, false), (true, true), (false, false), (false, true)] {
+                let shared = Arc::new(showing(""));
+                shared.lock().watch = watched.then(Watch::default);
+                let held = Arc::new(Mutex::new(Vec::new()));
+                let output = Asks {
+                    shared: Arc::clone(&shared),
+                    says,
+                    reads: VecDeque::from([&b"one"[..], b"two\xe4\xb8", b"\xad", b"three"]),
+                    held: Arc::clone(&held),
+                };
+                read_out(output, &shared);
+                // Four reads and the end of the output.
+                assert_eq!(*held.lock().unwrap(), [says; 5], "{says} {watched}");
+                assert!(!shared.input_held(), "{says} {watched}");
+                assert_eq!(shared.lock().bytes_read, 14, "{says} {watched}");
+            }
+        }
+
         /// What the reader has seen of the picture the wait looked at.
         #[derive(Debug, PartialEq, Eq)]
         enum Seen {
@@ -8487,20 +8690,7 @@ mod tests {
         /// Give the reader `steps`, with a pause ahead of them and one after,
         /// at the end of which what they leave is compared too.
         fn seen(steps: &[Step], says: bool, recorded: bool) -> Seen {
-            let mut emu = Vt100Emulator::new(4, 20, 0, crate::graphics::DEFAULT_CAPTURE, false);
-            crate::emu::Emulator::process(&mut emu, ONE.as_bytes());
-            let shared = Monitor::new(EmuState::new(
-                Box::new(emu),
-                Responder {
-                    respond: true,
-                    background: (0, 0, 0),
-                    foreground: (255, 255, 255),
-                    cell_size: None,
-                    graphics: Graphics::default(),
-                    term_name: "xterm-256color".into(),
-                },
-                Arc::new(AtomicUsize::new(0)),
-            ));
+            let shared = showing(ONE);
             {
                 let mut state = shared.lock();
                 if recorded {
@@ -8514,18 +8704,12 @@ mod tests {
             }
             let bell = Read("\x07");
             let around = [&[bell, Pause][..], steps, &[Pause, bell]].concat();
-            let (replies, _written) = mpsc::channel::<WriteRequest>();
-            reader_loop(
-                Box::new(Script {
-                    steps: around.into(),
-                    says,
-                    asked: false,
-                }),
-                &shared,
-                &replies,
-                &AtomicUsize::new(0),
-                &AtomicUsize::new(0),
-            );
+            let script = Script {
+                steps: around.into(),
+                says,
+                asked: false,
+            };
+            read_out(script, &shared);
             let state = shared.lock();
             assert!(state.emulator_failure().is_none());
             let watch = state.watch.as_ref().expect("the wait goes on");

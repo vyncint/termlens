@@ -372,3 +372,39 @@ fn every_call_returns_on_time_beside_a_reader_that_is_never_idle() -> termlens::
     assert!(late.is_empty(), "{late:#?}");
     Ok(())
 }
+
+/// `wait_exit` returns with the last screen the program drew, however far
+/// the reader is behind when it exits (#921).
+///
+/// It gave the PTY half a second after the exit to reach EOF. A frame costs
+/// a snapshot, about 40 ms of this grid in a debug build, and with a
+/// recorder attached every frame is taken. The program writes its 40 frames
+/// into the PTY and exits, some ten of them to a read, so the reader is four
+/// reads behind then, and the screen after `wait_exit` was one of the second.
+#[test]
+fn wait_exit_has_the_last_screen_however_far_the_reader_is_behind() -> termlens::Result<()> {
+    const FRAMES: usize = 40;
+    let _turn = one_at_a_time();
+    let (cols, rows) = (400, 150);
+    let line = "x".repeat(380);
+    let mut frames = String::new();
+    for n in 1..=FRAMES {
+        frames.push_str(&format!(r"\e[?2026h\e[Hframe {n} {line}\e[?2026l"));
+    }
+    let mut t = common::spawn_emit(
+        termlens::Terminal::builder()
+            .size(cols, rows)
+            // Four frames are kept.
+            .record_budget(4 * usize::from(cols) * usize::from(rows))
+            .timeout(Duration::from_secs(120)),
+        &["--wait", "--raw", &frames, "--raw", r"\e[H\e[KTHE END"],
+    )?;
+    let recorder = t.record();
+    t.send(termlens::Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    assert_eq!(t.screen().row_text(0).trim_end(), "THE END");
+    let recording = recorder.stop()?;
+    let taken = recording.len() as u64 + recording.dropped();
+    assert_eq!(taken, FRAMES as u64, "every frame was taken");
+    Ok(())
+}

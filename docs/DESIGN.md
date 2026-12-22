@@ -404,7 +404,8 @@ creates it without `PSEUDOCONSOLE_PASSTHROUGH_MODE`. Measured with
 - **Child exit is not EOF.** The output pipe stays open until the console is
   closed, whoever has exited. Every liveness decision reads EOF off the
   master on Unix, so on Windows the reaped child plus the drain grace is the
-  signal instead (`EXIT_CLOSES_THE_TERMINAL`, `ExitWatch`).
+  signal instead, once the reader has caught up with the output
+  (`EXIT_CLOSES_THE_TERMINAL`, `ExitWatch`).
 
 Each test a row above makes impossible is `#[cfg_attr(windows, ignore)]`
 with that row as its reason; `docs/LIMITATIONS.md` carries the user-facing
@@ -612,8 +613,20 @@ output 3 to 7% in a release build.
   call, for the common case of "wait for the app to show X, then snapshot
   the whole screen". Both halves run under the deadline, each on its own.
 - `wait_exit()` — polls `try_wait` on a capped backoff ladder (1→20ms),
-  then grace-drains the PTY (≤500ms) so the final screen is complete
-  before returning. Idempotent via a cached status.
+  then waits until the screen shows all that the child wrote. EOF says so,
+  right after the exit where nothing else has the PTY open. A descendant
+  that does holds it back, and gets 500ms (`DRAIN_GRACE`) for output of its
+  own. After that the wait lasts, up to its deadline, until the reader has
+  once caught up with the PTY: all the child wrote is in there by the time
+  it is reaped. The grace alone returned the screen of some moment before
+  the end where the reader was further behind, as it is by seconds with many
+  frames on a large grid in a debug build (#921). The reader says that it
+  takes bytes in before it does, so bytes that are neither in the PTY, which
+  `poll` tells, nor held are on the screen. On Windows nothing tells what is
+  in the PTY; there the reader has caught up once it had to wait for output.
+  A descendant that writes on and on never lets it, so no more than what can
+  have been on its way at the exit is waited for (`ON_ITS_WAY`). Idempotent
+  via a cached status.
 
 `Drop` kills + reaps the child unconditionally (unless already reaped):
 tests never leak zombies, including on panic. A child the kernel reaped,

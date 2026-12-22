@@ -206,6 +206,14 @@ reads that marker.
   wait could be offered; with a recorder attached it still builds
   every one. `screen()` during such a flood waited 4.4 s at the median
   and now waits 0.37 s. (#900)
+- `wait_exit` returns once the screen shows all that the program wrote. It
+  gave the PTY half a second after the exit to reach its end, and where
+  termlens was further behind than that, as with many frames on a large grid
+  in a debug build, the screen after it was one from before the end, and
+  nothing said so. It can take longer now, up to its timeout. A helper that
+  keeps the terminal open costs it half a second, as before. On Windows the
+  other waits no longer take the terminal for closed either while output
+  written before the exit is on its way to the screen. (#921)
 - On Windows `wait_idle` and `wait_stable` notice that the program has
   exited half a second after it did, as the other waits do. They looked for
   it only once their quiet time was over, so with one longer than half a

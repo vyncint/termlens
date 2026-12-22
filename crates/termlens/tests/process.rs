@@ -592,6 +592,43 @@ fn drop_after_wait_exit_signals_nothing() -> termlens::Result<()> {
     Ok(())
 }
 
+/// A helper that keeps the terminal open costs `wait_exit` the half second
+/// it always gave one, whatever it does there: wait for input, print now and
+/// then, or print on and on, so that there is always more to read. The wait
+/// lasts longer only for output that was on its way at the exit (#921).
+#[cfg(unix)]
+#[test]
+fn a_helper_that_keeps_the_terminal_open_does_not_hold_wait_exit_up() -> termlens::Result<()> {
+    // Each ends once the terminal is gone and a read or a write fails.
+    for (does, helper) in [
+        ("waits for input", "read _ <&1"),
+        (
+            "prints now and then",
+            "n=0; while [ $n -lt 1500 ] && echo tick; do n=$((n + 1)); sleep 0.02; done",
+        ),
+        ("prints on and on", "exec yes"),
+    ] {
+        let script = format!("trap '' HUP; ({helper}) & echo last words; exit 0");
+        let mut t = Terminal::builder()
+            .timeout(Duration::from_secs(20))
+            .args(["-c", script.as_str()])
+            .spawn("sh")?;
+        let started = Instant::now();
+        assert!(t.wait_exit()?.success());
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(10),
+            "a helper that {does}: {took:?}"
+        );
+        let screen = t.screen();
+        assert!(
+            does == "prints on and on" || screen.full_text().contains("last words"),
+            "a helper that {does}: {screen}"
+        );
+    }
+    Ok(())
+}
+
 /// A failure before the exec reads as std reports it, and does not blame a
 /// program that is fine. A NUL in a variable is refused before anything is
 /// forked. A working directory that cannot be entered fails in the child,
