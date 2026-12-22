@@ -12,8 +12,9 @@
 #   `…/crates/termlens/docs/DESIGN.md`, and every one of the ten relative
 #   links on the 0.10.2 page was a 404. Nothing in this repository could see
 #   it, because the same file renders correctly on GitHub, where it *is* at
-#   the root. So absolute links only, and that rule applies to `README.md`
-#   alone.
+#   the root. So absolute links only. `crates/termlens-cli/README.md` is the
+#   other crate's page and gets the same rule; CI did not give it to this
+#   gate until #947.
 # * `CONTRIBUTING.md` is not packaged and legitimately uses relative links
 #   (`AGENTS.md`, `docs/RELEASING.md`, `.github/workflows/ci.yml`), so for it
 #   the relative form is fine. The target still has to exist, and until #352
@@ -24,10 +25,12 @@
 #   `../CONTRIBUTING.md` from `/vyncint/termlens/pull/351` is a 404 in every
 #   pull request that uses the template (#369). So it gets the absolute-only
 #   rule too, for a different URL than the README's.
+# * The report action's README is read on GitHub alone, in its own directory,
+#   and may use relative links like any other file.
 #
 # So each file gets the rule that generalises -- an in-repo target names a path
-# that is really here -- and only the packaged one gets the absolute-only rule
-# on top. A relative link is resolved against the linking file's own directory,
+# that is really here -- and only the packaged ones and the template get the
+# absolute-only rule on top. A relative link is resolved against the linking file's own directory,
 # the way GitHub, crates.io and a browser resolve it. Joining it to the
 # repository root instead is what let three links in `docs/LIMITATIONS.md`
 # point at `docs/docs/…` while this gate called that file green (#384).
@@ -103,11 +106,19 @@ for file in "${files[@]}"; do
   dir=$(cd "$(dirname "$file")" && pwd)
 
   # Only files rendered from a URL where a relative link cannot resolve may
-  # not use them: README.md is packaged, and the pull-request template is
-  # read in a pull request body (see the header).
+  # not use them: a crate's README is packaged, and the pull-request template
+  # is read in a pull request body (see the header).
   absolute_only=no
-  case "${file##*/}" in
-    README.md | PULL_REQUEST_TEMPLATE.md) absolute_only=yes ;;
+  crate=
+  case "${dir#"$root"}/${file##*/}" in
+    */.github/actions/*/README.md) ;;
+    */crates/*/README.md)
+      absolute_only=yes
+      crate="crates/${dir##*/crates/}/" ;;
+    */README.md)
+      absolute_only=yes
+      crate=crates/termlens/ ;;
+    */PULL_REQUEST_TEMPLATE.md) absolute_only=yes ;;
   esac
 
   checked=0
@@ -115,7 +126,8 @@ for file in "${files[@]}"; do
     [ -z "$link" ] && continue
     checked=$((checked + 1))
     case "$link" in
-      '' | '#'* | mailto:*)
+      # An ellipsis is prose about links, such as `href='…'`.
+      '' | '#'* | mailto:* | '…')
         ;;
       http://* | https://*)
         case "$link" in
@@ -149,14 +161,14 @@ for file in "${files[@]}"; do
         ;;
       *)
         if [ "$absolute_only" = yes ]; then
-          case "${file##*/}" in
-            PULL_REQUEST_TEMPLATE.md)
-              echo "$file LINK: relative target \"$link\" — GitHub resolves it" >&2
-              echo "  against the pull request's URL, where it does not exist. Use ${base}${link#../}" >&2 ;;
-            *)
-              echo "README LINK: relative target \"$link\" — crates.io rewrites it against" >&2
-              echo "  crates/termlens/, where it does not exist. Use ${base}${link}" >&2 ;;
-          esac
+          target="$(sed -E 's#^(\.\.?/)+##' <<<"$link")"
+          if [ -n "$crate" ]; then
+            echo "$file LINK: relative target \"$link\" — crates.io resolves it against" >&2
+            echo "  $crate, not the repository root. Use ${base}${target}" >&2
+          else
+            echo "$file LINK: relative target \"$link\" — GitHub resolves it" >&2
+            echo "  against the pull request's URL, where it does not exist. Use ${base}${target}" >&2
+          fi
           status=1
         else
           path=${link%%#*}

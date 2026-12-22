@@ -36,6 +36,14 @@ A name too long for a file name with those added, as a long test name
 gives a snapshot, is cut to its first 200 bytes and a hash of the whole,
 as the library cuts the names it writes to `TERMLENS_ARTIFACT_DIR`.
 
+The action can be used more than once in a job, say after the unit tests
+and after the end-to-end tests, each time with an `artifact-dir` and a
+`name` of its own. Each artifact then holds the screens of its own
+`artifact-dir`. `.snap.new` files are not told apart: every use searches
+the whole workspace for them, so a later one shows and uploads the earlier
+ones' again. Where that is in the way, use the action once, after the last
+of the test steps, with an `artifact-dir` that holds both directories.
+
 Nothing to install: the action `cargo install`s `termlens-cli` on the
 runner. Inputs:
 

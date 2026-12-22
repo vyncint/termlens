@@ -11,7 +11,7 @@ flowchart TB
   test["test code"]
   l4["4 · assertions<br/>wait_until / wait_frame / wait_idle / wait_exit · Screen queries · insta snapshots"]
   l3["3 · Screen<br/>immutable Arc-backed grid snapshots · Cell · Style · cursor · title & modes — termlens's own types"]
-  l2["2 · emulator<br/>internal trait: process · snapshot · mid_sequence · in_sync_update · input_modes · mode_state · set_size<br/>backend: vt100"]
+  l2["2 · emulator<br/>internal trait: bytes in · snapshots out · open sequence or update · modes · resize<br/>backend: vt100"]
   l1["1 · PTY<br/>portable-pty · reader thread · resize TIOCSWINSZ → SIGWINCH · lifecycle lock"]
   app["child app<br/>spawned in the PTY, unmodified"]
 
@@ -58,7 +58,8 @@ on a real non-kitty terminal.
 is what lets an application that *probes* before using synchronized
 output turn it on against termlens — so `wait_frame` can work against a
 program nobody modified for us. Every reply is truthful or absent:
-modes whose state the emulator holds exactly report set/reset, and
+modes whose state the emulator holds exactly report set/reset, autowrap,
+which the backend cannot turn off, reports "permanently set" (#959), and
 anything else reports "not recognized" rather than a guess. The ANSI
 form (`CSI Ps $ p`) is answered as xterm's `do_ansi_rqm` answers it,
 where termlens does what xterm does: insert mode, which termlens carries
@@ -89,7 +90,9 @@ reporting, where xterm — for which a reset of any of the four ends
 reporting — sends nothing. The same reset empties the requested set
 (#832): xterm then holds no tracking mode, and `DECRQM` there answers
 each one reset, so a set that kept the modes the reset did not name
-had `DECRQM` report a mode on that nothing reported in.
+had `DECRQM` report a mode on that nothing reported in. A reset of
+`1001`, highlight tracking, ends reporting too, as in xterm (#962);
+setting it is not implemented, and is on the unsupported list.
 With no tracking mode active — the state every application probes from
 at startup — every tracking mode reports reset, which is what lets
 capability detection succeed: answering "not recognized" there would
@@ -314,13 +317,16 @@ termcap name (`kcuu1` and `ku`, `kend` and `@7`), as `colors`/`Co` and
 `name`/`TN` are. Anything else gets
 the explicit "unsupported" reply, which is the half that matters: a
 capability we guessed at would be believed, while a refusal lets the
-application decide instead of wait.
+application decide instead of wait. One request may ask for many names,
+and each gets a reply of its own. They are read up to 4096 bytes, more
+than 500 names; past that the whole ones are answered and the next timeout
+names the request, since the rest get no reply (#932).
 
-Whatever remains unanswered (DECRQSS, the `CSI t` reports other than the
-text-area and pixel sizes, …) is recorded, and the next wait timeout names
-it: "the application queried the terminal (`^[[14t`) and received no
-answer" — a hang becomes a diagnosis. The record keeps eight distinct
-shapes and counts the rest, each once; the most recent query is named
+Whatever remains unanswered (DECRQSS, XTGETXRES, the `CSI t` reports other
+than the text-area and pixel sizes, …) is recorded, and the next wait
+timeout names it: "the application queried the terminal (`^[[14t`) and
+received no answer" — a hang becomes a diagnosis. The record keeps eight
+distinct shapes and counts the rest, each once; the most recent query is named
 whatever came before it, and the note claims a cause only when no output
 arrived in a later read than that query. `answer_queries(false)` mutes the
 responder for tests that need a silent terminal; the diagnosis still
@@ -847,6 +853,11 @@ writes when the application moves content between a live region and
 native scrollback as it runs. Every other query on `Screen` (`contains`,
 `find`, `cell`, `text`) is visible-screen only, unchanged.
 
+A line deleted from the first row of the main screen (`CSI H`, `CSI M`)
+scrolls off like any other: xterm's `DeleteLine` saves it, and vt100 saves
+only what `SU` and a line feed move, so the emulator hands vt100 the `SU`
+that leaves the same screen (#952).
+
 Two design constraints shaped this. First, **a snapshot is a fixed
 observation**, and vt100 models scrollback as a *stateful view* —
 `set_scrollback(n)` moves an offset so the same accessors read history. So
@@ -914,19 +925,26 @@ discarding history on resize, would cost a suite that exercises a
 responsive layout everything it had asserted on. Rows captured
 after a resize have the new width, so `full_text()` can hold both
 geometries, and says so where a caller meets it. A change of *height*
-moves rows the way xterm does (vt100 0.18): a shorter screen with the
-cursor on its last row pushes its top rows into history, and a taller one
-pulls the newest back onto the grid — where they leave the history, so no
-row is on record twice. A taller screen moves down only by the rows the
-history holds, as xterm's `ScreenResize` does, and grows below for the
-rest; vt100 counts every row that ever scrolled off, and termlens resizes
-it in two steps so it adds no blank rows above the text (#684). RIS and ED
-3 (`CSI 3 J`, which `clear` sends) empty the terminal's own history; the
-rows already retained survive both, since a record that forgets what a
-test may still assert on is worse than one a real terminal would have
-cleared. The alternate screen accumulates no history at all (vt100 gives
-the alternate grid none), which is what makes retention safe to default on
-for full-screen TUIs.
+moves the main screen's rows the way xterm does (vt100 0.18): a shorter
+screen with the cursor on its last row pushes its top rows into history,
+and a taller one pulls the newest back onto the grid — where they leave
+the history, so no row is on record twice. A taller screen moves down only
+by the rows the history holds, as xterm's `ScreenResize` does, and grows
+below for the rest; vt100 counts every row that ever scrolled off, and
+termlens resizes it in two steps so it adds no blank rows above the text
+(#684). The main screen behind the alternate one goes by its own cursor
+and its own history all the same, where xterm trims it by the cursor on
+display and saves nothing of it: following that would lose text a test may
+still ask for (#966). RIS and ED 3 (`CSI 3 J`, which `clear` sends) empty
+the terminal's own history; the rows already retained survive both, since
+a record that forgets what a test may still assert on is worse than one a
+real terminal would have cleared. ED 3 empties it from the alternate
+screen too, as in xterm, where the saved lines are the terminal's and not
+a screen's: vt100 empties the history of the grid on display, so the main
+grid is put there for it, as for a resize, and a taller resize finds no
+erased row to pull back (#954). The alternate screen accumulates no
+history at all (vt100 gives the alternate grid none), which is what makes
+retention safe to default on for full-screen TUIs.
 
 ## 3. Snapshot text format (spec)
 
@@ -1113,9 +1131,13 @@ Rules:
    `C=1`, a nonzero `U=` or a nonzero `P=` says otherwise; xterm, with sixel scrolling on as it
    is by default, puts it on the image's last text row and leaves the
    column. A terminal declared without the protocol ignores the escape and
-   moves nothing, which is the default. The cursor is moved with line feeds
-   and a cursor-forward fed to the grid, so a scroll it causes reaches
-   history like any other. Past a scroll region's bottom margin, where line
+   moves nothing, which is the default. The cursor is moved with sequences
+   fed to the grid, so a scroll it causes reaches history like any other:
+   line feeds and a cursor-forward for kitty, `SU` and `VPA` for sixel,
+   where line feeds down to the image's last row would scroll too little.
+   xterm scrolls at each `-` in the data for the row after the image so far,
+   and at the end for the image's last (#929), so the meter that measures
+   the stream counts them. Past a scroll region's bottom margin, where line
    feeds stop on the margin, kitty leaves the cursor below it, on the
    image's last row (#697): a `VPA` fed after the line feeds puts it there,
    vt100 taking that row as absolute whatever the margins say.
@@ -1308,7 +1330,10 @@ is specified here next to the text format (#329). Format **1**:
   cells when retained), the wrap flags, insert mode, the unsupported
   sequences with their overflow count, the visual bells. The tracking-mode
   set keeps its four mode bits and drops any other, which no termlens
-  wrote and which `len()` counted while `iter()` never yielded it.
+  wrote and which `len()` counted while `iter()` never yielded it. The
+  cursor style is `null`, a `DECSCUSR` parameter from 0 to 6, or, where the
+  application sent mode 12 alone, 7 for the default shape blinking and 8
+  for the same steady (#933).
 
 Nothing is omitted that a `Screen` holds, which is why reading the JSON
 back gives a `Screen` that is `==` to the original where the text format
@@ -1414,12 +1439,12 @@ But it is an implementation detail:
   backend is a non-breaking change. The one piece of state vt100 does
   not track — the window title — termlens tracks itself in the sequence
   tracker, so it survives a backend swap too.
-- The `Emulator` trait is seven methods (`process`, `snapshot`,
-  `mid_sequence`, `in_sync_update`, `input_modes`, `mode_state`,
-  `set_size`) — deliberately the *narrowest* surface that
-  the terminal loop needs, so candidate backends (wezterm-term for wider
-  escape coverage, alacritty_terminal for fidelity to a real terminal's
-  quirks) can be evaluated behind a feature flag without touching layer 3+.
+- The `Emulator` trait (`emu/mod.rs`) is deliberately the *narrowest*
+  surface that the terminal loop needs: bytes in, a snapshot out, what is
+  still open, the modes in force, a resize. So candidate backends
+  (wezterm-term for wider escape coverage, alacritty_terminal for fidelity
+  to a real terminal's quirks) can be evaluated behind a feature flag
+  without touching layer 3+.
 - Known vt100 limits: no reflow of scrollback on resize, and cluster
   handling for exotic emoji is whatever vt100 does (pinned by the
   unicode-torture snapshot rather than promised).
@@ -1503,7 +1528,11 @@ on trust. Where vt100's fill is not xterm's, both parsers are handed the
 same fix with bytes: an erase stores the whole rendition in what it
 clears, where xterm's `ClearCells` keeps the colours alone, so the
 emulator carries the erase out again in each parser in the colours alone
-and hands each its own attributes back (#817); and what a scroll, `IL`,
+and hands each its own attributes back (#817); an erase, an insert, a
+delete or a character drawn that splits a wide character leaves the half
+it does not reach in that character's attributes, where xterm clears it
+in the colours in force, so the emulator reads which character the edit
+splits and erases it whole (#822, #891, #930); and what a scroll, `IL`,
 `DL`, `ICH`, `DCH`, `SU` or `SD` brings in is default in vt100, where
 xterm fills it with the colours in force (`bce`), so the emulator clears
 it again in those colours (#818). A line feed is the one of these that
@@ -1519,7 +1548,9 @@ permanently, in a crate whose value is being reviewable, to hold an
 80-line patch. The rewriter's one real trap is that the `5` in `38;5;196`
 selects palette mode rather than blink, so extended-colour parameters are
 stepped over in the semicolon and colon forms and in the mixed one, where
-the form and its values are the next parameter (`38;5:196`); anything
+the form and its values are the next parameter (`38;5:196`), and a form
+that is no colour goes with its `38` or `48`, as xterm drops it
+(`48;9;4` is an underline, #956); anything
 that is not a plain SGR (private prefix, intermediate byte, aborted
 sequence) passes through byte-for-byte, which is what makes "cannot diverge" true rather
 than merely likely. The one byte that moves is a control inside a
@@ -1599,7 +1630,8 @@ release send the bytes `drag` sends. With several buttons held, the code is
 the lowest-numbered one's, left before middle before right, as xterm picks
 it (`FirstBitN` over the buttons it holds, in `button.c`): reporting the
 one pressed last turned a left drag into a right drag the moment the right
-button went down as well.
+button went down as well. `drag` counts the buttons `mouse_down` holds in
+the same way (#963).
 
 **Focus events** (`ESC [ I` / `ESC [ O`) follow the same mode-aware contract
 as the mouse: sent only when the application enabled mode 1004, refused with

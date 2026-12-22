@@ -319,10 +319,10 @@ checks each part, what follows a dependency's versioning instead, and what
 is deliberately not promised; and the three decisions, with their
 measurements, that 1.0 rests on.
 
-**MSRV is Rust 1.85**, set by the default `insta` feature's dependency tree
-and checked in CI against the committed lockfile; a bump is a minor
-release. The `ratatui-app` fixture alone needs 1.88 and is not part of the
-published crate.
+**MSRV is Rust 1.85**. The `vt100` backend needs it, and so do the
+dependencies of the default `insta` feature. CI checks it against the
+committed lockfile, and a bump is a minor release. The `ratatui-app`
+fixture alone needs 1.88 and is not part of the published crate.
 
 ## Limitations
 

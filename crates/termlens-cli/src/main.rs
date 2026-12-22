@@ -20,7 +20,9 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, IsTerminal, Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -120,8 +122,10 @@ instead of stdout; `--out -` is standard output, and a file named `-` is
 still `./-`.
 --out creates nothing when the render fails, and a write that fails
 leaves a file already at PATH as it was — unlike a shell redirect, which
-truncates the file before termlens runs. Every option that takes a
-value also accepts it attached with `=`, as in --out=screen.svg.
+truncates the file before termlens runs. Such a file is written into, not
+replaced, so it keeps its links, its owner and its permissions. Every
+option that takes a value also accepts it attached with `=`, as in
+--out=screen.svg.
 
 Exit code 0: the screen was rendered. Exit code 2: render itself could not
 run — bad arguments, a file that is missing or not a saved screen, or an
@@ -361,11 +365,37 @@ fn read(source: Source<'_>, limit: usize) -> Result<Screen, String> {
         Cow::Borrowed(text)
     };
     let body = strip_insta_header(&text).trim_start_matches('\n');
+    let above = lines(text[..text.len() - body.len()].as_bytes());
     if body.trim_start().starts_with('{') {
-        return serde_json::from_str(body)
-            .map_err(|e| format!("{name}: not a termlens Screen: {e}"));
+        return parse_json(name, above, body.as_bytes());
     }
-    Screen::parse(strip_inspect_trailer(body)).map_err(|e| format!("{name}: {e}"))
+    Screen::parse(strip_inspect_trailer(body))
+        .map_err(|e| format!("{name}: {}", at_line_of_the_file(e, above)))
+}
+
+/// The lines that end in `text`, the part of a file before the screen.
+fn lines(text: &[u8]) -> usize {
+    text.iter().filter(|&&byte| byte == b'\n').count()
+}
+
+/// `Screen::parse`'s error for a screen that `above` lines of its file come
+/// before, with the number of the line that the message begins with counted
+/// from the top of the file (#941). The one message without a number, for a
+/// screen of no lines, stays as it is.
+fn at_line_of_the_file(error: termlens::Error, above: usize) -> termlens::Error {
+    let termlens::Error::Parse(message) = &error else {
+        return error;
+    };
+    let numbered = message
+        .strip_prefix("line ")
+        .and_then(|message| message.split_once(':'))
+        .and_then(|(number, what)| Some((number.parse::<usize>().ok()?, what)));
+    match numbered {
+        Some((number, what)) => {
+            termlens::Error::Parse(format!("line {}:{what}", number.saturating_add(above)))
+        }
+        None => error,
+    }
 }
 
 /// Why an input's bytes are not text.
@@ -590,9 +620,21 @@ fn read_json(
         Encoding::Utf8 | Encoding::Utf32 => Box::new(Utf8Text::new(input)),
         Encoding::Utf16 { big_endian } => Box::new(Utf16Text::new(input, big_endian)),
     };
-    io::copy(&mut text.by_ref().take(skip as u64), &mut io::sink())
+    let mut above = Vec::new();
+    text.by_ref()
+        .take(skip as u64)
+        .read_to_end(&mut above)
         .map_err(|e| format!("{name}: {e}"))?;
-    let document = io::BufReader::with_capacity(HEAD, JsonText::new(text));
+    parse_json(name, lines(&above), JsonText::new(text))
+}
+
+/// Parse a JSON saved screen that `above` lines of its file come before.
+///
+/// The parser is given an empty line for each of them. It skips those and
+/// counts them, so the line that an error names is the file's own (#941).
+fn parse_json(name: &str, above: usize, document: impl Read) -> Result<Screen, String> {
+    let above = io::repeat(b'\n').take(above as u64);
+    let document = io::BufReader::with_capacity(HEAD, above.chain(document));
     serde_json::from_reader(document).map_err(|e| {
         if e.is_io() {
             format!("{name}: {e}")
@@ -1363,22 +1405,27 @@ fn render(args: &[String]) -> ExitCode {
         Ok(screen) => screen,
         Err(e) => return fail(&e),
     };
-    // Each rendering is written as it is made (#777): the text and the JSON
-    // straight to the output, through a buffer, and the SVG, HTML and ANSI
-    // from the one string the library makes of each.
+    // The SVG, the HTML and the ANSI are one string each, made here, before
+    // the output is opened: a file is then open for the write alone (#927).
+    let whole = match format {
+        "--svg" => Some(screen.to_svg()),
+        "--html" => Some(screen.to_html()),
+        "--ansi" => Some(screen.to_ansi()),
+        _ => None,
+    };
+    // The text and the JSON are written as they are made (#777), through a
+    // buffer.
     let write = |out: &mut dyn Write| -> io::Result<()> {
-        match format {
-            "--svg" => out.write_all(screen.to_svg().as_bytes()),
-            "--html" => out.write_all(screen.to_html().as_bytes()),
-            "--ansi" => out.write_all(screen.to_ansi().as_bytes()),
+        if let Some(whole) = &whole {
+            out.write_all(whole.as_bytes())
+        } else if format == "--json" {
             // Pretty-printed and newline-terminated, the shape the corpus
             // commits: a saved screen a human diffs, and one `load` reads
             // back.
-            "--json" => {
-                serde_json::to_writer_pretty(&mut *out, &screen)?;
-                out.write_all(b"\n")
-            }
-            _ => writeln!(out, "{}", screen.with_styles()),
+            serde_json::to_writer_pretty(&mut *out, &screen)?;
+            out.write_all(b"\n")
+        } else {
+            writeln!(out, "{}", screen.with_styles())
         }
     };
     // The file is written here, after the screen parsed, and not before
@@ -1397,88 +1444,227 @@ fn render(args: &[String]) -> ExitCode {
     }
 }
 
+/// Writes a rendering, the same bytes on every call: [`rewrite`] calls it
+/// twice rather than hold a screen's JSON, which has no bound (#777).
+type Rendering<'a> = &'a dyn Fn(&mut dyn Write) -> io::Result<()>;
+
+/// `write`'s rendering into `out`, through a buffer.
+fn render_to(out: impl Write, write: Rendering<'_>) -> io::Result<()> {
+    let mut out = io::BufWriter::with_capacity(HEAD, out);
+    write(&mut out)?;
+    out.flush()
+}
+
 /// Write a rendering to `path` so that a write that fails, for a full disk
-/// or a file size limit, leaves what was at `path` as it was: into a new
-/// file beside it, renamed over it once whole. Truncating `path` first left
-/// the start of the new rendering in place of the old one, which `--help`
-/// promises `--out` does not do.
+/// or a file size limit, leaves a file already there as it was, and leaves
+/// none where there was none.
 ///
-/// Where nothing can be put beside `path`, it is written in place, as it
-/// always was: a device or a pipe (`/dev/stdout`, a process substitution)
-/// holds nothing a failed write could spoil, a directory that refuses a new
-/// file may still let an existing one be rewritten, and Windows refuses a
-/// rename onto a reserved name (`NUL`). A symbolic link is followed, so its
-/// target is replaced and the link kept, and an existing file keeps its
-/// permissions. One that may not be written is refused, as opening it to
-/// truncate refused it, rather than replaced.
-fn write_out(path: &Path, write: &dyn Fn(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
-    let in_place = || -> io::Result<()> {
-        let mut file = io::BufWriter::new(std::fs::File::create(path)?);
-        write(&mut file)?;
-        file.flush()
+/// A file already at `path` is written into ([`rewrite`]), not replaced. A
+/// new file renamed over it once whole is the usual way to make that
+/// promise, but it is another file: it has links, an owner, a group and an
+/// ACL of its own (#912), it holds a private file's rendering where others
+/// may read it (#913), a run that is killed leaves it behind (#927), and
+/// there is no room for its name beside a long one (#928).
+///
+/// A device or a pipe (`/dev/stdout`, a process substitution) holds nothing
+/// a failed write could spoil, and is written as the rendering comes.
+fn write_out(path: &Path, write: Rendering<'_>) -> io::Result<()> {
+    let open = |create| {
+        OpenOptions::new()
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .open(path)
     };
-    let target = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => match std::fs::canonicalize(path) {
-            Ok(target) => target,
-            Err(_) => return in_place(),
-        },
-        _ => path.to_path_buf(),
-    };
-    let existing = match std::fs::metadata(&target) {
-        Ok(meta) if meta.is_file() => {
-            // The permission check opening it to truncate made.
-            std::fs::OpenOptions::new().write(true).open(&target)?;
-            Some(meta.permissions())
+    let old = match open(false) {
+        // Windows has no metadata for a device such as `NUL`.
+        Ok(file) if !file.metadata().is_ok_and(|meta| meta.is_file()) => {
+            return render_to(file, write);
         }
-        Ok(_) => return in_place(),
-        Err(_) => None,
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
     };
-    let Some((temp, file)) = temp_beside(&target) else {
-        return in_place();
-    };
-    let written = (|| -> io::Result<std::fs::File> {
-        let mut out = io::BufWriter::new(file);
-        write(&mut out)?;
-        let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
-        if let Some(permissions) = existing {
-            file.set_permissions(permissions)?;
-        }
-        // A full disk can show only when the data reaches it.
-        file.sync_all()?;
-        Ok(file)
-    })();
-    // Closed before the rename, which Windows refuses for an open file.
-    let renamed = written.map(drop).map(|()| std::fs::rename(&temp, &target));
-    match renamed {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => {
-            let _ = std::fs::remove_file(&temp);
-            in_place()
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&temp);
+    // Not before the first `open`, which waits for a pipe's reader.
+    let _held = HeldSignals::hold();
+    if let Some(file) = old {
+        return rewrite(&file, write);
+    }
+    let file = open(true)?;
+    let written = rewrite(&file, write);
+    drop(file);
+    if written.is_err() {
+        // Through a symbolic link that pointed nowhere, the file made is
+        // the one it points at, and the link stays.
+        let made = if path.is_symlink() {
+            std::fs::canonicalize(path)
+        } else {
+            Ok(path.to_path_buf())
+        };
+        let _ = made.and_then(std::fs::remove_file);
+    }
+    written
+}
+
+/// Make a rendering the whole of `file`, a regular file opened for writing
+/// and not truncated, so that a write there is no room for leaves it as it
+/// was.
+///
+/// What falls past the file's end goes first ([`extend`]). It is the part
+/// that needs room the file does not have, so a full disk, a quota or a size
+/// limit refuses it before a byte the file holds is touched, and cutting it
+/// off again puts the file back. The rest then lands on bytes the file has
+/// already.
+///
+/// A file system that puts changed bytes in a new place (btrfs, ZFS) can
+/// want room for those too. Nothing can reserve it, so there a full disk
+/// can still stop the second part half way, and the error says so.
+fn rewrite(mut file: &File, write: Rendering<'_>) -> io::Result<()> {
+    let old = file.metadata()?.len();
+    let len = extend(file, old, write).inspect_err(|_| {
+        let _ = file.set_len(old);
+    })?;
+    if old == 0 {
+        return Ok(());
+    }
+    file.rewind()
+        .and_then(|()| render_to(Part::of(file, 0..old), write))
+        .and_then(|()| file.set_len(len))
+        .map_err(|e| {
+            let spoiled = format!("{e}; the file now holds part of the new rendering");
+            io::Error::new(e.kind(), spoiled)
+        })
+}
+
+/// Write what of a rendering falls past `old`, the length of `file`, as far
+/// as the disk, and give the rendering's length.
+fn extend(mut file: &File, old: u64, write: Rendering<'_>) -> io::Result<u64> {
+    // An empty file is never sought in: not everything that passes for a
+    // regular file allows it.
+    if old > 0 {
+        file.seek(SeekFrom::Start(old))?;
+    }
+    let mut past = Part::of(file, old..u64::MAX);
+    render_to(&mut past, write)?;
+    if past.at > old {
+        // A full disk can show only when the data reaches it. A file system
+        // that has no such call cannot be asked, which is no failed write.
+        match file.sync_data() {
             Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) => {}
+            synced => synced?,
+        }
+    } else if past.at > 0 {
+        // Nothing falls past the end, but a size limit counts from the
+        // start of the file, so it can refuse bytes inside it too. The last
+        // one goes first, to be refused before any other is written.
+        file.seek(SeekFrom::Start(past.at - 1))?;
+        file.write_all(&[past.last])?;
+    }
+    Ok(past.at)
+}
+
+/// The part of a rendering that falls in `kept`, written to `file` from
+/// where it stands; the rest is only counted.
+struct Part<'a> {
+    file: &'a File,
+    kept: Range<u64>,
+    /// The bytes of the rendering so far, and the last of them.
+    at: u64,
+    last: u8,
+}
+
+impl<'a> Part<'a> {
+    fn of(file: &'a File, kept: Range<u64>) -> Self {
+        Self {
+            file,
+            kept,
+            at: 0,
+            last: 0,
         }
     }
 }
 
-/// A new file beside `target`, hidden and named after it and this process,
-/// or `None` where the directory takes no new file.
-fn temp_beside(target: &Path) -> Option<(std::path::PathBuf, std::fs::File)> {
-    let name = target.file_name()?.to_string_lossy();
-    let dir = target
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    (0..16).find_map(|n| {
-        let temp = dir.join(format!(".{name}.termlens-{}-{n}.tmp", std::process::id()));
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .ok()
-            .map(|file| (temp, file))
-    })
+impl Write for Part<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        // How far into `bytes` an offset of the rendering falls.
+        let within = |offset: u64| {
+            usize::try_from(offset.saturating_sub(self.at))
+                .map_or(bytes.len(), |offset| offset.min(bytes.len()))
+        };
+        self.file
+            .write_all(&bytes[within(self.kept.start)..within(self.kept.end)])?;
+        self.at += bytes.len() as u64;
+        self.last = *bytes.last().unwrap_or(&self.last);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// While it lives, Ctrl-C, `SIGTERM` and `SIGHUP` wait: a run they ended in
+/// the middle of [`rewrite`] would leave neither the old file nor the new
+/// one. They end it as soon as the write is over, but for one that whoever
+/// started the run had blocked, which stays so.
+///
+/// `SIGXFSZ`, which ends a program that writes past its file size limit
+/// (`ulimit -f`), stays held for good. Held back, it leaves the write to
+/// fail, as on a full disk, and the file to be put back (#927).
+struct HeldSignals {
+    /// The signal mask to go back to.
+    #[cfg(unix)]
+    before: libc::sigset_t,
+}
+
+#[cfg(unix)]
+impl HeldSignals {
+    fn hold() -> Self {
+        Self::mask(None, &[libc::SIGXFSZ]);
+        let waiting = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+        Self {
+            before: Self::mask(None, &waiting),
+        }
+    }
+
+    /// Block `signals` and those of `base`, or of the mask as it is, and no
+    /// others. Gives the mask that was in force.
+    fn mask(base: Option<libc::sigset_t>, signals: &[libc::c_int]) -> libc::sigset_t {
+        // SAFETY: `sigset_t` is plain data for which all zeros is a value.
+        // The first call, given no set, changes nothing and writes the mask
+        // there, before `sigaddset` reads it. The calls borrow the sets for
+        // their own length alone. A null pointer for the old mask asks for
+        // none.
+        #[allow(unsafe_code)]
+        unsafe {
+            let mut old: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut old);
+            let mut new = base.unwrap_or(old);
+            for &signal in signals {
+                libc::sigaddset(&mut new, signal);
+            }
+            libc::pthread_sigmask(libc::SIG_SETMASK, &new, std::ptr::null_mut());
+            old
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HeldSignals {
+    fn drop(&mut self) {
+        Self::mask(Some(self.before), &[]);
+    }
+}
+
+#[cfg(not(unix))]
+impl HeldSignals {
+    fn hold() -> Self {
+        Self {}
+    }
 }
 
 // --------------------------------------------------------------------- inspect
@@ -1760,8 +1946,8 @@ mod tests {
     use std::io::Read as _;
 
     use super::{
-        decode, json_body, open, read, read_bounded, strip_inspect_trailer, Encoding, Head,
-        JsonText, NotText, Source, Utf16Text, Utf8Text, MAX_DEPTH, MAX_STRING,
+        decode, json_body, open, read, read_bounded, rewrite, strip_inspect_trailer, Encoding,
+        Head, JsonText, NotText, Source, Utf16Text, Utf8Text, MAX_DEPTH, MAX_STRING,
     };
     use termlens::Screen;
 
@@ -2192,6 +2378,50 @@ mod tests {
                 Err("t: stream did not contain valid UTF-8".into())
             );
         }
+    }
+
+    /// A rendering takes a file over whole, whatever the two lengths and
+    /// however it is cut into writes, and one that fails before the file's
+    /// own bytes are written over leaves them as they were. A failure after
+    /// that says what it left.
+    #[test]
+    fn a_rewrite_leaves_the_rendering_or_the_file_as_it_was() {
+        let path = std::env::temp_dir().join(format!("termlens-rewrite-{}", std::process::id()));
+        let refuse = || std::io::Error::other("refused");
+        for old in [0, 1, 100, 101, 200_000] {
+            let held = vec![b'#'; old];
+            for new in [0, 1, 100, 101, 70_001] {
+                let rendering: Vec<u8> = (b'a'..=b'z').cycle().take(new).collect();
+                for chunk in [7, 100_000] {
+                    let calls = std::cell::Cell::new(0);
+                    // Refused at the end of the call `failing`.
+                    let run = |failing: u32| {
+                        std::fs::write(&path, &held).unwrap();
+                        calls.set(0);
+                        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                        let done = rewrite(&file, &|out| {
+                            calls.set(calls.get() + 1);
+                            for piece in rendering.chunks(chunk) {
+                                out.write_all(piece)?;
+                            }
+                            (calls.get() != failing).then_some(()).ok_or_else(refuse)
+                        });
+                        (
+                            done.map_err(|e| e.to_string()),
+                            std::fs::read(&path).unwrap(),
+                        )
+                    };
+                    let what = format!("{new} bytes over {old}, {chunk} at a time");
+                    assert!(run(0) == (Ok(()), rendering.clone()), "{what}");
+                    assert!(run(1) == (Err("refused".into()), held.clone()), "{what}");
+                    if old > 0 {
+                        let spoiled = "refused; the file now holds part of the new rendering";
+                        assert_eq!(run(2).0, Err(spoiled.into()), "{what}");
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A trailer is dropped only past the rows the header declares, read

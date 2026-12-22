@@ -14,9 +14,9 @@ use super::unhandled::{CutOsc, Unhandled};
 use super::{Emulator, FrameSpan, InputModes, ModeState, MouseEncoding, Processed, Stop};
 use crate::graphics::{
     kitty_cells, GraphicsAction, GraphicsPayload, GraphicsProtocol, GraphicsSeen, Placement,
-    HISTORY,
+    SixelExtent, HISTORY,
 };
-use crate::screen::{Cell, Color, MouseMode, RowLog, Screen, Style, TermState};
+use crate::screen::{cursor_blinks, Cell, Color, MouseMode, RowLog, Screen, Style, TermState};
 use crate::Graphics;
 
 pub(crate) struct Vt100Emulator {
@@ -170,8 +170,9 @@ struct Named {
 enum ImageStep {
     /// kitty: the placement's size in cells.
     Kitty { cols: u32, rows: u32 },
-    /// xterm's sixel: the text rows the image covers.
-    Sixel { rows: u32 },
+    /// xterm's sixel: the text rows the image covers, those it covered at
+    /// the last `-` in its data, and how many `-` that holds.
+    Sixel { rows: u32, fed: u32, feeds: u32 },
 }
 
 impl Vt100Emulator {
@@ -328,25 +329,84 @@ impl Vt100Emulator {
             }
             (Graphics::Sixel, GraphicsProtocol::Sixel) => {
                 let (_, cell_height) = self.cell_size.filter(|&(w, h)| w > 0 && h > 0)?;
-                let rows = placement.height.div_ceil(u32::from(cell_height));
-                (rows > 0).then_some(ImageStep::Sixel { rows })
+                let SixelExtent { height, fed, feeds } = placement.sixel;
+                let rows = |pixels: u32| pixels.div_ceil(u32::from(cell_height));
+                (height > 0).then_some(ImageStep::Sixel {
+                    rows: rows(height),
+                    fed: rows(fed),
+                    feeds,
+                })
             }
             _ => None,
         }
     }
 
-    /// Move the cursor past an image (#588): down to its last row — a line
+    /// Move the cursor past an image, as the declared terminal does (#588).
+    fn move_past_image(&mut self, step: ImageStep) {
+        match step {
+            ImageStep::Kitty { cols, rows } => self.move_past_kitty(cols, rows),
+            ImageStep::Sixel { rows, fed, feeds } => self.move_past_sixel(rows, fed, feeds),
+        }
+    }
+
+    /// Move the cursor past a sixel as xterm does (`graphics_sixel.c`): to
+    /// the last text row the image covers, in the column it is in, with the
+    /// region scrolled to make room.
+    ///
+    /// xterm makes room twice (#929). At each `-`, `parse_sixel_char`
+    /// scrolls until the text row *after* what the image covers by then is
+    /// inside the region, and at the end `finished_parsing` scrolls until
+    /// the image's last text row is. So an image that ends in the text row
+    /// its last `-` left it in has the row below it free, and the cursor
+    /// stops one row above the margin. A cursor below the region scrolls
+    /// the region too, and ends inside it.
+    ///
+    /// No call of `xtermScroll` scrolls further than the region is tall,
+    /// which holds the `-` back where the cursor is far below a short
+    /// region. Counting them is exact for an image that paints every band:
+    /// one that leaves more blank in a row than such a region is tall can
+    /// scroll it a row further than xterm. No image scrolls further than
+    /// the screen is tall, as no kitty image does: past that, every row
+    /// pushed out is blank.
+    ///
+    /// The rows scrolled in are filled with the colours in force, as
+    /// `xtermScroll` fills them and as a line feed's scroll is filled
+    /// (#818).
+    fn move_past_sixel(&mut self, rows: u32, fed: u32, feeds: u32) {
+        let row = self.cursor_position().0;
+        let (top, bottom) = (self.tracker.top_margin(), self.tracker.bottom_margin());
+        // How far the row this many below the image's first is past the
+        // margin.
+        let past = |down: u32| i64::from(row) + i64::from(down) - i64::from(bottom);
+        let held = i64::from(feeds) * i64::from(bottom - top + 1);
+        let scroll = past(fed).min(held).max(past(rows - 1)).max(0);
+        let screen_rows = i64::from(size(self.parser.screen()).0);
+        for _ in 0..scroll.min(screen_rows) {
+            self.feed(b"\x1b[S");
+            self.fill_rows(bottom, bottom);
+        }
+        // `VPA`, which vt100 takes as an absolute row whatever the margins
+        // and origin mode say, and which keeps the column, a pending wrap
+        // included, as xterm keeps it. On a screen of one row there is no
+        // row above the margin, and xterm leaves the cursor where it is.
+        let last = (i64::from(row) + i64::from(rows) - 1 - scroll).max(0);
+        if last != i64::from(row) {
+            self.feed(format!("\x1b[{}d", last + 1).as_bytes());
+        }
+    }
+
+    /// Move the cursor past a kitty placement: down to its last row — a line
     /// feed at a time, so the bottom margin scrolls and the rows it pushes
-    /// out reach history as any other scroll does — then, for kitty, one
-    /// column past its right edge, or to the start of the next row when that
-    /// is past the screen's. No image scrolls further than the screen is
-    /// tall, as kitty's `screen_scroll` caps it (`MIN(count, lines)`): past
-    /// that every row it pushed out was blank. The cap is on the scroll,
-    /// not on the line feeds, which first walk the cursor down to the
-    /// margin: capped there, an image taller than the screen scrolled it by
-    /// that walk too little (#765). The rows a sixel image scrolls in are
-    /// filled with the colours in force, as xterm fills them; kitty's are
-    /// left default, as kitty leaves them.
+    /// out reach history as any other scroll does — then one column past its
+    /// right edge, or to the start of the next row when that is past the
+    /// screen's. No image scrolls further than the screen is tall, as
+    /// kitty's `screen_scroll` caps it (`MIN(count, lines)`): past that
+    /// every row it pushed out was blank. The cap is on the scroll, not on
+    /// the line feeds, which first walk the cursor down to the margin:
+    /// capped there, an image taller than the screen scrolled it by that
+    /// walk too little (#765). kitty clears the rows its image scrolls in to
+    /// the default (`INDEX_UP`), whatever colours are in force, as vt100
+    /// leaves them.
     ///
     /// Past the bottom margin of a scroll region, kitty does not leave the
     /// cursor on the margin, as line feeds do: `screen_handle_graphics_command`
@@ -358,42 +418,21 @@ impl Vt100Emulator {
     /// follows kitty (#697). Not where the cursor starts below the region:
     /// kitty scrolls the region then too, which line feeds there do not do,
     /// and termlens keeps the line feeds.
-    fn move_past_image(&mut self, step: ImageStep) {
+    fn move_past_kitty(&mut self, cols: u32, rows: u32) {
         let (screen_rows, screen_cols) = size(self.parser.screen());
         let (row, col) = self.cursor_position();
-        let (rows, across) = match step {
-            ImageStep::Kitty { cols, rows } => (rows, Some(u32::from(col).saturating_add(cols))),
-            ImageStep::Sixel { rows } => (rows, None),
-        };
-        let wrap = across.is_some_and(|x| x >= u32::from(screen_cols));
+        let across = u32::from(col).saturating_add(cols);
+        let wrap = across >= u32::from(screen_cols);
         // Below the region the walk ends on the screen's last row, and no
         // line feed there scrolls.
         let walk = self.tracker.bottom_margin().saturating_sub(row);
         let down = (rows.saturating_sub(1) + u32::from(wrap))
             .min(u32::from(walk) + u32::from(screen_rows));
         let mut bytes = vec![b'\n'; down as usize];
-        match across {
-            Some(_) if wrap => bytes.push(b'\r'),
-            Some(x) if x > u32::from(col) => {
-                bytes.extend_from_slice(format!("\x1b[{}C", x - u32::from(col)).as_bytes());
-            }
-            _ => {}
-        }
-        if across.is_none() && self.colours_in_force() {
-            // xterm scrolls a sixel image's rows in with `xtermScroll`
-            // (graphics_sixel.c 329 and 855), which fills them with the
-            // colours in force, as a line feed's scroll is filled (#818);
-            // they were left default. kitty clears the rows its image
-            // scrolls in to the default (`INDEX_UP`), as vt100 leaves them.
-            for _ in 0..down {
-                let scrolls = self.scrolls_at_line_feed();
-                self.feed(b"\n");
-                if scrolls {
-                    let bottom = self.tracker.bottom_margin();
-                    self.fill_rows(bottom, bottom);
-                }
-            }
-            return;
+        if wrap {
+            bytes.push(b'\r');
+        } else if across > u32::from(col) {
+            bytes.extend_from_slice(format!("\x1b[{}C", across - u32::from(col)).as_bytes());
         }
         self.feed(&bytes);
         // Where kitty leaves it, clamped to the screen: the line feeds above
@@ -403,7 +442,7 @@ impl Vt100Emulator {
         let kitty_row = (u32::from(row) + down).min(u32::from(screen_rows.saturating_sub(1)));
         let (fed_row, _) = self.cursor_position();
         let held_in_region = self.tracker.origin_mode() && u32::from(fed_row) == last;
-        if across.is_some() && u32::from(fed_row) < kitty_row && !held_in_region {
+        if u32::from(fed_row) < kitty_row && !held_in_region {
             // `VPA`, which vt100 takes as an absolute row whatever the
             // margins and origin mode say.
             self.feed(format!("\x1b[{}d", kitty_row + 1).as_bytes());
@@ -562,6 +601,78 @@ impl Vt100Emulator {
         }
     }
 
+    /// Settle what `bytes[i]` does to the sequence it is in before the
+    /// tracker steps it, which may leave that sequence, with the bytes from
+    /// `fed` on not yet fed. Returns what is used after the step: the
+    /// intermediates of a CSI vt100 would misread (#764), and the parameters
+    /// left out of one (#827).
+    ///
+    /// Apart from `process`, which calls it only for the bytes
+    /// [`SeqTracker::asks_before`] names: each question is a call in a debug
+    /// build, and most bytes are text. Out of line, since inlined it made a
+    /// release build 3 to 6% slower.
+    #[inline(never)]
+    fn before_step(
+        &mut self,
+        bytes: &[u8],
+        i: usize,
+        fed: &mut usize,
+    ) -> (Option<[u8; 2]>, Option<u32>) {
+        let byte = bytes[i];
+        // The body of an OSC string past the tracker's bound is cut out
+        // of what both parsers are fed, so neither holds more of it than
+        // the tracker does (#694), and so is a 0x9C byte in a DCS, which
+        // vte would end the DCS at and the tracker does not. Only the
+        // first byte of a run feeds anything; the rest find nothing owed.
+        if self.tracker.withholds(byte) {
+            self.feed_staged(&bytes[*fed..i]);
+            *fed = i + 1;
+        }
+        // What only the tracker reads of an `OSC` is told to the record
+        // between the bytes before the one that ends the string and
+        // that byte, which is where vte dispatches it: an `OSC` with
+        // more parameters than vte keeps, which the tracker reads whole
+        // (#762), and an `OSC 1`, whose icon name vt100 hands to the
+        // callback that also gets the icon half of every `OSC 0` (#760).
+        // The feed is split for those two alone.
+        let (cut, icon_name) = self.tracker.osc_ending(byte).map_or((None, false), |osc| {
+            (CutOsc::of(osc), osc.starts_with(b"1;"))
+        });
+        if cut.is_some() || icon_name {
+            self.feed_staged(&bytes[*fed..i]);
+            let record = self.parser.callbacks_mut();
+            if let Some(cut) = cut {
+                record.expect_cut_osc(cut);
+            }
+            if icon_name {
+                record.expect_icon_name();
+            }
+            self.feed_staged(&bytes[i..=i]);
+            *fed = i + 1;
+        }
+        // A DCS-class string this byte cuts short is put on record
+        // between the bytes before it and what it goes on to do (#934).
+        if self.tracker.cuts_string(byte) {
+            self.feed_staged(&bytes[*fed..i]);
+            *fed = i;
+            self.record_string();
+        }
+        (
+            self.tracker.misread_csi(byte),
+            self.tracker.omitted_params(byte),
+        )
+    }
+
+    /// Put the DCS-class string the tracker has just read, or is about to
+    /// see cut short, on the record: nothing carried it out (#934). What
+    /// came before it has been fed, so the record stays in stream order.
+    fn record_string(&mut self) {
+        let (introducer, head, len) = self.tracker.string_opening();
+        self.parser
+            .callbacks_mut()
+            .record_string(introducer, head, len);
+    }
+
     /// Feed `before`, then `last` — the byte that completes RIS (`hard`) or
     /// ED 3 — on its own.
     ///
@@ -570,13 +681,30 @@ impl Vt100Emulator {
     /// at its final byte: everything before goes first — one write can carry
     /// lines and the reset together — and the capture that feed runs takes
     /// those rows. The final byte follows alone, and the capture its feed
-    /// runs is told the history starts over (#391). ED 3 on the alternate
-    /// screen empties only that grid's history, which is always empty, so
-    /// the main screen's mark stands.
+    /// runs is told the history starts over (#391).
+    ///
+    /// The saved lines are the terminal's and not a screen's, so ED 3 on
+    /// the alternate screen erases them too, as xterm's `do_erase_display`
+    /// (util.c) does. vt100 empties the history of the grid on display, and
+    /// the alternate grid never has one, so the main grid is put on display
+    /// for it, as `set_size` puts it there for a resize (#954).
     fn feed_history_reset(&mut self, before: &[u8], last: &[u8], hard: bool) {
         self.feed_staged(before);
-        self.history_reset = hard || !self.parser.screen().alternate_screen();
-        self.feed_staged(last);
+        if hard || !self.parser.screen().alternate_screen() {
+            self.history_reset = true;
+            self.feed(last);
+            return;
+        }
+        self.feed(CSI_IGNORED);
+        self.parser.process(SHOW_MAIN_GRID);
+        self.shadow.feed_verbatim(SHOW_MAIN_GRID);
+        // A resize inside a sequence leaves rows it pushed uncopied until
+        // the main screen is read again, which is now.
+        self.capture_scrolled_rows();
+        self.history_reset = true;
+        self.feed(b"\x1b[3J");
+        self.parser.process(SHOW_ALTERNATE_GRID);
+        self.shadow.feed_verbatim(SHOW_ALTERNATE_GRID);
     }
 
     /// Copy any rows that have scrolled off since the last call.
@@ -950,25 +1078,43 @@ impl Vt100Emulator {
         self.feed(format!("\x1b[{n}@").as_bytes());
     }
 
-    /// Before a character is drawn with the cursor on the second half of a
-    /// wide character, erase the character, both halves, in the colours in
-    /// force, and put the cursor back. xterm's `WriteText` "fill[s] the
-    /// rest of it with blanks" (`DamagedCurCells` and `ClearInLine`, util.c
-    /// 1563-1572), in the colours alone, as every erase; vt100's
-    /// `text_cleanup` blanked the first half in the character's own
-    /// attributes, so `CSI 7 m` `東` `CSI 0 m` `CSI 2 G` `X` left a reverse
-    /// blank before the `X`. The half the cursor is on is drawn over.
-    fn erase_split_wide(&mut self) {
+    /// Before a character `width` columns wide is drawn with the cursor on
+    /// the second half of a wide character, erase the character, both
+    /// halves, in the colours in force, and put the cursor back. xterm's
+    /// `WriteText` "fill[s] the rest of it with blanks" (`DamagedCurCells`
+    /// and `ClearInLine`, util.c 1563-1572), in the colours alone, as every
+    /// erase; vt100's `text_cleanup` blanked the first half in the
+    /// character's own attributes, so `CSI 7 m` `東` `CSI 0 m` `CSI 2 G` `X`
+    /// left a reverse blank before the `X`. The half the cursor is on is
+    /// drawn over.
+    ///
+    /// A wide character with one column left is not drawn there: xterm's
+    /// `dotext` wraps it before it calls `WriteText`, and vt100 wraps it
+    /// too, so it splits nothing (#911).
+    ///
+    /// Nothing here ends the row's soft wrap in xterm, where only the
+    /// erases an application asks for do. vt100 ends it for any erase that
+    /// takes in the last column, so of a character that ends the row the
+    /// first half is drawn over with a space, which leaves no wide
+    /// character, and that one column erased (#915).
+    fn erase_split_wide(&mut self, width: usize) {
         let screen = self.parser.screen();
+        let (_, cols) = size(screen);
         let (row, col) = screen.cursor_position();
         if col == 0
+            || usize::from(col) + width > usize::from(cols)
             || !screen
                 .cell(row, col)
                 .is_some_and(::vt100::Cell::is_wide_continuation)
         {
             return;
         }
-        self.erase_wide(col - 1);
+        if col == cols - 1 {
+            self.feed(format!("\x1b[{col}G \x1b[{col}G").as_bytes());
+            self.in_colours("\x1b[X");
+        } else {
+            self.erase_wide(col - 1);
+        }
         self.feed(format!("\x1b[{}G", col + 1).as_bytes());
     }
 
@@ -1067,7 +1213,17 @@ impl Vt100Emulator {
     /// Draw `glyph` `count` times at the cursor, as `REP` does, in the
     /// attributes in force: both parsers are fed the run, so the shadow
     /// carries them as well.
+    ///
+    /// `REP` repeats what was printed just before it, so the cursor stands
+    /// on a wide character's second half only when a control inside the
+    /// sequence moved it there. The first repeat then erases the character
+    /// it splits, as any character drawn there does (#930).
     fn draw_repeated(&mut self, glyph: char, count: u16) {
+        if self.tracker.split_check_due() {
+            if let Some(width) = crate::width::char_columns(glyph) {
+                self.erase_split_wide(width);
+            }
+        }
         let mut one = [0; 4];
         let run = glyph.encode_utf8(&mut one).repeat(usize::from(count));
         self.feed(run.as_bytes());
@@ -1510,6 +1666,28 @@ impl Vt100Emulator {
         self.in_colours(&ops);
     }
 
+    /// Carry out the `DL` whose final byte the tracker has just read, with
+    /// everything before that byte fed.
+    ///
+    /// xterm's `DeleteLine` (util.c) saves the lines it deletes from the
+    /// top of the main screen, wherever the scroll region ends, as it saves
+    /// the ones that scroll off. vt100 saves none for `DL`. It does for
+    /// `SU`, which leaves the same screen when the cursor is on row 0 and
+    /// the region starts there, so that is what it is given then (#952).
+    fn delete_lines(&mut self) {
+        let screen = self.parser.screen();
+        let at_top = screen.cursor_position().0 == 0
+            && !screen.alternate_screen()
+            && self.tracker.in_scroll_region(0);
+        match self.tracker.shift_written(b'M') {
+            Some(count) if at_top => {
+                self.feed(CSI_IGNORED);
+                self.feed(format!("\x1b[{count}S").as_bytes());
+            }
+            _ => self.feed(b"M"),
+        }
+    }
+
     /// Fill what the `IL`, `DL`, `SU` or `SD` that just ended on `b`
     /// brought in, with the colours in force, as xterm does (#818): vt100
     /// brings in default rows. Computed as vt100 carried it out, from the
@@ -1581,11 +1759,13 @@ impl Vt100Emulator {
     }
 }
 
-/// The final byte a DECSCUSR with a sub-parameter reaches vt100 with: one
-/// vt100 has no `SP` form of, so that it hands the sequence to its callback
-/// rather than carry it out by its first value, which xterm does not, and
-/// the record, told the real final, lists it (#804).
-const SPACED_STAND_IN: &[u8] = b"p";
+/// The final byte a CSI vt100 would carry out by misreading it reaches it
+/// with: one it has no `SP` and no `?` form of, so that it hands the
+/// sequence to its callback, and the record, told the real final, lists
+/// it. That is a DECSCUSR with a sub-parameter, which vt100 carries out by
+/// its first value and xterm does not (#804), and a private mode or erase
+/// with an intermediate, which it takes for the form without (#958).
+const MISREAD_STAND_IN: &[u8] = b"p";
 
 /// What ends a `REP` in place of its final byte, so that no parser carries
 /// it out: an intermediate, then a parameter byte, which vte takes for a
@@ -1605,6 +1785,23 @@ const ESC_IGNORED: &[u8] = b"[ 0b";
 /// never a continuation or an ASCII byte, so matching it at a character
 /// boundary is enough, and no character-set glyph is ever staged from it.
 const VS16_BYTES: &[u8] = "\u{fe0f}".as_bytes();
+
+/// The character `text` starts with, as the bytes it takes and the columns
+/// the grid gives it: none for one that joins the cell before it, or that
+/// the grid does not draw at all, a C1 control. The emulator is handed whole
+/// characters; a byte that is not one takes no column here.
+fn leading_char(text: &[u8]) -> (usize, usize) {
+    if text[0].is_ascii() {
+        return (1, 1);
+    }
+    text[..text.len().min(4)]
+        .utf8_chunks()
+        .next()
+        .and_then(|chunk| chunk.valid().chars().next())
+        .map_or((1, 0), |c| {
+            (c.len_utf8(), crate::width::char_columns(c).unwrap_or(0))
+        })
+}
 
 /// Whether an emoji-presentation selector joining a cell that holds
 /// `contents` makes it two columns wide: vt100's own test, on the contents
@@ -1706,6 +1903,41 @@ fn pushed_past_margin(screen: &::vt100::Screen, row: u16, at: u16, n: u16) -> Op
             .cell(row, out)
             .is_some_and(::vt100::Cell::is_wide_continuation))
     .then(|| out - 1)
+}
+
+/// The first halves of the wide characters an erase splits: the one whose
+/// second half is the first cell it clears of the cursor's row, and the one
+/// whose first half is the last. The erase is the `ECH`, `EL` or `ED` that
+/// ends on `b` with the parameter `ps`, from the cursor at `(row, col)`,
+/// which starts from the last column when a wrap is pending. xterm's
+/// `ClearRight` and `ClearLeft` find both with `DamagedCurCells` and clear
+/// the halves the erase does not reach (util.c 2271-2342); vt100's
+/// `Row::erase` blanks them in the attributes they had (#930). An erase of
+/// whole rows splits nothing.
+fn split_by_erase(
+    screen: &::vt100::Screen,
+    row: u16,
+    col: u16,
+    b: u8,
+    ps: u16,
+) -> [Option<u16>; 2] {
+    let (_, cols) = size(screen);
+    let at = col.min(cols - 1);
+    let (first, last) = match (b, ps) {
+        (b'X', count) => (at, at + count.clamp(1, cols - at) - 1),
+        (_, 0) => (at, cols - 1),
+        (_, 1) => (0, at),
+        _ => return [None; 2],
+    };
+    let second_half = |col| {
+        screen
+            .cell(row, col)
+            .is_some_and(::vt100::Cell::is_wide_continuation)
+    };
+    [
+        first.checked_sub(1).filter(|_| second_half(first)),
+        second_half(last + 1).then_some(last),
+    ]
 }
 
 /// What ends a CSI the emulator carries out itself in place of its final
@@ -2059,6 +2291,8 @@ impl Emulator for Vt100Emulator {
             // have put the cursor on a wide character's second half, which
             // erases the character it splits first — see
             // `erase_split_wide`. Text drawn in a run never lands on one.
+            // One that takes no column draws nothing there: it is let
+            // through alone, and the next one is asked about (#911).
             if i >= run_until && !self.tracker.mid_sequence() && is_printable(byte) {
                 if bytes[i..].starts_with(VS16_BYTES) {
                     self.feed_staged(&bytes[fed..i]);
@@ -2066,53 +2300,33 @@ impl Emulator for Vt100Emulator {
                     fed = i + VS16_BYTES.len();
                     run_until = fed;
                 } else {
-                    if self.tracker.take_split_check() {
-                        self.feed_staged(&bytes[fed..i]);
-                        fed = i;
-                        self.erase_split_wide();
+                    let mut drawn = true;
+                    if self.tracker.split_check_due() {
+                        let (len, width) = leading_char(&bytes[i..]);
+                        drawn = width > 0;
+                        if drawn {
+                            self.tracker.settle_split_check();
+                            self.feed_staged(&bytes[fed..i]);
+                            fed = i;
+                            self.erase_split_wide(width);
+                        } else {
+                            run_until = i + len;
+                        }
                     }
-                    if self.tracker.insert_mode() {
+                    if drawn && self.tracker.insert_mode() {
                         self.feed_staged(&bytes[fed..i]);
                         fed = i;
                         run_until = i + self.reserve_insert(&bytes[i..]);
                     }
                 }
             }
-            // The body of an OSC string past the tracker's bound is cut out
-            // of what both parsers are fed, so neither holds more of it than
-            // the tracker does (#694), and so is a 0x9C byte in a DCS, which
-            // vte would end the DCS at and the tracker does not. Only the
-            // first byte of a run feeds anything; the rest find nothing owed.
-            if self.tracker.withholds(byte) {
-                self.feed_staged(&bytes[fed..i]);
-                fed = i + 1;
-            }
-            // What only the tracker reads of an `OSC` is told to the record
-            // between the bytes before the one that ends the string and
-            // that byte, which is where vte dispatches it: an `OSC` with
-            // more parameters than vte keeps, which the tracker reads whole
-            // (#762), and an `OSC 1`, whose icon name vt100 hands to the
-            // callback that also gets the icon half of every `OSC 0` (#760).
-            // The feed is split for those two alone.
-            let (cut, icon_name) = self.tracker.osc_ending(byte).map_or((None, false), |osc| {
-                (CutOsc::of(osc), osc.starts_with(b"1;"))
-            });
-            if cut.is_some() || icon_name {
-                self.feed_staged(&bytes[fed..i]);
-                let record = self.parser.callbacks_mut();
-                if let Some(cut) = cut {
-                    record.expect_cut_osc(cut);
-                }
-                if icon_name {
-                    record.expect_icon_name();
-                }
-                self.feed_staged(&bytes[i..=i]);
-                fed = i + 1;
-            }
-            // Asked before the step, which leaves the sequence, and used
-            // after it (#764).
-            let spaced = self.tracker.spaced_csi(byte);
-            let omitted = self.tracker.omitted_params(byte);
+            // What a byte does to the sequence it is in, for the few that
+            // may do something to one.
+            let (misread, omitted) = if self.tracker.asks_before(byte) {
+                self.before_step(bytes, i, &mut fed)
+            } else {
+                (None, None)
+            };
             // Asked before the step, because whether this byte is a character
             // at all depends on the state the tracker is in before it — and
             // a designation's own final byte must not be drawn.
@@ -2274,7 +2488,12 @@ impl Emulator for Vt100Emulator {
                     // A CR does both in vt100, and in the shadow with it.
                     // The row is read after the sequence, which never
                     // moves it.
-                    self.feed_staged(&bytes[fed..=i]);
+                    if byte == b'M' {
+                        self.feed_staged(&bytes[fed..i]);
+                        self.delete_lines();
+                    } else {
+                        self.feed_staged(&bytes[fed..=i]);
+                    }
                     fed = i + 1;
                     let row = self.parser.screen().cursor_position().0;
                     if self.tracker.in_scroll_region(row) {
@@ -2305,17 +2524,33 @@ impl Emulator for Vt100Emulator {
                     // it, in the attributes in force. An erase that reached
                     // the cell already leaves nothing to change. Both
                     // parsers are fed, so the shadow keeps the same shape.
+                    //
+                    // The wide characters it splits are read before it too,
+                    // and erased whole after it.
                     self.feed_staged(&bytes[fed..i]);
+                    let erase = self.tracker.erase_written(byte);
                     let screen = self.parser.screen();
-                    let pending = screen.cursor_position().1 >= size(screen).1;
+                    let (row, col) = screen.cursor_position();
+                    let (_, cols) = size(screen);
+                    let split = match erase {
+                        Some(ps) if self.tracker.wide_printed() => {
+                            split_by_erase(screen, row, col, byte, ps)
+                        }
+                        _ => [None; 2],
+                    };
                     self.feed_staged(&bytes[i..=i]);
                     fed = i + 1;
-                    if pending {
-                        let (_, cols) = size(self.parser.screen());
+                    if col >= cols {
                         self.feed(format!("\x1b[{cols}G\x1b[X").as_bytes());
                     }
-                    if let Some(erase) = self.tracker.erase_written_plain(byte) {
-                        self.erase_in_colours(&erase);
+                    if let Some(ps) = erase {
+                        self.erase_in_colours(&format!("\x1b[{ps}{}", char::from(byte)));
+                    }
+                    if split != [None; 2] {
+                        for first in split.into_iter().flatten() {
+                            self.erase_wide(first);
+                        }
+                        self.feed(format!("\x1b[{}G", col.min(cols - 1) + 1).as_bytes());
                     }
                     None
                 }
@@ -2339,6 +2574,23 @@ impl Emulator for Vt100Emulator {
                     // this one, as for `REP`, and the record lists nothing.
                     self.feed_staged(&bytes[fed..i]);
                     self.feed(CSI_IGNORED);
+                    fed = i + 1;
+                    None
+                }
+                SeqEvent::StringIgnored => {
+                    self.feed_staged(&bytes[fed..=i]);
+                    fed = i + 1;
+                    self.record_string();
+                    None
+                }
+                SeqEvent::GivenUp => {
+                    // vte ignores the character that ended the escape and
+                    // would read on for a final byte, so it is handed one:
+                    // an ST ends any escape, for both parsers and for the
+                    // rewriters ahead of them, and the record lists none
+                    // (#931).
+                    self.feed_staged(&bytes[fed..=i]);
+                    self.feed(b"\x1b\\");
                     fed = i + 1;
                     None
                 }
@@ -2394,13 +2646,13 @@ impl Emulator for Vt100Emulator {
             // record with a 0 in its place, so the record is told which,
             // between the bytes before the final byte and that byte (#827).
             // The byte goes alone, so what the record was told ends with
-            // it whether or not vt100 reports the CSI: the spaced form and
+            // it whether or not vt100 reports the CSI: the misread form and
             // a query feed it alone below.
             if let Some(omitted) = omitted.filter(|_| fed <= i) {
                 self.feed_staged(&bytes[fed..i]);
                 self.parser.callbacks_mut().expect_omitted(omitted);
                 fed = i;
-                if spaced.is_none() && stop.is_none() {
+                if misread.is_none() && stop.is_none() {
                     self.feed_staged(&bytes[i..=i]);
                     fed = i + 1;
                 }
@@ -2409,16 +2661,17 @@ impl Emulator for Vt100Emulator {
             // without it, so the record is told what vte collected, between
             // the bytes before the final byte and that byte (#764). A query
             // of that shape is the tracker's, below, and never listed. The
-            // one of them vt100 would carry out, DECSCUSR with a
-            // sub-parameter, gets a final it reports instead (#804).
-            if let (Some(intermediates), None) = (spaced, &stop) {
+            // ones vt100 would carry out, DECSCUSR with a sub-parameter
+            // (#804) and a private mode or erase with an intermediate
+            // (#958), get a final it reports instead.
+            if let (Some(intermediates), None) = (misread, &stop) {
                 if fed <= i {
                     self.feed_staged(&bytes[fed..i]);
                     self.parser
                         .callbacks_mut()
-                        .expect_spaced(intermediates, byte);
-                    let fin = if byte == b'q' {
-                        SPACED_STAND_IN
+                        .expect_misread(intermediates, byte);
+                    let fin = if byte == b'q' || intermediates[0] == b'?' {
+                        MISREAD_STAND_IN
                     } else {
                         &bytes[i..=i]
                     };
@@ -2646,6 +2899,12 @@ impl Emulator for Vt100Emulator {
             // holds it, and the position report reads (#689). It was "not
             // recognized" though the state was held (#830).
             6 => on(self.tracker.origin_mode()),
+            // Autowrap, which is always on: vt100 has no way to turn it off,
+            // and a `CSI ? 7 l` is listed as unsupported.
+            7 => ModeState::PermanentlySet,
+            // The blink half of the cursor's style; a cursor nobody spoke
+            // of does not blink, xterm's default (#933).
+            12 => on(cursor_blinks(self.tracker.cursor_style()) == Some(true)),
             // Tracked by termlens itself, so the state is exact — which is
             // what the honesty rule requires before answering.
             1004 => on(self.tracker.focus_events()),
@@ -3304,6 +3563,53 @@ mod tests {
         }
     }
 
+    /// After `38` or `48` xterm reads the next parameter as the colour's
+    /// form. When it is not `5` or `2`, `parse_extended_colors` needs no
+    /// value (`extended_colors_limit`), drops that parameter alone, and the
+    /// SGR goes on after it (#956). vt100 gave up on the rest of the SGR,
+    /// and the shadow took the form for an attribute. The numbers are
+    /// compared as numbers, so `05` is `5`. Whole and split at every byte.
+    #[test]
+    fn a_colour_of_another_form_is_skipped_with_the_form_alone() {
+        for (sgr, styles, listed) in [
+            ("38;1;31", "0: 0 fg=1", true),
+            ("38;3;1", "0: 0 bold", true),
+            ("48;9;4", "0: 0 underline", true),
+            // The form is not carried out either: no reset, no blink. One
+            // left empty is 0, and one that is a colour's code is a form.
+            ("1;9;38;0;4", "0: 0 bold underline strikethrough", true),
+            ("9;48;;1", "0: 0 bold strikethrough", true),
+            ("38;38;5;1", "0: 0 bold blink", true),
+            ("38;25;5;48;8;7", "0: 0 blink reverse", true),
+            ("4;48;9", "0: 0 underline", true),
+            // In other digits, the forms that are read.
+            ("38;05;9;1", "0: 0 fg=9 bold", false),
+            ("038;005;256;1", "0: 0 bold", false),
+            ("48;02;1;2;300;4", "0: 0 underline", false),
+            ("038:02::1:2:3;4", "0: 0 fg=#010203 underline", false),
+            ("48;05:9;1", "0: 0 bg=9 bold", false),
+            // Values that look like a colour's code: `58;5;9` was taken for
+            // an underline colour, and the whole colour was lost.
+            ("38;2;58;5;9", "0: 0 fg=#3a0509", false),
+            ("48;2;1;2;58;5", "0: 0 bg=#01023a blink", false),
+            ("38;5;58;2", "0: 0 fg=58 dim", false),
+            ("38;5;48;1", "0: 0 fg=48 bold", false),
+            // An underline colour, whose values are no attributes.
+            ("58;05;3", "(none)", true),
+            ("058;5;3", "(none)", true),
+            ("58;02;1;5;9;4", "0: 0 underline", true),
+            // xterm has no `58`, and a form it might have is an attribute.
+            ("58;9;4", "0: 0 underline strikethrough", true),
+        ] {
+            let stream = format!("\x1b[{sgr}mX");
+            assert_eq!(styles_of(2, 10, &stream), styles, "{sgr:?}");
+            let s = emu_with(stream.as_bytes()).snapshot();
+            let entry = format!("^[[{sgr}m");
+            let expected = if listed { vec![entry.as_str()] } else { vec![] };
+            assert_eq!(s.unsupported(), &expected[..], "{sgr:?}");
+        }
+    }
+
     #[test]
     fn colon_form_rgb_colours_match_semicolon_form() {
         let emu = emu_with(b"\x1b[38;2;10;20;30mA\x1b[0m\x1b[38:2::10:20:30mB");
@@ -3381,6 +3687,78 @@ mod tests {
         ] {
             let stream = format!("{stream}\x1b[0m");
             assert_eq!(styles_of(rows, 12, &stream), styles, "{stream:?}");
+        }
+    }
+
+    /// An erase that starts or ends in the middle of a wide character
+    /// clears the half it does not reach too, in the colours in force, as
+    /// xterm's `ClearRight` and `ClearLeft` do (`DamagedCurCells` and
+    /// `ClearInLine2`, util.c). vt100 blanked that half in the character's
+    /// own attributes, or in the default ones, and the erase's second pass
+    /// put it right in neither (#930). On a row of four wide characters in
+    /// reverse, one case per row of the issue's table, then the private
+    /// forms, more than colours in force, and carriers of the shadow's.
+    #[test]
+    fn an_erase_that_splits_a_wide_character_clears_both_halves() {
+        const ROW: &str = "\x1b[7m\u{6771}\u{6771}\u{6771}\u{6771}\x1b[0m\x1b[44m";
+        for (erase, styles, col) in [
+            ("\x1b[2G\x1b[X", "0: 0-1 bg=4; 2-7 reverse", 1),
+            ("\x1b[H\x1b[X", "0: 0-1 bg=4; 2-7 reverse", 0),
+            ("\x1b[2G\x1b[2X", "0: 0-3 bg=4; 4-7 reverse", 1),
+            ("\x1b[2G\x1b[4X", "0: 0-5 bg=4; 6-7 reverse", 1),
+            ("\x1b[2G\x1b[99X", "0: 0-7 bg=4", 1),
+            ("\x1b[2G\x1b[K", "0: 0-7 bg=4", 1),
+            ("\x1b[2G\x1b[J", "0: 0-7 bg=4\n1: 0-7 bg=4", 1),
+            ("\x1b[3G\x1b[1K", "0: 0-3 bg=4; 4-7 reverse", 2),
+            ("\x1b[3G\x1b[1J", "0: 0-3 bg=4; 4-7 reverse", 2),
+            ("\x1b[8G\x1b[X", "0: 0-5 reverse; 6-7 bg=4", 7),
+            ("\x1b[X", "0: 0-5 reverse; 6-7 bg=4", 7),
+            ("\x1b[K", "0: 0-5 reverse; 6-7 bg=4", 7),
+            ("\x1b[2G\x1b[?K", "0: 0-7 bg=4", 1),
+            ("\x1b[2G\x1b[?J", "0: 0-7 bg=4\n1: 0-7 bg=4", 1),
+            ("\x1b[3G\x1b[?1K", "0: 0-3 bg=4; 4-7 reverse", 2),
+            ("\x1b[3G\x1b[?1J", "0: 0-3 bg=4; 4-7 reverse", 2),
+            // The colours alone, whatever else is in force.
+            ("\x1b[7;1;5;9m\x1b[2G\x1b[2X", "0: 0-3 bg=4; 4-7 reverse", 1),
+            // Whole characters are cleared as before.
+            ("\x1b[3G\x1b[2X", "0: 0-1 reverse; 2-3 bg=4; 4-7 reverse", 2),
+            ("\x1b[4G\x1b[1K", "0: 0-3 bg=4; 4-7 reverse", 3),
+        ] {
+            let stream = format!("{ROW}{erase}\x1b[0m");
+            assert_eq!(styles_of(2, 8, &stream), styles, "{erase:?}");
+            let s = emu_with_size(2, 8, stream.as_bytes()).snapshot();
+            assert_eq!(s.cursor(), (0, col, true), "{erase:?}: {s}");
+        }
+        assert_eq!(
+            styles_of(2, 8, "\x1b[5;9m\u{6771}\u{6771}\x1b[0m\x1b[2G\x1b[2X"),
+            "(none)"
+        );
+        // Nothing beside the character is touched.
+        let s = emu_with_size(2, 8, "a\u{6771}b\u{6771}c\x1b[3G\x1b[3X".as_bytes()).snapshot();
+        assert_eq!(s.text(), "a     c\n", "{s}");
+    }
+
+    /// `REP` with a control inside it, which moves the cursor in passing,
+    /// may draw on the second half of a wide character, and then erases
+    /// the character first, as any character drawn there does (#930). A
+    /// repeat that wraps instead leaves it (#911).
+    #[test]
+    fn a_repeat_drawn_on_a_second_half_erases_the_wide_character() {
+        let stream = "\x1b[7m\u{6771}\x1b[0m\x1b[3GX\x1b[\x08\x08b";
+        assert_eq!(styles_of(2, 8, stream), "(none)");
+        let s = emu_with_size(2, 8, stream.as_bytes()).snapshot();
+        assert_eq!(s.text(), " XX\n", "{s}");
+        // A tab inside it puts the cursor on the last column: a wide
+        // character does not fit there, and a narrow one is drawn.
+        for (stream, text) in [
+            (
+                "abcdef\u{6771}\r\u{4eac}\x1b[\tb",
+                "\u{4eac}cdef\u{6771}\n\u{4eac}",
+            ),
+            ("abcdef\u{6771}\rx\x1b[\tb", "xbcdef x\n"),
+        ] {
+            let s = emu_with_size(2, 8, stream.as_bytes()).snapshot();
+            assert_eq!(s.text(), text, "{stream:?}: {s}");
         }
     }
 
@@ -3901,6 +4279,75 @@ mod tests {
         assert_eq!(s.row_text(0).trim_end(), "after");
     }
 
+    /// A character above U+00FF inside an escape ends it, and neither the
+    /// escape nor the character does anything (#931): xterm's parse tables
+    /// end at 255, and `doparsing` (charproc.c 3225) goes back to ground at
+    /// a character past them. termlens took the next letter for the final
+    /// byte: `CSI 1`, `…`, `done` moved the cursor and printed `one`.
+    #[test]
+    fn a_character_above_latin_1_ends_the_escape_it_stands_in() {
+        for (bytes, row) in [
+            ("\x1b[38;5\u{2026}abc", "abc"),
+            ("\x1b[1\u{2026}done", "done"),
+            ("\x1b\u{2026}abc", "abc"),
+            ("\x1b[\u{2026}abc", "abc"),
+            ("\x1b(\u{2026}0q", "0q"),
+            ("\x1b[?25\u{2026}lx", "lx"),
+            ("\x1b[1 \u{2026}qx", "qx"),
+            // In the state vte ignores the rest of a CSI in.
+            ("\x1b[1$2\u{2026}abc", "abc"),
+            // Wide, past the BMP, and what an invalid byte is read as.
+            ("\x1b[1\u{6771}abc", "abc"),
+            ("\x1b[1\u{1f600}abc", "abc"),
+            ("\x1b[1\u{fffd}abc", "abc"),
+            // A formatting character takes no column and ends it too.
+            ("\x1b[1\u{200b}abc", "abc"),
+            // The escape's `ESC` still ends the string before it.
+            ("\x1b]0;t\x1b\u{2026}abc", "abc"),
+        ] {
+            let (whole, split) = whole_and_bytewise(4, 10, 0, bytes.as_bytes());
+            for emu in [&whole, &split] {
+                let s = emu.snapshot();
+                assert_eq!(s.row_text(0).trim_end(), row, "{bytes:?}");
+                let after = u16::try_from(row.len()).unwrap();
+                assert_eq!(s.cursor(), (0, after, true), "{bytes:?}");
+                assert!(s.unsupported().is_empty(), "{bytes:?}");
+            }
+        }
+
+        // The question is never asked, and the next escape is read whole.
+        let mut emu = Vt100Emulator::new(4, 10, 0, crate::graphics::DEFAULT_CAPTURE, false);
+        let bytes = "\x1b[6\u{2026}n\x1b[31mx".as_bytes();
+        assert_eq!(emu.process(bytes).stop, None);
+        let s = emu.snapshot();
+        assert_eq!(s.row_text(0).trim_end(), "nx");
+        assert_eq!(s.cell(0, 1).unwrap().style().fg, Color::Indexed(1));
+    }
+
+    /// What does not end one: a character up to U+00FF, which vte ignores
+    /// there, and a combining mark, which xterm adds to the character before
+    /// the escape without its parser seeing it (charproc.c 3099). Inside a
+    /// string any character is the string's own.
+    #[test]
+    fn a_latin_1_character_or_a_combining_mark_leaves_the_escape_open() {
+        for bytes in ["\x1b[3\u{e9}1mab", "\x1b[3\u{85}1mab", "\x1b[3\u{301}1mab"] {
+            let (whole, split) = whole_and_bytewise(4, 10, 0, bytes.as_bytes());
+            for emu in [&whole, &split] {
+                let s = emu.snapshot();
+                assert_eq!(s.row_text(0).trim_end(), "ab", "{bytes:?}");
+                let red = Color::Indexed(1);
+                assert_eq!(s.cell(0, 0).unwrap().style().fg, red, "{bytes:?}");
+            }
+        }
+        let title = "\x1b]0;disk\u{2026}\x07x\x1b_\u{2026}y\x1b\\z";
+        let (whole, split) = whole_and_bytewise(4, 10, 0, title.as_bytes());
+        for emu in [&whole, &split] {
+            let s = emu.snapshot();
+            assert_eq!(s.title(), "disk\u{2026}");
+            assert_eq!(s.row_text(0).trim_end(), "xz");
+        }
+    }
+
     /// A C0 control inside an SGR is executed and the SGR goes on, as vte
     /// and xterm read it, so the screen is the one the control gives
     /// written just ahead of the sequence: the cell gets exactly the SGR's
@@ -4069,24 +4516,157 @@ mod tests {
     /// came from it (charproc.c 3318-3335). Whole and split at every byte.
     #[test]
     fn a_0x9c_byte_inside_a_dcs_does_not_end_it() {
-        for stream in [
-            "\x1bP+q\u{201c}abc\x1b\\X",
-            "\x1bP+q\u{9c}abc\x1b\\X",
-            "\x1bP+q\u{41c}41\x1b\\X",
-            "\x1bP1$r\u{201c}abc\x1b\\X",
-            "\x1bPab\u{9c}cd\x1b\\X",
+        for (stream, listed) in [
+            ("\x1bP+q\u{201c}abc\x1b\\X", None),
+            ("\x1bP+q\u{9c}abc\x1b\\X", None),
+            ("\x1bP+q\u{41c}41\x1b\\X", None),
+            ("\x1bP1$r\u{201c}abc\x1b\\X", Some("^[P1$r\u{201c}abc")),
+            ("\x1bPab\u{9c}cd\x1b\\X", Some("^[Pab\\x9ccd")),
             // Unterminated: nothing of it is drawn, in the line-drawing set
             // or out of it.
-            "\x1b(0\x1bP+q\u{9c}qqq",
+            ("\x1b(0\x1bP+q\u{9c}qqq", None),
         ] {
             let (whole, bytewise) = whole_and_bytewise(2, 30, 0, stream.as_bytes());
             for emu in [whole, bytewise] {
                 let s = emu.snapshot();
                 let text = if stream.ends_with('X') { "X" } else { "" };
                 assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
-                assert!(s.unsupported().is_empty(), "{stream:?}");
+                assert_eq!(
+                    s.unsupported().iter().collect::<Vec<_>>(),
+                    listed.into_iter().collect::<Vec<_>>(),
+                    "{stream:?}"
+                );
             }
         }
+    }
+
+    /// A `DCS`, `APC`, `PM` or `SOS` string nothing carried out was
+    /// swallowed without a trace: vt100 has no callback for one (#934). It
+    /// is listed as an `OSC` is, by its introducer and the first 64 bytes
+    /// of its content, however it ended: by its terminator, by an ESC that
+    /// starts another sequence, or by CAN or SUB, which are listed
+    /// themselves. Between the sequences around it, whole and split at
+    /// every byte.
+    #[test]
+    fn a_string_nothing_carried_out_is_listed() {
+        let long = "a".repeat(200);
+        let cut = "a".repeat(super::super::unhandled::MAX_STRING_SHAPE);
+        let cases = [
+            // A tmux passthrough, the older synchronized update, XTSETTCAP
+            // and DECUDK.
+            ("P", "tmux;abc", "tmux;abc".to_owned()),
+            ("P", "=1s", "=1s".to_owned()),
+            ("P", "+p544e=61", "+p544e=61".to_owned()),
+            ("P", "1|17/0d", "1|17/0d".to_owned()),
+            ("_", "abc", "abc".to_owned()),
+            ("^", "abc", "abc".to_owned()),
+            ("X", "abc", "abc".to_owned()),
+            ("P", "", String::new()),
+            // The questions are a DCS's, and the pictures a DCS's or an
+            // APC's: the same content behind another introducer is neither.
+            ("_", "$qm", "$qm".to_owned()),
+            ("X", "+q544e", "+q544e".to_owned()),
+            ("^", "q#0~-", "q#0~-".to_owned()),
+            ("X", "Ga=q,i=1;AAAA", "Ga=q,i=1;AAAA".to_owned()),
+            // A control is written out, and the cut falls between two
+            // characters.
+            (
+                "^",
+                "a\n\x07\x7f\u{9b}\u{e9}",
+                "a^J^G^?\\x9b\u{e9}".to_owned(),
+            ),
+            ("P", &cut, cut.clone()),
+            ("P", &long, format!("{cut}…")),
+            (
+                "_",
+                &format!("{}\u{6771}b", &cut[1..]),
+                format!("{}…", &cut[1..]),
+            ),
+        ];
+        for (introducer, content, shape) in &cases {
+            for (end, more) in [
+                ("\x1b\\", None),
+                ("\x1b\x1b\\", None),
+                ("\x18", Some("^X")),
+                ("\x1a", Some("^Z")),
+                ("\x1b[23h", Some("^[[23h")),
+                ("\x1b\x1b[23h", Some("^[[23h")),
+                ("\x1b\x18", Some("^X")),
+            ] {
+                let stream = format!("\x1b[21h\x1b{introducer}{content}{end}\x1b[22hX");
+                let entry = format!("^[{introducer}{shape}");
+                let expected: Vec<&str> = ["^[[21h", &entry]
+                    .into_iter()
+                    .chain(more)
+                    .chain(["^[[22h"])
+                    .collect();
+                for cut in 0..stream.len() {
+                    if !stream.is_char_boundary(cut) {
+                        continue;
+                    }
+                    let mut emu = emu_with(b"");
+                    feed_all(&mut emu, &stream.as_bytes()[..cut]);
+                    feed_all(&mut emu, &stream.as_bytes()[cut..]);
+                    let s = emu.snapshot();
+                    assert_eq!(
+                        s.unsupported().iter().collect::<Vec<_>>(),
+                        expected,
+                        "{stream:?} cut at {cut}"
+                    );
+                    assert_eq!(s.text(), "X\n\n\n", "{stream:?} cut at {cut}");
+                }
+            }
+        }
+    }
+
+    /// A string termlens reads is on the list only where it was cut short,
+    /// so that nothing carried it out either: a sixel or a kitty image, and
+    /// the questions the responder answers or names, `XTGETXRES`
+    /// (`DCS + Q`) among them, which was neither named nor listed (#934).
+    #[test]
+    fn a_string_termlens_reads_is_listed_only_when_it_is_cut_short() {
+        for (string, questions) in [
+            ("\x1bPq#0;2;0;0;0#0~-", 0),
+            ("\x1b_Ga=T,f=24,s=1,v=1;AAAA", 0),
+            ("\x1b_Ga=q,i=1;AAAA", 1),
+            ("\x1bP+q544e", 1),
+            ("\x1bP$qm", 1),
+            ("\x1bP+Q616c74", 1),
+        ] {
+            for (end, cut_short) in [("\x1b\\", false), ("\x1b[m", true), ("\x1bc", true)] {
+                let stream = format!("{string}{end}");
+                for cut in 0..stream.len() {
+                    let mut emu = emu_with(b"");
+                    let mut asked = 0;
+                    for mut piece in [&stream.as_bytes()[..cut], &stream.as_bytes()[cut..]] {
+                        while !piece.is_empty() {
+                            let processed = emu.process(piece);
+                            if let Some(Stop::Query(_)) = processed.stop {
+                                asked += 1;
+                            }
+                            piece = &piece[processed.consumed..];
+                        }
+                    }
+                    let entry = string.replace('\x1b', "^[");
+                    let (listed, questions) = if cut_short {
+                        (vec![entry.as_str()], 0)
+                    } else {
+                        (vec![], questions)
+                    };
+                    let s = emu.snapshot();
+                    let at = format!("{stream:?} cut at {cut}");
+                    assert_eq!(s.unsupported().iter().collect::<Vec<_>>(), listed, "{at}");
+                    assert_eq!(asked, questions, "{at}");
+                }
+            }
+        }
+        // A tmux passthrough doubles every ESC inside it. The first pair
+        // ends the string, here as in xterm, and what it wraps is carried
+        // out.
+        let s = emu_with(b"\x1bPtmux;\x1b\x1b[31mred\x1b\\").snapshot();
+        assert_eq!(s.unsupported(), ["^[Ptmux;"]);
+        assert_eq!(s.text(), "red\n\n\n");
+        assert_eq!(s.cell(0, 0).unwrap().style().fg, Color::Indexed(1));
     }
 
     #[test]
@@ -4358,6 +4938,61 @@ mod tests {
         // The visible-screen queries stay visible-screen queries.
         assert!(!s.contains("one"));
         assert!(s.contains("seven"));
+    }
+
+    /// Deleting from the top of the main screen scrolls it up, and xterm
+    /// keeps the deleted lines as it keeps the ones a line feed scrolls off:
+    /// its `DeleteLine` (util.c) saves them where the cursor is on row 0,
+    /// wherever the scroll region ends. They were dropped, so an earlier
+    /// line was in the history after one of these and not after the other
+    /// (#952).
+    #[test]
+    fn lines_deleted_at_the_top_reach_the_history() {
+        let screen = "\x1b[31mone\x1b[m\r\n\x1b[5mtwo\x1b[m\r\nthree\r\nfour";
+        for (ops, history, text) in [
+            ("\x1b[2S", "one\ntwo", "three\nfour\n\n"),
+            ("\x1b[4;1H\n\n", "one\ntwo", "three\nfour\n\n"),
+            ("\x1b[H\x1b[2M", "one\ntwo", "three\nfour\n\n"),
+            ("\x1b[1;3r\x1b[H\x1b[M", "one", "two\nthree\n\nfour"),
+            ("\x1b[2;1H\x1b[M", "", "one\nthree\nfour\n"),
+            // From any column of the row, with a wrap pending too, and as
+            // many as the region holds at most.
+            ("\x1b[1;5H\x1b[0M", "one", "two\nthree\nfour\n"),
+            ("\x1b[HABCDEFGHIJ\x1b[M", "ABCDEFGHIJ", "two\nthree\nfour\n"),
+            ("\x1b[1;3r\x1b[H\x1b[99M", "one\ntwo\nthree", "\n\n\nfour"),
+            // Row 0 above the region, where nothing is deleted, and the
+            // alternate screen, which keeps no lines.
+            ("\x1b[2;4r\x1b[H\x1b[M", "", "one\ntwo\nthree\nfour"),
+            (
+                "\x1b[?1049h\x1b[Halt\x1b[H\x1b[M\x1b[?1049l",
+                "",
+                "one\ntwo\nthree\nfour",
+            ),
+            // An insert pushes lines off the bottom, which none keeps.
+            ("\x1b[H\x1b[2L", "", "\n\none\ntwo"),
+        ] {
+            let stream = format!("{screen}{ops}");
+            for cut in 0..stream.len() {
+                let mut emu = Vt100Emulator::new(4, 10, 9, crate::graphics::DEFAULT_CAPTURE, true);
+                feed_all(&mut emu, &stream.as_bytes()[..cut]);
+                feed_all(&mut emu, &stream.as_bytes()[cut..]);
+                let s = emu.snapshot();
+                let at = format!("{ops:?} cut at {cut}");
+                assert_eq!(s.scrollback_text(), history, "{at}");
+                assert_eq!(s.text(), text, "{at}");
+                let style = |row| s.scrollback_cell(row, 0).map(|cell| *cell.style());
+                if history.starts_with("one") {
+                    assert_eq!(style(0).unwrap().fg, Color::Indexed(1), "{at}");
+                }
+                if history.starts_with("one\ntwo") {
+                    assert!(style(1).unwrap().blink, "{at}");
+                }
+            }
+        }
+        // At the retention bound the oldest go, as with any other scroll.
+        let s = emu_with_history(2, format!("{screen}\x1b[H\x1b[3M").as_bytes()).snapshot();
+        assert_eq!(s.scrollback_text(), "two\nthree");
+        assert_eq!(s.text(), "four\n\n\n");
     }
 
     #[test]
@@ -4772,6 +5407,58 @@ mod tests {
         assert_eq!(s.scrollback_text(), "1");
     }
 
+    /// A shorter resize takes rows off the hidden screen by the cursor that
+    /// screen was left with, and what the main one loses at the top goes to
+    /// its history. xterm goes by the one cursor it has for both screens,
+    /// and saves nothing of the hidden one (`Reallocate`, screen.c), so a
+    /// shell behind a full-screen program loses its text there. That is not
+    /// followed, and `Terminal::resize` and LIMITATIONS say so (#966).
+    #[test]
+    fn a_shorter_resize_goes_by_each_screen_s_own_cursor() {
+        for (before, after, text, history) in [
+            // The main screen with its prompt on the last row, behind a
+            // program with its cursor on the top row, and on the bottom one.
+            (
+                "a\r\nb\r\nc\r\nd\x1b[?1049h\x1b[H1\r\n2\r\n3\r\n4\x1b[H",
+                "\x1b[?1049l",
+                "c\nd",
+                "a\nb",
+            ),
+            (
+                "a\r\nb\r\nc\r\nd\x1b[?1049h\x1b[H1\r\n2\r\n3\r\n4",
+                "\x1b[?1049l",
+                "c\nd",
+                "a\nb",
+            ),
+            // The program's own rows, which reach no history.
+            ("\x1b[?1049h\x1b[H1\r\n2\r\n3\r\n4\x1b[H", "", "1\n2", ""),
+            ("\x1b[?1049h\x1b[H1\r\n2\r\n3\r\n4", "", "3\n4", ""),
+            // The alternate screen left on its last row, behind a cursor on
+            // the top row, and left on its top row, behind one on the last.
+            (
+                "\x1b[?47h\x1b[H1\r\n2\r\n3\r\n4\x1b[?47l\x1b[H",
+                "\x1b[?47h",
+                "3\n4",
+                "",
+            ),
+            // There the main screen pushes two blank rows of its own.
+            (
+                "\x1b[?47h\x1b[H1\r\n2\r\n3\r\n4\x1b[H\x1b[?47l\x1b[4;1H",
+                "\x1b[?47h",
+                "1\n2",
+                "\n",
+            ),
+        ] {
+            let mut emu = Vt100Emulator::new(4, 8, 9, crate::graphics::DEFAULT_CAPTURE, false);
+            feed_all(&mut emu, before.as_bytes());
+            emu.set_size(2, 8);
+            feed_all(&mut emu, after.as_bytes());
+            let s = emu.snapshot();
+            assert_eq!(s.text(), text, "{before:?}");
+            assert_eq!(s.scrollback_text(), history, "{before:?}");
+        }
+    }
+
     #[test]
     fn a_resize_while_the_alternate_screen_is_up_keeps_the_rows_still_in_history() {
         // At the bound, a shorter main screen pushed `g1` and dropped `a`,
@@ -4985,7 +5672,13 @@ mod tests {
                     // the cursor to row 0 (#821).
                     let region = piece.ends_with('r');
                     let before = raw.screen().cursor_position();
-                    if !region || piece == "\x1b[r" || rows > 2 {
+                    if piece == "\x1b[3J" && alternate {
+                        // The lines ED 3 erases are the main screen's,
+                        // whichever screen is up (#954).
+                        raw.process(SHOW_MAIN_GRID);
+                        raw.process(piece.as_bytes());
+                        raw.process(SHOW_ALTERNATE_GRID);
+                    } else if !region || piece == "\x1b[r" || rows > 2 {
                         raw.process(piece.as_bytes());
                         if region {
                             raw.process(b"\x1b[H");
@@ -5030,7 +5723,7 @@ mod tests {
                     if piece == "\x1b[K" && pending {
                         raw.process(format!("\x1b[{cols}G\x1b[K").as_bytes());
                     }
-                    if piece == "\x1bc" || (piece == "\x1b[3J" && !alternate) {
+                    if piece == "\x1bc" || piece == "\x1b[3J" {
                         exact = false;
                     }
                 }
@@ -5156,16 +5849,51 @@ mod tests {
         }
     }
 
+    /// The saved lines are the terminal's, not a screen's: `CSI 3 J` erases
+    /// them whichever screen is up, as xterm's `do_erase_display` (util.c)
+    /// sets `savedlines` to 0. vt100 empties the history of the grid on
+    /// display, and the alternate grid has none, so sent there it left the
+    /// main screen's, and a taller resize pulled the erased lines back onto
+    /// it (#954). The rows termlens has copied outlive it on either screen.
     #[test]
-    fn erasing_saved_lines_on_the_alternate_screen_leaves_the_main_history() {
-        // ED 3 empties the history of the grid on display, and the alternate
-        // grid has none: the main screen's history and its mark are untouched.
-        let mut emu = Vt100Emulator::new(4, 10, 100, crate::graphics::DEFAULT_CAPTURE, false);
-        feed_all(&mut emu, b"a\r\nb\r\nc\r\nd\r\ne\r\n");
-        feed_all(&mut emu, b"\x1b[?1049h\x1b[3Jtui\x1b[?1049l");
-        let s = emu.snapshot();
-        assert_eq!(s.scrollback_text(), "a\nb");
-        assert_eq!(s.text(), "c\nd\ne\n");
+    fn erasing_saved_lines_on_either_screen_leaves_a_resize_none_to_pull_back() {
+        let (kept, grown) = ("a\nb", "c\nd\ne\n\n");
+        for (clear, text, history, grown) in [
+            ("\x1b[3J", "c\nd\ne", kept, grown),
+            ("\x1b[?1049h\x1b[3J\x1b[?1049l", "c\nd\ne", kept, grown),
+            (
+                "\x1b[?1049htui\x1b[?3J\x1b[H\x1b[?1049l",
+                "c\nd\ne",
+                kept,
+                grown,
+            ),
+            ("\x1b[?47h\x1b[3:1J\x1b[?47l", "c\nd\ne", kept, grown),
+            // Still on the alternate screen when the window grows.
+            ("\x1b[?1049h\x1b[Htui\x1b[3J", "tui\n\n", kept, grown),
+            // A row that scrolls off after it is copied, and pulled back.
+            (
+                "\x1b[?1049h\x1b[3J\x1b[?1049l\r\nf",
+                "d\ne\nf",
+                "a\nb\nc",
+                "c\nd\ne\nf\n",
+            ),
+        ] {
+            let stream = format!("a\r\nb\r\nc\r\nd\r\ne{clear}");
+            for (cut, styled) in (0..stream.len()).flat_map(|cut| [(cut, false), (cut, true)]) {
+                let mut emu = Vt100Emulator::new(3, 8, 9, crate::graphics::DEFAULT_CAPTURE, styled);
+                feed_all(&mut emu, &stream.as_bytes()[..cut]);
+                feed_all(&mut emu, &stream.as_bytes()[cut..]);
+                let at = format!("{clear:?} cut at {cut}, styled {styled}");
+                let s = emu.snapshot();
+                assert_eq!(s.text(), text, "{at}");
+                assert_eq!(s.scrollback_text(), history, "{at}");
+                emu.set_size(5, 8);
+                feed_all(&mut emu, b"\x1b[?1049l");
+                let s = emu.snapshot();
+                assert_eq!(s.text(), grown, "after a resize, {at}");
+                assert_eq!(s.scrollback_text(), kept, "after a resize, {at}");
+            }
+        }
     }
 
     #[test]
@@ -5407,12 +6135,20 @@ mod tests {
     /// entry as `58:5:3`, the mixed form below as the colon form, and
     /// `58:2::255:0:0` as `^[[58:2:0:255:0:0m`. Whole and split at every
     /// byte, and with a control inside one.
+    ///
+    /// That is for an SGR with a `:` in it or a colour that is rewritten.
+    /// Any other is listed by the numbers vt100 read, as every other
+    /// sequence is, and the rustdoc of `Screen::unsupported` says which is
+    /// which (#969).
     #[test]
     fn an_sgr_is_listed_as_the_application_wrote_it() {
         let stream = concat!(
             "\x1b[58;5;3mA\x1b[58:5:3mB\x1b[1;58;2;1;2;3;4mC",
             "\x1b[38:2::1:2:3;53mD\x1b[58:2::255:0:0mE\x1b[9::1mF",
             "\x1b[;58;5;1mG\x1b[38;3:1;4mH\x1b[58;5\x07;7mI",
+            "\x1b[053:01mJ\x1b[058;05;3mK\x1b[38;7;053mL",
+            // By their numbers.
+            "\x1b[021mM\x1b[65536mN\x1b[38;05;01;053mO\x1b[;053mP\x1b[020hQ",
         );
         let (whole, bytewise) = whole_and_bytewise(2, 20, 0, stream.as_bytes());
         for emu in [whole, bytewise] {
@@ -5428,6 +6164,14 @@ mod tests {
                     "^[[;58;5;1m",
                     "^[[38;3:1;4m",
                     "^[[58;5;7m",
+                    "^[[053:01m",
+                    "^[[058;05;3m",
+                    "^[[38;7;053m",
+                    "^[[21m",
+                    "^[[65535m",
+                    "^[[38;5;1;53m",
+                    "^[[;53m",
+                    "^[[20h",
                 ]
             );
         }
@@ -5499,6 +6243,11 @@ mod tests {
             ("\x1b[14;t", "Query(WindowSizePixels)"),
             ("\x1b[>;q", "Query(Unanswerable(\"^[[>;q\"))"),
             ("\x1b[6;n", "Query(CursorPosition { private: false })"),
+            // A second parameter written out is ignored as an empty one is
+            // (#957), where this one was not answered and not named.
+            ("\x1b[18;1t", "Query(TextAreaSize)"),
+            ("\x1b[>0;1q", "Query(Unanswerable(\"^[[>0;1q\"))"),
+            ("\x1b[?25;1$p", "Query(RequestMode(25))"),
             // Not a CSI at all: what it leaves the record must not hide the
             // sequence after it.
             (
@@ -5526,10 +6275,9 @@ mod tests {
                 );
             }
         }
-        // A second parameter written out is no query the responder takes,
-        // and stays listed.
-        let s = emu_with(b"\x1b[18;0t").snapshot();
-        assert_eq!(s.unsupported(), ["^[[18;0t"]);
+        // A window operation that is no report stays listed.
+        let s = emu_with(b"\x1b[1;0t").snapshot();
+        assert_eq!(s.unsupported(), ["^[[1;0t"]);
     }
 
     /// vte hands an omitted parameter on as 0, and an entry listed it as a
@@ -5583,6 +6331,8 @@ mod tests {
             ("\x1b[1 c", "^[[1 c"),
             ("\x1b[ @", "^[[ @"),
             ("\x1b[3 !p", "^[[3 !p"),
+            // `$` first: vt100 reports it whole, and it is no DECSCUSR.
+            ("\x1b[2$ q", "^[[2$ q"),
         ] {
             let stream = format!("ab\r{sequence}X");
             for cut in 0..stream.len() {
@@ -5598,6 +6348,11 @@ mod tests {
                 let s = emu.snapshot();
                 assert_eq!(s.unsupported(), [shape], "{sequence:?} cut at {cut}");
                 assert_eq!(s.text(), "Xb\n\n\n", "{sequence:?} cut at {cut}");
+                assert_eq!(
+                    s.cursor_shape(),
+                    crate::CursorShape::Default,
+                    "{sequence:?} cut at {cut}"
+                );
             }
         }
         // DECSCUSR is the tracker's, as before, an undefined style
@@ -5609,6 +6364,66 @@ mod tests {
         // callback then reports; the next one keeps its own shape.
         let s = emu_with(b"\x1b[ 1@\x1b[20h").snapshot();
         assert_eq!(s.unsupported(), ["^[[20h"]);
+    }
+
+    /// An intermediate makes another sequence of a private one: xterm's
+    /// `dec_table` sends `CSI ? 1049 SP` to `CASE_CSI_IGNORE`, and `CSI ?
+    /// 1049 $` to a table where only DECRQM's `p` does anything. vt100
+    /// goes by the first intermediate, the `?`, so it switched screens at
+    /// both, where the tracker, which reads the whole sequence, saw no
+    /// switch, and neither was listed (#958). Each leaves the screen, the
+    /// cursor and the history as they were, and is listed as it was
+    /// written, whole and split at every byte.
+    #[test]
+    fn a_private_mode_or_erase_with_an_intermediate_is_not_carried_out() {
+        let lines = "a\r\nb\r\nc\r\nd";
+        for (sequence, shape) in [
+            ("\x1b[?1049$h", "^[[?1049$h"),
+            ("\x1b[?1049 h", "^[[?1049 h"),
+            ("\x1b[?25$l", "^[[?25$l"),
+            ("\x1b[?3 J", "^[[?3 J"),
+            // Beside the reported ones: the other erase, lists, an
+            // intermediate the tracker has no use for, and two of them, of
+            // which vte keeps one beside the `?`.
+            ("\x1b[?2$J", "^[[?2$J"),
+            ("\x1b[?2!K", "^[[?2!K"),
+            ("\x1b[?1000;2004 h", "^[[?1000;2004 h"),
+            ("\x1b[?47;25\"l", "^[[?47;25\"l"),
+            ("\x1b[?6 $h", "^[[?6 h"),
+        ] {
+            let stream = format!("{lines}{sequence}e");
+            let plain = {
+                let mut emu =
+                    Vt100Emulator::new(3, 10, 100, crate::graphics::DEFAULT_CAPTURE, false);
+                feed_all(&mut emu, format!("{lines}e").as_bytes());
+                emu.snapshot()
+            };
+            assert_eq!(plain.scrollback_text(), "a");
+            for cut in 0..stream.len() {
+                let mut emu =
+                    Vt100Emulator::new(3, 10, 100, crate::graphics::DEFAULT_CAPTURE, false);
+                feed_all(&mut emu, &stream.as_bytes()[..cut]);
+                feed_all(&mut emu, &stream.as_bytes()[cut..]);
+                let s = emu.snapshot();
+                assert_eq!(s.text(), plain.text(), "{sequence:?} cut at {cut}");
+                assert_eq!(s.cursor(), plain.cursor(), "{sequence:?} cut at {cut}");
+                assert_eq!(s.scrollback_text(), "a", "{sequence:?} cut at {cut}");
+                assert!(!s.alternate_screen(), "{sequence:?} cut at {cut}");
+                assert!(!s.bracketed_paste(), "{sequence:?} cut at {cut}");
+                assert_eq!(
+                    s.mouse_mode(),
+                    crate::MouseMode::None,
+                    "{sequence:?} cut at {cut}"
+                );
+                assert_eq!(s.unsupported(), [shape], "{sequence:?} cut at {cut}");
+            }
+        }
+        // The plain forms are carried out as before, and a parameter after
+        // the intermediate still makes the sequence one vte ignores.
+        let s = emu_with(b"\x1b[?1049h\x1b[?25l\x1b[?25$1h").snapshot();
+        assert!(s.alternate_screen());
+        assert_eq!(s.cursor(), (0, 0, false));
+        assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
     }
 
     /// Three sequences termlens does not carry out were listed nowhere
@@ -5655,6 +6470,12 @@ mod tests {
         let s = emu_with(b"\x1b[c\x1b[0c\x1b[>0c\x1b[0g\x1b[3g\x1b[2 q").snapshot();
         assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
         assert_eq!(s.cursor_shape(), crate::CursorShape::Block);
+        // DECSCUSR by its first parameter, whatever follows, as xterm reads
+        // it (`GetParam(0)`, #957).
+        let s = emu_with(b"\x1b[2;1 q").snapshot();
+        assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+        assert_eq!(s.cursor_shape(), crate::CursorShape::Block);
+        assert_eq!(s.cursor_blink(), Some(false));
     }
 
     #[test]
@@ -5692,6 +6513,57 @@ mod tests {
             Some(crate::screen::Location::History { row: 0, col: 5 })
         );
         assert_eq!(s.scrollback_cell(0, 5).map(Cell::contents), Some("S"));
+    }
+
+    /// A combining mark is in the cell of the character before it, and a
+    /// needle that starts with one is found at that cell on the screen. In
+    /// the history `locate` gave the column after it, the width of all the
+    /// text before the match (#965). Every part of a row is at the same
+    /// column in both.
+    #[test]
+    fn locate_gives_a_history_row_the_columns_find_gave_it_on_screen() {
+        use crate::screen::Location;
+        for line in [
+            "cafx\u{301} one",
+            // Two marks on one cell, on a wide character, on a blank.
+            "ax\u{301}\u{302}\u{301}b",
+            "\u{6771}\u{301}\u{4eac}\u{301}x",
+            "a \u{301}b",
+            // The selector that widens its cell, and a joiner.
+            "\u{2764}\u{fe0f} a\u{fe0f}b",
+            "\u{1f468}\u{200d}\u{1f469} b",
+            "plain text",
+        ] {
+            let mut emu = Vt100Emulator::new(2, 20, 9, crate::graphics::DEFAULT_CAPTURE, false);
+            feed_all(&mut emu, line.as_bytes());
+            let shown = emu.snapshot();
+            feed_all(&mut emu, b"\r\n\r\n");
+            let gone = emu.snapshot();
+            assert_eq!(gone.scrollback_text(), line);
+            let bounds: Vec<usize> = (0..=line.len())
+                .filter(|&at| line.is_char_boundary(at))
+                .collect();
+            for (n, &start) in bounds.iter().enumerate() {
+                for &end in &bounds[n + 1..] {
+                    let needle = &line[start..end];
+                    let (row, col) = shown.find(needle).expect("part of the row");
+                    assert_eq!(
+                        gone.locate(needle),
+                        Some(Location::History {
+                            row: usize::from(row),
+                            col
+                        }),
+                        "{needle:?} in {line:?}"
+                    );
+                }
+            }
+        }
+        let mut emu = Vt100Emulator::new(2, 12, 9, crate::graphics::DEFAULT_CAPTURE, false);
+        feed_all(&mut emu, "cafx\u{301} one\r\nb\r\n".as_bytes());
+        assert_eq!(
+            emu.snapshot().locate("\u{301} one"),
+            Some(Location::History { row: 0, col: 3 })
+        );
     }
 
     #[test]
@@ -5811,6 +6683,9 @@ mod tests {
             "a=T,f=24,s=1,v=1,c=3,r=2,i=4294967296",
             "a=T,f=24,s=20000,v=1,c=3,r=2",
             "a=T,f=24,s=1,v=1,c=3,r=2,e=T",
+            // The parser takes these two, and the loader refuses them (#940).
+            "a=T,f=24,c=3,r=2",
+            "a=T,f=99,s=1,v=1,c=3,r=2",
         ] {
             let wire = format!("\x1b_G{control};AAAA\x1b\\X");
             let emu = graphics_emu_bytewise(Graphics::Kitty, 5, 20, wire.as_bytes());
@@ -6044,16 +6919,118 @@ mod tests {
         assert_eq!(screen.find("X"), Some((23, 1)));
     }
 
-    /// The same for a sixel, as xterm scrolls it (#765): 600 px is 30 rows
-    /// of 20 px, and `finished_parsing` scrolls while row 2 - 1 + 30 is past
-    /// row 23, 8 times. termlens scrolled 3.
+    /// The same for a sixel, as xterm scrolls it (#765, #929): 600 px is 30
+    /// rows of 20 px, and so is what its last `-` ends, 594 px. That `-`
+    /// scrolls until row 2 + 30 is row 23, 9 times, which leaves the image's
+    /// last row, where the text goes on, a row above the bottom one.
+    /// termlens scrolled 3 rows, and then 8.
     #[test]
     fn a_sixel_taller_than_the_screen_scrolls_it_as_xterm_does() {
         let sixel = format!("\x1bPq#1;2;100;0;0#1~{}\x1b\\", "-~".repeat(99));
         let screen = under_a_tall_image(Graphics::Sixel, "", &sixel);
-        assert_eq!(screen.find("L08"), Some((0, 0)));
-        assert_eq!(screen.scrollback_text(), numbered(8).join("\n"));
-        assert_eq!(screen.find("X"), Some((23, 0)));
+        assert_eq!(screen.find("L09"), Some((0, 0)));
+        assert_eq!(screen.scrollback_text(), numbered(9).join("\n"));
+        assert_eq!(screen.find("X"), Some((22, 0)));
+    }
+
+    /// How far xterm scrolls for a sixel that reaches the bottom margin, and
+    /// the row the text goes on from (#929): at each `-` it makes room for
+    /// one text row more than the image covers by then (`parse_sixel_char`),
+    /// and at the end for the image's last (`finished_parsing`). termlens
+    /// knew only the second rule. Ten numbered rows with 20-px cells.
+    #[test]
+    fn a_sixel_at_the_bottom_margin_scrolls_it_as_xterm_does() {
+        const BOTTOM: &str = "\x1b[10;1H";
+        const BELOW: &str = "\x1b[1;6r\x1b[9;1H";
+        let bands = |count: usize| vec!["~"; count].join("-");
+        for (place, image, scrolled, top, row) in [
+            // From the bottom row: 6, 12, 24, 60 and 120 pixels.
+            (BOTTOM, bands(1), 0, "L00", 9),
+            (BOTTOM, bands(2), 1, "L01", 8),
+            (BOTTOM, bands(4), 1, "L01", 9),
+            (BOTTOM, bands(10), 3, "L03", 8),
+            (BOTTOM, bands(20), 6, "L06", 8),
+            // A last `-` makes room as any other, and a declared height
+            // makes none before the end.
+            (BOTTOM, bands(1) + "-", 1, "L01", 8),
+            (BOTTOM, "\"1;1;1;60~".to_owned(), 2, "L02", 9),
+            // From below the scroll region, the region scrolls and the text
+            // goes on inside it. termlens scrolled nothing.
+            (BELOW, bands(1), 3, "L03", 5),
+            (BELOW, bands(10), 6, "", 4),
+            // Each `-` scrolls no further than the region is tall.
+            ("\x1b[1;2r\x1b[10;1H", bands(2), 8, "", 1),
+        ] {
+            let wire = format!(
+                "{}{place}\x1bP0;1q{image}\x1b\\X",
+                numbered(10).join("\r\n")
+            );
+            let emu = graphics_emu(Graphics::Sixel, 10, 20, wire.as_bytes());
+            assert_eq!(x_at(&emu), Some((row, 0)), "{place:?} {image:?}");
+            let screen = emu.snapshot();
+            assert_eq!(screen.scrollback_rows(), scrolled, "{place:?} {image:?}");
+            assert_eq!(screen.row_text(0).trim(), top, "{place:?} {image:?}");
+            if place != BOTTOM {
+                assert_eq!(screen.row_text(6).trim(), "L06", "below the region");
+            }
+        }
+    }
+
+    /// A sixel stream is read as xterm's `parse_sixel_char`
+    /// (`graphics_sixel.c`) reads it, malformed data included, and by the
+    /// decode and by what moves the cursor alike (#938, #939, #961). For
+    /// each: the size it decodes to, the size it declares, the top left
+    /// pixel, and the row the text goes on from.
+    #[cfg(feature = "decode")]
+    #[test]
+    fn a_sixel_stream_is_read_as_xterm_reads_it() {
+        // Registers 0, 1 and 2 as the VT340 starts them, and 15, which
+        // paints until the image selects another.
+        const R0: Option<[u8; 4]> = Some([0, 0, 0, 255]);
+        const R1: Option<[u8; 4]> = Some([51, 51, 204, 255]);
+        const R15: Option<[u8; 4]> = Some([204, 204, 204, 255]);
+        for (data, decoded, declared, corner, row) in [
+            // A refused definition drops the byte the error is at, here a
+            // `;`, and leaves the register it selected as it was.
+            ("#1;;50~", (1, 6), None, R1, 0),
+            (r#"#1;;"1;1;4;30~"#, (4, 30), Some((4, 30)), R1, 1),
+            ("#1;2;;100;0!9~", (9, 6), None, R1, 0),
+            ("#1;2;100;0;0;7;8;~~", (2, 6), None, R1, 0),
+            // Without a register, everything up to its first digit goes.
+            ("#;0~", (1, 6), None, R0, 0),
+            ("#~~~", (0, 0), None, None, 0),
+            // White space may stand anywhere, inside a number too.
+            ("!5 ~", (5, 6), None, R15, 0),
+            ("!1\r\n2~", (12, 6), None, R15, 0),
+            (r#""1;1;10; 45~"#, (10, 45), Some((10, 45)), R15, 2),
+            // A repeat drops what follows it that is no sixel, and a NUL
+            // ends one.
+            ("!5-~", (1, 6), None, R15, 0),
+            ("#1!5#2~", (1, 6), None, R1, 0),
+            ("!5\0~", (1, 6), None, R15, 0),
+            // A record takes effect at the byte after it, which the end of
+            // the string is not.
+            ("#1@#1;2;100;0;0", (1, 1), None, R1, 0),
+            (r#"@"1;1;10;45"#, (1, 1), None, R15, 0),
+            // Raster attributes that are not whole, or come late, or twice.
+            (r#""1;1;10~"#, (10, 6), None, R15, 0),
+            (r#""1;1;;45~"#, (1, 45), Some((1, 45)), R15, 2),
+            (r#"~"1;1;10;45$"#, (10, 45), Some((10, 45)), R15, 2),
+            (r#""1;1;3;30"1;1;5;14@"#, (5, 30), Some((5, 30)), R15, 1),
+            (r#""1;1;10;45;0;0~~"#, (1, 6), None, R15, 0),
+            // A column with no pixel set does not widen the image.
+            ("~????", (1, 6), None, R15, 0),
+        ] {
+            let wire = format!("\x1bP0;1q{data}\x1b\\X");
+            let screen = graphics_emu(Graphics::Sixel, 10, 20, wire.as_bytes()).snapshot();
+            let seen = screen.graphics();
+            let payload = &seen.payloads()[0];
+            let image = payload.decode().expect("decodes");
+            assert_eq!((image.width(), image.height()), decoded, "{data:?}");
+            assert_eq!(payload.size(), declared, "{data:?}");
+            assert_eq!(image.pixel(0, 0), corner, "{data:?}");
+            assert_eq!(screen.find("X"), Some((row, 0)), "{data:?}");
+        }
     }
 
     #[test]
@@ -6071,6 +7048,34 @@ mod tests {
         emu.declare_graphics(Graphics::Kitty, None);
         feed_all(&mut emu, b"\x1b_Ga=T,f=24,s=20,v=40;ESIz\x1b\\X");
         assert_eq!(x_at(&emu), Some((0, 0)));
+    }
+
+    /// A PNG is sized by `s=` and `v=` like any other image, though kitty
+    /// takes its size from the file and ignores both (`inflate_png`): right
+    /// where they match it, and no size at all without them (#968). This
+    /// file is 30x60 pixels, 3x3 cells.
+    #[test]
+    fn a_kitty_png_is_sized_by_its_keys_and_not_by_its_file() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAB4AAAA8AQAAAABZLzcyAAAADUlEQVR42mNg\
+                           GAXEAgABLAAB2NTUPgAAAABJRU5ErkJggg==";
+        for (keys, at) in [
+            ("", (0, 0)),
+            (",s=30,v=60", (2, 3)),
+            // One side is no size.
+            (",s=30", (0, 0)),
+            // kitty moves to (2, 3) after this one too.
+            (",s=10,v=20", (0, 1)),
+            // Pinned in cells, it needs no size.
+            (",c=2,r=4", (3, 2)),
+        ] {
+            let placed = x_after(&format!("\x1b_Ga=T,f=100{keys};{PNG}\x1b\\"));
+            assert_eq!(placed, Some(at), "a=T{keys}");
+        }
+        for (keys, at) in [("", (0, 0)), (",s=30,v=60", (2, 3))] {
+            let sent = format!("\x1b_Ga=t,i=7,f=100{keys};{PNG}\x1b\\");
+            let placed = x_after(&format!("{sent}\x1b_Ga=p,i=7\x1b\\"));
+            assert_eq!(placed, Some(at), "a=p after a=t{keys}");
+        }
     }
 
     #[test]
@@ -6200,6 +7205,70 @@ mod tests {
         }
     }
 
+    /// A placement of an image for which kitty holds no data shows nothing
+    /// ("that could not load its data", `handle_put_command`), so it moves
+    /// nothing, `c=` and `r=` given or not (#940). The start of a load is
+    /// what lets go of the image that id had, so it holds none while an
+    /// upload is open, nor after one that was refused or dropped. The size
+    /// limit is checked before, and leaves the older image. Each placement
+    /// was sized from the image sent first, 3x2 cells.
+    #[test]
+    fn a_kitty_placement_of_an_image_without_data_does_not_move() {
+        const FIRST: &str = "\x1b_Ga=t,NAME,f=24,s=30,v=40;AAAA\x1b\\";
+        const OPEN: &str = "\x1b_Ga=t,NAME,f=24,s=30,v=40,m=1;AAAA\x1b\\";
+        const LAST: &str = "\x1b_Gm=0;AAAA\x1b\\";
+        const NO_SIZE: &str = "\x1b_Ga=t,NAME,f=24;AAAA\x1b\\";
+        const FORMAT: &str = "\x1b_Ga=t,NAME,f=99,s=1,v=1;AAAA\x1b\\";
+        const TOO_LARGE: &str = "\x1b_Ga=t,NAME,f=24,s=20000,v=1;AAAA\x1b\\";
+        const OTHER: &str = "\x1b_Ga=t,i=8,f=24,s=1,v=1;AAAA\x1b\\";
+        const DELETE: &str = "\x1b_Ga=d,d=i,i=8\x1b\\";
+        const QUERY: &str = "\x1b_Ga=q,i=31,s=1,v=1;AAAA\x1b\\";
+        const MORE: &str = "\x1b_Ga=q,i=31,s=1,v=1,m=1;AAAA\x1b\\";
+        let place = |name: &str, sent: &[&str], keys: &str| {
+            let wire = format!("{}\x1b_Ga=p,NAME{keys}\x1b\\", sent.concat());
+            x_after(&wire.replace("NAME", name))
+        };
+        let (moved, stays) = (Some((1, 3)), Some((0, 0)));
+        for (sent, by_id, by_number) in [
+            (&[FIRST][..], moved, moved),
+            (&[FIRST, NO_SIZE], stays, stays),
+            (&[FIRST, FORMAT], stays, stays),
+            (&[FIRST, TOO_LARGE], moved, moved),
+            (&[FIRST, OPEN], stays, stays),
+            (&[FIRST, OPEN, LAST], moved, moved),
+            (&[FIRST, NO_SIZE, FIRST], moved, moved),
+            // An upload dropped by a delete, and one whose image a query
+            // with `m=1` made kitty remove.
+            (&[FIRST, OPEN, DELETE], stays, stays),
+            (&[FIRST, OPEN, MORE], stays, moved),
+            // One that a query completed.
+            (&[FIRST, OPEN, QUERY], moved, moved),
+            // The next load of any kind trims an image without data: by
+            // number, the one before it is then the newest again.
+            (&[FIRST, NO_SIZE, OTHER], stays, moved),
+            (&[FIRST, NO_SIZE, QUERY], stays, moved),
+        ] {
+            assert_eq!(place("i=7", sent, ""), by_id, "{sent:?}");
+            assert_eq!(place("I=7", sent, ""), by_number, "{sent:?}");
+        }
+        // Nor does it where no image came before, `c=` and `r=` given.
+        for name in ["i=7", "I=7"] {
+            for sent in [NO_SIZE, FORMAT, OPEN] {
+                assert_eq!(place(name, &[sent], ",c=2,r=3"), stays, "{name} {sent}");
+            }
+            assert_eq!(place(name, &[TOO_LARGE], ",c=2,r=3"), Some((2, 2)));
+        }
+        // Another image is as it was.
+        assert_eq!(
+            x_after(&format!(
+                "{}{}\x1b_Ga=p,i=7\x1b\\",
+                FIRST.replace("NAME", "i=7"),
+                NO_SIZE.replace("NAME", "i=9")
+            )),
+            moved
+        );
+    }
+
     /// A delete that frees an image makes kitty forget it, and a later
     /// `a=p` of it is refused ("Put command refers to non-existent image",
     /// `handle_put_command` in kitty's `graphics.c`): nothing is placed, so
@@ -6311,13 +7380,21 @@ mod tests {
     /// and 855) and as a line feed's scroll is filled (#818): they were
     /// left default. kitty's are left default, as kitty clears them. On
     /// 10x6 with 10x20 cells, a 45-pixel sixel from the bottom row scrolls
-    /// two rows in; in a region, the region's bottom row. Whole and split
-    /// at every byte.
+    /// two rows in; in a region, the region's bottom row. One of 12 pixels
+    /// scrolls in the row under it, which the text does not go on in.
+    /// Whole and split at every byte.
     #[test]
     fn the_rows_a_sixel_image_scrolls_in_take_the_colours_in_force() {
         let sixel = "\x1bP0;1q\"1;1;10;45#1~~~~-~~~~\x1b\\X";
+        let short = "\x1bP0;1q#1~-~\x1b\\X";
         let kitty = "\x1b_Ga=T,f=24,s=1,v=1,c=1,r=3;AAAA\x1b\\X";
         for (support, image, place, styles) in [
+            (
+                Graphics::Sixel,
+                short,
+                "\x1b[6;1H",
+                "4: 0 bg=4\n5: 0-9 bg=4",
+            ),
             (
                 Graphics::Sixel,
                 sixel,
@@ -6576,6 +7653,9 @@ mod tests {
             b"\x1b[?1000h\x1b[?1003h\x1b[?1000l",
             // In a list with a mode that is not a tracking mode.
             b"\x1b[?1003h\x1b[?25;1002l",
+            // Highlight tracking, whose reset is a reset as well (#962).
+            b"\x1b[?1000h\x1b[?1001l",
+            b"\x1b[?1000h\x1b[?1003h\x1b[?1006;1001l",
         ] {
             let emu = emu_with(stream);
             let at = String::from_utf8_lossy(stream).replace('\x1b', "^[");
@@ -6583,6 +7663,7 @@ mod tests {
             let screen = emu.snapshot();
             assert_eq!(screen.mouse_mode(), MouseMode::None, "{at}");
             assert!(screen.mouse_modes().is_empty(), "{at}");
+            assert_eq!(screen.unsupported(), [], "{at}");
             for mode in [9, 1000, 1002, 1003] {
                 assert_eq!(emu.mode_state(mode), ModeState::Reset, "{at}: ?{mode}");
             }
@@ -6604,6 +7685,11 @@ mod tests {
             assert_eq!(emu.input_modes().mouse, in_force, "{at}");
             assert_eq!(emu.snapshot().mouse_mode(), in_force, "{at}");
         }
+        // Setting highlight tracking is on record, and so is a list that
+        // sets it, since nothing carries that out; the rest of the list is.
+        let s = emu_with(b"\x1b[?1000h\x1b[?1001h\x1b[?1001;1002h").snapshot();
+        assert_eq!(s.unsupported(), ["^[[?1001h", "^[[?1001;1002h"]);
+        assert_eq!(s.mouse_mode(), MouseMode::ButtonMotion);
     }
 
     #[test]
@@ -7163,6 +8249,83 @@ mod tests {
         assert_eq!(emu.ansi_mode_state(4), ModeState::Reset);
         feed_all(&mut emu, b"\x1b[?47h\x1b[?6l\x1b[?47l");
         assert_eq!(emu.mode_state(6), ModeState::Reset, "back from `47`");
+    }
+
+    /// Autowrap is always on here and `CSI ? 7 l` cannot turn it off, so
+    /// DECRQM reports it permanently set, 3, before and after one. It was
+    /// "not recognized", though termlens knows the mode (#959).
+    #[test]
+    fn decrqm_reports_autowrap_permanently_set() {
+        let mut emu = emu_with(b"");
+        assert_eq!(emu.mode_state(7), ModeState::PermanentlySet);
+        for set in [&b"\x1b[?7l"[..], b"\x1b[?7h", b"\x1b[?7l\x1b[!p"] {
+            feed_all(&mut emu, set);
+            assert_eq!(emu.mode_state(7).report_value(), 3, "{set:?}");
+        }
+        // The reset did nothing, which is what the 3 says.
+        feed_all(&mut emu, b"0123456789ab");
+        assert_eq!(emu.snapshot().text(), "0123456789\nab\n\n");
+    }
+
+    /// Mode 12 is the blink half of the cursor `DECSCUSR` asks for: xterm
+    /// keeps both in `cursor_blink_esc`, so the last of the two wins, and
+    /// reports the mode from there. It was listed as unsupported, which
+    /// put `CSI ? 12 l` on the list of every ncurses program that calls
+    /// `curs_set(1)`, and `cursor_blink()` kept what `DECSCUSR` had said
+    /// (#933). Whole and split at every byte.
+    #[test]
+    fn mode_12_is_the_blink_half_of_the_cursor_style() {
+        use crate::CursorShape::{Bar, Block, Default, Underline};
+        for (stream, shape, blink) in [
+            ("x", Default, None),
+            ("\x1b[1 q\x1b[?12l", Block, Some(false)),
+            ("\x1b[2 q\x1b[?12h", Block, Some(true)),
+            ("\x1b[ q\x1b[?12h", Block, Some(true)),
+            ("\x1b[ q\x1b[?12l", Block, Some(false)),
+            ("\x1b[3 q\x1b[?12l", Underline, Some(false)),
+            ("\x1b[4 q\x1b[?12h", Underline, Some(true)),
+            ("\x1b[5 q\x1b[?12l", Bar, Some(false)),
+            ("\x1b[6 q\x1b[?12h", Bar, Some(true)),
+            // The other way round, `DECSCUSR` has the last word.
+            ("\x1b[?12h\x1b[6 q", Bar, Some(false)),
+            ("\x1b[?12l\x1b[0 q", Block, Some(true)),
+            // The mode alone names no shape.
+            ("\x1b[?12h", Default, Some(true)),
+            ("\x1b[?12h\x1b[?12l", Default, Some(false)),
+            ("\x1b[?12h\x1b[7 q\x1b[8 q", Default, Some(true)),
+            // terminfo's `cnorm` and `cvvis`, and other lists.
+            ("\x1b[?12l\x1b[?25h", Default, Some(false)),
+            ("\x1b[?12;25h", Default, Some(true)),
+            ("\x1b[5 q\x1b[?25;12;1004l", Bar, Some(false)),
+            // Both resets clear it, as xterm's `ReallyReset` does.
+            ("\x1b[?12h\x1b[!p", Default, None),
+            ("\x1b[5 q\x1b[?12l\x1bc", Default, None),
+        ] {
+            for cut in 0..stream.len() {
+                let mut emu = emu_with(b"");
+                feed_all(&mut emu, &stream.as_bytes()[..cut]);
+                feed_all(&mut emu, &stream.as_bytes()[cut..]);
+                let s = emu.snapshot();
+                assert_eq!(
+                    (s.cursor_shape(), s.cursor_blink()),
+                    (shape, blink),
+                    "{stream:?} cut at {cut}"
+                );
+                assert_eq!(s.unsupported(), [], "{stream:?} cut at {cut}");
+                let set = match blink {
+                    Some(true) => ModeState::Set,
+                    _ => ModeState::Reset,
+                };
+                assert_eq!(emu.mode_state(12), set, "{stream:?} cut at {cut}");
+            }
+        }
+        // Neither SRM, which is mode 12 without the `?`, nor a shape vt100
+        // does not carry out touches it, and both are listed.
+        for (sequence, shape) in [("\x1b[12l", "^[[12l"), ("\x1b[?12 l", "^[[?12 l")] {
+            let s = emu_with(format!("\x1b[?12h{sequence}").as_bytes()).snapshot();
+            assert_eq!(s.cursor_blink(), Some(true), "{sequence:?}");
+            assert_eq!(s.unsupported(), [shape], "{sequence:?}");
+        }
     }
 
     /// ANSI-mode DECRQM answers as xterm's `do_ansi_rqm` (misc.c
@@ -7825,6 +8988,111 @@ mod tests {
                 s.unsupported()
             );
         }
+    }
+
+    /// A character that draws nothing where the cursor is, on the second
+    /// half of a wide character, erases nothing. A wide character with one
+    /// column left goes to the next row: xterm's `dotext` finds it wider
+    /// than what is left and wraps before it calls `WriteText`. A
+    /// combining mark, a zero-width character and a soft hyphen join the
+    /// character (`addXtermCombining`), and a C1 control draws nothing.
+    /// Every one of them erased the character (#911). One case per row of
+    /// the issue's table, on 8x2, whole and a character at a time.
+    #[test]
+    fn a_character_that_draws_nothing_on_a_second_half_erases_nothing() {
+        for (stream, text, cursor) in [
+            (
+                "abcdef\u{6771}\x1b[8G\u{4eac}",
+                "abcdef\u{6771}\n\u{4eac}",
+                (1, 2),
+            ),
+            ("\u{6771}\x1b[2G\u{301}", "\u{6771}\u{301}\n", (0, 1)),
+            ("\u{6771}\x1b[2G\u{200b}", "\u{6771}\u{200b}\n", (0, 1)),
+            ("\u{6771}\x1b[2G\u{200d}", "\u{6771}\u{200d}\n", (0, 1)),
+            ("\u{6771}\x1b[2G\u{ad}", "\u{6771}\u{ad}\n", (0, 1)),
+            ("\u{6771}\x1b[2G\u{85}", "\u{6771}\n", (0, 1)),
+            // Insert mode reserves nothing for any of them on this row.
+            (
+                "\u{6771}ab\x1b[4h\x1b[2G\u{301}",
+                "\u{6771}\u{301}ab\n",
+                (0, 1),
+            ),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(2, 8, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert_eq!(s.text(), text, "{stream:?}: {s}");
+            assert_eq!((s.cursor().0, s.cursor().1), cursor, "{stream:?}: {s}");
+        }
+        // The wide character still ends its row, so the row is still
+        // wrapped into the next one.
+        let s = emu_with_size(2, 8, "abcdef\u{6771}\x1b[8G\u{4eac}".as_bytes()).snapshot();
+        assert!(s.row_wrapped(0), "{s}");
+        assert_eq!(s.logical_text(), "abcdef\u{6771}\u{4eac}");
+    }
+
+    /// The next character that is drawn there still erases the wide
+    /// character, with the mark that joined it meanwhile, in insert mode
+    /// too: what draws nothing leaves the question open (#911).
+    #[test]
+    fn a_drawn_character_after_one_that_draws_nothing_still_erases_the_wide_one() {
+        for (stream, text) in [
+            ("\u{6771}ab\x1b[2G\u{301}X", " Xab"),
+            ("\u{6771}ab\x1b[2G\u{200b}\u{301}X", " Xab"),
+            ("\u{6771}ab\x1b[2G\u{85}X", " Xab"),
+            ("\u{6771}ab\x1b[2G\u{fe0f}X", " Xab"),
+            ("\u{6771}ab\x1b[4h\x1b[2G\u{301}X", " X ab"),
+            ("\u{6771}ab\x1b[4h\x1b[2GX", " X ab"),
+            ("\u{6771}\u{6771}\x1b[2G\u{301}\u{4eac}", " \u{4eac}"),
+        ] {
+            let stream = format!("\x1b[7m{stream}");
+            // The blanks take the colours in force, none, and not the
+            // character's own attributes.
+            let (whole, bytewise) = whole_and_bytewise(2, 8, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
+            assert!(!s.cell(0, 0).unwrap().style().reverse, "{stream:?}: {s}");
+        }
+    }
+
+    /// Drawing over the second half of a wide character that ends its row
+    /// leaves the row wrapped into the next: xterm's `WriteText` blanks the
+    /// character with `ClearInLine`, which never touches the wrap flag.
+    /// vt100 took the erase of the last column for the end of the line, and
+    /// `logical_text` cut the line there (#915). The blank still takes the
+    /// colours in force alone. On 8x3, whole and a character at a time.
+    #[test]
+    fn a_character_over_a_wide_character_that_ends_its_row_keeps_the_soft_wrap() {
+        for (then, logical) in [
+            ("\x1b[1;8HX", "abcdef XNEXT\n"),
+            ("\x1b[1;7HX", "abcdefX NEXT\n"),
+            // What joined the character first goes with it.
+            ("\x1b[1;8H\u{301}X", "abcdef XNEXT\n"),
+            // The `X` that takes the last column leaves a wrap pending, as
+            // any other character there.
+            ("\x1b[1;8HXY", "abcdef XYEXT\n"),
+        ] {
+            let stream = format!("abcdef\u{6771}NEXT{then}");
+            let (whole, bytewise) = whole_and_bytewise(3, 8, 0, stream.as_bytes());
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
+            let s = whole.snapshot();
+            assert!(s.row_wrapped(0), "{stream:?}: {s}");
+            assert_eq!(s.logical_text(), logical, "{stream:?}: {s}");
+        }
+        for (sgr, styles) in [
+            ("\x1b[44;7m", "0: 6 bg=4; 7 bg=4 reverse"),
+            ("\x1b[44;5;9m", "0: 6 bg=4; 7 bg=4 blink strikethrough"),
+            ("\x1b[7m", "0: 7 reverse"),
+        ] {
+            let stream = format!("abcdef\u{6771}NEXT{sgr}\x1b[1;8HX\x1b[0m");
+            assert_eq!(styles_of(3, 8, &stream), styles, "{stream:?}");
+        }
+        // Drawn over the first half by the right half of a wide character,
+        // the row's wrap is ended by vt100 itself (LIMITATIONS).
+        let s = emu_with_size(3, 8, "abcdef\u{6771}NEXT\x1b[1;6H\u{4eac}".as_bytes()).snapshot();
+        assert!(!s.row_wrapped(0), "{s}");
+        assert_eq!(s.logical_text(), "abcde\u{4eac}\nNEXT\n", "{s}");
     }
 
     /// The scroll region and origin mode move the cursor as xterm's do

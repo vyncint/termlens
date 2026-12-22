@@ -89,13 +89,16 @@ while IFS= read -r sha; do
   # Everything except a co-author trailer naming an allowlisted bot.
   msg_scan="$(printf '%s\n' "$msg" | grep -viE "$trusted_bot_coauthor" || true)"
 
+  # A here-string, never a pipe: `grep -q` stops reading at its first match,
+  # and the SIGPIPE that gives a pipe's writer is, under pipefail, no match.
+  # A trailer at the top of a message over 64 KiB passed that way (#937).
   for pat in "${msg_patterns[@]}"; do
-    if printf '%s\n' "$msg_scan" | grep -Eiq "$pat"; then
+    if grep -Eiq "$pat" <<<"$msg_scan"; then
       echo "::error::Commit ${sha} message matches banned pattern: ${pat}"
       fail=1
     fi
   done
-  if printf '%s\n' "$msg_scan" | grep -Fq '🤖'; then
+  if grep -Fq '🤖' <<<"$msg_scan"; then
     echo "::error::Commit ${sha} message contains a robot-emoji watermark."
     fail=1
   fi
@@ -110,14 +113,15 @@ while IFS= read -r sha; do
     fi
     # Skip the identity rules for a named dependency bot in this role. The
     # message rules ran above and applied to this commit like any other.
-    if printf '%s\n' "$email" | tr '[:upper:]' '[:lower:]' | grep -Eq "$trusted_bot_emails"; then
+    lower_email="$(tr '[:upper:]' '[:lower:]' <<<"$email")"
+    if grep -Eq "$trusted_bot_emails" <<<"$lower_email"; then
       continue
     fi
-    if printf '%s\n' "$email" | tr '[:upper:]' '[:lower:]' | grep -Eq "$email_pattern"; then
+    if grep -Eq "$email_pattern" <<<"$lower_email"; then
       echo "::error::Commit ${sha} ${role} email '${email}' is a bot/vendor identity."
       fail=1
     fi
-    if printf '%s\n' "$name" | grep -Eiq "$name_pattern"; then
+    if grep -Eiq "$name_pattern" <<<"$name"; then
       echo "::error::Commit ${sha} ${role} name '${name}' is an AI/agent identity."
       fail=1
     fi

@@ -10,7 +10,7 @@ issues in escape-sequence handling) are treated as security issues.
 
 What the project does continuously, enforced by required CI on every change:
 
-- **`unsafe` is confined to ten audited blocks, all Unix-only.** Four
+- **`unsafe` is confined to eleven audited blocks, all Unix-only.** Four
   are single lines. `BorrowedFd::borrow_raw` borrows the PTY master's
   descriptor, which std then duplicates, close-on-exec, into the responder
   thread's second writer. `access(2)` resolves the program the way the PTY
@@ -33,8 +33,11 @@ What the project does continuously, enforced by required CI on every change:
   before exec. It repeats portable-pty's own hook step by step, with two
   changes: inherited descriptors are marked close-on-exec rather than
   closed, so that a failed exec can be reported (#563), and the umask step
-  is left out because termlens never sets a umask. Each block sits under
-  its own `SAFETY` comment and carries its own `#[allow(unsafe_code)]`.
+  is left out because termlens never sets a umask. The eleventh is in the
+  `termlens` command: `pthread_sigmask(2)` holds back the signals that
+  would end `render --out` in the middle of a write (#927). Each block sits
+  under its own `SAFETY` comment and carries its own
+  `#[allow(unsafe_code)]`.
   The workspace sets `unsafe_code = "warn"` and CI runs clippy with
   `-D warnings`, so a new block fails unless it carries that `#[allow]` as
   well: the attribute is what review has to see, not a count the lint

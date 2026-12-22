@@ -11,6 +11,7 @@ use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::graphics::GraphicsSeen;
+use crate::width::{char_columns, columns};
 pub(crate) use history::{HistoryRows, RowLog};
 
 mod diff;
@@ -172,7 +173,9 @@ impl MouseMode {
 /// reporting was last turned off — what it *asked for*, as distinct from
 /// the one protocol the terminal reports in, which is
 /// [`Screen::mouse_mode`]. A reset of any of the four turns reporting off,
-/// as in xterm, and empties the set with it.
+/// as in xterm, and empties the set with it. So does a reset of `?1001`,
+/// highlight tracking, though termlens does not implement that mode and
+/// [`Screen::unsupported`] lists a request to set it.
 ///
 /// A terminal reports mouse events in exactly one protocol, so the four
 /// tracking modes collapse into one value on the input path: enabling
@@ -288,6 +291,41 @@ pub enum CursorShape {
     Underline,
     /// A vertical bar — `DECSCUSR` 5 (blinking) or 6 (steady).
     Bar,
+}
+
+/// The [`cursor_style`](TermState::cursor_style) of a cursor mode 12 makes
+/// blink while no `DECSCUSR` has named its shape. `DECSCUSR` pairs each
+/// shape's blinking and steady cursor, 1 and 2, 3 and 4, 5 and 6, and takes
+/// nothing above; this and [`DEFAULT_STEADY`] are one pair more, for the
+/// default shape. A termlens before #933 reads either out of a JSON file as
+/// a style it does not know: the default shape, and no word on blinking.
+const DEFAULT_BLINKING: u8 = 7;
+/// The same once mode 12 has stopped it.
+const DEFAULT_STEADY: u8 = 8;
+
+/// Whether the cursor of a [`cursor_style`](TermState::cursor_style)
+/// blinks; `None` where the application has not said.
+pub(crate) fn cursor_blinks(style: Option<u8>) -> Option<bool> {
+    match style {
+        Some(0 | 1 | 3 | 5 | DEFAULT_BLINKING) => Some(true),
+        Some(2 | 4 | 6 | DEFAULT_STEADY) => Some(false),
+        _ => None,
+    }
+}
+
+/// `style` once mode 12 has started or stopped the cursor's blinking: the
+/// same shape, and itself where it says as much already.
+pub(crate) fn with_cursor_blink(style: Option<u8>, blinks: bool) -> Option<u8> {
+    if cursor_blinks(style) == Some(blinks) {
+        return style;
+    }
+    let (blinking, steady) = match style {
+        Some(0..=2) => (1, 2),
+        Some(3..=4) => (3, 4),
+        Some(5..=6) => (5, 6),
+        _ => (DEFAULT_BLINKING, DEFAULT_STEADY),
+    };
+    Some(if blinks { blinking } else { steady })
 }
 
 /// What the emulator did not implement while producing a [`Screen`] — the
@@ -450,7 +488,8 @@ impl Clipboard {
     /// worth catching.
     ///
     /// Empty means the application named none, in which case a real
-    /// terminal picks its default (xterm: clipboard *and* primary).
+    /// terminal picks its default (xterm: `s0`, which is the selection it
+    /// is configured to use, and cut buffer 0).
     #[must_use]
     pub fn targets(&self) -> &str {
         &self.targets
@@ -572,9 +611,12 @@ pub(crate) struct TermState {
     pub(crate) bells: u64,
     /// Whether the application enabled focus reporting (mode 1004).
     pub(crate) focus_events: bool,
-    /// The raw `DECSCUSR` parameter last requested; `None` until the
-    /// application asks. One `Option<u8>` rather than a shape and a blink
-    /// flag, because the parameter is what the application actually said.
+    /// The cursor the application asked for; `None` until it asks. The raw
+    /// `DECSCUSR` parameter, 0 to 6, rather than a shape and a blink flag,
+    /// because the parameter is what the application actually said; the
+    /// other of a shape's two once mode 12 has started or stopped its
+    /// blinking; and [`DEFAULT_BLINKING`] or [`DEFAULT_STEADY`] where the
+    /// application has sent that mode alone.
     pub(crate) cursor_style: Option<u8>,
     /// `OSC 8` hyperlinks emitted, oldest first, behind an `Arc` so a
     /// snapshot costs one refcount rather than a copy of every link.
@@ -953,28 +995,32 @@ impl Screen {
             Some(0..=2) => CursorShape::Block,
             Some(3..=4) => CursorShape::Underline,
             Some(5..=6) => CursorShape::Bar,
-            // The tracker only ever stores 0..=6; anything else would be a
-            // value it declined to interpret, and guessing a shape here is
-            // the one thing this accessor must not do.
+            // Mode 12 alone, which names no shape. The tracker stores
+            // nothing else; another value would be one it declined to
+            // interpret, and guessing a shape here is the one thing this
+            // accessor must not do.
             Some(_) => CursorShape::Default,
         }
     }
 
     /// Whether the cursor the application asked for blinks.
     ///
-    /// `None` while [`cursor_shape`](Self::cursor_shape) is
-    /// [`CursorShape::Default`]: the application never said, and the
-    /// terminal's own default rate is not ours to claim. Shape and blink
-    /// travel in one `DECSCUSR` parameter but are two independent facts —
-    /// an editor that wants a steady bar and gets a blinking one has a real
-    /// bug, and it is invisible in the grid.
+    /// An application says so in two ways, and the last one counts, as in
+    /// xterm: a `DECSCUSR` parameter, which carries the shape as well, and
+    /// DEC private mode 12, which starts (`CSI ? 12 h`) and stops
+    /// (`CSI ? 12 l`) the blinking and leaves the shape alone. ncurses
+    /// sends the mode for `curs_set`, so an application that never sent a
+    /// `DECSCUSR` can have an answer here while
+    /// [`cursor_shape`](Self::cursor_shape) is [`CursorShape::Default`].
+    ///
+    /// `None` while the application has said neither, and again after a
+    /// reset (`RIS` or `DECSTR`): the terminal's own default rate is not
+    /// ours to claim. Shape and blink are two independent facts — an editor
+    /// that wants a steady bar and gets a blinking one has a real bug, and
+    /// it is invisible in the grid.
     #[must_use]
     pub fn cursor_blink(&self) -> Option<bool> {
-        match self.state.cursor_style {
-            Some(0 | 1 | 3 | 5) => Some(true),
-            Some(2 | 4 | 6) => Some(false),
-            _ => None,
-        }
+        cursor_blinks(self.state.cursor_style)
     }
 
     /// The `OSC 8` hyperlinks the application emitted, oldest first.
@@ -1071,8 +1117,9 @@ impl Screen {
     /// Every mouse tracking mode the application has enabled since
     /// reporting was last turned off, as a set — see [`MouseModes`] for why
     /// the set and the reporting protocol are two different facts. A reset
-    /// of any of the four (`CSI ? 1000 l`) ends reporting and empties the
-    /// set, as xterm then holds no tracking mode (#832).
+    /// of any of the four (`CSI ? 1000 l`), or of `?1001`, ends reporting
+    /// and empties the set, as xterm then holds no tracking mode (#832,
+    /// #962).
     ///
     /// `DECRQM` answers each tracking mode from this same set, so an
     /// application that probes `?1002` while `?1003` is also on is told
@@ -1193,8 +1240,11 @@ impl Screen {
     /// them is not what a terminal would show — as an [`Unsupported`] view:
     /// distinct shapes, first seen first, in the form the timeout messages
     /// use (`^[[20h` for `CSI 20 h`), at most 32 retained, with
-    /// [`overflow`](Unsupported::overflow) counting the rest. An SGR is
-    /// listed with its parameters as the application wrote them, empty
+    /// [`overflow`](Unsupported::overflow) counting the rest. A sequence is
+    /// listed by the numbers in it: `CSI 021 m` is `^[[21m`, and one past
+    /// 65535 is 65535. An SGR that has a `:` in it, or a colour termlens
+    /// writes in another form for its backend, such as `58;5;3`, is listed
+    /// with its parameters as the application wrote them, empty
     /// sub-parameters and all.
     ///
     /// Empty for an application that uses only what the emulator renders,
@@ -1215,6 +1265,13 @@ impl Screen {
     /// File=…`) is listed by its number, its first parameters and the start
     /// of its payload, not by the whole payload. Two that agree in what is
     /// kept are one entry.
+    ///
+    /// So is a `DCS`, `APC`, `PM` or `SOS` string that is no picture and no
+    /// question: a tmux passthrough is `^[Ptmux;…`, the older synchronized
+    /// update `^[P=1s`. A picture or a question is listed where the string
+    /// was cut short, by an ESC that starts another sequence, by CAN or by
+    /// SUB, since nothing carried it out then either. Control characters in
+    /// one are written out, as `^J`.
     ///
     /// ```no_run
     /// # fn main() -> termlens::Result<()> {
@@ -1420,9 +1477,18 @@ impl Screen {
     /// The retained history as text: one line per scrolled-off row, oldest
     /// first, trailing whitespace stripped, joined with `\n`.
     ///
-    /// Empty when nothing has scrolled. History is text only — a scrolled
-    /// row has no [`Style`] and no [`cell`](Self::cell) addressing, which
-    /// is what keeps a snapshot cheap enough to take on every wait.
+    /// Empty when nothing has scrolled. This is the text alone. A terminal
+    /// built with
+    /// [`scrollback_styles(true)`](crate::TerminalBuilder::scrollback_styles)
+    /// keeps the cells of a scrolled row too, and
+    /// [`scrollback_cell`](Self::scrollback_cell) gives each with its
+    /// [`Style`].
+    ///
+    /// A line scrolls off the main screen when a line feed or `CSI S`
+    /// moves the screen up past it, and also when the application deletes
+    /// it from the first row (`CSI H`, `CSI M`), as in xterm. Neither
+    /// happens where a scroll region leaves the first row out, or on the
+    /// alternate screen.
     ///
     /// Each row keeps the width it was captured at. A
     /// [`resize`](crate::Terminal::resize) does not reflow history, so
@@ -1477,7 +1543,8 @@ impl Screen {
     /// The grid is searched first, with [`find`](Self::find)'s semantics
     /// (NFC on both sides, trailing whitespace trimmed, real columns); then
     /// history, oldest row first, with the same folding. A history column is
-    /// a display column of the row **as it was captured**: history is not
+    /// a display column of the row **as it was captured**, the one `find`
+    /// gave the needle while the row was on screen: history is not
     /// reflowed, so it does not survive a narrowing resize, and it is not a
     /// grid coordinate — nothing here promises one. Multi-row needles are
     /// searched on the grid only.
@@ -1509,8 +1576,16 @@ impl Screen {
             let Some(byte_off) = folded.find(needle.as_str()) else {
                 continue;
             };
-            // The columns the grid gave the text before the match (#580).
-            let col = crate::width::columns(&folded[..byte_off]);
+            // The columns the grid gave the text before the match (#580),
+            // which end at the cell the match starts in: a zero-width
+            // character is in the cell of the last one before it that has a
+            // width, and `find` reports that cell on the screen (#965).
+            let mut before = &folded[..byte_off];
+            if needle.starts_with(|c| char_columns(c) == Some(0)) {
+                let owner = before.rfind(|c| char_columns(c).is_some_and(|width| width > 0));
+                before = &before[..owner.unwrap_or(0)];
+            }
+            let col = columns(before);
             return Some(Location::History {
                 row,
                 col: u16::try_from(col).unwrap_or(u16::MAX),
@@ -2487,7 +2562,8 @@ impl Screen {
 /// The pattern's literal text is folded to NFC as well, as a needle is, so
 /// `regex::escape` of decomposed text (the form macOS keeps file names in)
 /// matches it on screen. Only a run of characters written as themselves
-/// and matched one after another is folded, so the fold never changes
+/// and matched one after another is folded (under `(?x)`, across the white
+/// space and comments between them), so the fold never changes
 /// what the pattern means: a quantifier keeps the character it applies
 /// to (`e\u{301}?` is still `e` and an optional mark), and a class
 /// (`[e\u{301}]`) or a character written as an escape (`\u{301}`) is
@@ -2581,18 +2657,19 @@ impl Screen {
     }
 }
 
-/// `re` as a pattern over NFC-folded rows: itself when its pattern is NFC
-/// already, as every ASCII pattern is, or when folding its literal runs
-/// changes nothing, and otherwise a copy compiled from the pattern with
-/// those runs folded. The rows were folded and the pattern was not, so
-/// `regex::escape("cafe\u{301}")` never matched the `cafe\u{301}` that
-/// `contains` found on the same row (#847). A pattern that does not parse
+/// `re` as a pattern over NFC-folded rows: itself when folding its literal
+/// runs changes nothing, as in every ASCII pattern, and otherwise a copy
+/// compiled from the pattern with those runs folded. The rows were folded
+/// and the pattern was not, so `regex::escape("cafe\u{301}")` never matched
+/// the `cafe\u{301}` that `contains` found on the same row (#847). That the
+/// pattern's text is NFC does not say its runs are: under `(?x)` one goes on
+/// across white space and comments (#960). A pattern that does not parse
 /// with the default options, or whose fold does not compile, is used as
 /// written rather than refused.
 #[cfg(feature = "regex")]
 fn nfc_regex(re: &regex::Regex) -> std::borrow::Cow<'_, regex::Regex> {
     let pattern = re.as_str();
-    if pattern.is_ascii() || unicode_normalization::is_nfc(pattern) {
+    if pattern.is_ascii() {
         return std::borrow::Cow::Borrowed(re);
     }
     nfc_pattern(pattern)
@@ -3133,6 +3210,40 @@ mod tests {
         assert_eq!(s.find_match(&re), Some((0, 0, format!("{nfc} ok"))));
     }
 
+    /// Under `(?x)` a run of literals goes on across the white space and the
+    /// comments the match skips, so how the pattern is laid out does not say
+    /// whether a base and its mark fold. The text of such a pattern can be
+    /// in NFC while a run is not, and it was then used as written (#960).
+    #[cfg(feature = "regex")]
+    #[test]
+    fn a_pattern_folds_across_what_verbose_mode_skips() {
+        for (on, pattern) in [
+            ("caf\u{e9}", "(?x) cafe\u{301} # with a comment"),
+            ("caf\u{e9}", "(?x) caf e \u{301}"),
+            ("caf\u{e9}", "(?x) caf e # the base\n \u{301} # its accent"),
+            ("caf\u{e9}", "(?x: caf e \u{301} )"),
+            // Jamo compose, and are no marks.
+            ("\u{d55c}", "(?x) \u{1112} \u{1161} \u{11ab}"),
+            // These never compose, and change places.
+            ("q\u{353}\u{363}", "(?x) q \u{363} \u{353}"),
+        ] {
+            let s = screen(10, 1, &[&format!("{on} ok")]);
+            let re = regex::Regex::new(pattern).unwrap();
+            assert!(s.matches(&re), "{pattern:?}");
+            assert_eq!(s.find_match(&re), Some((0, 0, on.to_owned())));
+            assert_eq!(
+                s.mask_matches(&re, '#').row_text(0),
+                s.mask_matching(on, '#').row_text(0),
+                "{pattern:?}"
+            );
+        }
+        // White space before a quantifier is skipped as well, and what the
+        // quantifier applies to is still a run of its own.
+        let s = screen(10, 1, &["cafe ok"]);
+        let re = regex::Regex::new("(?x) caf e \u{301} ? \\ ok").unwrap();
+        assert_eq!(s.find_match(&re), Some((0, 0, "cafe ok".to_owned())));
+    }
+
     /// The fold keeps the pattern's structure. Folding its whole text moved
     /// a quantifier from a mark onto the letter NFC joined it to:
     /// `cafe\u{301}?` read as `caf\u{e9}?`, so it matched `caf` on a row
@@ -3581,11 +3692,11 @@ mod tests {
             Screen::from_parts(1, 1, 0, 0, true, cells, state).to_string()
         };
         let plain = render(None);
-        for ps in 0u8..=6 {
+        for style in 0..=DEFAULT_STEADY {
             assert_eq!(
-                render(Some(ps)),
+                render(Some(style)),
                 plain,
-                "DECSCUSR {ps} changed the rendering"
+                "cursor style {style} changed the rendering"
             );
         }
         // The same claim for the other fact this release captures.

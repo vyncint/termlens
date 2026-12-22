@@ -296,6 +296,32 @@ fn text_area_size_reports_the_real_grid() -> termlens::Result<()> {
     Ok(())
 }
 
+/// xterm reads a request by its first parameter and ignores the rest, and
+/// so does the responder: each of these got no reply (#957).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn a_request_with_a_parameter_too_many_is_answered() -> termlens::Result<()> {
+    let mut t = probe(&[
+        "--raw-mode",
+        "abc",
+        "--raw",
+        r"\e[6;1n\e[?6;1n\e[5;1n\e[?25;1$p\e[18;1t",
+        // ESC[1;4R  ESC[?1;4R  ESC[0n  ESC[?25;1$y  ESC[8;24;80t:
+        // 6 + 7 + 4 + 9 + 10 = 36 bytes.
+        "\ngot:",
+        "--read",
+        "36",
+        "--wait",
+    ])?;
+    t.wait_until(|s| s.contains("got:E[1;4RE[?1;4RE[0nE[?25;1$yE[8;24;80t"))?;
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 #[test]
 fn unanswerable_queries_turn_timeouts_into_diagnoses() {
     // CSI 14 t (pixel size) is recognized as a question termlens cannot
@@ -628,14 +654,16 @@ fn mode_reports_are_truthful() -> termlens::Result<()> {
         "--csi",
         "?2004h",
         // 2004 was just set -> `;1$y`; 1 (DECCKM) is untouched -> `;2$y`;
-        // 12 (cursor blink) is not tracked at all -> `;0$y`.
+        // 69 (left and right margins) is not tracked at all -> `;0$y`; 12
+        // (cursor blink) was set by the DECSCUSR -> `;1$y`; 7 (autowrap) is
+        // always on and cannot be reset -> `;3$y`.
         "--raw",
-        r"\e[?2004$p\e[?1$p\e[?12$p",
-        // The three replies are 11 + 8 + 9 = 28 bytes:
-        // ESC[?2004;1$y  ESC[?1;2$y  ESC[?12;0$y
+        r"\e[?2004$p\e[?1$p\e[?69$p\e[5 q\e[?12$p\e[?7l\e[?7$p",
+        // The five replies are 11 + 8 + 9 + 9 + 8 = 45 bytes:
+        // ESC[?2004;1$y  ESC[?1;2$y  ESC[?69;0$y  ESC[?12;1$y  ESC[?7;3$y
         "got:",
         "--read",
-        "28",
+        "45",
         " DONE",
         "--wait",
     ])?;
@@ -643,7 +671,12 @@ fn mode_reports_are_truthful() -> termlens::Result<()> {
     let row = t.screen().row_text(0);
     assert!(row.contains("E[?2004;1$y"), "2004 should be set: {row}");
     assert!(row.contains("E[?1;2$y"), "DECCKM should be reset: {row}");
-    assert!(row.contains("E[?12;0$y"), "12 is not tracked: {row}");
+    assert!(row.contains("E[?69;0$y"), "69 is not tracked: {row}");
+    assert!(row.contains("E[?12;1$y"), "the cursor blinks: {row}");
+    assert!(
+        row.contains("E[?7;3$y"),
+        "autowrap is permanently set: {row}"
+    );
 
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
@@ -687,7 +720,8 @@ fn ansi_decrqm_and_origin_mode_are_answered() -> termlens::Result<()> {
 }
 
 /// The families we recognize but cannot answer are now named in the
-/// timeout instead of hanging silently.
+/// timeout instead of hanging silently. XTGETXRES, which asks for the value
+/// of an X resource, was named nowhere (#934).
 #[test]
 #[cfg_attr(
     windows,
@@ -696,6 +730,7 @@ fn ansi_decrqm_and_origin_mode_are_answered() -> termlens::Result<()> {
 fn decrqss_and_palette_queries_are_named() {
     for (label, query, shape) in [
         ("DECRQSS", r"\eP$qm\e\\", "^[P$qm"),
+        ("XTGETXRES", r"\eP+Q616c74\e\\", "^[P+Q616c74"),
         ("OSC 4", r"\e]4;1;?\a", "^[]4;1;?"),
         ("XTVERSION", r"\e[>q", "^[[>q"),
     ] {
@@ -1054,7 +1089,8 @@ fn declared_graphics_support_reaches_the_probe() -> termlens::Result<()> {
     );
     sixel.send(Key::Enter)?;
 
-    // Kitty declared: the a=q probe is answered OK, echoing the id.
+    // Kitty declared: the a=q probe, as kitty's protocol gives it, is
+    // answered OK, echoing the id.
     let mut kitty = common::spawn_emit(
         Terminal::builder()
             .size(80, 6)
@@ -1063,7 +1099,7 @@ fn declared_graphics_support_reaches_the_probe() -> termlens::Result<()> {
         &[
             "--raw-mode",
             "--raw",
-            r"\e_Gi=7,a=q;\e\\",
+            r"\e_Gi=7,s=1,v=1,a=q,t=d,f=24;AAAA\e\\",
             "--read",
             "9",
             " DONE",
@@ -1127,6 +1163,82 @@ fn xtgettcap_answers_what_it_knows_and_declines_the_rest() -> termlens::Result<(
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())
+}
+
+/// A request for many capabilities is answered name by name, however long
+/// it is: the names came out of the first 128 bytes, so the ones after them
+/// got no reply, `kf17` was answered as `kf`, which nobody had asked for,
+/// and the timeout said nothing of it (#932).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn xtgettcap_answers_every_name_of_a_long_request() -> termlens::Result<()> {
+    let names: Vec<String> = std::iter::once("Co".to_owned())
+        .chain((1..=20).map(|n| format!("kf{n}")))
+        .map(|name| name.bytes().map(|b| format!("{b:02x}")).collect())
+        .collect();
+    assert_eq!(names.len(), 21);
+    // One reply a name: `Co` is 256, and no function key is known.
+    let replies: String = names
+        .iter()
+        .map(|name| match name.as_str() {
+            "436f" => format!(r"EP1+r{name}=323536E\"),
+            _ => format!(r"EP0+r{name}E\"),
+        })
+        .collect();
+    let mut t = common::spawn_emit(
+        Terminal::builder()
+            .size(400, 3)
+            .timeout(Duration::from_secs(10)),
+        &[
+            "--raw-mode",
+            "--raw",
+            &format!(r"\eP+q{}\e\\", names.join(";")),
+            "--read-quiet",
+            &replies.len().to_string(),
+            " DONE",
+            "--wait",
+        ],
+    )?;
+    t.wait_until(|s| s.contains("DONE"))?;
+    assert_eq!(t.screen().row_text(0).trim_end(), format!("{replies} DONE"));
+
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// The names of an XTGETTCAP request are kept up to a bound. Past it the
+/// whole ones are answered, and a program that waits for the rest is told
+/// about by the timeout, which names the request as cut (#932).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn a_cut_xtgettcap_request_is_named_in_the_timeout() {
+    // `Co` and one name of 5,000 digits. The reply to `Co` is 18 bytes, and
+    // the program waits for one more.
+    let request = format!(r"\eP+q436f;{}\e\\", "6b".repeat(2500));
+    let mut t = alive_then_blocked(
+        Terminal::builder()
+            .size(80, 6)
+            .timeout(Duration::from_millis(500)),
+        &["--raw-mode", "--raw", &request, "--read-hex", "19"],
+    );
+    let msg = expire_until_named(&["^[P+q436f;", "4096 bytes"], || {
+        t.wait_until(|s| s.contains("never"))
+            .unwrap_err()
+            .to_string()
+    });
+    assert!(
+        msg.contains("(^[P+q436f;6b6b6b6b6b6b6b6… (the names past 4096 bytes))"),
+        "the cut request is not named in: {msg}"
+    );
+    assert!(msg.contains("this is the cause"), "no diagnosis in: {msg}");
+    // Drop kills the blocked child.
 }
 
 /// `TN` reports whatever `TERM` the child was actually given, so an

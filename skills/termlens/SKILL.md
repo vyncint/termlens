@@ -497,8 +497,9 @@ mid-drag), `scroll(col, row, Scroll::Down)`, `resize(cols, rows)`,
 
 **Keys**: `Key::Char('j')`, `Enter`, `Esc`, `Tab`, `BackTab`, `Backspace`,
 `Delete`, `Insert`, `Up`/`Down`/`Left`/`Right`, `Home`/`End`,
-`PageUp`/`PageDown`, `F(1..=12)`, `Ctrl('c')`, `Alt('x')`; chords on any key:
-`Key::Right.ctrl()`, `Key::F(5).ctrl().shift()`.
+`PageUp`/`PageDown`, `F(1..=12)`, `Ctrl('c')`, `Alt('x')`; chords on the arrow,
+navigation and function keys: `Key::Right.ctrl()`, `Key::F(5).ctrl().shift()`
+(`.ctrl()`, `.alt()` and `.shift()` panic on any other key).
 
 **Screen** (immutable; every accessor reads one instant):
 

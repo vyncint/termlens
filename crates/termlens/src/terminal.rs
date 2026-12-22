@@ -23,7 +23,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtyPair, PtySize};
 
-use crate::emu::{Emulator, InputModes, KittyLoad, MouseEncoding, Query, Stop, Vt100Emulator};
+use crate::emu::{
+    Emulator, InputModes, KittyLoad, MouseEncoding, Query, Stop, Vt100Emulator, TERMCAP_NAMES_MAX,
+};
 use crate::error::{Error, Result};
 use crate::keys::Input;
 use crate::keys::{mouse_legacy, mouse_sgr, mouse_urxvt, mouse_utf8};
@@ -1347,7 +1349,7 @@ impl Recording {
 
     /// The recording as an [asciicast v2] document: a header line, then one
     /// output event per frame at its timestamp, each a full repaint —
-    /// clear, home, then the frame through [`Screen::to_ansi`], then the
+    /// home, clear, then the frame through [`Screen::to_ansi`], then the
     /// frame's cursor moved into place and shown or hidden as the test saw
     /// it — which is what the format expects and what `asciinema play` and
     /// `agg` render.
@@ -2023,16 +2025,11 @@ impl EmuState {
                         )
                         .into_bytes()
                     }
-                    // kitty's `handle_add_command` refuses an image over
-                    // 10000 pixels a side before it loads anything (#841).
-                    (Some(id), KittyLoad::TooLarge) => {
+                    (Some(id), KittyLoad::Refused(refusal)) => {
                         if *quiet >= 2 {
                             return None;
                         }
-                        format!(
-                            "\x1b_Gi={id};EINVAL:Image too large, width or height greater than 10000\x1b\\"
-                        )
-                        .into_bytes()
+                        format!("\x1b_Gi={id};{}\x1b\\", refusal.error()).into_bytes()
                     }
                     // No data loaded yet and no error: kitty says nothing
                     // (`finish_command_response` returns no reply), and a
@@ -2089,13 +2086,22 @@ impl EmuState {
                 let value = self.emu.ansi_mode_state(*mode).report_value();
                 format!("\x1b[{mode};{value}$y").into_bytes()
             }
-            Query::RequestTermcap { names, shape } => {
+            Query::RequestTermcap { names, cut, shape } => {
                 // The mode as of this query: processing stops at each query,
                 // so a DECCKM ahead of it in the same read is applied and
                 // one after it is not, as for DECRPM above.
                 let application_cursor = self.emu.input_modes().application_cursor;
                 match termcap_reply(names, &self.term_name, application_cursor) {
-                    Some(reply) => reply,
+                    Some(reply) => {
+                        if *cut {
+                            // The names past the bound get no reply, and an
+                            // application may wait for the last one's.
+                            self.note_unanswered(format!(
+                                "{shape}… (the names past {TERMCAP_NAMES_MAX} bytes)"
+                            ));
+                        }
+                        reply
+                    }
                     None => {
                         // Nothing in the request was even readable as a hex
                         // name, so there is no cap to answer or decline.
@@ -2650,9 +2656,10 @@ impl TerminalBuilder {
     /// Two limits hold and are not papered over: history is bounded by this
     /// length, so a longer run drops its oldest rows; and a
     /// [`resize`](Terminal::resize) does not reflow, so rows captured at one
-    /// width keep that width. History is text only — no styles, no cell
-    /// addressing — which is what keeps a snapshot cheap enough to take on
-    /// every wait.
+    /// width keep that width. History is kept as text, without styles or
+    /// cell addressing, unless
+    /// [`scrollback_styles(true)`](Self::scrollback_styles) asks for them;
+    /// what they cost is given there.
     #[must_use]
     pub fn scrollback(mut self, rows: usize) -> Self {
         self.scrollback = rows;
@@ -4659,6 +4666,10 @@ impl Terminal {
     /// drawing surface painting each crossed cell, a selection highlighting
     /// incrementally, a drag that has to cross a pane edge to register.
     ///
+    /// The motion reports name this button, or a lower-numbered one that
+    /// [`mouse_down`](Self::mouse_down) holds meanwhile, as those of
+    /// [`mouse_move`](Self::mouse_move) do.
+    ///
     /// What actually reaches the application depends on what it asked
     /// for, as always. Under button-event or any-event tracking
     /// (`?1002`/`?1003`) the motion reports are included; under plain
@@ -4717,9 +4728,18 @@ impl Terminal {
             // *along* the path: a drawing surface painting each crossed
             // cell, a selection highlighting incrementally, a drag that has
             // to cross a pane edge to register. A motion report is the
-            // button code plus 32.
+            // button code plus 32, and the button is the lowest-numbered one
+            // down, as `mouse_move` reports it: this one, or one a
+            // `mouse_down` still holds (#963).
+            let lowest = self.mouse_held.iter().fold(chord, |lowest, held| {
+                if held.button.code() < lowest.button.code() {
+                    *held
+                } else {
+                    lowest
+                }
+            });
             for (col, row) in cells_between(from, to) {
-                bytes.extend(self.mouse_report(&modes, chord.code() + 32, col, row, true)?);
+                bytes.extend(self.mouse_report(&modes, lowest.code() + 32, col, row, true)?);
             }
         }
         bytes.extend(self.mouse_report(&modes, chord.code(), to.0, to.1, false)?);
@@ -6538,15 +6558,21 @@ impl Terminal {
     /// on. The visible grid is not reflowed either: the backend clips or pads
     /// each row to the new width, which is the stale-frame trap above.
     ///
-    /// A change of *height* moves rows the way xterm does. A shorter screen
-    /// drops the rows below the cursor first, then pushes rows off the top
-    /// into history; a taller one pulls the newest history rows back onto
-    /// the grid, and they leave the history again, so no row is on record
-    /// twice. The screen moves down only by the rows the history holds, and
-    /// the rest of the new rows go below, so with
+    /// A change of *height* moves the main screen's rows the way xterm
+    /// does. A shorter screen drops the rows below the cursor first, then
+    /// pushes rows off the top into history; a taller one pulls the newest
+    /// history rows back onto the grid, and they leave the history again, so
+    /// no row is on record twice. The screen moves down only by the rows the
+    /// history holds, and the rest of the new rows go below, so with
     /// [`scrollback(0)`](crate::TerminalBuilder::scrollback) the text stays
-    /// at the top. On the alternate screen nothing moves into history at
-    /// all.
+    /// at the top. The alternate screen has no history: what a shorter one
+    /// drops at the top is gone, and a taller one grows below.
+    ///
+    /// The main screen does the same behind the alternate one, by the cursor
+    /// it was left with. So after a full-screen program has been resized and
+    /// has quit, the rows its smaller window took from the shell are in the
+    /// history. xterm drops them, and goes by the program's cursor: see
+    /// `docs/LIMITATIONS.md`.
     ///
     /// # After the child exits
     ///
@@ -8363,6 +8389,31 @@ mod tests {
             let mut state = kitty_responder();
             let query = kitty_query_of(Some(31), None, None, quiet, KittyLoad::Gone);
             assert_eq!(state.answer(&query).as_deref(), reply, "q={quiet}");
+        }
+    }
+
+    /// What kitty refuses on the escape alone is answered in kitty's words
+    /// (`handle_add_command` and `initialize_load_data`, #841, #940), and
+    /// only `q=2` silences an error.
+    #[test]
+    fn a_kitty_query_kitty_refuses_gets_its_error() {
+        use crate::emu::KittyRefusal::{Format, LargeFile, NoSize, TooLarge};
+        for (refusal, error) in [
+            (
+                TooLarge,
+                "Image too large, width or height greater than 10000",
+            ),
+            (NoSize, "Zero width/height not allowed"),
+            (LargeFile, "PNG data size too large"),
+            (Format(99), "Unknown image format: 99"),
+        ] {
+            let reply = format!("\x1b_Gi=31;EINVAL:{error}\x1b\\").into_bytes();
+            for (quiet, reply) in [(0, Some(&reply)), (1, Some(&reply)), (2, None)] {
+                let mut state = kitty_responder();
+                let load = KittyLoad::Refused(refusal);
+                let query = kitty_query_of(Some(31), None, None, quiet, load);
+                assert_eq!(state.answer(&query).as_ref(), reply, "q={quiet}");
+            }
         }
     }
 

@@ -13,28 +13,34 @@ edition = "2021"
 # Minimum supported Rust version. Checked by the `msrv` CI job, which reads
 # this field; bumping it is a minor (not patch) change per our SemVer policy.
 #
-# 1.85 is dictated by the default `insta` feature's tree (insta -> tempfile ->
-# getrandom 0.4). The core library itself only needs what portable-pty/vt100
-# need (~1.70); we declare what CI can actually verify with the lockfile.
+# The core library needs 1.85, since its backend, vt100 0.18.1, declares it.
+# So does the default `insta` feature's tree (insta -> tempfile -> getrandom
+# 0.4). We declare what CI can actually verify with the lockfile.
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/vyncint/termlens"
 authors = ["Vyncint Ng <vyncint@icloud.com>"]
 
+# Each requirement names the lowest version the library works with, not just
+# its series: Cargo keeps what a project's lock file has (#923).
+# .github/scripts/check-minimal-versions.sh builds with those versions.
 [workspace.dependencies]
 
 portable-pty = "0.9"
-vt100 = "0.18"
+vt100 = "0.18.1"
 thiserror = "2"
-unicode-width = "0.2"
+# The version is what vt100 asks for.
+unicode-width = "0.2.2"
 # Needle matching folds both sides to NFC. Terminals draw NFC and NFD
 # identically, so without this a test author's needle silently misses text
 # the application happened to normalize the other way — a false negative
-# invisible in the terminal, in the failure output, and in the diff.
-unicode-normalization = "0.1"
+# invisible in the terminal, in the failure output, and in the diff. 0.1.6
+# is the first with `is_nfc`, which the `regex` feature uses.
+unicode-normalization = "0.1.6"
 # Already in the tree transitively (portable-pty); used directly for one
-# kill(2) call behind Terminal::signal.
-libc = "0.2"
+# kill(2) call behind Terminal::signal. The version is what portable-pty's
+# nix asks for.
+libc = "0.2.153"
 # Already in the tree transitively (portable-pty); its safe `poll` tells the
 # writer thread on Linux when the terminal takes more input in.
 filedescriptor = "0.8.3"
@@ -49,8 +55,9 @@ regex = "1"
 # default features; regex turns on the Unicode tables it needs.
 regex-syntax = { version = "0.8", default-features = false }
 # The `serde` feature: a Screen as JSON, and back. `rc` because the grid and
-# the out-of-band state live behind `Arc`s so a snapshot stays cheap.
-serde = { version = "1", features = ["derive", "rc"] }
+# the out-of-band state live behind `Arc`s so a snapshot stays cheap. The
+# version is what insta asks for.
+serde = { version = "1.0.117", features = ["derive", "rc"] }
 serde_json = "1"
 
 # Dev / fixture dependencies.

@@ -105,7 +105,10 @@ jobs:
       # The docs and the agent skill are checked too: their relative links
       # resolve against the file, and three in docs/LIMITATIONS.md pointed at
       # docs/docs/… unseen while the gate resolved against the root (#384).
-      - run: .github/scripts/check-readme-links.sh README.md CONTRIBUTING.md .github/PULL_REQUEST_TEMPLATE.md docs/*.md skills/termlens/SKILL.md
+      # So is every other markdown file: the command's README is a crates.io
+      # page too, and was not given to the gate (#947). The link selftest
+      # fails when a file is missing here.
+      - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md
       # The screens of whatever failed, in the step summary (#251). The
       # suite dogfoods the action with the CLI from this tree.
       # The same inputs the READMEs tell a consumer to pass (#654): the
@@ -151,6 +154,13 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: .github/scripts/check-feature-isolation.sh
+      # The other end of what a consumer can have: the lowest version of
+      # each dependency the manifest allows. CI builds with Cargo.lock's and
+      # install.yml with the newest, so a requirement that let in a vt100
+      # termlens does not compile with went unseen (#923). The selftest
+      # proves the gate can fail.
+      - run: tools/minimal-versions-selftest/run.sh
+      - run: .github/scripts/check-minimal-versions.sh
       - run: cargo test -p termlens --no-default-features
       - run: cargo test -p termlens --no-default-features --features decode
       - run: cargo test -p termlens --no-default-features --features regex
@@ -255,7 +265,8 @@ jobs:
       # …and the gates-listed gate itself (#657): a gate under a `name:`,
       # in quotes or in a folded block was invisible to it, so each is
       # asserted to fail unlisted; and so is §1 drift it passed (#858), a
-      # dropped `-D warnings`, a wrong `+toolchain`, a gate CI stopped running.
+      # dropped `-D warnings`, a wrong `+toolchain`, a gate CI stopped
+      # running, and a job here that required-green does not need (#946).
       - run: tools/gates-listed-selftest/run.sh
       # …and the snippet gate's extraction (#657): a ```rust,no_run block
       # or one indented under a list item was never compiled. Extraction
@@ -263,12 +274,18 @@ jobs:
       - run: tools/snippet-gate-selftest/run.sh
       # …and the release-notes extraction (#658): a section copied without
       # the foot definitions it names showed v0.11.0's `[Unsupported]` in
-      # brackets on the GitHub Release.
+      # brackets on the GitHub Release. It runs release.yml's step that
+      # creates the release as well: a candidate is a pre-release (#967).
       - run: tools/release-notes-selftest/run.sh
       # …and the unsafe-count gate (#864): it counted lines holding
       # `unsafe {`, so an `unsafe impl` passed at the documented count and
       # two blocks on one line counted once. Python only, no toolchain.
       - run: tools/unsafe-gate-selftest/run.sh
+      # No script pipes into `grep -q` under pipefail: its SIGPIPE can read
+      # a match as no match, and the attribution gate let a long commit
+      # message through that way (#937).
+      - run: .github/scripts/check-grep-pipes.sh
+      - run: tools/grep-pipes-gate-selftest/run.sh
       # The emit fixture's documented steps against the ones it implements
       # (#318). It lives in this job because it needs no toolchain — it is
       # two greps and a `comm` — and the fixture is what almost every

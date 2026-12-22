@@ -30,7 +30,21 @@ CHANGELOG entry.
   fully-featured surface. History also outlives what clears a terminal's
   own: RIS and ED 3 (`CSI 3 J`, which `clear` sends, and its `CSI ? 3 J`
   and `CSI 3:1 J` spellings) empty a terminal's scrollback, and termlens
-  keeps the rows it had already retained.
+  keeps the rows it had already retained. A taller `resize` pulls back only
+  what the terminal still has, so nothing from before an ED 3, whichever
+  screen it was sent on (#954).
+- **A change of height moves each screen by its own cursor**, the one it
+  was left with, and the main screen's rows go to its history and come
+  back from it whether it is on display or behind the alternate screen.
+  xterm has one cursor for both screens, and saves and restores rows for
+  the screen on display alone, the alternate one included. A shorter
+  window there takes as many rows off the top of the hidden screen as off
+  the one on display, and keeps none of them. So after a full-screen
+  program has been resized to fewer rows and has quit, the shell's last
+  rows are on the main screen here and the ones above them in the history,
+  where xterm can show the first rows and have lost the last. That is by
+  choice: what xterm does loses text (#966). An alternate screen left by
+  `CSI ? 47 l` goes by its own cursor too.
 - A resize that pushes rows off the top of a screen, or pulls them back
   out of history, moves that screen's saved cursor with the text, so
   `ESC 8` returns to a different row than in xterm, which moves only the
@@ -93,7 +107,10 @@ CHANGELOG entry.
   plausible-looking wrong grid from a right one. An `OSC` is listed by the
   first 64 bytes of its content and at most its first sixteen parameters,
   ending in `…` where it was cut, so an iTerm2 inline image
-  (`OSC 1337 ; File=…`) is named there, not kept. ANSI-mode `DECRQM`
+  (`OSC 1337 ; File=…`) is named there, not kept. A `DCS`, `APC`, `PM` or
+  `SOS` string that is no picture and no question is listed the same way
+  (#934): a tmux passthrough as `^[Ptmux;…`, and the older synchronized
+  update, which completes no frame here, as `^[P=1s`. ANSI-mode `DECRQM`
   reports KAM, SRM and LNM as termlens carries them out, xterm's
   defaults (the keyboard unlocked, no local echo, a line feed without a
   carriage return), whatever the application set.
@@ -117,7 +134,8 @@ CHANGELOG entry.
 - **Autowrap cannot be turned off.** `CSI ? 7 l` (DECAWM reset) is not
   modelled: text past the right margin still wraps, and `unsupported()`
   names the sequence. `CSI ? 7 h`, which every ncurses program sends, asks
-  for what the emulator already does and is not named.
+  for what the emulator already does and is not named. `DECRQM` reports the
+  mode permanently set (`CSI ? 7 ; 3 $ y`, #959).
 - **A pending wrap is xterm's, but for five corners.** After a character
   in the last column, xterm keeps the cursor on that column with the wrap
   pending. `CUU`, `CUD`, `VPA`, `CUB`, `BS`, `ICH`, `DCH`, `RI`, a line
@@ -174,10 +192,21 @@ CHANGELOG entry.
   or in the middle of one, strands the second half, and so does a wide
   character whose right half lands on another's first half. The stranded
   half keeps all the attributes in force, where xterm keeps only the
-  colours. It shows in the styles only, never in the text: `東京`, `CR`,
-  `CSI 7 m`, `abc` gives `0: 0-3 reverse`, where xterm gives
-  `0: 0-2 reverse`. Catching it would mean reading the grid before every
-  character drawn.
+  colours: `東京`, `CR`, `CSI 7 m`, `abc` gives `0: 0-3 reverse`, where
+  xterm gives `0: 0-2 reverse`. The rows read the same but for one case.
+  When the right half of a wide character lands on one that ends a
+  wrapped row, the backend ends the row's soft wrap too: after
+  `abcdef東NEXT` on eight columns and `CSI 1;6 H`, `京`,
+  `Screen::row_wrapped(0)` is false and `Screen::logical_text` cuts the
+  line there, where xterm keeps it whole (#915). Catching either would
+  mean reading the grid before every character drawn.
+- **A character up to U+00FF inside an escape sequence is ignored.** One
+  above it, such as an ellipsis, ends the sequence with no effect, as in
+  xterm (#931). But xterm reads one from U+00A0 to U+00FF as the ASCII
+  character 128 below it, so `CSI 3 í` starts italics there (`í` stands for
+  `m`), and here still waits for its final byte. A combining mark leaves the
+  sequence open in both; xterm adds the mark to the character drawn before
+  the sequence, and termlens drops it.
 - **Tab stops are the application's to set.** `HTS` (`ESC H`), `TBC`
   (`CSI g`, `CSI 3 g`), `CHT` (`CSI I`) and `CBT` (`CSI Z`) all work, and a
   plain `\t` honours whatever stops are set rather than a fixed eight.
@@ -244,30 +273,37 @@ CHANGELOG entry.
   test, and a sixel `!n` repeat or a declared `65535x65535` would otherwise
   set the allocation directly. A sixel decodes with the background its
   header selects, as xterm and Windows Terminal draw it: with a background
-  select (`P2`) of 0 or 2, or none (`ESC P q`), the area its leading raster
-  attributes declare is filled with colour register 0 first, so a pixel no
-  sixel painted there decodes as that colour, opaque black unless the image
-  redefines it, and only `P2 = 1` leaves it transparent. A sixel without
+  select (`P2`) of 0 or 2, or none (`ESC P q`), the area declared by the
+  raster attributes before its first sixel is filled with colour register 0
+  first, so a pixel no sixel painted there decodes as that colour, opaque
+  black unless the image redefines it, and only `P2 = 1` leaves it
+  transparent. A sixel without
   raster attributes is filled nowhere, as in xterm, where Windows Terminal
   fills to the edge of the screen. A JSON screen saved by a release before
   0.11.11 did not record `P2`, and its sixels decode as `P2 = 0`. Every
   pixel, painted or filled, decodes in its register's colour as the data
   leaves it, as xterm draws it: a register redefined after painting
-  recolours what it painted. A colour definition xterm refuses (other
-  than five parameters, one left empty, a component out of range, or a
-  colour space other than HLS and RGB) leaves the register as it was and
-  drops the byte that ended it, as xterm does; one in HLS that xterm
-  accepts is reported unsupported rather than converted.
+  recolours what it painted. Malformed data is read as xterm's parser
+  reads it. A colour definition it refuses (other than five parameters,
+  one left empty, a component out of range, or a colour space other than
+  HLS and RGB) leaves the register as it was, and the byte at which xterm
+  finds the error is dropped; one in HLS that xterm accepts is reported
+  unsupported rather than converted.
 - **The cursor moves past an image as the declared terminal moves it**,
   and only as far as the escape says. A `Graphics::Kitty` terminal moves
   it for a placement whose size in cells is known: from `c=` and `r=`, or
   from the pixel size and `cell_size()` — for `a=p`, the pixel size of the
   newest transmission of that image id, or, for one that names its image
-  by number (`I=`) alone, of the newest transmission with that number. A
-  PNG (`f=100`) or an image whose transmission has left the payload log,
-  placed without `c=` and `r=`, or a placement that names neither an id
-  nor a number, does not move it. Whether kitty would have loaded the
-  image at all is not knowable here, so a placement is taken to succeed.
+  by number (`I=`) alone, of the newest transmission with that number.
+  The pixel size is what `s=` and `v=` say, for a PNG (`f=100`) too. kitty
+  reads a PNG's size from the file instead, so where the two differ the
+  cursor is not where kitty leaves it. A PNG sent without both, or an
+  image whose transmission has left the payload log, does not move it when
+  placed without `c=` and `r=`, and neither does a placement that names
+  neither an id nor a number. Nor does one of an image for which kitty
+  has no data: its last upload was refused for what its keys declare, was
+  dropped, or is still open. Whether kitty could load the data it did get
+  is not knowable here, so any other placement is taken to succeed.
   Past the bottom of a scroll region the protocol leaves the cursor's
   position open ("undefined, and up to implementations"), and termlens
   follows kitty 0.49: the region scrolls by as many rows as the image's
@@ -278,14 +314,20 @@ CHANGELOG entry.
   region then too, and termlens moves the cursor as line feeds would there,
   scrolling nothing. A
   `Graphics::Sixel` terminal with a `cell_size()` moves it to the image's
-  last text row, as xterm does with sixel scrolling on. No image scrolls
+  last text row, and scrolls as xterm does with sixel scrolling on: at each
+  `-` in the data until there is room for one text row more than the image
+  covers by then, and at the end until there is room for its last row. So
+  most images drawn at the bottom of the screen leave the row under them
+  free, and the text goes on a row above the bottom margin. A cursor below
+  the scroll region scrolls the region by the same rules and ends inside
+  it. An image that declares no height and paints nothing moves nothing,
+  where xterm moves the cursor up a row. No image scrolls
   the screen further than its height, which is kitty's cap: xterm goes on
   scrolling under a sixel that ends more than a screen below the bottom
   margin, pushing the blank rows under it into history. Sixel display mode
-  (`CSI ? 80 h`), xterm's extra scroll for a trailing `-` on the bottom row,
-  and its sixel-scrolls-right mode (`CSI ? 8452 h`) are not modelled. A
-  `Graphics::None` terminal, the default, moves nothing: it ignores both
-  escapes.
+  (`CSI ? 80 h`) and xterm's sixel-scrolls-right mode (`CSI ? 8452 h`) are
+  not modelled. A `Graphics::None` terminal, the default, moves nothing: it
+  ignores both escapes.
 - **The kitty capture follows kitty's `graphics.c` (0.49) only as far as the
   escapes decide it.** A delete frees an image here only by id — `d=I`, or
   `d=R` over a range of ids, without `p=` — so an `a=p` after one is not
@@ -312,7 +354,8 @@ CHANGELOG entry.
   by a sixel or a hard reset is undefined — "the client **must** finish
   sending all chunks for a single image before sending any other graphics
   related escape codes" — and termlens drops it: the chunks still to come
-  are a transmission of their own, and no reply to the upload is named.
+  are a transmission of their own, refused for naming no size, and no
+  reply to the upload is named.
   kitty 0.49 ignores the sixel and goes on with the upload, and after a
   reset its loader still names the image the reset removed, so it refuses
   the next transmission that carries its data. And chunks that break the protocol's rule that every chunk but
@@ -323,11 +366,15 @@ CHANGELOG entry.
   (#843), and an escape that parser refuses is no command: an unknown key
   (`e=`, kitty 0.50's feature query, among them), a flag value outside its
   set, a value with no digits or past `u32`, or anything but `,` or `;`
-  after a value (#841). So is a transmission or a query declaring more than
-  10000 pixels a side; the query gets kitty's `EINVAL`, but the
-  transmission's error, which kitty addresses to the command that started
-  its previous load, is not named. An animation frame (`a=f`) over that
-  size is not refused.
+  after a value (#841). A transmission or a query that kitty refuses for
+  what its keys declare is no image either, and the query gets kitty's
+  `EINVAL`: more than 10000 pixels a side; raw pixels (`f=24`, `f=32` or no
+  `f=`) with `s=` or `v=` missing or 0; an `f=` other than 24, 32 and 100;
+  and a PNG with an `S=` over 400,000,000 (#841, #940). Such a transmission
+  is named like one kitty would answer `OK`, unless `q=2` silenced the
+  error. Only one over 10000 pixels is not, since kitty addresses that
+  error to the command that started its previous load. An animation frame
+  (`a=f`) is refused for none of these.
 - **Hyperlinks are captured, not attributed to cells.** `links()` reports
   every `OSC 8` span with its target, its `id`, and the text it wrapped, so
   "did it link the right place?" is assertable — but a `Cell` does not carry
