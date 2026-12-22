@@ -563,13 +563,17 @@ fn drop_stops_a_hangup_ignoring_job_an_interactive_shell_started() -> termlens::
 /// A program that saves its state as its terminal closes: its hang-up
 /// handler takes 20 ms, and then writes a file named `saved`. It ignores a
 /// second hang-up meanwhile, the kernel's own as the session leader exits.
+/// Until then it waits with `wait`, which a signal ends at once: a shell
+/// runs a trap only when the command before is over, and the shortest
+/// `sleep` can take a macOS runner 180 ms, of the 200 that a drop gives.
 #[cfg(unix)]
 const SAVES_ON_HUP: &str = "trap 'trap \"\" HUP; sleep 0.02; echo state > saved; exit 0' HUP; \
-     echo up; while :; do sleep 0.01; done\n";
+     echo up; while :; do sleep 5 & wait; done\n";
 
-/// Whether the program saves its state after `hang_up`: once in five tries,
+/// Whether the program saves its state after `hang_up`: once in 25 tries,
 /// since on a machine too busy to run it the handler can need more than the
-/// 200 ms a drop gives it.
+/// 200 ms a drop gives it. Five in a row did on a macOS runner; so many
+/// outlast the tests beside this one.
 #[cfg(unix)]
 fn saves_on(
     dir: &std::path::Path,
@@ -578,7 +582,7 @@ fn saves_on(
 ) -> termlens::Result<bool> {
     let saved = dir.join("saved");
     std::fs::write(dir.join("app.sh"), SAVES_ON_HUP)?;
-    for _ in 0..5 {
+    for _ in 0..25 {
         let mut t = sh_in(dir, start)?;
         t.wait_until(|s| s.contains("up"))?;
         hang_up(t)?;
@@ -724,6 +728,43 @@ fn drop_after_wait_exit_signals_nothing() -> termlens::Result<()> {
         "helper {} was signalled after the reap",
         helper.pid
     );
+    Ok(())
+}
+
+/// A helper that keeps the terminal open costs `wait_exit` the half second
+/// it always gave one, whatever it does there: wait for input, print now and
+/// then, or print on and on, so that there is always more to read. The wait
+/// lasts longer only for output that was on its way at the exit (#921).
+#[cfg(unix)]
+#[test]
+fn a_helper_that_keeps_the_terminal_open_does_not_hold_wait_exit_up() -> termlens::Result<()> {
+    // Each ends once the terminal is gone and a read or a write fails.
+    for (does, helper) in [
+        ("waits for input", "read _ <&1"),
+        (
+            "prints now and then",
+            "n=0; while [ $n -lt 1500 ] && echo tick; do n=$((n + 1)); sleep 0.02; done",
+        ),
+        ("prints on and on", "exec yes"),
+    ] {
+        let script = format!("trap '' HUP; ({helper}) & echo last words; exit 0");
+        let mut t = Terminal::builder()
+            .timeout(Duration::from_secs(20))
+            .args(["-c", script.as_str()])
+            .spawn("sh")?;
+        let started = Instant::now();
+        assert!(t.wait_exit()?.success());
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(10),
+            "a helper that {does}: {took:?}"
+        );
+        let screen = t.screen();
+        assert!(
+            does == "prints on and on" || screen.full_text().contains("last words"),
+            "a helper that {does}: {screen}"
+        );
+    }
     Ok(())
 }
 
@@ -1120,4 +1161,28 @@ fn short_waits_after_the_exit_see_the_terminal_close() -> termlens::Result<()> {
         }
     }
     panic!("two seconds of short waits after the exit never saw the terminal close");
+}
+
+/// The end of the program ends a wait for quiet, whose quiet time can be
+/// far longer than the rest of the test. On Windows, where nothing but the
+/// exit says so, `wait_idle` and `wait_stable` slept through the whole quiet
+/// time before they looked for it (#950).
+#[test]
+fn an_exit_ends_a_wait_for_quiet_before_the_quiet_time_is_over() -> termlens::Result<()> {
+    let quiet = Duration::from_secs(20);
+    for wait in ["wait_idle", "wait_stable"] {
+        let mut t = common::spawn_emit(Terminal::builder(), &["done"])?;
+        let started = Instant::now();
+        if wait == "wait_idle" {
+            t.wait_idle_for(quiet, quiet * 2)?;
+        } else {
+            let screen = t.wait_stable_for(quiet, quiet * 2)?;
+            assert!(screen.contains("done"), "{screen}");
+        }
+        // The program ends at once, and Windows gives its output half a
+        // second more.
+        let took = started.elapsed();
+        assert!(took < quiet / 2, "{wait} took {took:?}");
+    }
+    Ok(())
 }

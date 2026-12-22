@@ -223,21 +223,51 @@ CHANGELOG entry.
   synchronized updates, and only the last 8 completed frames are retained;
   everything else waits with `wait_until`, under the three rules in
   [DESIGN.md](DESIGN.md) §2.
-- **`wait_stable` sees the picture as each read leaves it**, and so do
-  `snapshot_after` and `assert_screen_snapshot!`. While one waits, the
-  reader compares the picture at the end of every read with the one the
-  wait last looked at, so a picture that changes and changes back between
-  two of the wait's snapshots no longer reads as still (#899). A change
-  made and undone within one read is not seen: the bytes of a read are
-  applied together, so an application that draws a picture and its
-  replacement in one write, or faster than the reader takes them in,
-  shows it only the second, and so do bytes that arrive while the wait
-  takes a snapshot, which the reader takes in together once it is done.
-  At every read only the size, the cursor, the cursor's row and the last
-  rows a change was found in are compared; the whole picture is compared
-  only as often as a quarter of the reader's time allows, which at
-  300x300 in a debug build is about every 20 ms. So on a large grid a
-  change away from those rows that is undone sooner can be missed too.
+- **`wait_stable` judges by what the application leaves on display**, and
+  so do `snapshot_after` and `assert_screen_snapshot!`. While one waits, the
+  reader compares the picture with the one the wait last looked at whenever
+  more output comes, so one that changes and changes back between two of the
+  wait's snapshots does not read as still (#899). Another picture is a
+  change where the application paused, for 2 ms or for a reply. In the
+  middle of its output it may be the first part of a repaint of the same
+  screen, and counts only as time that screen was not there (#909). From
+  that follows what is not seen, and what does not settle, on Windows with
+  25 ms in place of the 2 ([Windows](#windows)):
+  - A change made and undone within one read is not seen: the bytes of a
+    read are applied together, and with them those of the next ones if there
+    was no pause in between, up to 8 KB. So an application that draws a
+    picture and its replacement in one write, in DEC 2026 frames or not,
+    shows only the second, with a recorder attached or without (#926). Two
+    pictures in turn faster than the reader follows can give it the same one
+    at the end of every read, and settle now and then: whole 80x24 screens
+    every few milliseconds, in a debug build on a machine with nothing to
+    spare.
+  - A picture shown for less than 2 ms between longer showings of another
+    is not a change: 1 ms of `A` and 49 ms of `B`, in turn, settle on `B`.
+    Nor is one that came and went while more than 16 KB of output from
+    before it was still to be applied.
+  - The picture returned may have been replaced by then, in output that the
+    reader had yet to apply: about 60 ms before at the most, in a debug
+    build beside an application that hardly pauses, and 2 in a release
+    build.
+  - An unchanging screen whose repaints keep the reader busy for more than
+    three tenths of the time may not settle: in a debug build, 200 KB every
+    50 ms (a 200x50 screen with a 24-bit colour for every cell), or a plain
+    300x100 screen every 16 ms.
+  - Nor does one repainted in pieces with 2 ms or more between them, or
+    with a question in the middle whose answer the application waits for,
+    where what a piece leaves differs from the whole, the cursor's place
+    included.
+  - Nor does one whose application begins its next DEC 2026 update before
+    it pauses, if another picture is on display for a moment between any two
+    of them, the cursor in another place included. The update that is open
+    then looks like one that is never ended.
+  - In the middle of output only the size, the cursor, the cursor's row and
+    the last rows a change was found in are always compared, and the whole
+    picture as often as a quarter of the reader's time allows, at 300x300 in
+    a debug build about every 20 ms. A change elsewhere that is undone
+    sooner, without a pause, can be missed.
+
   Where an application animates, wait on what it shows with `wait_until`,
   or on complete frames with `wait_frame`.
 - Some questions stay deliberately unanswered — kitty's `CSI ? u`, DECRQSS,
@@ -503,6 +533,18 @@ CHANGELOG entry.
   which is new at once — and the tests that pin it on Linux and macOS (the
   two timeouts, and a cursor hide or a query ahead of the repaint) are
   Windows-ignored for it.
+- **On Windows, `wait_stable` takes 25 ms without output for a pause**, and
+  so do `snapshot_after` and `assert_screen_snapshot!`, where 2 ms are one
+  on Linux and macOS. What arrives is what conhost draws, and it draws a
+  repaint in two goes or more, up to 24 ms apart (measured on
+  `windows-latest` and Windows Server 2022). An unchanging screen repainted
+  every 50 ms settles that way, and hardly ever did before, with every
+  first part taken for a change. The price is that a picture shown for 20
+  ms between longer showings of another is not a change either. A screen
+  repainted every 33 ms leaves no such pause and did not settle on an idle
+  machine, and DEC 2026 updates do not help, as ConPTY ends each before
+  what was drawn in it. Two pictures in turn faster than conhost draws can
+  settle: it shows either, by chance the same for a while.
 - **`termlens inspect` on Windows learns of an exit from the reap, not the
   terminal.** ConPTY never reports the terminal closing, so a program that
   has just exited ends inspect's wait by the silence window rather than an
@@ -526,7 +568,12 @@ CHANGELOG entry.
   the kernel has before the drop (SIGCHLD ignored), the group's id may be
   another process's. A helper still running in the group then runs on.
   Stop it before the program exits, or have it leave the group with
-  `setsid` if it is meant to outlive the terminal (#714). A program still
+  `setsid` if it is meant to outlive the terminal (#714). Its terminal does
+  not: the drop closes the PTY, as closing a terminal window does, so what
+  such a helper writes afterwards has to go elsewhere (#917). On macOS that
+  takes a test process with fewer than 1,024 files open, which is all its
+  `select(2)` can ask about: past that a dropped terminal such a helper
+  keeps open is closed as the helper writes or exits. A program still
   running at the drop is the other case: where SIGCHLD is ignored, the
   drop's hang-up ends it and the kernel reaps it at once, and the group is
   killed all the same, since a member still running keeps the group's id

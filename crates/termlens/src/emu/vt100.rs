@@ -717,9 +717,6 @@ impl Vt100Emulator {
     /// can observe the grid. No snapshot ever depends on parser state read
     /// later.
     fn capture_scrolled_rows(&mut self) {
-        if self.scrollback_len == 0 {
-            return;
-        }
         // The alternate screen's grid keeps no history, and every accessor
         // reads the grid on display: its length of zero is not the main
         // screen's history emptied. Reading it as that restarted the mark,
@@ -732,6 +729,12 @@ impl Vt100Emulator {
         }
         let evicted = self.parser.callbacks_mut().take_evicted();
         let len = self.parser.screen().scrollback_len();
+        // The rows dropped are the copied ones first. Any past those came
+        // and went since the last capture, more in one feed than the history
+        // has room for, so the copy only counts them: with `scrollback(0)`,
+        // every row (#955).
+        self.history
+            .pass_over(evicted.saturating_sub(self.captured));
 
         // The copy's newest `captured` rows are the history vt100 held at
         // the last capture. Rows only scroll *into* it at the back, and
@@ -2440,7 +2443,7 @@ impl Emulator for Vt100Emulator {
                     match sync {
                         Some(SyncEdge::Begin) => {
                             self.begin_frame();
-                            None
+                            Some(Stop::UpdateBegun)
                         }
                         Some(SyncEdge::End) => Some(Stop::FrameComplete(self.close_frame())),
                         None => None,
@@ -2631,7 +2634,7 @@ impl Emulator for Vt100Emulator {
                     // whole burst, and stamping per chunk would fold PTY
                     // scheduling into the measurement.
                     self.begin_frame();
-                    None
+                    Some(Stop::UpdateBegun)
                 }
             };
             // A carriage return the grid executes leaves no wrap pending,
@@ -2711,7 +2714,7 @@ impl Emulator for Vt100Emulator {
     fn snapshot(&self) -> Screen {
         let unsupported = self.parser.callbacks().shapes();
         let unsupported_overflow = self.parser.callbacks().overflow();
-        let visual_bells = self.parser.callbacks().visual_bells();
+        let (bells, visual_bells) = self.bells();
         let screen = self.parser.screen();
         let (rows, cols) = size(screen);
         let mut cells: Vec<Cell> = Vec::with_capacity(usize::from(rows) * usize::from(cols));
@@ -2754,7 +2757,7 @@ impl Emulator for Vt100Emulator {
             mouse: self.tracker.mouse_protocol(),
             mouse_modes: self.tracker.mouse_tracking(),
             clipboard: self.tracker.clipboard(),
-            bells: self.tracker.bells(),
+            bells,
             focus_events: self.tracker.focus_events(),
             cursor_style: self.tracker.cursor_style(),
             links: self.tracker.links(),
@@ -2820,10 +2823,18 @@ impl Emulator for Vt100Emulator {
         super::lookahead::frame_ends_ahead(bytes)
     }
 
-    fn keep_picture(&mut self, whole: bool) {
+    fn update_ends_in(&self, bytes: &[u8]) -> bool {
+        // The scan starts where a Begin leaves the tracker: in ground, with
+        // an update open.
+        !self.tracker.mid_sequence()
+            && self.tracker.in_sync_update()
+            && super::lookahead::update_ends_in(bytes)
+    }
+
+    fn keep_picture(&mut self) {
         self.kept = Some(Picture::keep(
             self.parser.screen(),
-            whole.then(|| self.shadow.screen()),
+            self.shadow.screen(),
             size(self.parser.screen()),
             self.picture_cursor(),
             &self.hot_rows,
@@ -2853,6 +2864,10 @@ impl Emulator for Vt100Emulator {
             self.hot_rows.truncate(HOT_ROWS);
         }
         change.is_some()
+    }
+
+    fn bells(&self) -> (u64, u64) {
+        (self.tracker.bells(), self.parser.callbacks().visual_bells())
     }
 
     fn printed(&self) -> u64 {
@@ -4115,28 +4130,37 @@ mod tests {
         assert!(!emu.mid_sequence());
     }
 
+    /// At the Begin with the screen a terminal goes on showing until the
+    /// End, and at the End with the complete frame, whatever follows either
+    /// in the same read.
     #[test]
-    fn process_stops_at_the_end_of_a_synchronized_update() {
+    fn process_stops_at_both_ends_of_a_synchronized_update() {
         let mut emu = Vt100Emulator::new(4, 10, 0, crate::graphics::DEFAULT_CAPTURE, false);
-        let stream = b"\x1b[?2026hframe1\x1b[?2026lnext";
+        let stream = b"old\r\x1b[?2026hframe1\x1b[?2026lnext";
 
-        let first = emu.process(stream);
+        let begun = emu.process(stream);
+        assert_eq!(begun.stop, Some(Stop::UpdateBegun));
+        assert_eq!(&stream[..begun.consumed], b"old\r\x1b[?2026h" as &[u8]);
+        assert_eq!(emu.snapshot().text(), "old\n\n\n");
+        assert!(emu.in_sync_update());
+
+        let rest = &stream[begun.consumed..];
+        assert!(emu.update_ends_in(rest));
+        let ended = emu.process(rest);
         assert!(
-            matches!(first.stop, Some(Stop::FrameComplete(_))),
+            matches!(ended.stop, Some(Stop::FrameComplete(_))),
             "stop: {:?}",
-            first.stop
+            ended.stop
         );
         // Everything through the ESU is consumed; "next" is not.
-        assert_eq!(
-            &stream[..first.consumed],
-            b"\x1b[?2026hframe1\x1b[?2026l" as &[u8]
-        );
+        assert_eq!(&rest[..ended.consumed], b"frame1\x1b[?2026l" as &[u8]);
         // The screen at the stop is the complete frame, untouched by "next".
         assert_eq!(emu.snapshot().text(), "frame1\n\n\n");
         assert!(!emu.in_sync_update());
 
-        let rest = emu.process(&stream[first.consumed..]);
-        assert!(rest.stop.is_none());
+        let rest = &rest[ended.consumed..];
+        assert!(!emu.update_ends_in(rest), "no update is open");
+        assert!(emu.process(rest).stop.is_none());
         assert!(emu.snapshot().contains("frame1next"));
     }
 
@@ -5077,6 +5101,96 @@ mod tests {
         assert_eq!(s.scrollback_text(), "");
         // full_text is then just the visible screen.
         assert_eq!(s.full_text(), s.text());
+    }
+
+    /// Every row off the top of the main screen is counted, whatever the
+    /// history kept, and one that a taller screen pulls back is not (#955).
+    /// The stream says how many there are: its rows end at the cursor, so
+    /// the ones above the screen are its line feeds less the cursor's row.
+    ///
+    /// `ED 3` and RIS take no row from the count: such a row did scroll off,
+    /// and the history keeps it through both. What the alternate screen
+    /// scrolls off is not in it, since no history is kept of that.
+    #[test]
+    fn every_row_off_the_top_is_counted_whether_the_history_kept_it_or_not() {
+        let mut seed: u64 = 0x0955_5eed;
+        let mut next = move |n: u16| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u16::try_from((seed >> 33) % u64::from(n)).unwrap()
+        };
+        for scrollback in [0, 1, 5, 300, 1000] {
+            for case in 0..20 {
+                let capture = crate::graphics::DEFAULT_CAPTURE;
+                let mut emu = Vt100Emulator::new(4, 8, scrollback, capture, case % 2 == 1);
+                let mut rows = 4;
+                // The line feeds since the last RIS, and the rows off by then.
+                let (mut fed, mut before) = (0, 0);
+                let mut steps = Vec::new();
+                for _ in 0..40 {
+                    let (n, bytewise) = (1 + next(9), next(2) == 0);
+                    let mut feed = |bytes: &str| {
+                        for piece in bytes.as_bytes().chunks(if bytewise { 1 } else { 9999 }) {
+                            feed_all(&mut emu, piece);
+                        }
+                    };
+                    let step = match next(9) {
+                        0..=2 => {
+                            feed(&"x\r\n".repeat(n.into()));
+                            fed += u64::from(n);
+                            "lines"
+                        }
+                        3 => {
+                            feed(&"x\r\n".repeat(700));
+                            fed += 700;
+                            "700 lines"
+                        }
+                        4 => {
+                            // Up from under a cursor that stays.
+                            feed(&format!("\x1b[{n}S"));
+                            fed += u64::from(n.min(rows));
+                            "SU"
+                        }
+                        5 => {
+                            feed("\x1b[3J");
+                            feed("\x1b[?1049halt\n\n\n\n\n\n\n\n\n\x1b[3J\x1b[?1049l");
+                            "ED 3"
+                        }
+                        6 => {
+                            feed(["", "\x1b[?1049h\n\n\n\n\n\n\n\n\n"][usize::from(n % 2)]);
+                            before = emu.snapshot().rows_scrolled_off();
+                            fed = 0;
+                            feed_all(&mut emu, b"\x1bc");
+                            "RIS"
+                        }
+                        7 => {
+                            rows = 1 + n;
+                            emu.set_size(rows, 8);
+                            "resize"
+                        }
+                        _ => {
+                            // Behind the alternate screen, and inside a
+                            // sequence there, where vt100 alone resizes the
+                            // main one, which is as xterm does if shorter.
+                            let inside = 1 + n < rows && bytewise;
+                            let (open, close) = [("", ""), ("\x1b[", "m")][usize::from(inside)];
+                            feed_all(&mut emu, format!("\x1b[?1049h{open}").as_bytes());
+                            rows = 1 + n;
+                            emu.set_size(rows, 8);
+                            feed_all(&mut emu, format!("{close}\x1b[?1049l").as_bytes());
+                            "resize behind the alternate screen"
+                        }
+                    };
+                    steps.push((step, n, bytewise));
+                    let s = emu.snapshot();
+                    let expected = before + fed - u64::from(s.cursor().0);
+                    let at = format!("scrollback({scrollback}) after {steps:?}");
+                    assert_eq!(s.rows_scrolled_off(), expected, "{at}");
+                    assert!(s.scrollback_rows() as u64 <= expected, "{at}");
+                }
+            }
+        }
     }
 
     #[test]

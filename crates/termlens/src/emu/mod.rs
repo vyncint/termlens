@@ -38,6 +38,9 @@ pub(crate) enum Stop {
     /// A synchronized update ended (DEC 2026 ESU): the screen at this
     /// instant is a complete frame, and the span is what it cost.
     FrameComplete(FrameSpan),
+    /// A synchronized update began (DEC 2026 BSU): until it ends a terminal
+    /// goes on showing the screen as it is at this instant.
+    UpdateBegun,
     /// The application asked the terminal a question; the screen state
     /// (cursor, size) is exactly as of the query.
     Query(Query),
@@ -125,8 +128,8 @@ impl ModeState {
 /// A VT emulator: consumes raw PTY bytes, maintains a screen grid.
 pub(crate) trait Emulator: Send {
     /// Feed raw bytes from the PTY into the emulator. Stops early — with
-    /// `consumed < bytes.len()` — when a synchronized update ends or the
-    /// application issues a query, so the caller can act on the exact
+    /// `consumed < bytes.len()` — when a synchronized update begins or ends
+    /// or the application issues a query, so the caller can act on the exact
     /// screen state at that instant before feeding the rest.
     fn process(&mut self, bytes: &[u8]) -> Processed;
 
@@ -185,17 +188,24 @@ pub(crate) trait Emulator: Send {
         0
     }
 
+    /// Whether feeding `bytes` would end the DEC 2026 update that is open,
+    /// completing its frame or, by a hard reset, dropping it, read without
+    /// feeding them. Asked where processing stopped at a
+    /// Begin, about the rest of the read: the screen that update hides need
+    /// not be kept if it ends before anybody can look. `false` is always a
+    /// right answer; `true` for an update that does not end never is.
+    fn update_ends_in(&self, _bytes: &[u8]) -> bool {
+        false
+    }
+
     /// Keep a copy of the picture on display now, what
     /// `Screen::same_picture` compares (every cell's text, width and style,
     /// the cursor and the size), for
     /// [`picture_changed`](Self::picture_changed) to compare the live one
     /// with (#899). Replaces the copy kept before. A stillness wait keeps
-    /// one of the picture each look found, when it goes on waiting: far
-    /// cheaper than the snapshot it took there. With `whole` every row is
-    /// copied here; without it, only what the cheap comparison reads, and
-    /// every row by the first whole
-    /// [`picture_changed`](Self::picture_changed).
-    fn keep_picture(&mut self, whole: bool);
+    /// one of the picture a look found, when it goes on waiting: far cheaper
+    /// than the snapshot it took there.
+    fn keep_picture(&mut self);
 
     /// Drop the copy [`keep_picture`](Self::keep_picture) kept, and forget
     /// where changes were found.
@@ -209,11 +219,12 @@ pub(crate) trait Emulator: Send {
     /// compared, cheaply: the cursor's row when the copy was kept, and the
     /// last rows a difference was found in, which later copies watch too.
     /// With it, every row is, up to the first that differs, which costs
-    /// about what copying every row does when none does. After a
-    /// [`keep_picture`](Self::keep_picture) without `whole`, the first one
-    /// that the cheap comparison finds nothing in copies every row instead,
-    /// and finds no change.
+    /// about what copying every row does when none does.
     fn picture_changed(&mut self, whole: bool) -> bool;
+
+    /// How often the application has rung the bell, and flashed the screen
+    /// (`ESC g`), so far: the counts a snapshot carries, without one.
+    fn bells(&self) -> (u64, u64);
 
     /// How many printable characters the stream has written to the grid,
     /// ever: never reset, so two readings tell whether anything was drawn

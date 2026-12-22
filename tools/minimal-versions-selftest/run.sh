@@ -61,6 +61,10 @@ case_ "one below what another dependency asks for fails" fail \
 case_ "a dev-dependency is not held to it" pass \
   "lowest: unicode-normalization 0.1.6, vt100 0.18.1" 0.1.6 \
   'vt100 = "0.18.1"' '[dev-dependencies]' 'unicode-width = "0.2"'
+case_ "one declared for two targets is pinned once, to the higher" pass \
+  "lowest: unicode-normalization 0.1.6, unicode-width 0.2.2" 0.1.6 \
+  "[target.'cfg(unix)'.dependencies]" 'unicode-width = "0.2.2"' \
+  "[target.'cfg(windows)'.dependencies]" 'unicode-width = "0.2.0"'
 case_ "one the gate cannot read fails" fail \
   'whose lowest version this script cannot tell' '>=0.1.6, <0.2'
 

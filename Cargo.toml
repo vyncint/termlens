@@ -37,12 +37,14 @@ unicode-width = "0.2.2"
 # invisible in the terminal, in the failure output, and in the diff. 0.1.6
 # is the first with `is_nfc`, which the `regex` feature uses.
 unicode-normalization = "0.1.6"
-# Already in the tree transitively (portable-pty); used directly for one
-# kill(2) call behind Terminal::signal. The version is what portable-pty's
-# nix asks for.
+# Already in the tree transitively (portable-pty); used directly for what
+# neither it nor std has: signals to the program's process group, the terminal
+# driver's settings and queues, and who holds the terminal. The version is
+# what portable-pty's nix asks for.
 libc = "0.2.153"
-# Already in the tree transitively (portable-pty); its safe `poll` tells the
-# writer thread on Linux when the terminal takes more input in.
+# The PTY layer's own `poll(2)`, already in the tree with it. The reader
+# thread waits for output with it, so that a drop can end the wait, and on
+# Linux the writer thread for the terminal to take more input in.
 filedescriptor = "0.8.3"
 # zlib, for the `decode` feature: kitty transmits `o=z` compressed, so an
 # image cannot be read back off the wire without inflating it first.

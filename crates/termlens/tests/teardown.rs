@@ -1,14 +1,15 @@
-//! Teardown of a terminal whose application left its input unread.
+//! Teardown of a terminal whose application left its input unread, and of
+//! one whose helper keeps the PTY.
 //!
-//! A binary of its own, because the failure it guards against is a `drop`
-//! that never returns while holding the process-wide PTY lock: every other
-//! spawn and every reader thread in the binary would wait on it, and a
+//! A binary of its own, because the failure the first guards against is a
+//! `drop` that never returns while holding the process-wide PTY lock: every
+//! other spawn and every reader thread in the binary would wait on it, and a
 //! regression must fail this file, not stall whichever test drew the lock
-//! next (#628).
+//! next (#628). Both count what the whole process holds, so they take turns.
 
 #![cfg(unix)]
 
-use std::sync::{mpsc, Mutex, PoisonError};
+use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -16,12 +17,15 @@ use termlens::{Error, Key, Signal, Terminal};
 
 mod common;
 
-/// Held by each test here: they count what the whole process holds.
-static ALONE: Mutex<()> = Mutex::new(());
-
 /// Long enough for a loaded runner, short enough that a hang reads as a
 /// failure here and not as the CI job's own limit.
 const WATCHDOG: Duration = Duration::from_secs(30);
+
+/// This file's tests run one at a time.
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Run `work` on a thread of its own and fail, naming `what`, if it has not
 /// finished by [`WATCHDOG`]. The hung thread is left behind: the harness
@@ -57,23 +61,34 @@ fn full_input_queue() -> termlens::Result<Terminal> {
     Ok(t)
 }
 
-/// Wait until this process holds no PTY master. The writer thread's own
-/// write was asleep on the full queue too, and kept its duplicate of the
-/// master, and with it the PTY, open for the life of the process; it ends
-/// once teardown has emptied the queue. Its end is asynchronous, so this
-/// polls the descriptor table for the one fact it can see, and the
-/// watchdog bounds it. Linux only, where `/proc` names a master.
+/// How many PTY masters this process holds, and how many of the threads
+/// termlens starts it runs, which it names. Linux only, where `/proc` says
+/// both.
 #[cfg(target_os = "linux")]
-fn masters_all_close() {
-    let masters = || {
-        std::fs::read_dir("/proc/self/fd")
-            .expect("/proc/self/fd lists")
-            .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
-            .filter(|target| target.to_string_lossy().ends_with("ptmx"))
-            .count()
-    };
-    while masters() > 0 {
-        thread::yield_now();
+fn held() -> (usize, usize) {
+    let masters = std::fs::read_dir("/proc/self/fd")
+        .expect("/proc/self/fd lists")
+        .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+        .filter(|target| target.to_string_lossy().ends_with("ptmx"))
+        .count();
+    let threads = std::fs::read_dir("/proc/self/task")
+        .expect("/proc/self/task lists")
+        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+        .filter(|name| name.starts_with("termlens-"))
+        .count();
+    (masters, threads)
+}
+
+/// Wait until this process holds no PTY master and runs no thread of
+/// termlens's. The writer thread's own write was asleep on the full queue
+/// too, and kept its duplicate of the master, and with it the PTY, open for
+/// the life of the process; it ends once teardown has emptied the queue.
+/// The end of either thread is asynchronous, so this polls for the facts it
+/// can see, and the watchdog bounds it.
+#[cfg(target_os = "linux")]
+fn nothing_is_held() {
+    while held() != (0, 0) {
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -84,7 +99,7 @@ fn masters_all_close() {
 /// the drop, and the child still running when the drop stops it.
 #[test]
 fn a_terminal_whose_input_queue_is_full_drops_and_releases_the_lock() -> termlens::Result<()> {
-    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let _turn = one_at_a_time();
     // The fixture is built before the watchdog starts counting.
     let _ = common::fixture_bin("emit");
     for exited_first in [true, false] {
@@ -96,7 +111,7 @@ fn a_terminal_whose_input_queue_is_full_drops_and_releases_the_lock() -> termlen
         }
         within_watchdog("dropping the terminal", move || drop(t));
         #[cfg(target_os = "linux")]
-        within_watchdog("the PTY closing", masters_all_close);
+        within_watchdog("the PTY closing", nothing_is_held);
         within_watchdog("a spawn after the drop", || -> termlens::Result<()> {
             let mut next = common::spawn_emit(
                 Terminal::builder().timeout(Duration::from_secs(10)),
@@ -119,7 +134,7 @@ fn a_terminal_whose_input_queue_is_full_drops_and_releases_the_lock() -> termlen
 #[cfg(target_os = "linux")]
 #[test]
 fn the_writer_thread_ends_while_a_helper_holds_the_terminal() -> termlens::Result<()> {
-    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let _turn = one_at_a_time();
     // As the kernel keeps the name: its first 15 bytes.
     let writers = || {
         std::fs::read_dir("/proc/self/task")
@@ -150,6 +165,75 @@ fn the_writer_thread_ends_while_a_helper_holds_the_terminal() -> termlens::Resul
             "the writer thread outlives the terminal for as long as the helper does"
         );
         thread::yield_now();
+    }
+    Ok(())
+}
+
+/// A process a test started and must not leave behind.
+#[cfg(target_os = "linux")]
+struct Helper(String);
+
+#[cfg(target_os = "linux")]
+impl Helper {
+    fn signal(&self, signal: &str) -> bool {
+        std::process::Command::new("kill")
+            .args([signal, &self.0])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("kill runs")
+            .success()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Helper {
+    fn drop(&mut self) {
+        self.signal("-KILL");
+    }
+}
+
+/// A dropped terminal keeps no thread and no descriptor, whoever still has
+/// its PTY open (#917). A helper that is to outlive the terminal leaves the
+/// program's group with `setsid`, and one that keeps its terminal kept the
+/// reader asleep in `read(2)`, unless echo was on: the newline teardown
+/// writes was echoed then, and woke it. One that writes on kept it reading,
+/// a core's worth, for a screen nobody holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dropped_terminal_holds_nothing_while_a_helper_has_its_pty_open() -> termlens::Result<()> {
+    let _turn = one_at_a_time();
+    for (what, stty, helper) in [
+        ("asleep, with echo off", "stty -echo", "exec sleep 300"),
+        ("asleep, with echo on", ":", "exec sleep 300"),
+        ("writing", "stty -echo", "read _; exec yes"),
+    ] {
+        let mut t = Terminal::builder()
+            .timeout(Duration::from_secs(10))
+            .args([
+                "-c",
+                &format!("{stty}; setsid sh -c 'echo \"pid $$.\"; {helper}' & sleep 300"),
+            ])
+            .spawn("sh")?;
+        t.wait_until(|s| s.row_text(0).trim_end().ends_with('.'))?;
+        let row = t.screen().row_text(0);
+        let pid = row.trim_end().trim_start_matches("pid ");
+        let helper = Helper(pid.trim_end_matches('.').to_owned());
+        if what == "writing" {
+            t.send(Key::Enter)?;
+            t.wait_until(|s| s.row_text(5).starts_with('y'))?;
+        }
+        assert!(helper.signal("-0"), "the helper runs: {row:?}");
+
+        drop(t);
+        within_watchdog(
+            &format!("the PTY closing, the helper {what}"),
+            nothing_is_held,
+        );
+        // It is the drop that ended them, then, and not the helper. The one
+        // that writes is hung up on by the close.
+        if what != "writing" {
+            assert!(helper.signal("-0"), "{what}: the helper outlives the drop");
+        }
     }
     Ok(())
 }

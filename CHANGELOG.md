@@ -146,12 +146,14 @@ reads that marker.
   spaced by their cost on a large grid, so a spinner drawing a frame
   every 20 ms settled at 300x300 in a debug build in every run measured,
   and two pictures drawn in turn could settle at any size. While one
-  waits, the reader now compares the picture each read leaves with the
-  one the wait last looked at, and a difference counts as a change; a
-  repaint of the same picture still settles. A wait that settled on such
-  a screen now times out saying the screen did not hold still: wait on
-  what the application shows with `wait_until`, or on frames with
-  `wait_frame`. (#899)
+  waits, the reader now compares what is on display with the picture the
+  wait last looked at. Another one that the application left there, pausing
+  for 2 ms (25 ms on Windows) or for a reply, is a change; one in the
+  middle of its output may be the first part of a repaint, so an unchanging
+  screen still settles, however many reads a repaint of it takes. A wait
+  that settled on such a screen now times out saying the screen did not
+  hold still: wait on what the application shows with `wait_until`, or on
+  frames with `wait_frame`. (#899, #909, #926, #943)
 - `signal` fails with `Error::Input` for a program that has already
   exited, as it did once `wait_exit` had returned, and as `send` and
   `resize` do. It said `Ok` and did nothing, so a test of a clean shutdown
@@ -309,6 +311,39 @@ reads that marker.
   `find` gives it on the screen. It gave the column after that cell. A test
   that pins such a history column should expect the one the needle had on
   the screen. (#965)
+- Dropping a `Terminal` closes its PTY whoever still has it open. A helper
+  that left the program's process group with `setsid`, as the docs tell one
+  that must outlive the terminal to, and kept the terminal as its input or
+  output, kept the dropped terminal's two threads and two descriptors too,
+  for as long as it ran, wherever the application had turned echo off; one
+  that wrote on kept a core busy as well. The PTY is now closed within 50 ms
+  of the drop, or once termlens is through with what was written by then: the
+  helper's reads end and its writes fail with `EIO`, as they did with echo on.
+  A test whose helper writes to the terminal after the drop should have it
+  write to a file. (#917)
+- A recording counts the scrolled-off rows that only its frames still
+  hold against `record_budget`, each once, as the cells that take as much
+  memory: two or three for 80 columns of text, and the row's width
+  besides with `scrollback_styles`. Every frame keeps the scrollback as
+  it was, so the recording of an application that scrolls kept each row
+  the terminal had dropped since, whatever the budget. With 200 lines
+  scrolled before each of 400 updates at 80x24 and styles retained, it
+  took 588 MB, and now takes 231 MB, as it does after 1,000. The oldest
+  frames are dropped for it, and `Recording::dropped()` counts them: at
+  that rate the default budget has room for about 800 frames, or 110 with
+  styles, where it had for 1,041. A recording with no more rows scrolled
+  off than `scrollback` keeps holds the frames it did. A test that
+  expects every frame of a longer one should give `record_budget` more.
+  (#922)
+- The note in a failed wait's error gives the number of rows that have
+  scrolled off the top, also where the history did not keep them all, and
+  says how many it kept. It gave the number kept as the number scrolled
+  off, and sent its reader to `full_text()` for text that is not there:
+  after 500 lines on five rows with `scrollback(10)`, 10 rows rather than
+  496. With `scrollback(0)` it was missing. It now names
+  `TerminalBuilder::scrollback` as what to raise in both cases. A test
+  that matched the note with a full history should expect the larger
+  number, and one with `scrollback(0)` the note. (#955)
 
 ### Fixed
 
@@ -363,6 +398,33 @@ reads that marker.
   wait could be offered; with a recorder attached it still builds
   every one. `screen()` during such a flood waited 4.4 s at the median
   and now waits 0.37 s. (#900)
+- `wait_exit` returns once the screen shows all that the program wrote. It
+  gave the PTY half a second after the exit to reach its end, and where
+  termlens was further behind than that, as with many frames on a large grid
+  in a debug build, the screen after it was one from before the end, and
+  nothing said so. It can take longer now, up to its timeout, and where that
+  cuts it short the next call waits for the rest. A helper that keeps the
+  terminal open costs it half a second, as before. One that writes without a
+  pause costs it as long as termlens takes over what a terminal holds of
+  that, if this is longer. On Windows the other waits no longer take the
+  terminal for closed either while output written before the exit is on its
+  way to the screen. (#921)
+- On Windows `wait_idle` and `wait_stable` notice that the program has
+  exited half a second after it did, as the other waits do. They looked for
+  it only once their quiet time was over, so with one longer than half a
+  second they returned late, or timed out where they return `Ok` on Unix.
+  (#950)
+- On Windows `wait_stable`, `snapshot_after` and
+  `assert_screen_snapshot!` settle on an unchanging screen that the
+  application repaints every 50 ms. conhost draws a repaint in two goes,
+  up to 24 ms apart, and with every first part taken for a change they
+  timed out in 59 of 60 runs on an idle machine. A pause of the
+  application is 25 ms there (LIMITATIONS). (#909)
+- A `wait_frame` that times out counts as gone "before a wait could see
+  them" only the frames that no wait was offered. After a wait that timed
+  out itself the next one counted every frame since the last one returned
+  that the ring no longer holds, those included that the first was offered
+  and turned down. (#953)
 - A send to an application that reads its input, slowly, no longer
   fails saying the application "is not reading its input". The writer
   handed a send to `write(2)` in one piece, which says nothing until all
@@ -384,16 +446,19 @@ reads that marker.
   `resize` took 605 ms and a `record` 588 ms, and they now take 0.14 ms
   and 4 µs. (#907)
 - `wait_stable`, `snapshot_after` and `assert_screen_snapshot!` settle on
-  an application that repaints one picture in DEC 2026 updates without a
-  pause. Such output is inside an update at almost every read, and the
-  wait settled only where it found the stream between two, so it timed out
-  saying the application was inside an unfinished update, at 80x24 in a
-  debug build in every run measured. Inside an update a terminal shows the
-  last frame, so an update begun in the last read, which completed a frame
-  of the picture that held still, no longer holds the wait once a later
-  read has done the same, and the screen returned shows that frame's
-  picture. An update left open, never ended or drawn across several reads,
-  is waited for as before. (#907)
+  an application that repaints one picture in DEC 2026 updates, without a
+  pause between them or with so much in each that one takes several reads.
+  Such output is inside an update at almost every look, and the wait
+  settled only where it found the stream between two, judging by the
+  half-painted grid, so it timed out saying the application was inside an
+  unfinished update: in a debug build at 80x24 without a pause in every run
+  measured, and at 120x200 with sixty updates a second in most.
+  A terminal shows the screen from before an update until it ends, so that
+  is now the picture the wait judges and returns. An update begun before
+  that has held still for `quiet`, and never ended, is still waited for, and
+  only one that may be such, open for `quiet` or with none ended since the
+  wait began, is blamed in the timeout of `wait_stable` and `wait_idle`.
+  (#907, #918)
 - A send succeeds as soon as its own bytes are written, whatever is queued
   behind them. The writer takes everything queued at once and told each
   send of it only when all of it was out, so a key the application had
@@ -526,6 +591,19 @@ reads that marker.
   while the alternate screen is up. The main screen behind it does push
   rows into the history, by its own cursor, where xterm drops them. That
   stays as it is, since it loses no text. (#966)
+- Waits, sends, `screen()` and `resize` no longer block for seconds beside
+  an application that keeps the reader busy. All of them take the lock the
+  reader applies output under, and with more output already waiting the
+  reader had it back before a thread asleep on it could run. On a 300x100
+  grid in a debug build, with a counter redrawn a hundred times a second, a
+  one-second `wait_idle` returned after 3.5 s and a `resize` after 8.5 s.
+  The reader now lets every thread that wants the lock have it first. (#910)
+- A `Recorder` can be stopped or dropped in a wait's predicate, to end
+  the recording with the screen the wait was for. Both took the lock that
+  a wait holds while it runs its predicate, so the wait waited for
+  itself, never looked at its deadline again, and the test hung until its
+  CI job was killed. That was so in `wait_until`, `wait_frame`,
+  `snapshot_after` and `resize_and_wait` alike. (#914)
 
 ## [0.11.12] - 2026-12-06
 
