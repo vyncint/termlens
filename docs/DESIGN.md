@@ -156,16 +156,48 @@ terminal looked at between them, because nothing else ends a write the
 application exits under: Linux leaves a master write asleep when the other
 side closes. Such a send fails as the terminal closes and names the exit,
 rather than blaming a program that is gone for not reading (#770). How much
-of it went is not said, since a blocked `write(2)` reports no count. For
-that reason the writer hands `write(2)` at most 1 KiB at a time: a send
-written in one piece said nothing until all of it was in, so one to an
-application reading slowly failed blaming it for not reading at all. A
-send that gives up while the writer still got further in the last quarter
-of the wait says the application reads more slowly than the deadline
-allows, and how many of its bytes were written. Not on Windows: ConPTY
-takes input in whether or not the application reads it (a program that
-never read took 800 KB in a second), so there the send says only that the
-input was still going in, and how much went.
+of it went is not said, since what went in may never have been read.
+
+**The writer hands `write(2)` a piece at a time, cut between two keys.** A
+blocked write reports no count, so a send written in one piece said nothing
+until all of it was in, and one to an application reading slowly failed
+blaming it for not reading at all (#907). A piece ends where a key, a mouse
+report, a query's reply or a character ends, never inside one: an
+application whose read comes between two pieces gets the first alone, and
+cut every 1 KiB a burst of arrow keys reached it with an ESC as the last
+byte of a read, which many a program takes for the Escape key (#916). The
+first pieces of a burst are the large ones, 2 KiB and 1.5 KiB, so that a
+send still arrives in the reads it would, and the rest are 256 bytes. Where
+an application lets more pile up than one read can find (4,095 bytes on
+Linux) the kernel cuts at that place, wherever it falls, as it does in a
+real terminal.
+
+**What a send that gives up says of the application rests on when it was
+last seen to read.** That is when input went in that a full queue could
+take for no other reason. What an empty queue takes in at once says nothing:
+counted as progress, it made a program that never read one that reads
+slowly, at any deadline of 150 ms or less (#919).
+
+- On Linux the thread polls the master for room and writes when there is
+  some, since a write that blocks there is let on only once 16 to 20 KB
+  more have been read: at a byte every millisecond, long past the default
+  deadline. Nobody is woken as room appears, so it looks again and again,
+  at most 50 ms apart. The queue counts as full once a read would find
+  4,095 bytes (the slave's `FIONREAD`) and there is still no room, or after
+  50 ms without room, which is the rule in canonical mode, where the count
+  is of whole lines. With pieces of the sizes above a full queue has room
+  again after 300 bytes have been read, and then after every 512 (measured
+  on Linux 7.0).
+- On the other Unixes the write blocks. One held up for 50 ms, or past what
+  any queue holds (4 KB on macOS), counts as one into a full queue.
+- On Windows ConPTY takes input in whether or not the application reads it
+  (a program that never read took 800 KB in a second), so there the send
+  says only that the input was still going in, and how much went.
+
+The application counts as reading for a quarter of the deadline after it
+was seen to, or for twice as long as that read took to make room, whichever
+is longer. The send then says that it reads more slowly than the deadline
+allows, and how many of its bytes were written.
 
 The thread writes through a duplicate of the master, so that the PTY
 layer's own writer can stay with the terminal and close under the
@@ -193,7 +225,7 @@ full output buffer, and the harness would deadlock itself with no test
 input involved.
 
 **The queue is unbounded, capped on undelivered reply *bytes*, and the writer
-coalesces everything queued into one `write(2)`.** That shape is the third
+coalesces everything queued into one burst.** That shape is the third
 attempt, and the two it replaced are worth recording, because each was a
 plausible invariant that turned out to be the wrong one.
 

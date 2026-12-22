@@ -379,6 +379,15 @@ CHANGELOG entry.
   canonical-mode application on Linux loses replies silently: there the
   kernel discards what does not fit, so that loss is undetectable and goes
   unreported.
+- **A very slow reader can pass for one that has stopped.** A send that
+  gives up says whether the application was reading its input, which
+  termlens can tell only from the terminal taking more in. On Linux a full
+  queue does so after about 300 bytes have been read, and then after every
+  512, so an application that reads less in the whole wait is said not to
+  be reading: at a byte every millisecond, with a deadline under half a
+  second. A long send that directly follows another can need 2,048 bytes
+  read. The other Unixes are not measured. Either way the rest of the send
+  stays queued, and reaches the application as it reads.
 - **A timeout names the input the application left unread on Linux and
   macOS only.** The count is the terminal's own, the slave's `FIONREAD`,
   so it is what a read would return at once: in raw mode every byte

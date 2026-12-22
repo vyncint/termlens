@@ -1522,6 +1522,7 @@ name = "termlens"
 version = "0.11.12"
 dependencies = [
  "anyhow",
+ "filedescriptor",
  "insta",
  "libc",
  "miniz_oxide",

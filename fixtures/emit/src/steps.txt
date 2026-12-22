@@ -35,6 +35,9 @@ mouse report, a paste — which need the line discipline out of the way:
 --read N         read exactly N bytes and write them, ESC as `E` and
                  BEL as `G` so a reply is legible on the grid
 --skip N         read exactly N bytes and write nothing
+--sip DUR        read one byte at a time until EOF, one every DUR, and
+                 write nothing: an application busy for DUR with each
+                 key. A read that comes late is made up for
 --read-hex N     read exactly N bytes and write them as lowercase hex
 --read-quiet N   read up to N bytes, stopping after 2s without one,
                  and write them as --read does

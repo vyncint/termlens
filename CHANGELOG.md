@@ -199,13 +199,17 @@ reads that marker.
   fails saying the application "is not reading its input". The writer
   handed a send to `write(2)` in one piece, which says nothing until all
   of it is in, so an application still taking bytes in at the deadline
-  looked exactly like one that had stopped. It now writes 1 KiB at a
-  time, and a send that gives up while the application is still taking
-  bytes in says it "is reading its input more slowly than the deadline
-  allows", with how many of its bytes were written. On Windows, where
-  ConPTY takes input in whether or not the application reads it, such a
-  send says only that the input was still going in, and how much went.
-  (#907)
+  looked exactly like one that had stopped. It now writes a piece at a
+  time, on Linux whenever the terminal has room for one, and a send that
+  gives up on an application it saw read says it "is reading its input
+  more slowly than the deadline allows", with how many of its bytes were
+  written. One that reads less than about 300 bytes in the whole wait
+  still passes for one that does not read (LIMITATIONS). A piece ends
+  between two keys, never inside an escape sequence, a mouse report or a
+  character, so a send that reaches the application in more than one read
+  is not cut there. On Windows, where ConPTY takes input in whether or
+  not the application reads it, such a send says only that the input was
+  still going in, and how much went. (#907, #916, #919)
 - `record()` and `resize()` no longer build a snapshot of the whole grid
   to read its size. Each built one under the lock the reader needs, when
   the grid had changed since the last: at 1000x1000 in a debug build a

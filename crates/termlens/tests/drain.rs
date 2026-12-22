@@ -251,6 +251,82 @@ fn a_send_to_an_application_reading_slowly_says_how_far_it_got() -> termlens::Re
     Ok(())
 }
 
+/// Why the send of `text` to `app` gave up at `deadline`, as its error says.
+#[cfg(unix)]
+fn why_a_send_gives_up(app: &[&str], deadline: Duration, text: &str) -> termlens::Result<Box<str>> {
+    let mut t = common::spawn_emit(Terminal::builder().timeout(deadline), app)?;
+    t.wait_until_for(|s| s.contains("ready"), Duration::from_secs(10))?;
+    match t.send_str(text) {
+        Err(Error::Write { what, .. }) => Ok(what),
+        other => panic!("{} bytes cannot all go in: {other:?}", text.len()),
+    }
+}
+
+/// A send says that the application is not reading whenever it reads
+/// nothing, however short the deadline (#919). The input queue takes the
+/// first bytes in at once, whoever reads, and with a deadline of 150 ms or
+/// less that counted as the application reading, slowly: twenty times in
+/// twenty at 50 ms.
+#[cfg(unix)]
+#[test]
+fn a_send_to_an_application_that_never_reads_says_so_at_any_deadline() -> termlens::Result<()> {
+    let app = ["--raw-mode", "ready", "--idle"];
+    for deadline in [0, 50, 50, 50, 150, 500] {
+        let deadline = Duration::from_millis(deadline);
+        let what = why_a_send_gives_up(&app, deadline, &"x".repeat(100_000))?;
+        assert!(
+            what.contains("the application is not reading its input"),
+            "{deadline:?}: {what}"
+        );
+    }
+    // Without raw mode, where whole lines wait to be read.
+    let what = why_a_send_gives_up(
+        &["ready", "--idle"],
+        Duration::from_millis(50),
+        &"xxxxxxx\r".repeat(20_000),
+    )?;
+    assert!(
+        what.contains("the application is not reading its input"),
+        "{what}"
+    );
+    Ok(())
+}
+
+/// A send to an application that reads a byte every millisecond says that
+/// it reads slowly (#919). Linux lets a write into a full queue on only once
+/// 16 KB or more have been read, so at that rate nothing went in for the
+/// last quarter of the wait, and with the default deadline of 5 s ten sends
+/// of ten said "not reading its input" of an application that had read 4,700
+/// bytes meanwhile. The deadline here is shorter, which is harder: about
+/// 1,400 bytes are read in it.
+///
+/// Linux only: how finely the queue tells what was read is measured there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_send_to_an_application_reading_a_byte_at_a_time_says_it_is_reading() -> termlens::Result<()> {
+    const SLOWLY: &str =
+        "the application is reading its input more slowly than the deadline allows";
+    let app = ["--raw-mode", "ready", "--sip", "1ms"];
+    let what = why_a_send_gives_up(&app, Duration::from_millis(1500), &"x".repeat(100_000))?;
+    assert!(what.contains(SLOWLY), "{what}");
+
+    // And one that begins with the queue already full: this first send is
+    // about as much as it holds, and is in after a second, or not at all.
+    let mut t = common::spawn_emit(
+        Terminal::builder().timeout(Duration::from_millis(1500)),
+        &app,
+    )?;
+    t.wait_until_for(|s| s.contains("ready"), Duration::from_secs(10))?;
+    let _ = t.send_str(&"x".repeat(20_600));
+    for text in ["x".repeat(60_000), "x".to_owned()] {
+        match t.send_str(&text) {
+            Err(Error::Write { what, .. }) => assert!(what.contains(SLOWLY), "{what}"),
+            other => panic!("{} bytes cannot all go in: {other:?}", text.len()),
+        }
+    }
+    Ok(())
+}
+
 /// A send blocked on a full input queue ends when the application exits,
 /// and says so (#770). The write was waited for in one piece, and Linux
 /// does not wake a master write when the other side closes, so the send
