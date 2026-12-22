@@ -33,8 +33,10 @@ fn flood() -> termlens::Result<Terminal> {
 
 #[test]
 fn a_child_that_never_reads_its_replies_cannot_wedge_the_drain() {
-    let start = Instant::now();
     let mut t = flood().expect("spawn");
+    // Not before the spawn: the first one in this process builds the
+    // fixture, and its cargo waits while another one holds the lock.
+    let start = Instant::now();
 
     // The child's own output must keep arriving: the drain is alive.
     t.wait_until(|s| s.contains("DONE"))
