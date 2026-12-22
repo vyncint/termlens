@@ -17,6 +17,10 @@ reads that marker.
 
 ## [Unreleased]
 
+## [0.11.15] - 2026-12-22
+
+The release after 0.11.12: there is no 0.11.13 and no 0.11.14.
+
 ### Changed
 
 - The `regex` methods fold only a pattern's runs of literal characters to
@@ -4729,7 +4733,8 @@ in the worst of them — hung itself.
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 [`Unsupported`]: https://docs.rs/termlens/0.11.0/termlens/struct.Unsupported.html
 
-[Unreleased]: https://github.com/vyncint/termlens/compare/v0.11.12...HEAD
+[Unreleased]: https://github.com/vyncint/termlens/compare/v0.11.15...HEAD
+[0.11.15]: https://github.com/vyncint/termlens/compare/v0.11.12...v0.11.15
 [0.11.12]: https://github.com/vyncint/termlens/compare/v0.11.11...v0.11.12
 [0.11.11]: https://github.com/vyncint/termlens/compare/v0.11.10...v0.11.11
 [0.11.10]: https://github.com/vyncint/termlens/compare/v0.11.9...v0.11.10
