@@ -117,11 +117,17 @@ jobs:
           persist-credentials: false
       - name: Extract notes from CHANGELOG.md
         run: .github/scripts/extract-changelog.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+      # A candidate, `v1.0.0-rc.1`, is a pre-release here as it is on
+      # crates.io, or GitHub could show it as the latest release (#967).
+      # What follows a `+` is build metadata, which says nothing of that.
+      # tools/release-notes-selftest/run.sh runs this step.
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
+          flags=()
+          case "${GITHUB_REF_NAME%%+*}" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" \
             --title "$GITHUB_REF_NAME" \
             --notes-file "$RUNNER_TEMP/notes.md" \
             --verify-tag

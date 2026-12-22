@@ -55,7 +55,8 @@ before 1.0. What that means for a release:
 - **Release candidates for 1.0** are tagged `v1.0.0-rc.N` and publish to
   crates.io as pre-releases; a consumer opts in with an exact requirement
   (`termlens = "=1.0.0-rc.1"`), and Cargo never resolves a pre-release
-  from `"0.11"` or `"1"`. The `v1.0.0` tag follows the
+  from `"0.11"` or `"1"`. A candidate's GitHub Release is a pre-release
+  too, so GitHub never shows it as the latest. The `v1.0.0` tag follows the
   [readiness criteria](STABILITY.md#the-10-readiness-criteria) — an
   external pilot, eight weeks of stable use from its first green run,
   every maintained consumer on the candidate, the daily fresh-install
@@ -116,13 +117,16 @@ $EDITOR CHANGELOG.md                          # [Unreleased] -> [X.Y.Z] - YYYY-M
 .github/scripts/extract-changelog.sh X.Y.Z    # what the GitHub Release will say
 
 # 2b. Freeze this release's saved-screen shapes into the compatibility
-#     corpus (crates/termlens/tests/compat/README.md), from this tree:
+#     corpus (crates/termlens/tests/compat/README.md), from this tree. The
+#     test below fails for a version in the CHANGELOG without its directory:
 TERMLENS_WRITE_CORPUS=X.Y.Z cargo test -p termlens --features serde \
     --test compat write_corpus -- --ignored
 cargo test -p termlens --all-features --test compat   # the new directory passes
 
-# 3. Land it.
+# 3. Land it. `commit -a` takes files git already tracks and no others, so
+#    the directory step 2b wrote is added by name (#936).
 git checkout -b chore/release-vX.Y.Z
+git add crates/termlens/tests/compat/X.Y.Z
 git commit -s -am "chore: release vX.Y.Z"
 gh pr create --fill && gh pr merge --squash --auto
 
@@ -170,7 +174,8 @@ Pushing the tag runs `release.yml`, which:
    via Trusted Publishing (OIDC); each crate needs its own publisher
    link, and the step says so if one is missing,
 4. creates the GitHub Release with notes extracted from the CHANGELOG
-   section for that version (`.github/scripts/extract-changelog.sh`), and
+   section for that version (`.github/scripts/extract-changelog.sh`), as a
+   pre-release when the version is one (`v1.0.0-rc.N`), and
 5. runs the registry-consumer check — the library as `cargo add termlens`
    and the CLI as `cargo install termlens-cli`, held to its exit-code
    contract — against that published version on Linux and macOS.

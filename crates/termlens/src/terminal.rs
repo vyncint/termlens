@@ -1131,7 +1131,7 @@ impl Recording {
 
     /// The recording as an [asciicast v2] document: a header line, then one
     /// output event per frame at its timestamp, each a full repaint —
-    /// clear, home, then the frame through [`Screen::to_ansi`], then the
+    /// home, clear, then the frame through [`Screen::to_ansi`], then the
     /// frame's cursor moved into place and shown or hidden as the test saw
     /// it — which is what the format expects and what `asciinema play` and
     /// `agg` render.
@@ -1802,16 +1802,11 @@ impl EmuState {
                         )
                         .into_bytes()
                     }
-                    // kitty's `handle_add_command` refuses an image over
-                    // 10000 pixels a side before it loads anything (#841).
-                    (Some(id), KittyLoad::TooLarge) => {
+                    (Some(id), KittyLoad::Refused(refusal)) => {
                         if *quiet >= 2 {
                             return None;
                         }
-                        format!(
-                            "\x1b_Gi={id};EINVAL:Image too large, width or height greater than 10000\x1b\\"
-                        )
-                        .into_bytes()
+                        format!("\x1b_Gi={id};{}\x1b\\", refusal.error()).into_bytes()
                     }
                     // No data loaded yet and no error: kitty says nothing
                     // (`finish_command_response` returns no reply), and a
@@ -2397,9 +2392,10 @@ impl TerminalBuilder {
     /// Two limits hold and are not papered over: history is bounded by this
     /// length, so a longer run drops its oldest rows; and a
     /// [`resize`](Terminal::resize) does not reflow, so rows captured at one
-    /// width keep that width. History is text only — no styles, no cell
-    /// addressing — which is what keeps a snapshot cheap enough to take on
-    /// every wait.
+    /// width keep that width. History is kept as text, without styles or
+    /// cell addressing, unless
+    /// [`scrollback_styles(true)`](Self::scrollback_styles) asks for them;
+    /// what they cost is given there.
     #[must_use]
     pub fn scrollback(mut self, rows: usize) -> Self {
         self.scrollback = rows;
@@ -7652,6 +7648,31 @@ mod tests {
             let mut state = kitty_responder();
             let query = kitty_query_of(Some(31), None, None, quiet, KittyLoad::Gone);
             assert_eq!(state.answer(&query).as_deref(), reply, "q={quiet}");
+        }
+    }
+
+    /// What kitty refuses on the escape alone is answered in kitty's words
+    /// (`handle_add_command` and `initialize_load_data`, #841, #940), and
+    /// only `q=2` silences an error.
+    #[test]
+    fn a_kitty_query_kitty_refuses_gets_its_error() {
+        use crate::emu::KittyRefusal::{Format, LargeFile, NoSize, TooLarge};
+        for (refusal, error) in [
+            (
+                TooLarge,
+                "Image too large, width or height greater than 10000",
+            ),
+            (NoSize, "Zero width/height not allowed"),
+            (LargeFile, "PNG data size too large"),
+            (Format(99), "Unknown image format: 99"),
+        ] {
+            let reply = format!("\x1b_Gi=31;EINVAL:{error}\x1b\\").into_bytes();
+            for (quiet, reply) in [(0, Some(&reply)), (1, Some(&reply)), (2, None)] {
+                let mut state = kitty_responder();
+                let load = KittyLoad::Refused(refusal);
+                let query = kitty_query_of(Some(31), None, None, quiet, load);
+                assert_eq!(state.answer(&query).as_ref(), reply, "q={quiet}");
+            }
         }
     }
 

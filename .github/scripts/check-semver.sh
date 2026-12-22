@@ -27,7 +27,8 @@
 # main and turned main red after the first labelled break merged elsewhere:
 #
 #   1. the pull request carries the `breaking` label (BREAKING_LABEL=true,
-#      set by the workflow from the event payload);
+#      set by the workflow, which asks for the labels as they are when the
+#      job runs, not as the event recorded them: #655);
 #   2. CHANGELOG.md records the break: a bullet beginning `- **Breaking`
 #      under `## [Unreleased]`, or under the section for the tree's own
 #      version when that version is ahead of the baseline — the state main is

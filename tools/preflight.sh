@@ -51,11 +51,11 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # `rustup toolchain list` names a version either `1.85-<host>` or
 # `1.85.0-<host>`; matching the separator too keeps 1.850 out.
 rustup_toolchain_has() {
-  rustup toolchain list 2>/dev/null | grep -Eq "^$1([.-]|$)"
+  grep -Eq "^$1([.-]|$)" <<<"$(rustup toolchain list 2>/dev/null)"
 }
 
 rustup_target_has() {
-  rustup target list --installed 2>/dev/null | grep -qx -- "$1"
+  grep -qx -- "$1" <<<"$(rustup target list --installed 2>/dev/null)"
 }
 
 # The doc cannot say which gates need tooling that may not be installed — it

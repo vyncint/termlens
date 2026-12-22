@@ -31,19 +31,21 @@ reads that marker.
   the composed text on screen, and a flag given inline still applies. A
   test that expected 0.11.12's match of such a pattern should expect the
   match the pattern makes on the row as written, as in 0.11.11. (#904)
-- A sixel colour definition xterm refuses drops the byte that ends it, as
-  xterm's data error does, and a definition with more than five
-  parameters, or one left empty, is refused. `#1;2;150;0;0~~~` paints two
-  columns, not three; `#1;2;100;0;0;7` no longer redefines register 1;
-  and a `#` that ends a refused definition selects nothing, so the
-  digits after it are stray and the register the refused one named
-  paints. Whitespace inside the parameters is skipped, as xterm skips it,
-  and an HLS definition out of range (hue over 360) is refused like any
-  other rather than failing the decode with `Unsupported`. The height
-  that moves the cursor past the image skips the dropped byte too, so a
-  `-` dropped that way ends no band. A test that expected the column
+- A sixel colour definition xterm refuses drops the byte at which xterm
+  finds the error, as its data error does, and a definition with more than
+  five parameters, or one left empty, is refused. `#1;2;150;0;0~~~` paints
+  two columns, not three; `#1;2;100;0;0;7` and `#1;2;;100;0` no longer
+  redefine register 1; and a `#` that ends a refused definition selects
+  nothing, so the digits after it are stray and the register the refused
+  one named paints. For a parameter left empty the byte dropped is the one
+  right after it, and where that is a `;`, what follows the definition is
+  still carried out. Whitespace inside the parameters is skipped, as xterm
+  skips it, and an HLS definition out of range (hue over 360) is refused
+  like any other rather than failing the decode with `Unsupported`. The
+  height that moves the cursor past the image skips the dropped byte too,
+  so a `-` dropped that way ends no band. A test that expected the column
   after a refused definition, or the colour of a six-parameter one,
-  should expect neither. (#904)
+  should expect neither. (#904, #939)
 - `to_html` draws no underline or strikethrough under a concealed run,
   as `to_svg` draws none and xterm, which draws a concealed cell with the
   background as its foreground, shows none: the run was blanks with a
@@ -144,6 +146,46 @@ reads that marker.
   a screen now times out saying the screen did not hold still: wait on
   what the application shows with `wait_until`, or on frames with
   `wait_frame`. (#899)
+- Sixel data that is wrapped or malformed is read as xterm's parser reads
+  it. White space may stand inside a number: `!5 ~` repeats five times,
+  not once, and `"1;1;10; 45` declares 10x45. A byte after a repeat that
+  is no sixel is dropped, so `!5-~` paints one band, not two. A `#`
+  without a register drops everything up to the next digit. And a colour
+  definition or raster attributes that the string ends in have no effect.
+  A test that expected the old size or colours of such an image, or the
+  row the text went on from, should expect xterm's. (#938)
+- A sixel's raster attributes (`"1;1;width;height`) count wherever they
+  stand, and the larger of each side counts, as in xterm. termlens moved
+  the cursor by the first ones and decoded by the last, so
+  `~"1;1;10;45$` decoded to an image 45 pixels tall and moved the text on
+  as if it were six. An empty or zero side is 1, where the attributes were
+  ignored, and a column with no pixel set does not widen the image:
+  `~????` decodes to 1x6, not 5x6. A test that expected the old
+  `GraphicsPayload::size()`, decoded size or row should expect xterm's.
+  (#961)
+- A sixel that reaches the bottom margin scrolls the screen as far as
+  xterm scrolls it. xterm makes room twice: at each `-` in the data for
+  one text row more than the image covers by then, and at the end for the
+  image's last row. termlens knew only the second, and most images printed
+  at the bottom of a screen need a row more: under `Graphics::Sixel` with
+  `cell_size(10, 20)`, one of 60 pixels drawn from the bottom row scrolls
+  3 rows, not 2, and the text goes on a row above the bottom one. An image
+  drawn from below the scroll region scrolled nothing, where xterm scrolls
+  the region and goes on inside it. A test that reads the screen, the
+  history or the cursor after such an image should expect xterm's. (#929)
+- A kitty image that kitty refuses for what its keys declare is refused
+  here too: raw pixels (`f=24`, `f=32` or no `f=`) with `s=` or `v=`
+  missing or 0, a format other than 24, 32 and 100, and a PNG with an `S=`
+  over 400 MB. A query for one was answered `OK`, and a transmission was
+  counted, kept as a payload and placed. Now the query gets kitty's error,
+  `EINVAL:Zero width/height not allowed` for the first, and the
+  transmission is no image and moves nothing; one that names an image is
+  named in the next timeout, as kitty would answer it. A placement
+  (`a=p`) of an image whose last upload was refused so, was dropped, or is
+  still open moves nothing either, as kitty has no data to show. A test
+  that expected `OK` for a probe without a size, such as `a=q,i=31`, or an
+  image from such a transmission, should expect the error and no image, or
+  have the application declare what it sends. (#940)
 
 ### Fixed
 
@@ -160,13 +202,16 @@ reads that marker.
   earlier one's for the cells they share, so `0: 0-1 bold; 1 italic`
   reads column 1 as italic only. The reader is unchanged. (#904)
 - `termlens render --out PATH` leaves a file already at PATH as it was
-  when the write fails, as `--help` and the CLI README promise. It
-  truncated PATH and then wrote, so a full disk or a file size limit left
-  the start of the new rendering where the old one had been. It now
-  writes a file beside PATH and renames it over PATH once whole, keeping
-  an existing file's permissions and replacing a symbolic link's target,
-  not the link. A device or a pipe (`/dev/stdout`), or a directory that
-  takes no new file, is written in place as before. (#904)
+  when the write fails, as `--help` and the CLI README promise, and no
+  file where there was none. It truncated PATH and then wrote, so a full
+  disk or a file size limit left the start of the new rendering where the
+  old one had been. It now writes the part past the file's end first,
+  which is the part that needs room, and cuts it off again when there is
+  none. PATH stays the same file, as before, with its links, its owner,
+  its group, its permissions and its ACL. A run past its file size limit
+  (`ulimit -f`) exits with code 2 and says so, where `SIGXFSZ` ended it,
+  and one that `SIGINT`, `SIGTERM` or `SIGHUP` ends in the middle of the
+  write finishes the write first. (#904, #912, #913, #927, #928)
 - The report action's summary says a relative artifact directory went
   unsearched whenever one is given, as its README says, not only when
   nothing at all was found (#712). A failing run that left a `.snap.new`,
@@ -222,6 +267,82 @@ reads that marker.
   read has done the same, and the screen returned shows that frame's
   picture. An update left open, never ended or drawn across several reads,
   is waited for as before. (#907)
+- `termlens render` and `diff` name the file's own line when a saved
+  screen does not parse. They dropped an insta header and blank lines
+  before the screen and counted from below them, so for an insta snapshot
+  the line was too small by the length of its header, four lines as a
+  rule, in the text format and in JSON alike. (#941)
+- `docs/LIMITATIONS.md` says how the cursor moves after a kitty PNG
+  (`f=100`) placed without `c=` and `r=`: by the size `s=` and `v=` give,
+  and not at all without them. It said such a PNG never moves the cursor.
+  kitty reads the size from the file, so the two agree only where the keys
+  match it. (#968)
+- The `regex` methods fold a pattern in verbose mode (`(?x)`) to NFC
+  however it is laid out. With white space or a comment between a letter
+  and its accent, as in `(?x) caf e \u{301}`, the match still wants one
+  right after the other, but the pattern was used as written and matched
+  nothing on a row reading `café`. Korean letters written apart had the
+  same trouble. (#960)
+- termlens asks for `vt100 = "0.18.1"`. It asked for 0.18, which allows
+  0.18.0, and it does not compile with that one. Cargo keeps the version a
+  project has locked, so a project with vt100 0.18.0 that added termlens
+  for its tests got errors from inside a dependency, and nothing in them
+  said that `cargo update -p vt100` is the cure. The `regex` feature had
+  the same trouble with `unicode-normalization` before 0.1.6. The
+  requirements on `unicode-width`, `libc` and `serde` now name the
+  versions that vt100, portable-pty and insta ask for. CI builds the
+  library with every direct dependency at its lowest version. (#923)
+- The attribution gate reads a commit message to its end. It piped the
+  message into `grep -q`, which stops at its first match, and under
+  `pipefail` that match read as none once the message was longer than the
+  64 KiB a pipe holds, so a banned trailer at the top of one passed. In
+  the DCO gate the same pipe refused a sign-off that was there, and in the
+  feature-isolation gate it was a race. A new gate,
+  `.github/scripts/check-grep-pipes.sh`, keeps the pipe out of this
+  repository's scripts. (#937)
+- The gates-listed check fails a job of `ci.yml` that `required-green`
+  does not need. The ruleset on `main` asks for `required-green`, so
+  such a job could fail on a pull request that merged all the same.
+  Every job is needed today; nothing would have said so of a new one.
+  (#946)
+- The link check reads every markdown file of the repository. CI did not
+  give it `crates/termlens-cli/README.md`, the page crates.io shows for
+  the command, nor the report action's README, this file and five others,
+  so a broken link there went unseen, and a published README stays as it
+  is until the next release. No link in them is broken today. (#947)
+- The report action can be used more than once in a job. Each use rendered
+  into the same directory, `$RUNNER_TEMP/termlens-report`, which nothing
+  emptied, so the second use's artifact held the first one's screens too,
+  next to a summary that did not list them. Each use has a directory of
+  its own now. `.snap.new` files are still searched for in the whole
+  workspace every time, as the action's README now says. (#948)
+- A release candidate, tagged `v1.0.0-rc.1`, will be a pre-release on
+  GitHub, as it is on crates.io. The release workflow created every GitHub
+  Release alike, so GitHub could have shown a candidate as the latest
+  release. No candidate has been tagged so far. (#967)
+- The release checklist commits the saved screens it freezes for the new
+  release. `docs/RELEASING.md` said `git commit -a`, which leaves out new
+  files, and no gate asked for them. The compatibility test now fails when
+  a release in the CHANGELOG has none. Those of 0.10.2 and 0.10.3, which
+  had been left out, are there now, and read as they should. (#936)
+- Some statements in the docs did not hold. `SKILL.md` offered chords on
+  any key: only the arrow, navigation and function keys have them, and
+  `ctrl`, `alt` and `shift` panic on the others. The README gave the
+  `insta` feature as the reason for Rust 1.85, but the library needs it
+  without that feature too, because `vt100` does. The rustdoc said that
+  history is text only, which is not so with `scrollback_styles(true)`,
+  that xterm writes the clipboard and the primary selection when `OSC 52`
+  names none, where it writes the one it is configured to use and cut
+  buffer 0, and that a frame of an asciicast clears the screen before it
+  moves home, not after. (#969)
+- `cargo install termlens-cli --locked` installs serde_json 1.0.157 and
+  serde 1.0.230. With 0.11.12 it installs serde_json 1.0.154, which has
+  three advisories (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659), and serde 1.0.229, which was yanked. The command
+  does not reach the code they are about: two need serde_json's
+  `raw_value` feature, which is off, and one a map with `bool` keys. To
+  be rid of both versions, install this release, or leave `--locked` out.
+  (#903, #969)
 
 ## [0.11.12] - 2026-12-06
 
@@ -893,7 +1014,8 @@ reads that marker.
   walk: under `Graphics::Kitty` with `cell_size(10, 20)`, 24 numbered rows
   on a 20x24 screen and the cursor on row 2, `a=T,c=1,r=30` left `L03` on
   row 0 and 3 rows of history where kitty leaves `L08` and 8, and a 600 px
-  sixel under `Graphics::Sixel` did the same where xterm scrolls 8. The
+  sixel under `Graphics::Sixel` did the same. (xterm scrolls that one by 9
+  rows, not by the 8 this entry named and this release scrolls: #929.) The
   cursor lands where it did. A test that reads the screen or the history
   after such an image should expect it scrolled by the whole overshoot, up
   to a screenful. (#765)
