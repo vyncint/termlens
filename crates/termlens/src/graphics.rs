@@ -160,12 +160,22 @@ impl fmt::Display for GraphicsFormat {
 /// (#402). termlens never opens the path or the mapping: what an
 /// application under test points at is not something a harness should read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum GraphicsTransmission {
     /// kitty `t=d`, and the default when a transmission names no medium:
     /// the bytes are in the escape.
     Direct,
     /// kitty `t=f`: the body is the path of a file to read.
+    ///
+    /// 0.11 wrote this variant's JSON as `"File"` — the one spelling the
+    /// graphics enums did not write in `snake_case` (#984) — and the alias
+    /// keeps that document reading.
+    #[cfg_attr(feature = "serde", serde(alias = "File"))]
     File,
     /// kitty `t=t`: the body is the path of a temporary file, to be
     /// deleted after reading.
@@ -2897,6 +2907,47 @@ mod tests {
         let back: GraphicsPayload = serde_json::from_str(&earlier).unwrap();
         assert_eq!(back, opaque);
         assert_eq!(back.decode().unwrap().pixel(3, 0), Some([0, 0, 0, 255]));
+    }
+
+    /// A transmission's JSON spelling follows the other graphics enums:
+    /// `snake_case`, so `File` writes `"file"` where 0.11 wrote `"File"`
+    /// (#984). The old spelling still reads — a payload 0.11 wrote is on
+    /// disk somewhere — through the alias, and so does the one a payload's
+    /// own document carries.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn the_transmission_json_spelling_follows_the_other_enums() {
+        assert_eq!(
+            serde_json::to_string(&GraphicsTransmission::File).unwrap(),
+            "\"file\""
+        );
+        assert_eq!(
+            serde_json::to_string(&GraphicsTransmission::TempFile).unwrap(),
+            "\"temp_file\""
+        );
+        assert_eq!(
+            serde_json::from_str::<GraphicsTransmission>("\"file\"").unwrap(),
+            GraphicsTransmission::File
+        );
+        let earlier = "\"File\"";
+        assert_eq!(
+            serde_json::from_str::<GraphicsTransmission>(earlier).unwrap(),
+            GraphicsTransmission::File,
+            "the spelling 0.11 wrote still reads"
+        );
+        let payload = kitty_payload(b"a=T,f=24,s=2,v=1,t=f", b"");
+        let json = serde_json::to_string(&payload).unwrap();
+        assert!(json.contains("\"transmission\":\"file\""), "{json}");
+        let back: GraphicsPayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.transmission(), Some(GraphicsTransmission::File));
+        let earlier_payload =
+            json.replace("\"transmission\":\"file\"", "\"transmission\":\"File\"");
+        let back: GraphicsPayload = serde_json::from_str(&earlier_payload).unwrap();
+        assert_eq!(
+            back.transmission(),
+            Some(GraphicsTransmission::File),
+            "a payload 0.11 wrote still reads"
+        );
     }
 
     /// The fields a struct hands a serializer that is not human-readable,
