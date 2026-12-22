@@ -232,6 +232,11 @@ reads that marker.
   read, and drawn, failed at the deadline when more query replies were
   queued behind it than the application read. A send that gives up behind
   other input now says how many bytes of it are ahead of its own. (#944)
+- A wait that times out while the reply to a query is queued behind input
+  the application is still reading, such as the rest of a send that gave
+  up, says so. It said that the application "is not reading its input",
+  while it read 50 KB of it. An application that does not read is named as
+  before, and one reply is no longer "1 terminal replies". (#942)
 
 ## [0.11.12] - 2026-12-06
 

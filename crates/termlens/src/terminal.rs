@@ -400,8 +400,9 @@ impl PtyInput for PtyWriter {
     }
 }
 
-/// How the input gets into the terminal, as the writer thread sees it: a
-/// send that gives up says from this what became of the input.
+/// How the input gets into the terminal, as the writer thread sees it. A
+/// send that gives up, and a wait that finds replies undelivered, say from
+/// this what became of the input.
 #[derive(Debug, Default)]
 struct InputFlow {
     /// Set while the writer thread has a burst to write.
@@ -1645,7 +1646,8 @@ struct EmuState {
     /// not reading its input — evidence for the diagnosis, not an error.
     replies_dropped: usize,
     /// Replies handed to the writer thread and not yet written, because the
-    /// PTY input queue is full and the write is blocked.
+    /// PTY input queue is full, or because input queued before them still is
+    /// on its way into it.
     ///
     /// An atomic rather than state behind the lock: the writer thread updates
     /// it, and it must never need the state lock — the rule that the state
@@ -2245,6 +2247,44 @@ impl EmuState {
             .then(|| "an incomplete UTF-8 character".to_owned())
     }
 
+    /// The timeout note's clause on the terminal replies the application
+    /// has not had, or nothing.
+    ///
+    /// That replies are still queued does not say that the application is
+    /// not reading: they wait their turn behind the input sent before them,
+    /// and while that is still going in, the application is taking it. A wait
+    /// after a send that had given up on a slow reader said "not reading"
+    /// all the same, one error after the send's had said the opposite
+    /// (#942).
+    fn backlog_note(&self) -> String {
+        let waiting = self.replies_pending.load(Ordering::Relaxed);
+        let undelivered = self.replies_dropped + waiting;
+        let replies = |n: usize| match n {
+            1 => "1 terminal reply".to_owned(),
+            n => format!("{n} terminal replies"),
+        };
+        if undelivered == 0 {
+            String::new()
+        } else if waiting > 0 && self.flow.reading(ACK_FLOOR).is_some() {
+            let wait = if waiting == 1 { "waits" } else { "wait" };
+            let dropped = match self.replies_dropped {
+                0 => String::new(),
+                n => format!(", and {n} more could not be queued"),
+            };
+            format!(
+                " — note: the application is still reading the input sent to it \
+                 ({} {wait} behind what it has not read yet{dropped})",
+                replies(waiting)
+            )
+        } else {
+            format!(
+                " — note: the application is not reading its input \
+                 ({} could not be delivered)",
+                replies(undelivered)
+            )
+        }
+    }
+
     /// One-line diagnosis when a query went unanswered, appended to every
     /// wait's error — a probing app blocked on a reply is otherwise
     /// indistinguishable from a hung one.
@@ -2263,16 +2303,7 @@ impl EmuState {
     /// all. The bounded list could leave it out, and the note then blamed
     /// none of the eight it named, and none at all (#690).
     fn query_note(&self) -> String {
-        let stuck = self.replies_pending.load(Ordering::Relaxed);
-        let undelivered = self.replies_dropped + stuck;
-        let backlog = if undelivered > 0 {
-            format!(
-                " — note: the application is not reading its input \
-                 ({undelivered} terminal replies could not be delivered)"
-            )
-        } else {
-            String::new()
-        };
+        let backlog = self.backlog_note();
         if self.unanswered.is_empty() {
             return backlog;
         }

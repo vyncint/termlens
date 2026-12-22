@@ -256,7 +256,10 @@ A discard is now rare, which moves the diagnosis: an application that
 genuinely never reads leaves its answers *stuck in a blocked write* rather
 than dropped, so both are counted — a lock-free pending count the writer
 clears only once bytes are actually out — and the next wait's error names the
-total.
+total. An application seen to read in the last tenth of a second is not
+said to be one that does not: its replies wait behind input it is still
+reading, such as the rest of a send that gave up, and the error says that
+(#942).
 
 **How much of that is knowable depends on the terminal mode, and one mode
 on Linux hides it.** In raw (non-canonical) mode, which is the mode of every

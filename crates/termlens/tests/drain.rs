@@ -407,6 +407,87 @@ fn a_send_behind_another_says_how_much_is_ahead_of_it() -> termlens::Result<()> 
     Ok(())
 }
 
+/// A wait says that a reply waits behind input the application is reading,
+/// and not that the application is not reading (#942). A send that gives up
+/// leaves the rest of its bytes queued, and the reply to what the
+/// application asks meanwhile comes after them. The send's own error said
+/// that the application was reading slowly, and the wait's, right after it,
+/// that it was not reading its input, while it read 50 KB.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn a_reply_behind_a_slow_send_does_not_say_the_application_stopped_reading() -> termlens::Result<()>
+{
+    let mut t = common::spawn_emit(
+        Terminal::builder().timeout(Duration::from_secs(1)),
+        &[
+            "--raw-mode",
+            "ready",
+            "--skip",
+            "10000",
+            "--csi",
+            "6n",
+            "asked",
+            "--loop",
+            "--skip",
+            "1000",
+            "--sleep",
+            "20ms",
+        ],
+    )?;
+    t.wait_until_for(|s| s.contains("ready"), Duration::from_secs(10))?;
+    t.send_str(&"x".repeat(300_000))
+        .expect_err("a second is enough for a fifth of it");
+    t.wait_until_for(|s| s.contains("asked"), Duration::from_secs(10))?;
+    let wait = t
+        .wait_until_for(|s| s.contains("never"), Duration::from_millis(500))
+        .expect_err("the predicate can never hold")
+        .to_string();
+    assert!(
+        wait.contains(
+            "the application is still reading the input sent to it \
+             (1 terminal reply waits behind what it has not read yet)"
+        ),
+        "{wait}"
+    );
+    assert!(!wait.contains("not reading its input"), "{wait}");
+    Ok(())
+}
+
+/// An application that asks and never reads the answers is still named as
+/// the one not reading (#942): with 30 KB of them, past what any input queue
+/// holds, some cannot be delivered.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn replies_nobody_reads_say_the_application_is_not_reading() -> termlens::Result<()> {
+    let mut t = common::spawn_emit(
+        Terminal::builder().timeout(Duration::from_secs(10)),
+        &[
+            "--raw-mode",
+            "--raw",
+            &r"\e[6n".repeat(5_000),
+            "asked",
+            "--idle",
+        ],
+    )?;
+    t.wait_until(|s| s.contains("asked"))?;
+    let wait = t
+        .wait_until_for(|s| s.contains("never"), Duration::from_millis(200))
+        .expect_err("the predicate can never hold")
+        .to_string();
+    assert!(
+        wait.contains("the application is not reading its input (")
+            && wait.contains(" terminal replies could not be delivered)"),
+        "{wait}"
+    );
+    Ok(())
+}
+
 /// A send blocked on a full input queue ends when the application exits,
 /// and says so (#770). The write was waited for in one piece, and Linux
 /// does not wake a master write when the other side closes, so the send
