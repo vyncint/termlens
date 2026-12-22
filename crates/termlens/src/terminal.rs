@@ -32,6 +32,7 @@ use crate::output::Polled;
 use crate::output::{Output, ReadOnly, Waited};
 use crate::screen::{MouseMode, Screen};
 use crate::spawn::{spawn_child, PtyChild};
+use crate::stillness::{Silence, Watch};
 use crate::utf8::Utf8Sanitizer;
 use crate::wait::{
     deadline_after, next_backoff, Check, Expired, Monitor, Owed, INITIAL_BACKOFF, POLL_CAP,
@@ -1505,63 +1506,29 @@ struct EmuState {
     /// that it can be read without calling into an emulator that may since
     /// have panicked.
     printed: u64,
-    /// What a stillness wait in progress has seen of the picture since its
-    /// last look: see [`Watch`].
-    watch: Watch,
-    /// When the reader may next compare the whole picture for the
-    /// stillness wait: see [`Watch`].
-    whole_after: Option<Instant>,
-    /// The last read, by number (`reads`), if it completed a DEC 2026
-    /// update and ended inside the next: the application was repainting
-    /// without a pause. `None` when it ended otherwise.
-    repainting: Option<u64>,
+    /// How many bytes have come since the newest frame in `frames`
+    /// completed, or `None` where the grid may have changed besides.
+    since_frame: Option<usize>,
+    /// The DEC 2026 update that is open, or was last.
+    update: Option<Update>,
+    /// The silence since the last read, noted while a stillness wait
+    /// watches. `None` where more output is known to have come.
+    silence: Option<Silence>,
+    /// The stillness wait in progress, if there is one.
+    watch: Option<Watch>,
 }
 
-/// Whether a stillness wait ready to settle may settle inside a DEC 2026
-/// update that repaints the still picture, found so in `read` (see
-/// `EmuState::repainting_still`): only once a later read than the first
-/// one a ready look found has repainted it too, so that the application is
-/// seen to go on repainting after the wait was ready. An update it leaves
-/// open after such frames, never ending it, looks exactly like the next of
-/// them until no read follows, and is waited for (#899).
-fn repainting_went_on(first: &mut Option<u64>, read: u64) -> bool {
-    match *first {
-        Some(seen) => read > seen,
-        None => {
-            *first = Some(read);
-            false
-        }
-    }
+/// A DEC 2026 update the application began.
+struct Update {
+    /// When it began.
+    began: Instant,
+    /// The screen as it was then, which a terminal goes on showing until
+    /// the update ends, where that was kept: see [`EmuState::update_begun`].
+    shown: Option<Screen>,
 }
 
-/// A stillness wait's watch over the picture between its looks (#899).
-///
-/// A look is a snapshot, too costly to take at every read, so `wait_stable`
-/// judged stillness from its looks alone, and a picture that changed and
-/// changed back between two of them read as still. While a wait is armed,
-/// the reader compares the picture on display with the one the last look
-/// kept ([`Emulator::keep_picture`]) wherever a read leaves a picture on
-/// display, and a difference there is a change the next look counts even
-/// if it finds the picture as it was. An identical repaint compares equal
-/// everywhere and still settles.
-///
-/// At every such read only the size, the cursor and a few rows are
-/// compared; the whole picture is, as a costly look is put off (#854),
-/// only once [`WATCH_SPACING`] times what the last whole comparison cost
-/// has passed. On a grid where one costs more than a read, comparing it
-/// at every read slowed the reader until it fell behind output that never
-/// pauses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Watch {
-    /// No stillness wait is in progress; nothing is compared.
-    Off,
-    /// The picture on display has been the one the last look kept at every
-    /// read end compared since that look.
-    Armed,
-    /// A read end since the last look showed another picture. Nothing more
-    /// is compared until the next look.
-    Moved,
-}
+/// How long a Begin is, `CSI ? 2026 h`, in its shortest form.
+const BEGIN_LEN: usize = 8;
 
 /// How far apart, in multiples of its cost, the reader's whole comparisons
 /// for a stillness wait come: they take at most a quarter of its time.
@@ -1641,9 +1608,10 @@ impl EmuState {
             replies_dropped: 0,
             replies_pending,
             reads: 0,
-            watch: Watch::Off,
-            whole_after: None,
-            repainting: None,
+            since_frame: None,
+            update: None,
+            silence: None,
+            watch: None,
         }
     }
 
@@ -1976,8 +1944,6 @@ impl EmuState {
         self.emu.input_modes()
     }
 
-    /// The error every screen-based wait returns once the emulator has
-    /// failed. `None` while it is healthy.
     /// Whether the application is inside a DEC 2026 update it began and has
     /// not ended. False once the emulator has panicked, since it is never
     /// asked again (#211), and an emulator failure is reported ahead of
@@ -1986,76 +1952,163 @@ impl EmuState {
         self.emu_panic.is_none() && self.emu.in_sync_update()
     }
 
-    /// Whether a read end since a stillness wait last kept the picture
-    /// showed another (#899).
+    /// Whether the DEC 2026 update the application is inside may be one it
+    /// never ends: it has been open for `quiet`, or no update has ended
+    /// since a wait began, when `frames_before` had. An application that
+    /// repaints without a pause is inside one at almost any moment, and
+    /// goes on to end each (#918).
+    fn stuck_in_update(&self, quiet: Duration, frames_before: u64) -> bool {
+        self.in_open_update()
+            && (self.frames_seen == frames_before
+                || self
+                    .update
+                    .as_ref()
+                    .is_none_or(|update| update.began.elapsed() >= quiet))
+    }
+
+    /// The application began a DEC 2026 update, and `rest` follows in the
+    /// same read. Until it ends, a terminal shows the screen as it is now
+    /// (#918), so that is kept where anybody may ask what is on display
+    /// before then: for a stillness wait in progress, and unless `rest`
+    /// ends the update. Where nothing has come since the last frame, that
+    /// frame is the screen, and costs nothing to keep.
+    fn update_begun(&mut self, rest: &[u8]) {
+        let shown = if self.since_frame == Some(BEGIN_LEN) {
+            self.frames.back().map(|(_, frame)| frame.clone())
+        } else if self.watch.is_some() && !self.emu.update_ends_in(rest) {
+            Some(self.build_snapshot())
+        } else {
+            None
+        };
+        self.update = Some(Update {
+            began: Instant::now(),
+            shown,
+        });
+    }
+
+    /// What a terminal shows: the grid, or while a DEC 2026 update is open
+    /// the screen from before it began. `None` where that is not known, an
+    /// update begun before the wait that asks.
+    fn on_display(&mut self) -> Option<Screen> {
+        if self.in_open_update() {
+            self.update.as_ref()?.shown.clone()
+        } else {
+            Some(self.snapshot())
+        }
+    }
+
+    /// A wait hands `screen` back, one that may be older than the grid: what
+    /// was on display while an update is open. An emulator that panics later
+    /// freezes the last screen a wait or `screen()` took, so it is kept as
+    /// that, under a generation that is over, so that nobody is given it for
+    /// the grid (#775).
+    fn show(&mut self, screen: &Screen) {
+        if self.in_open_update() {
+            self.snapshot_cache = Some((self.generation.wrapping_sub(1), screen.clone()));
+        }
+    }
+
+    /// Whether another picture was on display at a pause since a stillness
+    /// wait's last look (#899).
     fn moved(&self) -> bool {
-        self.watch == Watch::Moved
+        self.watch.as_ref().is_some_and(|watch| watch.moved)
     }
 
-    /// A stillness wait is about to let the reader run again: keep the
-    /// picture it last looked at, unchanged since as the wait held the
-    /// lock, and watch for another until it looks again. Kept only then,
-    /// so a wait that settles on its first look keeps nothing. Every row is
-    /// copied at once when the look found the picture `still`; when it
-    /// found it changing, the cheap comparison usually finds the next
-    /// change before any whole one, and every row is copied only at the
-    /// first whole one (see `emu/picture.rs`).
-    fn watch_from_here(&mut self, still: bool) {
-        if self.emu_panic.is_none() {
-            self.emu.keep_picture(still);
-            self.watch = Watch::Armed;
+    /// A stillness wait's look has found a picture: `anew` if it is to hold
+    /// still from here on, whatever was seen before.
+    fn found(&mut self, anew: bool) {
+        if let Some(watch) = &mut self.watch {
+            watch.found(anew, Instant::now());
         }
     }
 
-    /// The reader left a picture on display: while a stillness wait
-    /// watches, note whether it differs from the one its last look kept.
-    /// Compared only until the first difference, the whole picture no
-    /// sooner than [`WATCH_SPACING`] allows, and never after the emulator
-    /// panicked, which is called no more.
-    fn watch_picture(&mut self) {
-        if self.watch != Watch::Armed || self.emu_panic.is_some() {
+    /// The wait is about to let the reader run again: compare from here on
+    /// with `looked`, which it has just found on display, unchanged since as
+    /// it held the lock. Copied for the cheap comparison only now, so that a
+    /// wait that settles on its first look copies nothing.
+    fn watch_from_here(&mut self, looked: &Screen) {
+        let kept = self.emu_panic.is_none() && !self.in_open_update();
+        if kept {
+            self.emu.keep_picture();
+        }
+        if let Some(watch) = &mut self.watch {
+            watch.looked = Some(looked.clone());
+            watch.kept = kept;
+        }
+    }
+
+    /// More output is about to be applied: for a stillness wait, compare
+    /// what has been on display until now with the picture its last look
+    /// found (see [`Watch`]). `pause` is from when until when the application
+    /// had paused, if it had.
+    ///
+    /// After a pause the whole picture is compared. In the middle of output
+    /// only the size, the cursor and a few rows of the grid are, and the
+    /// whole picture, as a costly look is put off (#854), once
+    /// [`WATCH_SPACING`] times what the last whole comparison cost has
+    /// passed. On a grid where one costs more than a read, comparing it at
+    /// every read slowed the reader until it fell behind output that never
+    /// pauses.
+    fn compare_display(&mut self, pause: Option<(Instant, Instant)>) {
+        let Some(mut watch) = self.watch.take() else {
             return;
-        }
-        let began = Instant::now();
-        let whole = self.whole_after.is_none_or(|after| began >= after);
-        if self.emu.picture_changed(whole) {
-            self.watch = Watch::Moved;
-        }
-        if whole {
+        };
+        if let (false, Some(looked)) = (watch.moved, &watch.looked) {
+            let began = Instant::now();
+            let whole = pause.is_some() || watch.whole_after.is_none_or(|after| began >= after);
+            let another = if !self.in_open_update() && watch.kept {
+                self.emu.picture_changed(whole)
+            } else {
+                whole
+                    && self
+                        .on_display()
+                        .is_some_and(|shown| !shown.same_picture(looked))
+            };
             let ended = Instant::now();
-            self.whole_after = Some(ended + (ended - began) * WATCH_SPACING);
+            if whole {
+                watch.whole_after = Some(ended + (ended - began) * WATCH_SPACING);
+            }
+            watch.compared(another, pause, ended);
         }
-    }
-
-    /// The read, by number, that left the stream inside a DEC 2026 update
-    /// the application began as it repainted `last`, the picture a
-    /// stillness wait found still, without a pause: the last read completed
-    /// a frame and ended inside the next update, a frame has completed
-    /// since the picture last changed (`frames_before` is the count then),
-    /// and the last frame showed `last`. Inside an update a terminal shows
-    /// the last frame, so that picture is on display. `None` otherwise.
-    fn repainting_still(&self, last: &Screen, frames_before: u64) -> Option<u64> {
-        let read = self.repainting?;
-        (self.emu_panic.is_none()
-            && self.frames_seen > frames_before
-            && self
-                .frames
-                .back()
-                .is_some_and(|(_, frame)| frame.same_picture(last)))
-        .then_some(read)
+        self.watch = Some(watch);
     }
 
     /// The stillness wait is over: stop comparing, and drop the copy.
     fn unwatch(&mut self) {
-        if self.watch != Watch::Off {
-            self.watch = Watch::Off;
-            self.whole_after = None;
-            if self.emu_panic.is_none() {
-                self.emu.forget_picture();
-            }
+        if self.watch.take().is_some() && self.emu_panic.is_none() {
+            self.emu.forget_picture();
         }
     }
 
+    /// Run `work`, which calls into the emulator, on the reader thread. The
+    /// emulation is a dependency, and a panic there propagates nowhere, so
+    /// it is caught here and turned into a fact about the terminal that
+    /// every wait can report (#211). Not run at all once one has: the grid is
+    /// in whatever state the panic left it.
+    fn emulate(&mut self, work: impl FnOnce(&mut Self)) {
+        if self.emu_panic.is_some() {
+            return;
+        }
+        // AssertUnwindSafe: after a panic the state is only ever read again
+        // through the frozen snapshot.
+        let done = panic::catch_unwind(AssertUnwindSafe(|| work(self)));
+        if let Err(payload) = done {
+            // Freeze the last good screen before `touch()` can invalidate
+            // the cache, so the error carries the grid as it stood when the
+            // emulator was last coherent: the last screen a wait or
+            // `screen()` took, since each of them stores what it takes
+            // (#775).
+            let frozen = self
+                .snapshot_cache
+                .take()
+                .map_or_else(|| self.build_snapshot(), |(_, screen)| screen);
+            self.emu_panic = Some(panic_detail(&*payload));
+            self.snapshot_cache = Some((self.generation, frozen));
+        }
+    }
+
+    /// The error every screen-based wait returns once the emulator has
+    /// failed. `None` while it is healthy.
     fn emulator_failure(&self) -> Option<Error> {
         self.emu_panic.as_ref().map(|detail| {
             Error::Emulator {
@@ -3356,30 +3409,63 @@ fn reader_loop(
     // valid stream and a stray byte holds its column instead of vanishing
     // (#217). A character split across two reads is carried, not replaced.
     let mut sanitizer = Utf8Sanitizer::default();
-    let mut at_eof = false;
+    // Whether a stillness wait was in progress at the last read.
+    let mut watched = false;
+    // The silence since the last read, and until when it is known to have
+    // lasted where more output is known to have come.
+    let mut silence = Silence {
+        since: Instant::now(),
+        asked: false,
+    };
+    let mut broken: Option<Instant> = None;
     loop {
-        let read = match output.wait() {
-            Waited::Ready => output.read(&mut buf),
-            #[cfg(unix)]
-            Waited::Dropped => Ok(0),
-        };
-        let chunk: Vec<u8> = match read {
-            Ok(0) => {
-                // Whatever the sanitizer still holds was never completed.
-                at_eof = true;
-                let tail = sanitizer.finish();
-                if tail.is_empty() {
-                    break;
-                }
-                tail
+        if output.wait() != Waited::Ready {
+            break;
+        }
+        // For a stillness wait, everything that is there is taken in before
+        // any of it is applied: how long that takes then says nothing of
+        // how long the application paused, and most of the time the last
+        // read ends where its writing did (#909).
+        let mut pieces = Vec::new();
+        let mut ahead = 0;
+        let mut came = broken.take();
+        let mut read_at;
+        let mut at_eof;
+        // Whether there is more, as far as is known, and until when there
+        // was not.
+        let mut more;
+        loop {
+            let mut bytes = Vec::new();
+            at_eof = read_into(&mut *output, &mut buf, &mut sanitizer, &mut bytes);
+            read_at = Instant::now();
+            came.get_or_insert(read_at);
+            ahead += bytes.len();
+            if !(at_eof && bytes.is_empty()) {
+                pieces.push((shared.take(), bytes, sanitizer.pending()));
             }
-            Ok(n) => sanitizer.feed(&buf[..n]),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            // Any hard error is the end of the stream too.
-            Err(_) => break,
+            more = if watched && !at_eof {
+                output.more()
+            } else {
+                None
+            };
+            if more != Some(true) || ahead >= READ_AHEAD {
+                break;
+            }
+        }
+        let mut quiet_until = read_at;
+        let mut still_quiet = |more: &mut Option<bool>| {
+            if *more == Some(false) {
+                *more = output.more();
+                if *more == Some(false) {
+                    quiet_until = Instant::now();
+                }
+            }
         };
-        let utf8_pending = sanitizer.pending();
-        {
+        let mut pause = came
+            .filter(|came| *came >= silence.pause_from())
+            .map(|came| (silence.since, came));
+        let last = pieces.len();
+        for (n, (taken, chunk, utf8_pending)) in (1..).zip(pieces) {
             // The emulator stops at each DEC 2026 frame end and at
             // each query, so state read there (screen, cursor) is
             // exact — even when the same chunk already carries the
@@ -3387,7 +3473,7 @@ fn reader_loop(
             // writer thread under the state lock, and written after it
             // is released; the state lock and the writer lock are never
             // held together.
-            shared.take().apply(|state| {
+            taken.apply(|state| {
                 // A panicked emulator is never fed again: its grid is in
                 // whatever state the panic left it. The loop still runs, so
                 // the PTY keeps draining and the child does not block
@@ -3396,23 +3482,28 @@ fn reader_loop(
                 if state.emu_panic.is_some() {
                     return;
                 }
+                state.silence = None;
+                if state.watch.is_some() {
+                    let pause = pause.take();
+                    state.emulate(|state| state.compare_display(pause));
+                }
+                // A look may have held the reader up here, and applying a
+                // piece takes its time: the application may pause and go on
+                // meanwhile.
+                still_quiet(&mut more);
                 // Counted before the chunk is processed, so a query
                 // inside it is recorded against *this* read: output
                 // batched into the same write as the probe must not
                 // read as the application having moved past it.
                 state.reads += 1;
-                let frames_before = state.frames_seen;
                 let mut replies: Vec<Vec<u8>> = Vec::new();
                 let mut offset = 0;
+                // Whether the read ends with a query that got a reply.
+                let mut asked = false;
                 // At least how many frames the rest of the read completes
                 // after the next frame end, once a frame end has asked.
                 let mut ahead: Option<u64> = None;
-                // The emulation is a dependency running on a thread whose
-                // panics propagate nowhere, so it is caught here and turned
-                // into a fact about the terminal that every wait can report
-                // (#211). AssertUnwindSafe: on the panic path `state` is
-                // only ever read again through the frozen snapshot.
-                let processing = panic::catch_unwind(AssertUnwindSafe(|| {
+                state.emulate(|state| {
                     while offset < chunk.len() {
                         let processed = state.emu.process(&chunk[offset..]);
                         // Kept per call rather than per read, so a panic
@@ -3421,7 +3512,11 @@ fn reader_loop(
                         state.last_input_modes = state.emu.input_modes();
                         state.printed = state.emu.printed();
                         offset += processed.consumed;
+                        state.since_frame = state
+                            .since_frame
+                            .map(|since| since.saturating_add(processed.consumed));
                         match processed.stop {
+                            Some(Stop::UpdateBegun) => state.update_begun(&chunk[offset..]),
                             Some(Stop::FrameComplete(span)) => {
                                 state.frames_seen += 1;
                                 // The update open at the resize ended here,
@@ -3451,6 +3546,7 @@ fn reader_loop(
                                     0
                                 };
                                 ahead = ahead.map(|later| later.saturating_sub(1));
+                                state.since_frame = None;
                                 // Through `build_snapshot`, so a retained
                                 // frame carries the repaint count like every
                                 // other snapshot. Taking it straight from the
@@ -3469,9 +3565,7 @@ fn reader_loop(
                                             .push(frame.clone());
                                     }
                                     state.frames.push_back((state.frames_seen, frame));
-                                    // A frame is a picture on display, so a
-                                    // stillness wait compares it too (#899).
-                                    state.watch_picture();
+                                    state.since_frame = Some(0);
                                 }
                                 // Timings outlive the frame ring: a
                                 // performance line is held over a run, not
@@ -3488,6 +3582,7 @@ fn reader_loop(
                             Some(Stop::Query(query)) => {
                                 if let Some(reply) = state.answer(&query) {
                                     replies.push(reply);
+                                    asked = offset == chunk.len();
                                 }
                             }
                             None => {}
@@ -3505,31 +3600,7 @@ fn reader_loop(
                             }
                         }
                     }
-                    // The picture this read leaves on display, for a
-                    // stillness wait watching (#899). Inside an open update
-                    // a terminal shows the last frame, compared where it
-                    // completed.
-                    if state.emu.in_sync_update() {
-                        state.repainting =
-                            (state.frames_seen > frames_before).then_some(state.reads);
-                    } else {
-                        state.repainting = None;
-                        state.watch_picture();
-                    }
-                }));
-                if let Err(payload) = processing {
-                    // Freeze the last good screen before `touch()` can
-                    // invalidate the cache, so the error carries the grid as
-                    // it stood when the emulator was last coherent: the last
-                    // screen a wait or `screen()` took, since each of them
-                    // stores what it takes (#775).
-                    let frozen = state
-                        .snapshot_cache
-                        .take()
-                        .map_or_else(|| state.build_snapshot(), |(_, screen)| screen);
-                    state.emu_panic = Some(panic_detail(&*payload));
-                    state.snapshot_cache = Some((state.generation, frozen));
-                }
+                });
                 state.utf8_pending = utf8_pending;
                 state.touch();
                 // Queued before the lock is released: a waiter that sees
@@ -3538,16 +3609,55 @@ fn reader_loop(
                 // of its input in the writer's queue, as a terminal answers
                 // a query before it shows anything after it (#591).
                 queue_replies(replies_to, &mut replies, state, pending, queued_bytes);
+                watched = state.watch.is_some();
+                if n == last {
+                    still_quiet(&mut more);
+                    silence = Silence {
+                        since: more.map_or_else(Instant::now, |_| read_at),
+                        asked: asked && more != Some(true),
+                    };
+                    state.silence = (more != Some(true)).then_some(silence);
+                }
             });
         }
         if at_eof {
             break;
         }
+        broken = (more == Some(true)).then_some(quiet_until);
     }
     shared.mutate(|state| {
         state.eof = true;
         state.touch();
     });
+}
+
+/// How much output the reader takes in before it applies any, for a stillness
+/// wait: more than a PTY holds.
+const READ_AHEAD: usize = 64 * 1024;
+
+/// Read what is there onto the end of `chunk`, as valid UTF-8. Whether that
+/// was the end of the output.
+fn read_into(
+    output: &mut dyn Output,
+    buf: &mut [u8],
+    sanitizer: &mut Utf8Sanitizer,
+    chunk: &mut Vec<u8>,
+) -> bool {
+    loop {
+        match output.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // Any hard error is the end of the output too. Whatever the
+            // sanitizer still holds was never completed.
+            Ok(0) | Err(_) => {
+                chunk.extend(sanitizer.finish());
+                return true;
+            }
+            Ok(n) => {
+                chunk.extend(sanitizer.feed(&buf[..n]));
+                return false;
+            }
+        }
+    }
 }
 
 /// Hand this read's replies to the writer thread, leaving `replies` empty.
@@ -5386,6 +5496,7 @@ impl Terminal {
     fn wait_idle_deadline(&mut self, quiet: Duration, timeout: Duration) -> Result<()> {
         let deadline = deadline_after(timeout);
         let mut guard = self.shared.lock();
+        let frames_before = guard.frames_seen;
         loop {
             self.exit_watch
                 .tick(&mut self.child, &mut self.exit_status, &mut guard);
@@ -5417,7 +5528,7 @@ impl Terminal {
                 // Name the real state: the application is inside a repaint
                 // it never finished, or the output went silent inside a
                 // sequence or a character it never finished (#772).
-                let stuck_mid_frame = guard.emu.in_sync_update();
+                let stuck_mid_frame = guard.stuck_in_update(quiet, frames_before);
                 let unfinished = if elapsed >= quiet {
                     guard.unfinished()
                 } else {
@@ -5539,21 +5650,17 @@ impl Terminal {
         self.wait_stable_deadline(Self::SETTLE, timeout)
     }
 
-    /// Block until the picture has held still — no cell, cursor or size
-    /// change for `quiet` — with the stream not ending mid-escape-sequence
-    /// and **no synchronized update left open**, and return the screen
-    /// that held still. EOF counts as still (nothing more can arrive).
+    /// Block until the picture on display has held still — no cell, cursor
+    /// or size change for `quiet` — with the stream not ending
+    /// mid-escape-sequence, and return the screen that held still. EOF
+    /// counts as still (nothing more can arrive).
     ///
-    /// One kind of update does not hold the wait: one begun in the last
-    /// read, which completed a frame of the picture that held still, once a
-    /// later read than the first such the wait found has done the same.
-    /// An application that repaints one picture in DEC 2026 updates without
-    /// a pause is inside one at almost every read, and inside an update a
-    /// terminal shows the last frame, so waiting for the stream to be found
-    /// between two timed out on a picture that never changed. The screen
-    /// returned shows the last frame's picture. An update left open, never
-    /// ended or drawn across several reads, is waited for as before: no
-    /// later read completes a frame.
+    /// While a DEC 2026 synchronized update is open a terminal goes on
+    /// showing the screen from before it, so that is the picture this
+    /// judges then, and returns (#918): an application that repaints without
+    /// a pause is inside one at almost any moment. It has to be seen to end
+    /// them, though. An update it began and **never ends** is waited for
+    /// until the deadline.
     ///
     /// The difference from [`wait_idle`](Self::wait_idle) is what resets
     /// the clock: bytes there, *changes* here. An application that rings
@@ -5583,15 +5690,17 @@ impl Terminal {
     /// evaluations, so a paint of the whole grid can be waited through
     /// (#854).
     ///
-    /// Between two snapshots the reader watches the picture too: it
-    /// compares the picture each read leaves with the one the last snapshot
-    /// showed, and a difference is a change even when the next snapshot
-    /// finds the picture as it was. So two pictures drawn in turn, or a
-    /// spinner whose cycle comes round by the next snapshot, do not read as
-    /// still (#899). Not seen: a change made and undone within one read,
-    /// and on a large grid, where the whole picture is compared only now
-    /// and then, one away from the cursor's row that is undone before the
-    /// next such comparison (`docs/LIMITATIONS.md`).
+    /// Between two snapshots the reader watches the picture too, comparing
+    /// what is on display with what the last snapshot showed whenever more
+    /// output comes. Another picture is a change if the application left it
+    /// there, pausing for 2 ms or for a reply, even when the next snapshot
+    /// finds the first again: two pictures in turn, or a spinner whose cycle
+    /// has come round, are not still (#899). Another in the middle of its
+    /// output may be the first part of a repaint of the same one, so an
+    /// unchanging screen repainted on a timer settles however many reads a
+    /// repaint takes, once pauses with the picture there make up seven
+    /// tenths of the time (#909). What is still not seen, such as a change
+    /// made and undone within one read, is in `docs/LIMITATIONS.md`.
     ///
     /// # Errors
     ///
@@ -5616,6 +5725,10 @@ impl Terminal {
         self.wait_stable_deadline(quiet, timeout)
     }
 
+    /// How long before its deadline, at least, a stillness wait takes its
+    /// last look whether or not the application has paused.
+    const LAST_LOOK: Duration = Duration::from_millis(10);
+
     fn wait_stable_deadline(&mut self, quiet: Duration, timeout: Duration) -> Result<Screen> {
         let deadline = deadline_after(timeout);
         // Ahead of the lock guard, so that on an unwind it is dropped after
@@ -5625,31 +5738,26 @@ impl Terminal {
             ended: false,
         };
         let mut guard = self.shared.lock();
-        // The picture as last observed, and since when it has looked so.
-        // Bytes are the only thing that can change the grid, so the last
-        // byte's arrival bounds the last change: stillness before the call
-        // counts, exactly as silence before a `wait_idle` does.
-        let began = Instant::now();
-        let mut last = guard.snapshot();
-        // A look whose picture the reader has not been set to watch yet,
-        // and whether that look found the picture still: see
-        // `watch_from_here`.
-        let mut unwatched = true;
-        let mut still = true;
-        let mut since = guard.last_activity;
-        // The frames completed when the picture last changed, and the first
-        // read since that a look ready to settle found repainting it: see
-        // `repainting_went_on`.
-        let mut frames_before = guard.frames_seen;
-        let mut repainting_first = None;
+        guard.watch = Some(Watch::default());
+        let frames_before = guard.frames_seen;
+        // The picture the last look found on display, and since when it has
+        // been there. Bytes are the only thing that can change it, so the
+        // last byte's arrival bounds the last change: stillness before the
+        // call counts, exactly as silence before a `wait_idle` does.
+        let mut looked: Option<(Screen, Instant)> = None;
+        // The generation of the state it was found in.
         let mut seen_generation = guard.generation;
-        // When the last snapshot ended and what it cost, so that a costly
-        // one puts the next off as `wait_until` puts off its evaluations
-        // (#854).
-        let mut taken = Some((Instant::now(), began.elapsed()));
+        // When the last look ended and what it cost, so that a costly one
+        // puts the next off as `wait_until` puts off its evaluations (#854).
+        let mut taken: Option<(Instant, Duration)> = None;
+        // Since when one has waited for a pause, after another picture.
+        let mut moved_since: Option<Instant> = None;
         // The bytes the reader held when the picture was found still (#893),
         // owed until applied: see `Owed`.
         let mut owed = Owed::default();
+        // The frames completed when the picture was first found still for
+        // long enough inside an update.
+        let mut repainted = None;
         loop {
             self.exit_watch
                 .tick(&mut self.child, &mut self.exit_status, &mut guard);
@@ -5659,41 +5767,85 @@ impl Terminal {
                 watch.end(&mut guard);
                 return Err(failure);
             }
-            let changed = guard.generation != seen_generation;
-            // A change not looked at yet, because the last snapshot was
-            // costly: until it is, nothing is known to have held still. At
-            // EOF nothing more can arrive, so it is looked at at once.
-            let put_off = if changed && !guard.eof {
-                paced_until(taken, Instant::now(), deadline)
-            } else {
-                None
-            };
-            if changed && put_off.is_none() {
-                seen_generation = guard.generation;
-                let began = Instant::now();
-                let now = guard.snapshot();
-                // Another picture at a read end since the last look is a
-                // change, even when this look finds the picture that one
-                // did: it changed and changed back in between (#899).
-                let moved = guard.moved();
-                unwatched = true;
-                taken = Some((Instant::now(), began.elapsed()));
-                still = !moved && now.same_picture(&last);
-                if !still {
-                    since = guard.last_activity;
-                    frames_before = guard.frames_seen;
-                    repainting_first = None;
-                    owed.clear();
-                }
-                // Always the newest observation, so the screen handed back
-                // carries current counters even when the picture is old.
-                last = now;
-            }
+            // Nothing more can arrive.
             if guard.eof {
+                let screen = guard.snapshot();
                 watch.end(&mut guard);
-                return Ok(last);
+                return Ok(screen);
             }
-            let held = since.elapsed();
+            let now = Instant::now();
+            // The pause there is now, if there is one: output the reader
+            // holds has ended it.
+            let silence = guard.silence.filter(|_| !self.shared.input_held());
+            let pause = silence
+                .filter(|silence| now >= silence.pause_from())
+                .map(|silence| silence.since);
+            // How long until the picture has held still for `quiet`, if
+            // nothing more comes. `None` with none found yet, or once the
+            // reader has seen another at a pause.
+            let settles_in = |state: &EmuState, looked: &Option<(Screen, Instant)>| {
+                let held = now.saturating_duration_since(looked.as_ref()?.1);
+                let watch = state.watch.as_ref().filter(|watch| !watch.moved)?;
+                Some(match quiet.saturating_sub(held) {
+                    Duration::ZERO => watch.settles_in(quiet, now, pause),
+                    left => left,
+                })
+            };
+            let left = settles_in(&guard, &looked);
+            // A look is due while there is none to go by; when this picture
+            // may be gone for good; and once it has held still, for the
+            // counters the screen handed back carries, and to be sure.
+            let lost = guard
+                .watch
+                .as_ref()
+                .is_some_and(|watch| watch.lost(quiet, now) && pause.is_none());
+            let due = lost
+                || left.is_none_or(|left| left.is_zero() && guard.generation != seen_generation);
+            // It is put off while the last was costly. After another
+            // picture it also waits for the application to pause, as in the
+            // middle of its output there may be none it leaves on display:
+            // for `quiet` at most, in case it never does, and not past the
+            // last moment to look before the deadline.
+            let paced = due.then(|| paced_until(taken, now, deadline)).flatten();
+            let cost = taken.map_or(Duration::ZERO, |(_, cost)| cost);
+            let last_look = deadline.checked_sub(cost.max(Self::LAST_LOOK));
+            let until_a_pause = (due && guard.moved() && pause.is_none())
+                .then(|| moved_since.get_or_insert(now).checked_add(quiet))
+                .flatten()
+                .min(last_look)
+                .filter(|&by| now < by);
+            let mut unwatched = false;
+            if due && paced.is_none() && until_a_pause.is_none() {
+                // Nothing is known to be on display inside an update begun
+                // before this wait, until it ends.
+                if let Some(shown) = guard.on_display() {
+                    let same = !guard.moved()
+                        && looked
+                            .as_ref()
+                            .is_some_and(|(last, _)| shown.same_picture(last));
+                    if same {
+                        guard.found(false);
+                        looked = looked.map(|(_, since)| (shown, since));
+                        seen_generation = guard.generation;
+                    } else if left == Some(Duration::ZERO) && pause.is_none() {
+                        // In the middle of the output, where the reader had
+                        // yet to see it.
+                        if let Some(watch) = &mut guard.watch {
+                            watch.compared(true, None, now);
+                        }
+                    } else {
+                        guard.found(true);
+                        owed.clear();
+                        repainted = None;
+                        moved_since = None;
+                        looked = Some((shown, guard.last_activity));
+                        seen_generation = guard.generation;
+                        unwatched = true;
+                    }
+                }
+                taken = Some((Instant::now(), now.elapsed()));
+            }
+            let left = settles_in(&guard, &looked);
             // While this wait holds the lock nothing can be applied, so
             // time can pass with the picture unchanged and bytes waiting: a
             // snapshot of a large grid outlasted `quiet`, and that alone
@@ -5706,41 +5858,44 @@ impl Terminal {
             // must still settle.
             //
             // Outside an update the stream must not have ended inside a
-            // sequence or a character. Inside one that repaints the still
-            // picture it may: what the update has drawn is not on display.
-            // There a look owes the held bytes and notes the read at once,
-            // so that the next look can settle on both.
-            let between_updates =
-                !guard.emu.mid_sequence() && !guard.utf8_pending && !guard.emu.in_sync_update();
-            let settled = put_off.is_none()
-                && held >= quiet
-                && if between_updates {
-                    self.shared.input_settled(&mut owed)
+            // sequence or a character. Inside one it may: what the update
+            // has drawn is not on display. There the application must be
+            // seen to go on ending its updates, a frame completed since the
+            // picture was first found still for long enough: one it begins
+            // and never ends looks exactly like the next of them until no
+            // frame follows (#899). Both that and the bytes held are noted
+            // at once, so that the next look can settle on both.
+            let still = left == Some(Duration::ZERO) && guard.generation == seen_generation;
+            let settled = still
+                && if guard.in_open_update() {
+                    let frames = guard.frames_seen;
+                    let went_on = frames > *repainted.get_or_insert(frames);
+                    self.shared.input_settled(&mut owed) && went_on
                 } else {
-                    guard.emu.in_sync_update()
-                        && guard
-                            .repainting_still(&last, frames_before)
-                            .is_some_and(|read| {
-                                let went_on = repainting_went_on(&mut repainting_first, read);
-                                self.shared.input_settled(&mut owed) && went_on
-                            })
+                    !guard.emu.mid_sequence()
+                        && !guard.utf8_pending
+                        && self.shared.input_settled(&mut owed)
                 };
-            if settled {
+            if let (true, Some((screen, _))) = (settled, &looked) {
+                let screen = screen.clone();
+                guard.show(&screen);
                 watch.end(&mut guard);
-                return Ok(last);
+                return Ok(screen);
             }
 
             let now = Instant::now();
             if now >= deadline {
-                let stuck_mid_frame = guard.emu.in_sync_update();
+                let stuck_mid_frame = guard.stuck_in_update(quiet, frames_before);
                 // Still, and still not settled: the stream ended inside a
                 // sequence or a character it never finished (#772).
-                let unfinished = if held >= quiet {
+                let unfinished = if still && !guard.in_open_update() {
                     guard.unfinished()
                 } else {
                     None
                 };
-                let screen = guard.snapshot();
+                // The half-painted frame only where the message says so.
+                let shown = guard.on_display().filter(|_| !stuck_mid_frame);
+                let screen = shown.unwrap_or_else(|| guard.snapshot());
                 let query = guard.query_note();
                 watch.end(&mut guard);
                 drop(guard);
@@ -5767,21 +5922,36 @@ impl Terminal {
                 }
                 .recorded());
             }
-            // Sleep until the change put off may be looked at, the
+            if let (true, Some((screen, _))) = (unwatched, &looked) {
+                guard.watch_from_here(screen);
+            }
+            // Sleep until a look that was put off may be taken, the
             // stillness could complete, the deadline hits, or new bytes
             // arrive — whichever first; poll-cap while only a mid-sequence
             // stall is being waited out.
-            let sleep = match put_off {
-                Some(by) => by.saturating_duration_since(now),
-                None if held < quiet => quiet - held,
-                None => POLL_CAP,
-            }
-            .min(deadline - now)
-            .max(Duration::from_millis(1));
-            if std::mem::take(&mut unwatched) {
-                guard.watch_from_here(still);
-            }
-            guard = self.shared.wait_timeout(guard, sleep);
+            let until = |at: Instant| at.saturating_duration_since(now);
+            let at_least = Duration::from_millis(1);
+            guard = if let Some(by) = paced {
+                let sleep = until(by).min(POLL_CAP).min(until(deadline));
+                self.shared.sleep(guard, sleep.max(at_least))
+            } else {
+                // A silence that becomes a pause is waited for to look, and
+                // once the picture has been there for `quiet`.
+                let held = looked
+                    .as_ref()
+                    .is_some_and(|(_, since)| now.saturating_duration_since(*since) >= quiet);
+                let a_pause = silence
+                    .filter(|_| held || until_a_pause.is_some())
+                    .map(|silence| until(silence.pause_from()));
+                let sleep = [until_a_pause.map(until), left, a_pause]
+                    .into_iter()
+                    .flatten()
+                    .filter(|sleep| !sleep.is_zero())
+                    .min()
+                    .unwrap_or(POLL_CAP)
+                    .min(until(deadline));
+                self.shared.wait_timeout(guard, sleep.max(at_least))
+            };
         }
     }
 
@@ -6107,6 +6277,7 @@ impl Terminal {
                 return Ok(None);
             }
             state.emu.set_size(rows, cols);
+            state.since_frame = None;
             if let Err(e) = master.resize(size) {
                 // The grid and the kernel must not disagree: undo the grid.
                 state.emu.set_size(old_rows, old_cols);
@@ -7001,7 +7172,7 @@ mod tests {
         fn updates_begun(&self) -> u64 {
             0
         }
-        fn keep_picture(&mut self, _whole: bool) {}
+        fn keep_picture(&mut self) {}
         fn forget_picture(&mut self) {}
         fn picture_changed(&mut self, _whole: bool) -> bool {
             false
@@ -7086,9 +7257,9 @@ mod tests {
             self.called();
             self.inner.frame_ends_ahead(bytes)
         }
-        fn keep_picture(&mut self, whole: bool) {
+        fn keep_picture(&mut self) {
             self.called();
-            self.inner.keep_picture(whole);
+            self.inner.keep_picture();
         }
         fn forget_picture(&mut self) {
             self.called();
@@ -7367,8 +7538,8 @@ mod tests {
         fn frame_ends_ahead(&self, bytes: &[u8]) -> u64 {
             self.inner.frame_ends_ahead(bytes)
         }
-        fn keep_picture(&mut self, whole: bool) {
-            self.inner.keep_picture(whole);
+        fn keep_picture(&mut self) {
+            self.inner.keep_picture();
         }
         fn forget_picture(&mut self) {
             self.inner.forget_picture();
@@ -8195,6 +8366,277 @@ mod tests {
         // Without origin mode the same region reports the absolute row.
         let mut absolute = state(b"\x1b[4;8r\x1b[?6h\x1b[?6l\x1b[5;3H");
         assert_eq!(report(&mut absolute, false), b"\x1b[5;3R");
+    }
+
+    /// What the reader tells a stillness wait of what was on display between
+    /// two of its looks (#899, #909, #918, #926), by output that comes as a
+    /// test says.
+    mod watching {
+        use std::collections::VecDeque;
+        use std::io;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::thread;
+
+        use super::super::{
+            reader_loop, EmuState, Graphics, Monitor, Output, RecordingState, Responder,
+            Vt100Emulator, WriteRequest,
+        };
+        use crate::output::Waited;
+        use crate::stillness::{Silence, Watch};
+
+        #[derive(Clone, Copy)]
+        enum Step {
+            /// What one read gives.
+            Read(&'static str),
+            /// The application pauses.
+            Pause,
+            /// It waits for a reply, and goes on at once when it has it.
+            Reply,
+            /// It goes on at once, but the reader takes as long as a pause
+            /// over what it has.
+            Busy,
+        }
+        use Step::{Busy, Pause, Read, Reply};
+
+        struct Script {
+            steps: VecDeque<Step>,
+            /// Whether it is known if there is more, as nowhere on Windows.
+            says: bool,
+            /// Asked since the last read whether there is.
+            asked: bool,
+        }
+
+        impl Script {
+            fn wait_for_more(&mut self) {
+                while let Some(Pause | Reply | Busy) = self.steps.front() {
+                    if let Some(Pause) = self.steps.pop_front() {
+                        thread::sleep(Silence::PAUSE * 3);
+                    }
+                }
+            }
+        }
+
+        impl Output for Script {
+            fn wait(&mut self) -> Waited {
+                if self.says {
+                    self.wait_for_more();
+                }
+                Waited::Ready
+            }
+
+            fn more(&mut self) -> Option<bool> {
+                if let (Some(Busy), true) = (self.steps.front(), self.asked) {
+                    thread::sleep(Silence::PAUSE * 3);
+                    self.steps.pop_front();
+                }
+                self.asked = true;
+                self.says
+                    .then(|| !matches!(self.steps.front(), Some(Pause | Reply | Busy)))
+            }
+
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.wait_for_more();
+                self.asked = false;
+                let Some(Read(text)) = self.steps.pop_front() else {
+                    return Ok(0);
+                };
+                buf[..text.len()].copy_from_slice(text.as_bytes());
+                Ok(text.len())
+            }
+        }
+
+        /// What the reader has seen of the picture the wait looked at.
+        #[derive(Debug, PartialEq, Eq)]
+        enum Seen {
+            /// No other.
+            Nothing,
+            /// Another, but at no pause.
+            Passing,
+            /// Another at a pause: a change.
+            Change,
+        }
+
+        /// The picture the wait has looked at, and what the application
+        /// draws to have it on display again.
+        const ONE: &str = "\x1b[H\x1b[2Jone\r\ntwo";
+
+        /// Give the reader `steps`, with a pause ahead of them and one after,
+        /// at the end of which what they leave is compared too.
+        fn seen(steps: &[Step], says: bool, recorded: bool) -> Seen {
+            let mut emu = Vt100Emulator::new(4, 20, 0, crate::graphics::DEFAULT_CAPTURE, false);
+            crate::emu::Emulator::process(&mut emu, ONE.as_bytes());
+            let shared = Monitor::new(EmuState::new(
+                Box::new(emu),
+                Responder {
+                    respond: true,
+                    background: (0, 0, 0),
+                    foreground: (255, 255, 255),
+                    cell_size: None,
+                    graphics: Graphics::default(),
+                    term_name: "xterm-256color".into(),
+                },
+                Arc::new(AtomicUsize::new(0)),
+            ));
+            {
+                let mut state = shared.lock();
+                if recorded {
+                    let recording = RecordingState::new(usize::MAX, usize::MAX);
+                    state.recorders.push(Arc::new(Mutex::new(recording)));
+                }
+                state.watch = Some(Watch::default());
+                let looked = state.on_display().expect("no update is open");
+                state.found(true);
+                state.watch_from_here(&looked);
+            }
+            let bell = Read("\x07");
+            let around = [&[bell, Pause][..], steps, &[Pause, bell]].concat();
+            let (replies, _written) = mpsc::channel::<WriteRequest>();
+            reader_loop(
+                Box::new(Script {
+                    steps: around.into(),
+                    says,
+                    asked: false,
+                }),
+                &shared,
+                &replies,
+                &AtomicUsize::new(0),
+                &AtomicUsize::new(0),
+            );
+            let state = shared.lock();
+            assert!(state.emulator_failure().is_none());
+            let watch = state.watch.as_ref().expect("the wait goes on");
+            match (watch.moved, watch.strayed.is_some()) {
+                (true, _) => Seen::Change,
+                (false, true) => Seen::Passing,
+                (false, false) => Seen::Nothing,
+            }
+        }
+
+        /// Any way the output comes, with a recorder attached and without.
+        #[test]
+        fn another_picture_is_a_change_only_where_the_application_left_it() {
+            const SIX: &str = "\x1b[Hsix\x1b[2;4H";
+            let cases: &[(&str, &[Step], Seen)] = &[
+                (
+                    "the same drawn again in one read",
+                    &[Read(ONE)],
+                    Seen::Nothing,
+                ),
+                (
+                    "the same drawn again in three",
+                    &[Read("\x1b[H\x1b[2J"), Read("one\r\n"), Read("two")],
+                    Seen::Passing,
+                ),
+                (
+                    "another, then a pause, then the same",
+                    &[Read(SIX), Pause, Read(ONE)],
+                    Seen::Change,
+                ),
+                (
+                    "the same, but not all of it before a pause",
+                    &[Read("\x1b[H\x1b[2Jone"), Pause, Read("\r\ntwo")],
+                    Seen::Change,
+                ),
+                (
+                    "another behind a question that is waited on",
+                    &[Read("\x1b[Hsix\x1b[6n"), Reply, Read(ONE)],
+                    Seen::Change,
+                ),
+                (
+                    "a question in the middle that nobody waits on",
+                    &[Read("\x1b[H\x1b[2Jone\x1b[6n"), Read("\r\ntwo")],
+                    Seen::Passing,
+                ),
+                (
+                    "another, and the next output while the reader is busy",
+                    &[Read(SIX), Busy, Read(ONE)],
+                    Seen::Passing,
+                ),
+                (
+                    "the same in an update that takes a pause",
+                    &[
+                        Read("\x1b[?2026h\x1b[2J"),
+                        Pause,
+                        Read("\x1b[Hone\r\ntwo\x1b[?2026l"),
+                    ],
+                    Seen::Nothing,
+                ),
+                (
+                    "another in an update, on display in the next",
+                    &[
+                        Read("\x1b[?2026h\x1b[Hsix\x1b[?2026l\x1b[?2026h\x1b[2J"),
+                        Pause,
+                        Read("\x1b[Hone\r\ntwo\x1b[?2026l"),
+                    ],
+                    Seen::Change,
+                ),
+                (
+                    "another drawn behind an update, on display in the next",
+                    &[
+                        Read("\x1b[?2026h\x1b[H\x1b[?2026lsix\x1b[?2026h\x1b[2J"),
+                        Pause,
+                        Read("\x1b[Hone\r\ntwo\x1b[?2026l"),
+                    ],
+                    Seen::Change,
+                ),
+                (
+                    "another in an update, and the same in the next, in one read",
+                    &[Read(
+                        "\x1b[?2026h\x1b[Hsix\x1b[?2026l\
+                         \x1b[?2026h\x1b[Hone\x1b[2;4H\x1b[?2026l",
+                    )],
+                    Seen::Nothing,
+                ),
+            ];
+            for recorded in [false, true] {
+                for (what, steps, expected) in cases {
+                    assert_eq!(seen(steps, true, recorded), *expected, "{what}, {recorded}");
+                }
+            }
+        }
+
+        /// However many updates one read ends, only what is on display after
+        /// the last counts, with a recorder attached and without. Beyond
+        /// eight, the ring's length, the first ones were compared only with
+        /// a recorder (#926).
+        #[test]
+        fn a_recorder_changes_nothing_a_stillness_wait_sees() {
+            fn read(updates: usize) -> &'static str {
+                let six = "\x1b[?2026h\x1b[Hsix\x1b[2;4H\x1b[?2026l";
+                let one = "\x1b[?2026h\x1b[Hone\x1b[2;4H\x1b[?2026l";
+                Box::leak((six.to_owned() + &one.repeat(updates)).into_boxed_str())
+            }
+            for updates in [1, 7, 8, 9, 20] {
+                for recorded in [false, true] {
+                    let seen = seen(&[Read(read(updates))], true, recorded);
+                    assert_eq!(seen, Seen::Nothing, "{updates}, {recorded}");
+                }
+            }
+        }
+
+        /// Where nothing says whether there is more, a pause is a read that
+        /// had to wait for one. A machine that is slow between two reads can
+        /// look like one, so each case has a few tries.
+        #[test]
+        fn a_pause_is_known_by_the_wait_for_the_next_read_too() {
+            const SIX: &str = "\x1b[Hsix\x1b[2;4H";
+            let cases: &[(&[Step], Seen)] = &[
+                (
+                    &[Read("\x1b[H\x1b[2J"), Read("one\r\n"), Read("two")],
+                    Seen::Passing,
+                ),
+                (&[Read(SIX), Pause, Read(ONE)], Seen::Change),
+                (&[Read("\x1b[Hsix\x1b[6n"), Reply, Read(ONE)], Seen::Change),
+            ];
+            for (n, (steps, expected)) in cases.iter().enumerate() {
+                let seen: Vec<_> = (0..20)
+                    .map(|_| seen(steps, false, false))
+                    .take_while(|seen| seen != expected)
+                    .collect();
+                assert!(seen.len() < 20, "case {n}: {seen:?}");
+            }
+        }
     }
 
     /// The reader turns an emulator panic into state every wait can report,

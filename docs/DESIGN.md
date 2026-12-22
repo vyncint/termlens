@@ -529,22 +529,9 @@ output 3 to 7% in a release build.
   **This is a heuristic**: silence is evidence of a finished render, not
   proof. Prefer `wait_until` on visible content, or `wait_frame` where the
   app uses synchronized output.
-- `wait_stable(quiet)` — resolves when the **picture** has not changed for
-  `quiet` — no cell, cursor or size differs between snapshots — under the
-  same mid-sequence and open-update conditions as `wait_idle`, and returns
-  the screen that held still. One kind of update does not hold it: one
-  begun in the last read, which completed a frame of the picture that held
-  still, once a later read than the first such the wait found has done the
-  same. An application repainting one picture in updates without a pause
-  is inside one at almost every read end, and the wait, which settled only
-  where it found the stream between two, timed out on it; inside an update
-  a terminal shows the last frame, and the screen returned shows that
-  frame's picture. An update left open, never ended or drawn across
-  several reads, holds it as before: no later read completes a frame. The
-  later read is what tells the two apart: without it, an update left open
-  after a run of frames, begun in the read that ended the last, settled a
-  300x300 wait in one run of five. What resets the clock is the
-  difference:
+- `wait_stable(quiet)` — resolves when the **picture on display** has not
+  changed for `quiet`, no cell, cursor or size, and returns the screen that
+  held still. What resets the clock is the difference:
   bytes for `wait_idle`, changes here. A bell, a cell rewritten with the
   glyph already in it, a query answered — output that changes nothing —
   keeps `wait_idle` from ever seeing silence and is invisible here.
@@ -562,31 +549,64 @@ output 3 to 7% in a release build.
   still settle. `wait_idle` does not count as silent while the reader
   holds any. Snapshots are spaced as `wait_until`'s evaluations are, once
   one costs 5 ms or more, so a paint of a large grid can be waited
-  through. Between two snapshots the reader watches for change (#899):
-  each look keeps a copy of the picture, every row as vt100 renders it
-  and a few rows cell by cell, and at the end of every read outside an
-  open synchronized update the reader compares the live picture with it.
-  A difference marks the next look changed even when that look finds the
-  picture as it was, so a picture that changes and changes back between
-  snapshots no longer reads as still, while a repaint of the same picture
-  compares equal and settles. A row renders from its own cells, without
-  the wrap carried from the row above, so an unchanged picture never
-  compares different. Every read compares the size, the cursor, and,
-  cell by cell, the cursor's row and the last rows a change was found
-  in. The whole picture, up to the first row that differs, is compared
-  only once three times what the last whole comparison cost has passed,
-  so comparing takes at most a quarter of the reader's time. A look that
-  found the picture changing copies every row only at the first whole
-  comparison after it, if the cheap one has found nothing by then: in
-  output that changes at every read, a paint, the cheap comparison finds
-  the next change first, and copying the whole grid at every look slowed
-  a settle through a 1000x1000 paint by a fifth. Compared at
-  every read, a 300x300 grid in a debug build slowed the reader until
-  its reads of output that never pauses were all full, all one length,
-  and all ended inside the same escape sequence, so the wait never found
-  the stream outside one. A change made and undone within one read, or away from the rows
-  compared at every read and between two whole comparisons, is not seen
-  (LIMITATIONS).
+  through.
+
+  What is on display is not always the grid. While a DEC 2026 update is
+  open a terminal shows the screen from before it began, and that is what
+  the wait looks at, compares and returns (#918). An application that
+  repaints without a pause is inside one at almost any moment, and where
+  an update is several reads long the grid is half painted at nearly every
+  look: judged by it, a 120x200 screen repainted sixty times a second never
+  settled. The emulator stops at each Begin, and while a wait watches, the
+  reader keeps the screen of that moment: the last frame, where nothing was
+  drawn since, or a snapshot, unless the same read ends the update too. To
+  settle inside an update the wait must have seen the application go on
+  ending them, with a frame completed since the picture was first found
+  still for long enough. One it begins and never ends looks exactly like
+  the next of them until no frame follows, and is waited for until the
+  deadline. A timeout, here and in `wait_idle`, blames an open update only
+  if it may be such a one: open for `quiet`, or with no update ended since
+  the wait began.
+
+  Between two snapshots the reader watches for change (#899). Each look
+  leaves it a copy of the picture, every row as vt100 renders it and a few
+  rows cell by cell, and before it applies more output the reader compares
+  what has been on display until then with it. A picture that changes and
+  changes back between two looks is seen that way, while a repaint of the
+  same one compares equal. But most ends of a read are the middle of a
+  larger repaint, since one gives no more than the PTY holds, 4,095 bytes
+  on Linux, and a wait that took each for a change never settled on an
+  unchanging screen of 120x40 redrawn on a timer (#909). So there are two
+  kinds (`stillness.rs`). Where the application *paused*, nothing having
+  come for 2 ms, or for a moment behind a query whose reply it may be
+  waiting for, it has left on display what is there, and another picture is
+  a change. Anywhere else another may be the first part of a repaint, or
+  one of two pictures in turn, faster than there is ever a pause. The
+  pauses tell which. The picture has held still if no other was there for
+  `quiet`, or if its pauses make up seven tenths of the time from the first
+  of them, `quiet` or longer, to the end of the last. Two pictures in equal
+  turns never reach that, even if the reader misses every pause of the
+  other: two turns of one and one of the other between them are two thirds,
+  and more turns are less.
+
+  How long the application paused must not depend on the reader. So while
+  a wait watches, it takes in all there is, up to 64 KB, before it applies
+  any of it, and asks again (`poll`, with no time to wait) whenever its own
+  work or a look has held it up: a silence counts until the last time
+  nothing had come. Windows reads a pipe that cannot be asked, and there a
+  pause is a read that had to wait for as long. After a pause the whole
+  picture is compared. In the middle of output only the size, the cursor
+  and, cell by cell, the cursor's row and the last rows a change was found
+  in are, and the whole, up to the first row that differs, once three times
+  what the last whole comparison cost has passed. Compared at every read, a
+  300x300 grid in a debug build slowed the reader until its reads of output
+  that never pauses were all full, all one length, and all ended inside the
+  same escape sequence, so the wait never found the stream outside one. A
+  row renders from its own cells, without the wrap carried from the row
+  above, so an unchanged picture never compares different. A frame
+  completed and replaced within one read is not compared, whether or not a
+  recorder has it built (#926). What the watch does not see is in
+  LIMITATIONS.
 - `snapshot_after(pred)` — `wait_until(pred)`, then `wait_stable` with a
   fixed 100ms window, returning the settled screen: rules 1–3 below as one
   call, for the common case of "wait for the app to show X, then snapshot
@@ -659,7 +679,7 @@ matching a way of waiting:
 | you waited with | use |
 |---|---|
 | `wait_frame` | the `Screen` it returns — the matched frame, complete by construction |
-| `wait_until` | `wait_idle` or `wait_stable` after it (neither settles while an update is open, but for `wait_stable` inside one begun as a frame of the still picture ended: use the `Screen` it returns), then `screen()` |
+| `wait_until` | `wait_stable` after it, and the `Screen` it returns: inside an open update that is the screen from before it, as a terminal shows; or `wait_idle`, which does not return inside one, then `screen()` |
 | `snapshot_after` | the `Screen` it returns — predicate, then stillness, in one call |
 | neither | a predicate naming the last thing the app paints, so its truth implies the repaint finished |
 

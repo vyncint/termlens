@@ -116,6 +116,7 @@ mod keys;
 mod output;
 mod screen;
 mod spawn;
+mod stillness;
 mod terminal;
 mod utf8;
 mod wait;

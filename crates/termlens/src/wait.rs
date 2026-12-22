@@ -293,6 +293,19 @@ impl<S> Monitor<S> {
         self.lock_wanted()
     }
 
+    /// Sleep for `dur`, whatever changes: for a look put off by its cost
+    /// (#854). The producer does not stand back for it, since the look was
+    /// put off so that the producer gets on.
+    pub(crate) fn sleep<'a>(
+        &'a self,
+        guard: MutexGuard<'a, S>,
+        dur: Duration,
+    ) -> MutexGuard<'a, S> {
+        drop(guard);
+        thread::sleep(dur);
+        self.lock()
+    }
+
     /// Block until `check` yields `Some`, or `deadline` passes.
     ///
     /// `check` runs under the lock on every wake (notification or poll
@@ -310,9 +323,7 @@ impl<S> Monitor<S> {
 
     /// [`wait_until`](Self::wait_until), with a `check` that can also ask
     /// to be left alone until a time of its own, after putting off a look it
-    /// will want to take then (#854). No change wakes it before that time,
-    /// and the producer does not stand back for it: the look was put off so
-    /// that the producer gets on.
+    /// will want to take then ([`sleep`](Self::sleep)).
     pub(crate) fn wait_paced<T>(
         &self,
         deadline: Instant,
@@ -333,13 +344,11 @@ impl<S> Monitor<S> {
                 .unwrap_or(deadline)
                 .saturating_duration_since(now)
                 .min(POLL_CAP);
-            if put_off.is_some() {
-                drop(guard);
-                thread::sleep(sleep);
-                guard = self.lock();
+            guard = if put_off.is_some() {
+                self.sleep(guard, sleep)
             } else {
-                guard = self.wait_timeout(guard, sleep);
-            }
+                self.wait_timeout(guard, sleep)
+            };
         }
     }
 }

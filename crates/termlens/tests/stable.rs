@@ -190,6 +190,219 @@ fn wait_stable_settles_on_one_frame_repainted_without_a_pause() -> termlens::Res
     Ok(())
 }
 
+/// The `emit` fixture on a grid of its own, for repaints of many bytes.
+fn emit_on(cols: u16, rows: u16, steps: &[&str]) -> termlens::Result<Terminal> {
+    common::spawn_emit(
+        Terminal::builder()
+            .size(cols, rows)
+            .env_clear()
+            .timeout(Duration::from_secs(30)),
+        steps,
+    )
+}
+
+/// Rows `from` to `to` of a page of text `cols` wide, as `--raw` takes
+/// them, each on the next line and none reaching the right margin.
+fn page(cols: usize, rows: std::ops::Range<usize>) -> String {
+    let lines: Vec<String> = rows
+        .map(|row| {
+            let line = format!("line {row:03} ").repeat(cols.div_ceil(9));
+            line[..cols - 1].to_owned()
+        })
+        .collect();
+    lines.join(r"\r\n")
+}
+
+/// Every row of the page is on `screen`, whole.
+fn assert_page(screen: &termlens::Screen, how: &str) {
+    for row in 0..screen.rows() {
+        let line = format!("line {row:03} ").repeat(usize::from(screen.cols()).div_ceil(9));
+        let whole = &line[..usize::from(screen.cols()) - 1];
+        assert_eq!(screen.row_text(row).trim_end(), whole.trim_end(), "{how}");
+    }
+}
+
+/// An unchanging screen repainted on a timer settles however many reads a
+/// repaint takes (#909). This one is 10 KB, and a read gives 4 KB at most on
+/// Linux, so all but the last end in the middle of it, with the cursor
+/// elsewhere, and with the rows not drawn yet blank where it clears the
+/// screen first. The wait took each for a change: it settled in none of 48
+/// tries on a screen of this size, where 0.11.12 did in nearly all. So does
+/// a repaint with a question in the middle that the application never reads
+/// the answer to: behind one it waits on, what is on display counts.
+#[test]
+fn wait_stable_settles_on_a_screen_repainted_in_several_reads() -> termlens::Result<()> {
+    let (top, bottom) = (page(200, 0..25), page(200, 25..50));
+    for (how, repaint) in [
+        ("over itself", format!(r"\e[H{top}\r\n{bottom}")),
+        ("cleared first", format!(r"\e[H\e[2J{top}\r\n{bottom}")),
+        ("with a question", format!(r"\e[H{top}\e[6n\r\n{bottom}")),
+    ] {
+        let steps = ["--raw-mode", "--loop", "--raw", &repaint, "--sleep", "50ms"];
+        let mut t = emit_on(200, 50, &steps)?;
+        t.wait_until(|s| s.contains("line 049"))?;
+        let settled = t.wait_stable_for(Duration::from_millis(100), Duration::from_secs(15));
+        let screen = settled.unwrap_or_else(|e| panic!("{how}: {e}"));
+        assert_page(&screen, how);
+    }
+    Ok(())
+}
+
+/// An unchanging screen repainted in DEC 2026 updates settles however long
+/// each takes to draw (#918). At 11 KB one is several reads, so that nearly
+/// every look came in the middle of an update, and it was the half of it on
+/// the grid that the wait judged by: with the screen cleared first, or the
+/// cursor shown again at the end, that is another picture, and the wait
+/// timed out saying of an application that ends sixty updates a second that
+/// it began one it never ended. A terminal goes on showing the screen from
+/// before an update until it ends.
+#[test]
+fn wait_stable_settles_on_a_large_screen_repainted_in_updates() -> termlens::Result<()> {
+    let page = page(60, 0..200);
+    for (how, first, last) in [
+        ("over itself", "", ""),
+        ("cursor shown last", "", r"\e[?25h"),
+        ("cleared first", r"\e[2J", ""),
+    ] {
+        let repaint = format!(r"\e[?2026h\e[?25l{first}\e[H{page}{last}\e[?2026l");
+        for pause in [&["--sleep", "16ms"][..], &[]] {
+            let steps = [&["--raw-mode", "--loop", "--raw", &repaint][..], pause].concat();
+            let mut t = emit_on(60, 200, &steps)?;
+            t.wait_until(|s| s.contains("line 199"))?;
+            let settled = t.wait_stable_for(Duration::from_millis(100), Duration::from_secs(15));
+            let screen = settled.unwrap_or_else(|e| panic!("{how}, {pause:?}: {e}"));
+            assert_page(&screen, how);
+        }
+    }
+    Ok(())
+}
+
+/// Two pictures in turn, neither there for `quiet`, are not still however
+/// fast they follow each other and however many reads each takes (#899,
+/// #909): one cell, every millisecond, and a whole screen redrawn with one
+/// cell different, every five. A machine that runs the application late can
+/// leave one picture there for that long, or give the reader the same one
+/// at the end of every read, so each has a few tries, and one of them must
+/// time out.
+#[test]
+fn two_pictures_in_turn_do_not_settle_however_they_are_drawn() -> termlens::Result<()> {
+    let page = page(200, 0..50);
+    let whole = |cell| format!(r"\e[?25l\e[H{page}\e[25;80H{cell}");
+    let (one, other) = (whole("A"), whole("B"));
+    let first = format!("{one}{}", r"\e[1;1H");
+    let cases: [(&str, [&str; 3], &str); 2] = [
+        ("a cell", [&first, r"\e[1;1HA", r"\e[1;1HB"], "1ms"),
+        ("a screen", [&first, &one, &other], "5ms"),
+    ];
+    for (what, [first, one, other], pause) in cases {
+        let steps = [
+            "--raw-mode",
+            "--raw",
+            first,
+            "--loop",
+            "--raw",
+            one,
+            "--sleep",
+            pause,
+            "--raw",
+            other,
+            "--sleep",
+            pause,
+        ];
+        let mut settled = 0;
+        while settled < 5 {
+            let mut t = emit_on(200, 50, &steps)?;
+            t.wait_until(|s| s.contains("line 049"))?;
+            match t.wait_stable_for(Duration::from_millis(100), Duration::from_secs(2)) {
+                Err(Error::Timeout { .. }) => break,
+                Err(other) => return Err(other),
+                Ok(_) => settled += 1,
+            }
+        }
+        assert!(settled < 5, "{what} every {pause} settled on every try");
+    }
+    Ok(())
+}
+
+/// What a frame showed that another replaced within the same read is not
+/// seen, however many frames there were and with a recorder attached or
+/// not (#926). The application writes one frame of `AAA` and `n` of `BBB` at
+/// a time. With up to seven the wait saw the `AAA` and timed out, with more
+/// it settled, as such a frame was not built, and a recorder, for which
+/// each is, made it time out again.
+#[test]
+fn a_frame_replaced_within_a_read_is_not_seen_with_a_recorder_or_without() -> termlens::Result<()> {
+    let frame = |text: &str| format!(r"\e[?2026h\e[H{text}\e[?2026l");
+    for n in [1, 7, 8, 9] {
+        for recorded in [false, true] {
+            let write = frame("AAA") + &frame("BBB").repeat(n);
+            let steps = ["--raw-mode", "--loop", "--raw", &write, "--sleep", "30ms"];
+            let mut t = emit(&steps)?;
+            let recorder = recorded.then(|| t.record());
+            t.wait_until(|s| s.contains("BBB"))?;
+            let settled = t.wait_stable_for(Duration::from_millis(150), Duration::from_secs(10));
+            let screen = settled.unwrap_or_else(|e| panic!("{n}, {recorded}: {e}"));
+            assert_eq!(screen.row_text(0).trim_end(), "BBB", "{n}, {recorded}");
+            drop(recorder);
+        }
+    }
+    Ok(())
+}
+
+/// A wait that times out while updates come and go says what it waited for,
+/// and not that the application is inside one it never ends (#918): it is
+/// inside one at almost any moment, and goes on to end each. An update that
+/// is left open after as many is blamed, and shown half painted.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY keeps DEC 2026 to itself, so no update reaches the emulator (#149)"
+)]
+fn only_an_update_that_is_never_ended_is_blamed_for_a_timeout() -> termlens::Result<()> {
+    let page = page(60, 0..200);
+    let update = |cell| format!(r"\e[?2026h\e[H\e[2J{page}\e[1;1H{cell}\e[?2026l");
+    let (one, other) = (update("A"), update("B"));
+    // Neither can be there in the time, so the deadline is what ends it.
+    let (quiet, timeout) = (Duration::from_secs(5), Duration::from_millis(600));
+    let blame = "unfinished DEC 2026 synchronized update (Begin with no End)";
+    let said = |result: termlens::Result<termlens::Screen>| match result {
+        Err(Error::Timeout {
+            waiting_for,
+            screen,
+            ..
+        }) => (waiting_for, screen),
+        other => panic!("nothing holds still for {quiet:?}: {other:?}"),
+    };
+
+    let mut t = emit_on(60, 200, &["--loop", "--raw", &one, "--raw", &other])?;
+    t.wait_frame(|s| s.contains("line 199"))?;
+    let (message, screen) = said(t.wait_stable_for(quiet, timeout));
+    assert!(!message.contains(blame), "{message}");
+    assert!(screen.contains("line 199"), "half painted:\n{screen}");
+    let idle = t.wait_idle_for(quiet, timeout).map(|()| t.screen());
+    let (message, _) = said(idle);
+    assert!(!message.contains(blame), "{message}");
+
+    let steps = [
+        "--raw",
+        &one,
+        "--raw",
+        &other,
+        "--raw",
+        r"\e[?2026h\e[2J\e[Hhalf",
+        "--wait",
+    ];
+    let mut t = emit_on(60, 200, &steps)?;
+    t.wait_until(|s| s.contains("half"))?;
+    let (message, screen) = said(t.wait_stable_for(quiet, timeout));
+    assert!(message.contains(blame), "{message}");
+    assert_eq!(screen.text().trim_end(), "half");
+    let idle = t.wait_idle_for(quiet, timeout).map(|()| t.screen());
+    let (message, _) = said(idle);
+    assert!(message.contains(blame), "{message}");
+    Ok(())
+}
+
 /// A terminal that went quiet inside an escape sequence, or a character,
 /// the application never finished is neither idle nor settled, and the
 /// timeout says why (#772). Both waits refused rightly, then said only

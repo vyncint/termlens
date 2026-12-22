@@ -25,6 +25,10 @@ pub(crate) trait Output: Send {
     /// Wait until a [`read`](Self::read) would not.
     fn wait(&mut self) -> Waited;
 
+    /// Whether there is more to read now, or the end of it: `None` where
+    /// nothing says.
+    fn more(&mut self) -> Option<bool>;
+
     /// Take in what is there; `Ok(0)` is the end of the output.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
 }
@@ -37,6 +41,10 @@ pub(crate) struct ReadOnly<R>(pub(crate) R);
 impl<R: Read + Send> Output for ReadOnly<R> {
     fn wait(&mut self) -> Waited {
         Waited::Ready
+    }
+
+    fn more(&mut self) -> Option<bool> {
+        None
     }
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -129,6 +137,10 @@ mod polled {
             }
         }
 
+        fn more(&mut self) -> Option<bool> {
+            self.ready_within(Duration::ZERO).ok()
+        }
+
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             match self.master.read(buf) {
                 Ok(n) => {
@@ -199,6 +211,21 @@ mod tests {
         let (all, dropped) = read.recv_timeout(WATCHDOG).unwrap();
         assert_eq!(all, b"onetwo");
         assert!(!dropped, "the output ended by itself");
+    }
+
+    /// Nothing, output, and the end of it.
+    #[test]
+    fn more_is_said_without_waiting_for_it() {
+        let (mut application, mut output, _dropped) = pty();
+        assert_eq!(output.more(), Some(false));
+        application.write_all(b"x").unwrap();
+        assert_eq!(output.wait(), Waited::Ready);
+        assert_eq!(output.more(), Some(true));
+        assert_eq!(output.read(&mut [0; 8]).unwrap(), 1);
+        assert_eq!(output.more(), Some(false));
+        drop(application);
+        assert_eq!(output.wait(), Waited::Ready);
+        assert_eq!(output.more(), Some(true), "the end");
     }
 
     /// The application's end stays open throughout, as a helper keeps a PTY

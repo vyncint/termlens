@@ -2226,7 +2226,7 @@ impl Emulator for Vt100Emulator {
                     match sync {
                         Some(SyncEdge::Begin) => {
                             self.begin_frame();
-                            None
+                            Some(Stop::UpdateBegun)
                         }
                         Some(SyncEdge::End) => Some(Stop::FrameComplete(self.close_frame())),
                         None => None,
@@ -2379,7 +2379,7 @@ impl Emulator for Vt100Emulator {
                     // whole burst, and stamping per chunk would fold PTY
                     // scheduling into the measurement.
                     self.begin_frame();
-                    None
+                    Some(Stop::UpdateBegun)
                 }
             };
             // A carriage return the grid executes leaves no wrap pending,
@@ -2567,10 +2567,18 @@ impl Emulator for Vt100Emulator {
         super::lookahead::frame_ends_ahead(bytes)
     }
 
-    fn keep_picture(&mut self, whole: bool) {
+    fn update_ends_in(&self, bytes: &[u8]) -> bool {
+        // The scan starts where a Begin leaves the tracker: in ground, with
+        // an update open.
+        !self.tracker.mid_sequence()
+            && self.tracker.in_sync_update()
+            && super::lookahead::update_ends_in(bytes)
+    }
+
+    fn keep_picture(&mut self) {
         self.kept = Some(Picture::keep(
             self.parser.screen(),
-            whole.then(|| self.shadow.screen()),
+            self.shadow.screen(),
             size(self.parser.screen()),
             self.picture_cursor(),
             &self.hot_rows,
@@ -3737,28 +3745,37 @@ mod tests {
         assert!(!emu.mid_sequence());
     }
 
+    /// At the Begin with the screen a terminal goes on showing until the
+    /// End, and at the End with the complete frame, whatever follows either
+    /// in the same read.
     #[test]
-    fn process_stops_at_the_end_of_a_synchronized_update() {
+    fn process_stops_at_both_ends_of_a_synchronized_update() {
         let mut emu = Vt100Emulator::new(4, 10, 0, crate::graphics::DEFAULT_CAPTURE, false);
-        let stream = b"\x1b[?2026hframe1\x1b[?2026lnext";
+        let stream = b"old\r\x1b[?2026hframe1\x1b[?2026lnext";
 
-        let first = emu.process(stream);
+        let begun = emu.process(stream);
+        assert_eq!(begun.stop, Some(Stop::UpdateBegun));
+        assert_eq!(&stream[..begun.consumed], b"old\r\x1b[?2026h" as &[u8]);
+        assert_eq!(emu.snapshot().text(), "old\n\n\n");
+        assert!(emu.in_sync_update());
+
+        let rest = &stream[begun.consumed..];
+        assert!(emu.update_ends_in(rest));
+        let ended = emu.process(rest);
         assert!(
-            matches!(first.stop, Some(Stop::FrameComplete(_))),
+            matches!(ended.stop, Some(Stop::FrameComplete(_))),
             "stop: {:?}",
-            first.stop
+            ended.stop
         );
         // Everything through the ESU is consumed; "next" is not.
-        assert_eq!(
-            &stream[..first.consumed],
-            b"\x1b[?2026hframe1\x1b[?2026l" as &[u8]
-        );
+        assert_eq!(&rest[..ended.consumed], b"frame1\x1b[?2026l" as &[u8]);
         // The screen at the stop is the complete frame, untouched by "next".
         assert_eq!(emu.snapshot().text(), "frame1\n\n\n");
         assert!(!emu.in_sync_update());
 
-        let rest = emu.process(&stream[first.consumed..]);
-        assert!(rest.stop.is_none());
+        let rest = &rest[ended.consumed..];
+        assert!(!emu.update_ends_in(rest), "no update is open");
+        assert!(emu.process(rest).stop.is_none());
         assert!(emu.snapshot().contains("frame1next"));
     }
 

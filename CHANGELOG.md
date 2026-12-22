@@ -138,12 +138,14 @@ reads that marker.
   spaced by their cost on a large grid, so a spinner drawing a frame
   every 20 ms settled at 300x300 in a debug build in every run measured,
   and two pictures drawn in turn could settle at any size. While one
-  waits, the reader now compares the picture each read leaves with the
-  one the wait last looked at, and a difference counts as a change; a
-  repaint of the same picture still settles. A wait that settled on such
+  waits, the reader now compares what is on display with the picture the
+  wait last looked at. Another one that the application left there, pausing
+  for 2 ms or for a reply, is a change; one in the middle of its output may
+  be the first part of a repaint, so an unchanging screen still settles,
+  however many reads a repaint of it takes. A wait that settled on such
   a screen now times out saying the screen did not hold still: wait on
   what the application shows with `wait_until`, or on frames with
-  `wait_frame`. (#899)
+  `wait_frame`. (#899, #909, #926)
 - Dropping a `Terminal` closes its PTY whoever still has it open. A helper
   that left the program's process group with `setsid`, as the docs tell one
   that must outlive the terminal to, and kept the terminal as its input or
@@ -221,16 +223,18 @@ reads that marker.
   `resize` took 605 ms and a `record` 588 ms, and they now take 0.14 ms
   and 4 µs. (#907)
 - `wait_stable`, `snapshot_after` and `assert_screen_snapshot!` settle on
-  an application that repaints one picture in DEC 2026 updates without a
-  pause. Such output is inside an update at almost every read, and the
-  wait settled only where it found the stream between two, so it timed out
-  saying the application was inside an unfinished update, at 80x24 in a
-  debug build in every run measured. Inside an update a terminal shows the
-  last frame, so an update begun in the last read, which completed a frame
-  of the picture that held still, no longer holds the wait once a later
-  read has done the same, and the screen returned shows that frame's
-  picture. An update left open, never ended or drawn across several reads,
-  is waited for as before. (#907)
+  an application that repaints one picture in DEC 2026 updates, without a
+  pause between them or with so much in each that one takes several reads.
+  Such output is inside an update at almost every look, and the wait
+  settled only where it found the stream between two, judging by the
+  half-painted grid, so it timed out saying the application was inside an
+  unfinished update: in a debug build at 80x24 without a pause in every run
+  measured, and at 120x200 with sixty updates a second in most.
+  A terminal shows the screen from before an update until it ends, so that
+  is now the picture the wait judges and returns. An update that is never
+  ended is still waited for, and only one that may be such, open for
+  `quiet` or with none ended since the wait began, is blamed in the timeout
+  of `wait_stable` and `wait_idle`. (#907, #918)
 - Waits, sends, `screen()` and `resize` no longer block for seconds beside
   an application that keeps the reader busy. All of them take the lock the
   reader applies output under, and with more output already waiting the
