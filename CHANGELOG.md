@@ -32,8 +32,9 @@ reads that marker.
   `rename_all = "snake_case"` and `GraphicsTransmission` did not, so a
   payload was written with `"transmission":"File"` where every neighbouring
   enum wrote lowercase. It now writes `"file"`, `"temp_file"` and
-  `"shared_memory"`, and the Rust spellings of all five variants still read
-  through a serde alias, so a payload 0.11 wrote reads as it always did.
+  `"shared_memory"`, and the spellings 0.11 wrote still read through serde
+  aliases on all five variants, so a payload 0.11 wrote reads as it
+  always did.
 
   | 0.11 | 0.12 |
   | --- | --- |
