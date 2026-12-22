@@ -231,7 +231,8 @@ CHANGELOG entry.
   change where the application paused, for 2 ms or for a reply. In the
   middle of its output it may be the first part of a repaint of the same
   screen, and counts only as time that screen was not there (#909). From
-  that follows what is not seen, and what does not settle:
+  that follows what is not seen, and what does not settle, on Windows with
+  25 ms in place of the 2 ([Windows](#windows)):
   - A change made and undone within one read is not seen: the bytes of a
     read are applied together, and with them those of the next ones if there
     was no pause in between, up to 8 KB. So an application that draws a
@@ -524,6 +525,18 @@ CHANGELOG entry.
   which is new at once — and the tests that pin it on Linux and macOS (the
   two timeouts, and a cursor hide or a query ahead of the repaint) are
   Windows-ignored for it.
+- **On Windows, `wait_stable` takes 25 ms without output for a pause**, and
+  so do `snapshot_after` and `assert_screen_snapshot!`, where 2 ms are one
+  on Linux and macOS. What arrives is what conhost draws, and it draws a
+  repaint in two goes or more, up to 24 ms apart (measured on
+  `windows-latest` and Windows Server 2022). An unchanging screen repainted
+  every 50 ms settles that way, and hardly ever did before, with every
+  first part taken for a change. The price is that a picture shown for 20
+  ms between longer showings of another is not a change either. A screen
+  repainted every 33 ms leaves no such pause and did not settle on an idle
+  machine, and DEC 2026 updates do not help, as ConPTY ends each before
+  what was drawn in it. Two pictures in turn faster than conhost draws can
+  settle: it shows either, by chance the same for a while.
 - **`termlens inspect` on Windows learns of an exit from the reap, not the
   terminal.** ConPTY never reports the terminal closing, so a program that
   has just exited ends inspect's wait by the silence window rather than an

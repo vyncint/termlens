@@ -651,14 +651,17 @@ is.
   kinds (`stillness.rs`). Where the application *paused*, nothing having
   come for 2 ms, or for a moment behind a query whose reply it may be
   waiting for, it has left on display what is there, and another picture is
-  a change. Anywhere else another may be the first part of a repaint, or
-  one of two pictures in turn, faster than there is ever a pause. The
-  pauses tell which. The picture has held still if no other was there for
-  `quiet`, or if its pauses make up seven tenths of the time from the first
-  of them, `quiet` or longer, to the end of the last. Two pictures in equal
-  turns never reach that, even if the reader misses every pause of the
-  other: two turns of one and one of the other between them are two thirds,
-  and more turns are less.
+  a change. On Windows that takes 25 ms, as conhost sleeps for 8 ms between
+  two drawings, by a clock that may tick only every 15.6 ms: the parts of
+  one repaint came 8 to 24 ms apart, most of them within 10 on
+  `windows-latest`. Anywhere else another may be the first part of a
+  repaint, or one of two pictures in turn, faster than there is ever a
+  pause. The pauses tell which. The picture has held still if no other was
+  there for `quiet`, or if its pauses make up seven tenths of the time from
+  the first of them, `quiet` or longer, to the end of the last. Two
+  pictures in equal turns never reach that, even if the reader misses every
+  pause of the other: two turns of one and one of the other between them
+  are two thirds, and more turns are less.
 
   How long the application paused must not depend on the reader. So while
   a wait watches, it takes in all there is, up to 16 KB, before it applies

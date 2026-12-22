@@ -414,6 +414,12 @@ reads that marker.
   it only once their quiet time was over, so with one longer than half a
   second they returned late, or timed out where they return `Ok` on Unix.
   (#950)
+- On Windows `wait_stable`, `snapshot_after` and
+  `assert_screen_snapshot!` settle on an unchanging screen that the
+  application repaints every 50 ms. conhost draws a repaint in two goes,
+  up to 24 ms apart, and with every first part taken for a change they
+  timed out in 59 of 60 runs on an idle machine. A pause of the
+  application is 25 ms there (LIMITATIONS). (#909)
 - A `wait_frame` that times out counts as gone "before a wait could see
   them" only the frames that no wait was offered. After a wait that timed
   out itself the next one counted every frame since the last one returned

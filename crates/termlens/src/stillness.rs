@@ -20,7 +20,13 @@ impl Silence {
     /// How long a silence is before the application has paused: long enough
     /// for one that is writing to fill the PTY again, and short enough that
     /// a picture shown for a hundredth of a second is one it left there.
-    pub(crate) const PAUSE: Duration = Duration::from_millis(2);
+    ///
+    /// On Windows it is conhost that writes, drawing what the application
+    /// wrote, and it sleeps for 8 ms between two drawings, by a clock that
+    /// may tick only every 15.6 ms. So the rest of a repaint comes up to
+    /// 24 ms behind its first part, and no shorter silence says that the
+    /// application left on display what is there.
+    pub(crate) const PAUSE: Duration = Duration::from_millis(if cfg!(windows) { 25 } else { 2 });
 
     /// From when on this is a pause, if nothing comes before. The wait for
     /// an answer is one, however short.

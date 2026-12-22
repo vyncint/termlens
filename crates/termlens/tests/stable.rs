@@ -281,7 +281,9 @@ fn assert_page(screen: &termlens::Screen, how: &str) {
 /// screen first. The wait took each for a change: it settled in none of 48
 /// tries on a screen of this size, where 0.11.12 did in nearly all. So does
 /// a repaint with a question in the middle that the application never reads
-/// the answer to: behind one it waits on, what is on display counts.
+/// the answer to: behind one it waits on, what is on display counts. On
+/// Windows it is conhost that draws a repaint in two goes, up to 24 ms
+/// apart, and such a screen hardly ever settled.
 #[test]
 fn wait_stable_settles_on_a_screen_repainted_in_several_reads() -> termlens::Result<()> {
     let (top, bottom) = (page(200, 0..25), page(200, 25..50));
@@ -309,6 +311,10 @@ fn wait_stable_settles_on_a_screen_repainted_in_several_reads() -> termlens::Res
 /// it began one it never ended. A terminal goes on showing the screen from
 /// before an update until it ends.
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY ends a DEC 2026 update ahead of what was drawn in it, so none holds the screen back (#149)"
+)]
 fn wait_stable_settles_on_a_large_screen_repainted_in_updates() -> termlens::Result<()> {
     let page = page(60, 0..200);
     for (how, first, last) in [
@@ -336,7 +342,9 @@ fn wait_stable_settles_on_a_large_screen_repainted_in_updates() -> termlens::Res
 /// cell different, every five. A machine that runs the application late can
 /// leave one picture there for that long, or give the reader the same one
 /// at the end of every read, so each has a few tries, and one of them must
-/// time out.
+/// time out. On Windows conhost draws at most once in 8 ms, and of two
+/// faster ones it shows either, by chance the same for a while: there each
+/// is on display for 30 ms.
 #[test]
 fn two_pictures_in_turn_do_not_settle_however_they_are_drawn() -> termlens::Result<()> {
     let page = page(200, 0..50);
@@ -348,6 +356,7 @@ fn two_pictures_in_turn_do_not_settle_however_they_are_drawn() -> termlens::Resu
         ("a screen", [&first, &one, &other], "5ms"),
     ];
     for (what, [first, one, other], pause) in cases {
+        let pause = if cfg!(windows) { "30ms" } else { pause };
         let steps = [
             "--raw-mode",
             "--raw",
