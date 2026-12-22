@@ -17,6 +17,17 @@ reads that marker.
 
 ## [Unreleased]
 
+### Changed
+
+- A test that fails through `?`, `unwrap()` or `expect()` prints the
+  readable message with the screen under it: `Error: timed out after 5s
+  while waiting for …`, where it used to be `Error: Timeout { waiting_for:
+  "…", timeout: 5s, screen: Screen(…) }`. `Debug` for `Error` now writes
+  what `Display` writes. The screen consists of whole lines, so it can be
+  copied out of a log into `termlens render` and `termlens diff`, which
+  took the `) }` behind the last row for text. `Debug` for `Screen` gives
+  the screen lines of its own for the same reason. (#1015, #1001)
+
 ### Added
 
 - `assert_screen_snapshot!` accepts an inline snapshot after `after = …`,
