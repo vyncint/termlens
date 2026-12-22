@@ -1119,7 +1119,8 @@ fn clicking_without_mouse_tracking_is_a_typed_error() -> termlens::Result<()> {
 /// force, as xterm does (`really_set_mousemode` in its `charproc.c`) and as
 /// `Screen::mouse_mode` says. After `?1002h ?1000l`, or `?9h ?1000l`, the
 /// mode stayed and `click` typed a report at an application a terminal
-/// would have sent nothing (#693).
+/// would have sent nothing (#693). A reset of `?1001`, highlight tracking,
+/// does the same, though termlens implements no more of that mode (#962).
 #[test]
 #[cfg_attr(
     windows,
@@ -1127,16 +1128,17 @@ fn clicking_without_mouse_tracking_is_a_typed_error() -> termlens::Result<()> {
 )]
 fn a_reset_of_another_tracking_mode_turns_reporting_off() -> termlens::Result<()> {
     use termlens::MouseMode;
-    for (set, in_force) in [
-        ("?1002h", MouseMode::ButtonMotion),
-        ("?9h", MouseMode::Press),
+    for (set, reset, in_force) in [
+        ("?1002h", "?1000l", MouseMode::ButtonMotion),
+        ("?9h", "?1000l", MouseMode::Press),
+        ("?1000h", "?1001l", MouseMode::PressRelease),
     ] {
         let mut t = util::spawn_emit(
             Terminal::builder()
                 .size(40, 4)
                 .timeout(Duration::from_secs(10)),
             &[
-                "--csi", set, "ON", "--wait", "--csi", "?1000l", "OFF", "--wait",
+                "--csi", set, "ON", "--wait", "--csi", reset, "OFF", "--wait",
             ],
         )?;
         t.wait_until(|s| s.contains("ON") && s.mouse_mode() == in_force)?;
@@ -1144,14 +1146,14 @@ fn a_reset_of_another_tracking_mode_turns_reporting_off() -> termlens::Result<()
         // `OFF` follows the reset in the stream, so the reset has been seen.
         t.wait_until(|s| s.contains("OFF"))?;
         let s = t.screen();
-        assert_eq!(s.mouse_mode(), MouseMode::None, "after {set} ?1000l: {s}");
+        assert_eq!(s.mouse_mode(), MouseMode::None, "after {set} {reset}: {s}");
         // The set empties with it: xterm then holds no tracking mode, and
         // DECRQM reports none set (#832).
-        assert!(s.mouse_modes().is_empty(), "after {set} ?1000l: {s}");
+        assert!(s.mouse_modes().is_empty(), "after {set} {reset}: {s}");
         let err = t
             .click(1, 1)
             .expect_err("a terminal with reporting off sends nothing");
-        assert!(matches!(err, Error::Input(_)), "after {set} ?1000l: {err}");
+        assert!(matches!(err, Error::Input(_)), "after {set} {reset}: {err}");
         // The refusal does not say no `h` was seen: one was.
         let message = err.to_string();
         assert!(message.contains("mouse tracking"), "{message}");

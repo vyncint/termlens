@@ -1092,6 +1092,10 @@ pub(crate) struct SeqTracker {
     /// them named, which is the one a set leaves in force.
     csi_saw_mouse: u8,
     csi_last_mouse: MouseMode,
+    /// Whether the list names 1001, highlight tracking: a tracking mode of
+    /// xterm's that termlens does not implement, but whose reset ends
+    /// reporting as a reset of the four above does (#962).
+    csi_saw_highlight: bool,
     /// The mouse encodings (1005, 1006, 1015) named in the current CSI's
     /// parameter list, as bits, and the last of them: a set selects the
     /// last one named, since each replaces the one before, and a reset
@@ -1174,19 +1178,21 @@ pub(crate) struct SeqTracker {
     /// which members of the group were asked for; crossterm asks for three
     /// at once. The set is kept here so `DECRQM` can answer each mode on
     /// its own evidence and a snapshot can report what was requested
-    /// (#151). A reset of any of the four empties it, as it ends reporting:
-    /// xterm then holds no tracking mode, and DECRQM there answers each one
-    /// reset. Taking out only the mode the reset named reported 1003 set
-    /// after `?1003h ?1000l`, though nothing reported in it (#832).
+    /// (#151). A reset of any of the four, or of 1001 (#962), empties it, as
+    /// it ends reporting: xterm then holds no tracking mode, and DECRQM
+    /// there answers each one reset. Taking out only the mode the reset
+    /// named reported 1003 set after `?1003h ?1000l`, though nothing
+    /// reported in it (#832).
     mouse_tracking: u8,
     /// The one protocol mouse events are reported in, by xterm's rule: the
     /// tracking mode set last, and none once any of the four is reset,
     /// whichever was in force — `really_set_mousemode` in xterm's
     /// `charproc.c` sets `MOUSE_OFF` on a reset of 9, 1000, 1002 or 1003
-    /// alike. Tracked here and not read from vt100, which clears its mode
-    /// only when the reset names the one it holds: after `?1002h ?1000l`
-    /// it went on reporting, and `click` typed a report at an application
-    /// a terminal would have sent nothing (#693).
+    /// alike, and of 1001, which cannot be set here (#962). Tracked here
+    /// and not read from vt100, which clears its mode only when the reset
+    /// names the one it holds: after `?1002h ?1000l` it went on reporting,
+    /// and `click` typed a report at an application a terminal would have
+    /// sent nothing (#693).
     mouse_protocol: MouseMode,
     /// How mouse coordinates are encoded: the last of 1005, 1006 and 1015
     /// set and not since reset, as in xterm, where each replaces the one
@@ -1354,6 +1360,7 @@ impl SeqTracker {
             csi_saw_alternate: false,
             csi_saw_mouse: 0,
             csi_last_mouse: MouseMode::None,
+            csi_saw_highlight: false,
             csi_saw_encodings: 0,
             csi_last_encoding: None,
             seq_buf: [0; 24],
@@ -2152,6 +2159,7 @@ impl SeqTracker {
         self.csi_saw_alternate = false;
         self.csi_saw_mouse = 0;
         self.csi_last_mouse = MouseMode::None;
+        self.csi_saw_highlight = false;
         self.csi_saw_encodings = 0;
         self.csi_last_encoding = None;
     }
@@ -2195,6 +2203,9 @@ impl SeqTracker {
         self.csi_saw_mouse |= mouse_bit(self.csi_param);
         if let Some(mode) = mouse_mode_of(self.csi_param) {
             self.csi_last_mouse = mode;
+        }
+        if self.csi_param == 1001 {
+            self.csi_saw_highlight = true;
         }
         if let Some(encoding) = mouse_encoding_of(self.csi_param) {
             self.csi_saw_encodings |= encoding_bit(encoding);
@@ -2431,16 +2442,16 @@ impl SeqTracker {
         // together, which is how they arrive. And the one protocol reports
         // are made in — see `mouse_protocol`: a list is applied in order,
         // so a set leaves the last mode it names in force, and a reset
-        // naming any of them turns reporting off, and empties the set with
-        // it, since xterm then holds no tracking mode for DECRQM to report
-        // set (#832).
-        if self.csi_prefix == b'?' && self.csi_saw_mouse != 0 {
+        // naming any of them, or 1001, turns reporting off, and empties the
+        // set with it, since xterm then holds no tracking mode for DECRQM
+        // to report set (#832, #962).
+        if self.csi_prefix == b'?' {
             match b {
-                b'h' => {
+                b'h' if self.csi_saw_mouse != 0 => {
                     self.mouse_tracking |= self.csi_saw_mouse;
                     self.mouse_protocol = self.csi_last_mouse;
                 }
-                b'l' => {
+                b'l' if self.csi_saw_mouse != 0 || self.csi_saw_highlight => {
                     self.mouse_tracking = 0;
                     self.mouse_protocol = MouseMode::None;
                 }
@@ -5669,7 +5680,7 @@ mod tests {
     }
 
     /// The protocol mouse events are reported in is the tracking mode set
-    /// last, and a reset of any of the four turns reporting off, whichever
+    /// last, and a reset of any of them turns reporting off, whichever
     /// is in force — xterm's `really_set_mousemode`, which vt100 follows
     /// only for a reset of the mode it holds (#693). Unlike the encoding
     /// above, where a reset clears only the one in force.
@@ -5697,7 +5708,15 @@ mod tests {
             MouseMode::None
         );
         assert_eq!(protocol(b"\x1b[?1003h\x1b[?25;1002l"), MouseMode::None);
-        // A reset that names none of the four leaves it, and so does a set
+        // 1001, highlight tracking, is a tracking mode of xterm's that is
+        // not modelled: its reset ends reporting as the others' do, and
+        // setting it changes nothing, alone or in a list (#962).
+        assert_eq!(protocol(b"\x1b[?1000h\x1b[?1001l"), MouseMode::None);
+        assert_eq!(protocol(b"\x1b[?1003h\x1b[?25;1001l"), MouseMode::None);
+        assert_eq!(protocol(b"\x1b[?1001h"), MouseMode::None);
+        assert_eq!(protocol(b"\x1b[?1002h\x1b[?1001h"), MouseMode::ButtonMotion);
+        assert_eq!(protocol(b"\x1b[?1000;1001h"), MouseMode::PressRelease);
+        // A reset that names none of these leaves it, and so does a set
         // of another mode.
         assert_eq!(
             protocol(b"\x1b[?1002h\x1b[?1006l\x1b[?25l\x1b[?1004h"),
@@ -5719,6 +5738,11 @@ mod tests {
             protocol(b"\x1b[?1002h\x1b[?1000$p"),
             MouseMode::ButtonMotion
         );
+        assert_eq!(protocol(b"\x1b[?1002h\x1b[1001l"), MouseMode::ButtonMotion);
+        assert_eq!(
+            protocol(b"\x1b[?1002h\x1b[?1001$p"),
+            MouseMode::ButtonMotion
+        );
 
         // A reset empties the set the application asked for too, as
         // xterm's `MOUSE_OFF` leaves no mode for DECRQM to report set
@@ -5730,6 +5754,16 @@ mod tests {
         assert_eq!(
             tracker.mouse_tracking().iter().collect::<Vec<_>>(),
             [MouseMode::Press]
+        );
+        assert!(fed(b"\x1b[?1002h\x1b[?1003h\x1b[?1001l")
+            .mouse_tracking()
+            .is_empty());
+        assert_eq!(
+            fed(b"\x1b[?1000;1001h")
+                .mouse_tracking()
+                .iter()
+                .collect::<Vec<_>>(),
+            [MouseMode::PressRelease]
         );
     }
 

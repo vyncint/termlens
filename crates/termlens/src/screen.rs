@@ -172,7 +172,9 @@ impl MouseMode {
 /// reporting was last turned off — what it *asked for*, as distinct from
 /// the one protocol the terminal reports in, which is
 /// [`Screen::mouse_mode`]. A reset of any of the four turns reporting off,
-/// as in xterm, and empties the set with it.
+/// as in xterm, and empties the set with it. So does a reset of `?1001`,
+/// highlight tracking, though termlens does not implement that mode and
+/// [`Screen::unsupported`] lists a request to set it.
 ///
 /// A terminal reports mouse events in exactly one protocol, so the four
 /// tracking modes collapse into one value on the input path: enabling
@@ -1113,8 +1115,9 @@ impl Screen {
     /// Every mouse tracking mode the application has enabled since
     /// reporting was last turned off, as a set — see [`MouseModes`] for why
     /// the set and the reporting protocol are two different facts. A reset
-    /// of any of the four (`CSI ? 1000 l`) ends reporting and empties the
-    /// set, as xterm then holds no tracking mode (#832).
+    /// of any of the four (`CSI ? 1000 l`), or of `?1001`, ends reporting
+    /// and empties the set, as xterm then holds no tracking mode (#832,
+    /// #962).
     ///
     /// `DECRQM` answers each tracking mode from this same set, so an
     /// application that probes `?1002` while `?1003` is also on is told

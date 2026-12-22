@@ -438,6 +438,11 @@ const VT100_PRIVATE_MODES: &[u16] = &[1, 6, 9, 25, 47, 1000, 1002, 1003, 1005, 1
 /// honoured; resetting it is not modelled, and stays on record (#581).
 const AUTOWRAP: u16 = 7;
 
+/// Highlight tracking, a mouse mode termlens does not implement: setting it
+/// stays on record. Resetting it is carried out, since that ends mouse
+/// reporting whichever tracking mode is in force, as in xterm (#962).
+const HIGHLIGHT_TRACKING: u16 = 1001;
+
 /// The SGR parameters [`shadow`](super::shadow) recovers: blink, conceal,
 /// strikethrough and their three "off" forms.
 ///
@@ -659,6 +664,7 @@ impl Callbacks for Unhandled {
                 TRACKED_PRIVATE_MODES.contains(m)
                     || VT100_PRIVATE_MODES.contains(m)
                     || (c == 'h' && *m == AUTOWRAP)
+                    || (c == 'l' && *m == HIGHLIGHT_TRACKING)
             }),
             _ => false,
         };

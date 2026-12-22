@@ -90,7 +90,9 @@ reporting, where xterm — for which a reset of any of the four ends
 reporting — sends nothing. The same reset empties the requested set
 (#832): xterm then holds no tracking mode, and `DECRQM` there answers
 each one reset, so a set that kept the modes the reset did not name
-had `DECRQM` report a mode on that nothing reported in.
+had `DECRQM` report a mode on that nothing reported in. A reset of
+`1001`, highlight tracking, ends reporting too, as in xterm (#962);
+setting it is not implemented, and is on the unsupported list.
 With no tracking mode active — the state every application probes from
 at startup — every tracking mode reports reset, which is what lets
 capability detection succeed: answering "not recognized" there would

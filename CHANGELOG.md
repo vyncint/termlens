@@ -217,6 +217,13 @@ reads that marker.
   another terminal. `XTGETXRES` (`DCS + Q`) is a question, and the next
   timeout names it. A test that pins the list of an application that sends
   such a string should add its entry. (#934)
+- Resetting mouse mode 1001 (`CSI ? 1001 l`, highlight tracking) turns
+  mouse reporting off, as it does in xterm and as a reset of any other
+  tracking mode does. It was on the `unsupported()` list and changed
+  nothing, so `click` and `scroll` typed a report at an application a
+  terminal sends nothing. A test that clicks after such a reset gets an
+  error now, `mouse_mode()` is `None`, and the reset is not on the list.
+  Setting 1001 stays on it. (#962)
 
 ### Fixed
 

@@ -7123,6 +7123,9 @@ mod tests {
             b"\x1b[?1000h\x1b[?1003h\x1b[?1000l",
             // In a list with a mode that is not a tracking mode.
             b"\x1b[?1003h\x1b[?25;1002l",
+            // Highlight tracking, whose reset is a reset as well (#962).
+            b"\x1b[?1000h\x1b[?1001l",
+            b"\x1b[?1000h\x1b[?1003h\x1b[?1006;1001l",
         ] {
             let emu = emu_with(stream);
             let at = String::from_utf8_lossy(stream).replace('\x1b', "^[");
@@ -7130,6 +7133,7 @@ mod tests {
             let screen = emu.snapshot();
             assert_eq!(screen.mouse_mode(), MouseMode::None, "{at}");
             assert!(screen.mouse_modes().is_empty(), "{at}");
+            assert_eq!(screen.unsupported(), [], "{at}");
             for mode in [9, 1000, 1002, 1003] {
                 assert_eq!(emu.mode_state(mode), ModeState::Reset, "{at}: ?{mode}");
             }
@@ -7151,6 +7155,11 @@ mod tests {
             assert_eq!(emu.input_modes().mouse, in_force, "{at}");
             assert_eq!(emu.snapshot().mouse_mode(), in_force, "{at}");
         }
+        // Setting highlight tracking is on record, and so is a list that
+        // sets it, since nothing carries that out; the rest of the list is.
+        let s = emu_with(b"\x1b[?1000h\x1b[?1001h\x1b[?1001;1002h").snapshot();
+        assert_eq!(s.unsupported(), ["^[[?1001h", "^[[?1001;1002h"]);
+        assert_eq!(s.mouse_mode(), MouseMode::ButtonMotion);
     }
 
     #[test]
