@@ -396,7 +396,7 @@ if [ "$(printf '%s\n' "$names" | grep -c .)" -eq 6 ] && [ -z "$too_long" ] \
   && [ "$(printf '%s\n' "$names" | grep -Ec "^[0-9]-${cut}-[0-9a-f]{8}[.]svg\$")" -eq 2 ] \
   && [ "$(printf '%s\n' "$names" | grep -Ec "^[0-9]-${cut}-[0-9a-f]{8}[.]html\$")" -eq 2 ] \
   && [ "$(printf '%s\n' "$names" | grep -E "^[0-9]-${cut}-" | sed 's/^[0-9]-//' | sort -u | wc -l)" -eq 4 ] \
-  && printf '%s\n' "$names" | grep -Fqx "3-${fits}.snap.new.html"; then
+  && grep -Fqx "3-${fits}.snap.new.html" <<<"$names"; then
   printf '  ok    %-58s\n' "$label"
 else
   printf '  FAIL  %-58s artifact holds: %s\n' "$label" "$names" >&2

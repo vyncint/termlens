@@ -21,6 +21,7 @@
 #     commit, an unresolvable name exempts nothing, a name whose subject has
 #     no "(#N)" exempts nothing, and naming a commit GitHub did not commit
 #     exempts nothing
+#   - a sign-off at the top of a message of 136 KB is found (#937)
 #   - an unresolvable commit range fails (#214)
 #   - an empty commit range fails (#214)
 #
@@ -154,6 +155,24 @@ git -C "$scratch" checkout -q -b case-dependabot-signed-by-someone main
 dependabot -m "chore(deps): bump a crate" \
   -m "Signed-off-by: Someone Else <someone@else.example>"
 
+# 15. A sign-off at the top of a message longer than a pipe holds: a squash
+#     that kept it above a whole changelog, and Dependabot's. The gate piped
+#     the message into a grep that stops at its first match, and under
+#     pipefail the SIGPIPE its writer got made that match read as none
+#     (#937). The squash's subject has no "(#N)", which would exempt it.
+long_message() {
+  printf '%s\n' "$@"
+  awk 'BEGIN { for (i = 0; i < 1500; i++) printf "%090d\n", i }'
+}
+git -C "$scratch" checkout -q -b case-long-web-flow main
+long_message "feat: squashed" "" \
+  "Signed-off-by: Author <author@example.com>" "" > "$scratch/message"
+web_flow -F "$scratch/message"
+git -C "$scratch" checkout -q -b case-long-dependabot main
+long_message "chore(deps): bump a crate" "" \
+  "Signed-off-by: dependabot[bot] <support@github.com>" "" > "$scratch/message"
+dependabot -F "$scratch/message"
+
 tip() { git -C "$scratch" rev-parse "$1"; }
 
 # `<label> <expected: zero|nonzero> <needle> <range> [composed-sha]`
@@ -212,6 +231,10 @@ expect "Dependabot's own commit passes on a pull request" zero "$ok" \
 expect "Dependabot as author, a person's sign-off: fails on a PR" \
   nonzero "$(unsigned case-dependabot-signed-by-someone)" \
   main..case-dependabot-signed-by-someone
+expect "a squash's sign-off at the top of a 136 KB message (#937)" zero \
+  "$ok" main..case-long-web-flow "$(tip case-long-web-flow)"
+expect "...and Dependabot's, on a pull request" zero "$ok" \
+  main..case-long-dependabot
 expect "the composed squash fails when it is not named" nonzero \
   "$(unsigned case-composed)" main..case-composed
 expect "the composed squash passes when it is named" zero "$ok" \
@@ -240,6 +263,6 @@ expect "an unresolvable range fails (#214)" nonzero \
 expect "an empty range fails (#214)" nonzero "resolved to no commits" main..main
 
 if [ "$status" -eq 0 ]; then
-  echo "dco gate selftest: 23 expectation(s), the gate fails when it should"
+  echo "dco gate selftest: 25 expectation(s), the gate fails when it should"
 fi
 exit "$status"

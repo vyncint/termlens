@@ -57,6 +57,7 @@ cargo build -p termlens-cli                              # then the CLI's docume
 .github/scripts/check-cli-contract.sh target/debug/termlens
 .github/scripts/check-readme-links.sh README.md CONTRIBUTING.md .github/PULL_REQUEST_TEMPLATE.md docs/*.md skills/termlens/SKILL.md   # every in-repo link target exists, resolved against the linking file's directory; the packaged README and the pull-request template may not use relative ones
 .github/scripts/check-emit-steps.sh                      # the emit fixture documents exactly the steps it implements
+.github/scripts/check-grep-pipes.sh                      # no script pipes into `grep -q` under pipefail, which can read a match as no match
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 .github/scripts/check-candidate-statement.sh              # README, CHANGELOG and STABILITY state the candidate in the same words
@@ -83,6 +84,7 @@ tools/snippet-gate-selftest/run.sh                      # …and the snippet gat
 tools/release-notes-selftest/run.sh                     # …and the release notes carry the link definitions their section uses
 tools/unsafe-gate-selftest/run.sh                       # …and the unsafe gate counts two blocks on one line, and fails an `unsafe impl`
 tools/minimal-versions-selftest/run.sh                  # …and the minimal-versions gate fails a requirement that is too low
+tools/grep-pipes-gate-selftest/run.sh                   # …and the grep-pipes gate finds such a pipe, broken over two lines too
 .github/scripts/check-semver.sh 0.11.12                 # …and the public API is compatible with the last published release
 ```
 

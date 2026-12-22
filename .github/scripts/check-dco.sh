@@ -59,6 +59,11 @@ while IFS= read -r sha; do
   count=$((count + 1))
   author_email="$(git log -1 --format='%ae' "$sha")"
   committer_email="$(git log -1 --format='%ce' "$sha")"
+  subject="$(git log -1 --format='%s' "$sha")"
+  # Every sign-off line, read once and matched from a here-string below: a
+  # `grep -q` at the end of a pipe stops at its first match, and the SIGPIPE
+  # that gives the writer is, under pipefail, no match (#937).
+  signoffs="$(git log -1 --format='%B' "$sha" | grep -i '^signed-off-by:' || true)"
 
   # GitHub web-flow commits (squash/merge performed by github.com itself,
   # committer noreply@github.com) rewrite the author email to the merging
@@ -74,7 +79,7 @@ while IFS= read -r sha; do
   # GitHub's (#718). What reaches main has been through a pull request run
   # first, and that run is strict.
   if [ -n "$push_run" ] && [ "$committer_email" = "noreply@github.com" ]; then
-    if git log -1 --format='%B' "$sha" | grep -qi '^signed-off-by:'; then
+    if [ -n "$signoffs" ]; then
       continue
     fi
 
@@ -95,16 +100,16 @@ while IFS= read -r sha; do
     # appends. A contributor cannot forge their way in here, because they
     # cannot be the tip of a push to main without a pull request first.
     if [ -n "$composed" ] && [ "$sha" = "$composed" ] \
-       && git log -1 --format='%s' "$sha" | grep -Eq '\(#[0-9]+\)$'; then
+       && grep -Eq '\(#[0-9]+\)$' <<<"$subject"; then
       echo "::notice::${sha} is a squash-merge whose message GitHub composed" \
            "without the trailers of the commits it replaced. Those commits" \
            "were checked on the pull request."
-      echo "  subject: $(git log -1 --format='%s' "$sha")"
+      echo "  subject: $subject"
       continue
     fi
 
     echo "::error::Merge/squash commit ${sha} carries no Signed-off-by at all."
-    echo "  subject: $(git log -1 --format='%s' "$sha")"
+    echo "  subject: $subject"
     fail=1
     continue
   fi
@@ -116,21 +121,17 @@ while IFS= read -r sha; do
   # names it. A forged commit passes here only by claiming to be
   # Dependabot's on both lines, which signs no person's name to anything.
   if [ "$committer_email" = "noreply@github.com" ] \
-     && printf '%s\n' "$author_email" | tr '[:upper:]' '[:lower:]' \
-        | grep -Eq '^([0-9]+\+)?dependabot\[bot\]@users\.noreply\.github\.com$' \
-     && git log -1 --format='%B' "$sha" \
-        | grep -Eiq '^signed-off-by:[[:space:]]*dependabot\[bot\][[:space:]]*<support@github\.com>[[:space:]]*$'; then
+     && grep -Eiq '^([0-9]+\+)?dependabot\[bot\]@users\.noreply\.github\.com$' <<<"$author_email" \
+     && grep -Eiq '^signed-off-by:[[:space:]]*dependabot\[bot\][[:space:]]*<support@github\.com>[[:space:]]*$' <<<"$signoffs"; then
     continue
   fi
 
   # The sign-off may sit anywhere in the message body: after a squash merge,
   # GitHub concatenates commit messages, which moves trailers out of the
   # strict trailer block. Match any "Signed-off-by:" line instead.
-  if ! git log -1 --format='%B' "$sha" \
-      | grep -i '^signed-off-by:' \
-      | grep -qF "<${author_email}>"; then
+  if ! grep -qF "<${author_email}>" <<<"$signoffs"; then
     echo "::error::Commit ${sha} has no Signed-off-by matching its author <${author_email}>."
-    echo "  subject: $(git log -1 --format='%s' "$sha")"
+    echo "  subject: $subject"
     echo "  fix: 'git commit --amend -s' for the last commit, or" \
          "'git rebase --signoff' for a branch, then force-push."
     fail=1

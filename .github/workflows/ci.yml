@@ -276,6 +276,11 @@ jobs:
       # `unsafe {`, so an `unsafe impl` passed at the documented count and
       # two blocks on one line counted once. Python only, no toolchain.
       - run: tools/unsafe-gate-selftest/run.sh
+      # No script pipes into `grep -q` under pipefail: its SIGPIPE can read
+      # a match as no match, and the attribution gate let a long commit
+      # message through that way (#937).
+      - run: .github/scripts/check-grep-pipes.sh
+      - run: tools/grep-pipes-gate-selftest/run.sh
       # The emit fixture's documented steps against the ones it implements
       # (#318). It lives in this job because it needs no toolchain — it is
       # two greps and a `comm` — and the fixture is what almost every

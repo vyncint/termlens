@@ -104,7 +104,7 @@ expect "render --html"             0 "$BIN" render --html "$WORK/a.snap"
 expect "render --ansi"             0 "$BIN" render --ansi "$WORK/a.snap"
 expect "render --json"             0 "$BIN" render --json "$WORK/a.snap"
 "$BIN" render --svg "$WORK/a.snap" > "$WORK/out.svg" 2>/dev/null || true
-if head -c 4 "$WORK/out.svg" | grep -q '<svg'; then
+if [ "$(head -c 4 "$WORK/out.svg")" = '<svg' ]; then
   printf '  ok    %-46s starts with <svg\n' "render --svg"
 else
   printf '  FAIL  %-46s does not start with <svg\n' "render --svg" >&2

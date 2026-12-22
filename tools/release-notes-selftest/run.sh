@@ -441,7 +441,8 @@ done
 if [ "$real_ok" -eq 1 ]; then
   printf '  ok    %-58s %s sections\n' "every section's notes define exactly what it names" "$checked"
 fi
-if "$extract" 0.11.0 | grep -Fxq '[`Unsupported`]: https://docs.rs/termlens/0.11.0/termlens/struct.Unsupported.html'; then
+if notes="$("$extract" 0.11.0)" \
+  && grep -Fxq '[`Unsupported`]: https://docs.rs/termlens/0.11.0/termlens/struct.Unsupported.html' <<<"$notes"; then
   printf '  ok    %-58s\n' "v0.11.0's notes define [\`Unsupported\`]"
 else
   printf '  FAIL  %-58s\n' "v0.11.0's notes define [\`Unsupported\`]" >&2

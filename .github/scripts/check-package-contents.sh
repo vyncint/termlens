@@ -37,7 +37,7 @@ for crate in termlens termlens-cli; do
     echo "package contents: $crate ships no tests/ ($count files)"
   fi
   for licence in LICENSE-MIT LICENSE-APACHE; do
-    if ! printf '%s\n' "$listed" | grep -Fxq "$licence"; then
+    if ! grep -Fxq "$licence" <<<"$listed"; then
       echo "::error::package contents: $crate does not ship $licence; link it in crates/$crate/ to the root's" >&2
       fail=1
     fi

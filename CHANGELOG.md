@@ -292,6 +292,14 @@ reads that marker.
   requirements on `unicode-width`, `libc` and `serde` now name the
   versions that vt100, portable-pty and insta ask for. CI builds the
   library with every direct dependency at its lowest version. (#923)
+- The attribution gate reads a commit message to its end. It piped the
+  message into `grep -q`, which stops at its first match, and under
+  `pipefail` that match read as none once the message was longer than the
+  64 KiB a pipe holds, so a banned trailer at the top of one passed. In
+  the DCO gate the same pipe refused a sign-off that was there, and in the
+  feature-isolation gate it was a race. A new gate,
+  `.github/scripts/check-grep-pipes.sh`, keeps the pipe out of this
+  repository's scripts. (#937)
 
 ## [0.11.12] - 2026-12-06
 
