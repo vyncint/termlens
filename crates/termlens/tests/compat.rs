@@ -77,6 +77,32 @@ fn round_trip(text: &str) -> (Screen, String) {
     (screen, rendered)
 }
 
+/// Every release has its directory, from the first one frozen on. The other
+/// tests walk the directories they find, so a release commit that left the
+/// new one out passed them all (#936).
+#[test]
+fn every_release_since_0_10_1_has_a_directory() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let changelog = read(&root.join("../../CHANGELOG.md"));
+    // `## [0.11.0] - 2026-09-11`, the newest first.
+    let mut releases: Vec<&str> = changelog
+        .lines()
+        .filter_map(|line| line.strip_prefix("## [")?.split(']').next())
+        .filter(|version| *version != "Unreleased")
+        .collect();
+    let first = releases
+        .iter()
+        .position(|version| *version == "0.10.1")
+        .expect("CHANGELOG.md has a section for 0.10.1");
+    releases.truncate(first + 1);
+    releases.retain(|version| !root.join("tests/compat").join(version).is_dir());
+    assert!(
+        releases.is_empty(),
+        "tests/compat has no directory for {releases:?}: write it and add it \
+         to the commit (docs/RELEASING.md, steps 2b and 3)"
+    );
+}
+
 #[test]
 fn every_text_file_written_by_a_published_release_round_trips_byte_for_byte() {
     for dir in versions() {

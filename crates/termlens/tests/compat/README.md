@@ -6,12 +6,13 @@ the JSON the `serde` feature writes — and the test that holds every later
 release to reading them (`tests/compat.rs`).
 
 **The rule: a file in here is never edited. A new version adds a
-directory.** The insta snapshots under `tests/snapshots/` are regression
-*outputs* and are re-recorded when an intended change lands; these are
-frozen *inputs*, and a change to the header, the `styles:` block or the
-JSON shape that would re-record a snapshot fails here instead. That is the
-difference between "the format stays valid" as a sentence in STABILITY.md
-and as a thing CI checks.
+directory.** `tests/compat.rs` fails for a release in the CHANGELOG that
+has none (#936). The insta snapshots under `tests/snapshots/` are
+regression *outputs* and are re-recorded when an intended change lands;
+these are frozen *inputs*, and a change to the header, the `styles:` block
+or the JSON shape that would re-record a snapshot fails here instead. That
+is the difference between "the format stays valid" as a sentence in
+STABILITY.md and as a thing CI checks.
 
 Each directory holds six shapes, as `<name>.txt` and its JSON twin
 `<name>.json`, written by that version from the same `Screen`:
@@ -29,6 +30,11 @@ Each directory holds six shapes, as `<name>.txt` and its JSON twin
 dependency (`termlens = "=0.10.1"`), not a path — the JSON there has no
 `format` field and, for `styled`, lists the SGR parameters 0.10.1 wrongly
 named as unsupported (#320), because that is what 0.10.1 wrote.
+
+`0.10.2/` and `0.10.3/` were left out at the time and added on 2026-12-22
+(#936), each written by the published release the same way; the crate that
+wrote them wrote `0.10.1/` again byte for byte. They are `0.10.1/` with the
+#320 fix, and still have no `format` field.
 
 `0.11.0/` and every later directory are written **by the release tree at
 the release commit**, with the `write_corpus` writer in `tests/compat.rs`

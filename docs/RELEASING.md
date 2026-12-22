@@ -117,13 +117,16 @@ $EDITOR CHANGELOG.md                          # [Unreleased] -> [X.Y.Z] - YYYY-M
 .github/scripts/extract-changelog.sh X.Y.Z    # what the GitHub Release will say
 
 # 2b. Freeze this release's saved-screen shapes into the compatibility
-#     corpus (crates/termlens/tests/compat/README.md), from this tree:
+#     corpus (crates/termlens/tests/compat/README.md), from this tree. The
+#     test below fails for a version in the CHANGELOG without its directory:
 TERMLENS_WRITE_CORPUS=X.Y.Z cargo test -p termlens --features serde \
     --test compat write_corpus -- --ignored
 cargo test -p termlens --all-features --test compat   # the new directory passes
 
-# 3. Land it.
+# 3. Land it. `commit -a` takes files git already tracks and no others, so
+#    the directory step 2b wrote is added by name (#936).
 git checkout -b chore/release-vX.Y.Z
+git add crates/termlens/tests/compat/X.Y.Z
 git commit -s -am "chore: release vX.Y.Z"
 gh pr create --fill && gh pr merge --squash --auto
 

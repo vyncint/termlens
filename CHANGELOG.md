@@ -320,6 +320,11 @@ reads that marker.
   GitHub, as it is on crates.io. The release workflow created every GitHub
   Release alike, so GitHub could have shown a candidate as the latest
   release. No candidate has been tagged so far. (#967)
+- The release checklist commits the saved screens it freezes for the new
+  release. `docs/RELEASING.md` said `git commit -a`, which leaves out new
+  files, and no gate asked for them. The compatibility test now fails when
+  a release in the CHANGELOG has none. Those of 0.10.2 and 0.10.3, which
+  had been left out, are there now, and read as they should. (#936)
 
 ## [0.11.12] - 2026-12-06
 
