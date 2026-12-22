@@ -4,9 +4,11 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
-use termlens::{Key, Terminal};
+use termlens::{Key, Recorder, Screen, Terminal};
 
 mod common;
 
@@ -103,6 +105,95 @@ fn an_application_without_synchronized_updates_is_refused() -> termlens::Result<
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())
+}
+
+/// A wait, given the predicate to run.
+type Wait = fn(&mut Terminal, &mut dyn FnMut(&Screen) -> bool) -> termlens::Result<()>;
+
+/// End a recording in the predicate of `wait`, by a `stop` and by a drop.
+///
+/// A wait runs its predicate with the terminal's state held, and a recorder
+/// took the same lock to leave it: the wait waited for itself, and never
+/// looked at its deadline again (#914). So each is run on a thread of its
+/// own, and given a limit that is not the wait's.
+fn end_a_recording_in_the_predicate_of(wait: Wait) -> termlens::Result<()> {
+    const LIMIT: Duration = Duration::from_secs(30);
+    let steps = [
+        "READY",
+        "--wait",
+        "--loop",
+        "--raw",
+        r"\e[?2026h\e[Hdone \e[?2026l",
+        "--sleep",
+        "20ms",
+    ];
+    let mut never = Vec::new();
+    for how in ["stop", "drop"] {
+        let mut t = emit(Terminal::builder(), &steps)?;
+        t.wait_until(|s| s.contains("READY"))?;
+        let mut recorder = Some(t.record());
+        t.send(Key::Enter)?;
+        let (over, ended) = mpsc::channel();
+        thread::spawn(move || {
+            let mut recording = None;
+            let waited = wait(&mut t, &mut |s| {
+                let drawn = s.repaints() > 0;
+                if drawn {
+                    let ended = recorder.take();
+                    if how == "stop" {
+                        recording = ended.map(Recorder::stop);
+                    }
+                }
+                drawn
+            });
+            // The terminal too, which is then dropped on the test's thread.
+            let _ = over.send((waited, recording, t));
+        });
+        let Ok((waited, recording, _t)) = ended.recv_timeout(LIMIT) else {
+            never.push(how);
+            continue;
+        };
+        waited?;
+        assert_eq!(recording.is_some(), how == "stop");
+        if let Some(recording) = recording.transpose()? {
+            let (_, last) = recording.frames().last().expect("the frame that matched");
+            assert!(last.contains("done"), "{last}");
+        }
+    }
+    assert!(
+        never.is_empty(),
+        "the wait never returned after: {never:?} in its predicate"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+)]
+fn a_recording_can_end_in_the_predicate_of_wait_until() -> termlens::Result<()> {
+    end_a_recording_in_the_predicate_of(|t, predicate| t.wait_until(predicate))
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+)]
+fn a_recording_can_end_in_the_predicate_of_wait_frame() -> termlens::Result<()> {
+    end_a_recording_in_the_predicate_of(|t, predicate| t.wait_frame(predicate).map(drop))
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+)]
+fn a_recording_can_end_in_the_predicate_of_resize_and_wait() -> termlens::Result<()> {
+    end_a_recording_in_the_predicate_of(|t, predicate| {
+        t.resize_and_wait(50, 8, predicate).map(drop)
+    })
 }
 
 #[test]
@@ -338,6 +429,50 @@ fn stop_names_an_update_left_open() -> termlens::Result<()> {
         msg.contains("began a DEC 2026 synchronized update and has not ended it"),
         "the open update is named: {msg}"
     );
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// What `stop` says of a recording without a frame is what the application
+/// has done by then, not what it had when the recording began: an update
+/// begun since is named too, and once it has ended there is a frame.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+)]
+fn stop_names_an_update_begun_since_the_recording() -> termlens::Result<()> {
+    let mut t = emit(
+        Terminal::builder(),
+        &[
+            "READY",
+            "--wait",
+            "--raw",
+            r"\e[?2026hhalf a frame",
+            "--wait",
+            "--raw",
+            r"\e[?2026l DONE",
+            "--wait",
+        ],
+    )?;
+    t.wait_until(|s| s.contains("READY"))?;
+    let [before, during, after] = [t.record(), t.record(), t.record()];
+    let why = |recorder: Recorder| match recorder.stop() {
+        Err(termlens::Error::Input(why)) => why,
+        other => panic!("no frame has completed: {other:?}"),
+    };
+    assert!(why(before).contains("never emitted a DEC 2026"));
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("half a frame"))?;
+    let said = why(during);
+    assert!(
+        said.contains("began a DEC 2026 synchronized update and has not ended it"),
+        "{said}"
+    );
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("DONE"))?;
+    assert_eq!(after.stop()?.len(), 1);
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())

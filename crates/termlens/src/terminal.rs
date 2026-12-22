@@ -17,7 +17,7 @@ use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -883,7 +883,13 @@ impl Signal {
 const DEFAULT_RECORD_BUDGET: usize = 2_000_000;
 
 /// The frames a `Recorder` has collected, shared with the reader thread,
-/// which pushes every completed frame here until the recorder is stopped.
+/// which pushes every completed frame here until the recorder is stopped,
+/// and all else that [`Recorder::stop`] has to know of the terminal.
+///
+/// Its lock is taken with the terminal's state held, by the reader, so
+/// nothing may take the state while it holds this. A recorder takes only
+/// this one: whoever stops or drops it may be a wait's predicate, which
+/// runs with the state held (#914).
 #[derive(Debug)]
 struct RecordingState {
     started: Instant,
@@ -900,6 +906,14 @@ struct RecordingState {
     /// image data than the terminal does (#855).
     image_budget: usize,
     dropped: u64,
+    /// Whether a frame has completed in the terminal, in this recording or
+    /// before it.
+    frame_seen: bool,
+    /// Whether the application is inside an update, as of the last read.
+    open_update: bool,
+    /// How the emulator failed, once it has: with what message, and the
+    /// screen it froze on.
+    failure: Option<(String, Screen)>,
 }
 
 impl RecordingState {
@@ -913,10 +927,26 @@ impl RecordingState {
             image_bytes: 0,
             image_budget,
             dropped: 0,
+            frame_seen: false,
+            open_update: false,
+            failure: None,
         }
     }
 
+    /// Take note of where the terminal is, beside the frames: at the start
+    /// of the recording, since it may be over before the next read, and
+    /// after each read.
+    fn note(&mut self, terminal: &EmuState) {
+        self.frame_seen = terminal.frames_seen > 0;
+        self.open_update = terminal.in_open_update();
+        self.failure = terminal
+            .emu_panic
+            .as_ref()
+            .map(|detail| (detail.clone(), terminal.build_snapshot()));
+    }
+
     fn push(&mut self, frame: Screen) {
+        self.frame_seen = true;
         self.cells += usize::from(frame.cols()) * usize::from(frame.rows());
         self.hold_images(&frame, true);
         self.frames.push_back((self.started.elapsed(), frame));
@@ -967,17 +997,18 @@ impl RecordingState {
 /// A recording in progress: every complete frame from
 /// [`Terminal::record`] on, timestamped, until [`stop`](Self::stop).
 ///
-/// Dropping it also stops the recording — the deregistration `stop`
-/// performs — so a recorder abandoned by an early return or a `?` before
-/// `stop` does not leave the reader thread cloning every repaint into a
-/// buffer no one can read (#396). The frames are dropped with it; only
-/// `stop` hands back a [`Recording`].
+/// Dropping it also stops the recording, so a recorder abandoned by an
+/// early return or a `?` before `stop` does not leave the reader thread
+/// cloning every repaint into a buffer no one can read (#396). The frames
+/// are dropped with it; only `stop` hands back a [`Recording`].
 ///
 /// Holds no borrow of the terminal, so the test drives it — `send`,
-/// `wait_frame` — while the recording runs.
+/// `wait_frame` — while the recording runs. A wait's predicate may stop or
+/// drop it too, to end the recording with the screen it waited for.
 pub struct Recorder {
+    /// The only strong handle that lasts: the terminal's is weak, so the
+    /// recording leaves the terminal as the recorder goes.
     state: Arc<Mutex<RecordingState>>,
-    shared: Arc<Monitor<EmuState>>,
     /// What the asciicast header says about the recording, taken from the
     /// terminal at [`Terminal::record`] because `stop` has no other way back
     /// to it.
@@ -1030,16 +1061,15 @@ impl Recorder {
     /// returns it: no frame after the failure was seen, so the recording
     /// would end there without saying so.
     pub fn stop(self) -> Result<Recording> {
-        let (frames_seen, open) = self.deregister();
-        // Ahead of the count, as `resize` puts it ahead of its own refusal
+        let state = self.take();
+        // Ahead of the frames, as `resize` puts it ahead of its own refusal
         // (#702): frames completed after the panic were never seen, so
         // "never emitted a synchronized update" could be false, and frames
         // recorded before it made a recording cut at the panic (#776).
-        if let Some(failure) = self.shared.lock().emulator_failure() {
-            return Err(failure);
+        if let Some((detail, screen)) = state.failure {
+            return Err(Error::Emulator { detail, screen }.recorded());
         }
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if frames_seen == 0 && open {
+        if !state.frame_seen && state.open_update {
             // It emitted one and stalled inside it, which "never emitted"
             // misdescribed (#837): the wording wait_frame gives.
             return Err(Error::Input(
@@ -1050,7 +1080,7 @@ impl Recorder {
                     .to_owned(),
             ));
         }
-        if frames_seen == 0 {
+        if !state.frame_seen {
             return Err(Error::Input(
                 "nothing to record — the application never emitted a DEC 2026 synchronized \
                  update. A recording is made of complete frames, as wait_frame is; an \
@@ -1061,35 +1091,25 @@ impl Recorder {
             ));
         }
         Ok(Recording {
-            frames: state.frames.iter().cloned().collect(),
+            frames: state.frames.into(),
             dropped: state.dropped,
             header: self.header.clone(),
         })
     }
 
-    /// Take this recorder out of the reader thread's delivery list, and
-    /// report how many complete frames the terminal has seen in total and
-    /// whether an update is open now.
-    ///
-    /// One definition for the two callers — `stop`, and `Drop` when a
-    /// recorder is abandoned before `stop` — so the two cannot deregister
-    /// by different rules.
-    fn deregister(&self) -> (u64, bool) {
-        self.shared.mutate(|state| {
-            state
-                .recorders
-                .retain(|recorder| !Arc::ptr_eq(recorder, &self.state));
-            (state.frames_seen, state.in_open_update())
-        })
+    /// Take the recording as it is, and leave an empty one with no room for
+    /// another frame.
+    fn take(&self) -> RecordingState {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut state, RecordingState::new(0, 0))
     }
 }
 
 impl Drop for Recorder {
-    /// Deregister as `stop` does. `stop` runs this and then drops `self`,
-    /// so a stopped recorder deregisters twice; the second call finds no
-    /// match and is a no-op.
+    /// Free the frames now and here. The reader may be about to push one
+    /// more, and would then free them all, with the terminal's state held.
     fn drop(&mut self) {
-        self.deregister();
+        self.take();
     }
 }
 
@@ -1449,8 +1469,10 @@ struct EmuState {
     /// Per-frame cost, kept separately and for longer than `frames`.
     timings: VecDeque<FrameTiming>,
     /// Recordings in progress: every completed frame is handed to each,
-    /// timestamped, until its `Recorder` is stopped (#254).
-    recorders: Vec<Arc<Mutex<RecordingState>>>,
+    /// timestamped, until its `Recorder` is stopped or dropped (#254). That
+    /// ends the recording and leaves it listed here until
+    /// [`live_recorders`](Self::live_recorders) next goes through the list.
+    recorders: Vec<Weak<Mutex<RecordingState>>>,
     /// Whether to answer recognized terminal queries (builder-configured).
     respond: bool,
     /// Background color reported to OSC 11 queries.
@@ -2080,11 +2102,21 @@ impl EmuState {
         }
     }
 
+    /// The recordings still in progress, and the list rid of the others.
+    fn live_recorders(&mut self) -> Vec<Arc<Mutex<RecordingState>>> {
+        self.recorders
+            .retain(|recorder| recorder.strong_count() > 0);
+        self.recorders.iter().filter_map(Weak::upgrade).collect()
+    }
+
     /// Run `work`, which calls into the emulator, on the reader thread. The
     /// emulation is a dependency, and a panic there propagates nowhere, so
     /// it is caught here and turned into a fact about the terminal that
     /// every wait can report (#211). Not run at all once one has: the grid is
     /// in whatever state the panic left it.
+    ///
+    /// Then the recorders are told where that leaves the terminal, which
+    /// they cannot ask when they are stopped (#914).
     fn emulate(&mut self, work: impl FnOnce(&mut Self)) {
         if self.emu_panic.is_some() {
             return;
@@ -2104,6 +2136,12 @@ impl EmuState {
                 .map_or_else(|| self.build_snapshot(), |(_, screen)| screen);
             self.emu_panic = Some(panic_detail(&*payload));
             self.snapshot_cache = Some((self.generation, frozen));
+        }
+        for recorder in self.live_recorders() {
+            recorder
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .note(self);
         }
     }
 
@@ -3538,7 +3576,8 @@ fn reader_loop(
                                 // each is built. A flood of updates on a
                                 // large grid held the lock for seconds a read
                                 // (#900).
-                                let later = if state.recorders.is_empty() {
+                                let recorders = state.live_recorders();
+                                let later = if recorders.is_empty() {
                                     *ahead.get_or_insert_with(|| {
                                         state.emu.frame_ends_ahead(&chunk[offset..])
                                     })
@@ -3558,7 +3597,7 @@ fn reader_loop(
                                     if state.frames.len() == FRAME_HISTORY {
                                         state.frames.pop_front();
                                     }
-                                    for recorder in &state.recorders {
+                                    for recorder in recorders {
                                         recorder
                                             .lock()
                                             .unwrap_or_else(PoisonError::into_inner)
@@ -3897,21 +3936,21 @@ impl Terminal {
     /// — or [`stop`](Recorder::stop) it — when the recording is over; a
     /// recorder that goes out of scope stops collecting.
     pub fn record(&mut self) -> Recorder {
-        let state = Arc::new(Mutex::new(RecordingState::new(
-            self.record_budget,
-            self.capture_graphics,
-        )));
+        let mut state = RecordingState::new(self.record_budget, self.capture_graphics);
         let started = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .ok()
             .map(|since_epoch| since_epoch.as_secs());
-        let (term, size) = self.shared.mutate(|shared| {
-            shared.recorders.push(Arc::clone(&state));
-            (shared.term_name.clone(), shared.size())
+        let (state, term, size) = self.shared.mutate(|shared| {
+            state.note(shared);
+            let state = Arc::new(Mutex::new(state));
+            // Ones ended since the last read would add up without one.
+            shared.live_recorders();
+            shared.recorders.push(Arc::downgrade(&state));
+            (state, shared.term_name.clone(), shared.size())
         });
         Recorder {
             state,
-            shared: Arc::clone(&self.shared),
             header: CastHeader {
                 title: self.command_desc.clone(),
                 term,
@@ -7497,6 +7536,12 @@ mod tests {
                     panic!("frame first: {frame_first}: expected Error::Emulator, got {other:?}")
                 }
             }
+            // One begun since, which no read comes after, says so too.
+            let late = t.record().stop();
+            assert!(
+                matches!(late, Err(Error::Emulator { .. })),
+                "frame first: {frame_first}: {late:?}"
+            );
             assert_eq!(late_calls.load(Ordering::SeqCst), 0);
         }
     }
@@ -7613,11 +7658,29 @@ mod tests {
         snapshots
     }
 
+    /// A recording that ended is off the terminal's list by the next one,
+    /// with no read in between, so they cannot add up on a quiet terminal.
+    #[cfg(unix)]
+    #[test]
+    fn ended_recordings_do_not_add_up() -> crate::Result<()> {
+        let mut t = crate::Terminal::builder()
+            .args(["-c", "stty -echo; printf ready; exec sleep 60"])
+            .spawn("sh")?;
+        t.wait_until(|s| s.contains("ready"))?;
+        for _ in 0..10 {
+            drop(t.record());
+        }
+        let _kept = t.record();
+        assert_eq!(t.shared.lock().recorders.len(), 1);
+        Ok(())
+    }
+
     /// The snapshot of a frame the ring evicts before the read that
     /// completed it ends is not built (#900): a read holding hundreds of
     /// frames built a whole-grid snapshot of each under the state lock, and
     /// on a large grid held it for seconds. The newest frames are still
-    /// offered, in order, and a recorder still gets every frame.
+    /// offered, in order, and a recorder still gets every frame. One that
+    /// was dropped wants none.
     #[cfg(unix)]
     #[test]
     fn frames_a_read_evicts_build_no_snapshot() {
@@ -7636,7 +7699,8 @@ mod tests {
                 .args(["-c", &script])
                 .spawn("sh")
                 .expect("spawns");
-            let recorder = record.then(|| t.record());
+            // Begun either way, and dropped at once where it is not kept.
+            let recorder = record.then_some(t.record());
             t.send_str("go\r").expect("the child is reading");
             t.wait_until_for(|s| s.repaints() == FRAMES as u64, Duration::from_secs(10))
                 .expect("every frame completed");
@@ -8478,12 +8542,11 @@ mod tests {
                 },
                 Arc::new(AtomicUsize::new(0)),
             ));
+            let recording =
+                recorded.then(|| Arc::new(Mutex::new(RecordingState::new(usize::MAX, usize::MAX))));
             {
                 let mut state = shared.lock();
-                if recorded {
-                    let recording = RecordingState::new(usize::MAX, usize::MAX);
-                    state.recorders.push(Arc::new(Mutex::new(recording)));
-                }
+                state.recorders.extend(recording.iter().map(Arc::downgrade));
                 state.watch = Some(Watch::default());
                 let looked = state.on_display().expect("no update is open");
                 state.found(true);

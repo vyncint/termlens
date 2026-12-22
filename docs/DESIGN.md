@@ -438,6 +438,15 @@ to run them by then still needs its PTY drained, and for longer, up to
 80 ms, each time it has passed them over. The hand-over costs a flood of
 output 3 to 7% in a release build.
 
+A predicate runs with that lock held, so nothing one can reach may take it.
+A `Recorder` can be reached, since a test may end the recording with the
+screen it waited for, and it took the lock to leave the terminal: such a
+wait hung past every deadline (#914). A recording has a lock of its own,
+which the reader takes with the state's held and never the other way
+round, and with the frames it keeps what `stop` says of a recording that
+has none. The terminal holds it weakly, so it is gone when the `Recorder`
+is.
+
 - `wait_until(pred)` — re-evaluates `pred` on a fresh snapshot whenever the
   reader delivers bytes (condvar notification), with a 50ms poll cap as a
   missed-wakeup backstop. An evaluation holds the state lock the reader

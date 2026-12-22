@@ -242,6 +242,12 @@ reads that marker.
   grid in a debug build, with a counter redrawn a hundred times a second, a
   one-second `wait_idle` returned after 3.5 s and a `resize` after 8.5 s.
   The reader now lets every thread that wants the lock have it first. (#910)
+- A `Recorder` can be stopped or dropped in a wait's predicate, to end
+  the recording with the screen the wait was for. Both took the lock that
+  a wait holds while it runs its predicate, so the wait waited for
+  itself, never looked at its deadline again, and the test hung until its
+  CI job was killed. That was so in `wait_until`, `wait_frame`,
+  `snapshot_after` and `resize_and_wait` alike. (#914)
 
 ## [0.11.12] - 2026-12-06
 
