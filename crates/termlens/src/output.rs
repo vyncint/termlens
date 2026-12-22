@@ -35,15 +35,21 @@ pub(crate) trait Output: Send {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
-/// More than a PTY holds of what nobody has read yet, which is about 22 KB
-/// on Linux.
-pub(crate) const PTY_HOLDS: usize = 64 * 1024;
+/// More than a PTY holds of what nobody has read yet: about 22 KB on Linux,
+/// measured. Not measured elsewhere, and so with more to spare.
+pub(crate) const PTY_HOLDS: usize = if cfg!(target_os = "linux") {
+    32 * 1024
+} else {
+    64 * 1024
+};
 
 /// Whether the PTY of `master` has output nobody has read yet, or the end of
 /// it: `None` where nothing says.
 #[cfg(unix)]
 pub(crate) fn left_to_read(master: &dyn portable_pty::MasterPty) -> Option<bool> {
-    polled::ready_within(master.as_raw_fd()?, std::time::Duration::ZERO).ok()
+    polled::look(master.as_raw_fd()?, std::time::Duration::ZERO)
+        .ok()
+        .map(|found| found != polled::Look::Nothing)
 }
 
 #[cfg(not(unix))]
@@ -88,18 +94,39 @@ mod polled {
     /// terminal two descriptors for as long as it lives.
     const LOOK_FOR_A_DROP: Duration = Duration::from_millis(50);
 
-    /// Whether a read of `master` would not wait, found out within `limit`,
-    /// with `poll(2)`: `select(2)` on macOS, whose `poll` does not work on
-    /// every device, which is why this goes through the PTY layer's own
-    /// `filedescriptor`.
-    pub(super) fn ready_within(master: RawFd, limit: Duration) -> io::Result<bool> {
+    /// What there is to read of a master.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Look {
+        /// Nothing yet.
+        Nothing,
+        /// Output, or the end of it: a read tells.
+        Something,
+        /// The end: no process has the terminal open, and nothing is left.
+        TheEnd,
+    }
+
+    /// Look at `master`, for `limit` if there is nothing to read, with
+    /// `poll(2)`: `select(2)` on macOS, whose `poll` does not work on every
+    /// device, which is why this goes through the PTY layer's own
+    /// `filedescriptor`. That says nothing of a hang-up, so there the end is
+    /// `Something`.
+    pub(super) fn look(master: RawFd, limit: Duration) -> io::Result<Look> {
         let mut master = [filedescriptor::pollfd {
             fd: master,
             events: filedescriptor::POLLIN,
             revents: 0,
         }];
         match filedescriptor::poll(&mut master, Some(limit)) {
-            Ok(ready) => Ok(ready > 0),
+            Ok(0) => Ok(Look::Nothing),
+            Ok(_) => {
+                let found = master[0].revents;
+                let hung_up = found & filedescriptor::POLLHUP != 0;
+                Ok(if hung_up && found & filedescriptor::POLLIN == 0 {
+                    Look::TheEnd
+                } else {
+                    Look::Something
+                })
+            }
             Err(filedescriptor::Error::Poll(e)) => Err(e),
             Err(e) => Err(io::Error::other(e)),
         }
@@ -115,6 +142,9 @@ mod polled {
         /// terminal has all the application drew then, and a helper that
         /// writes on and on to a screen nobody holds has a bound.
         read_since: usize,
+        /// The end was found, so that no read has to find it: a read waits
+        /// for output if a process has opened the terminal again just before.
+        ended: bool,
     }
 
     impl<R: AsRawFd> Polled<R> {
@@ -123,7 +153,22 @@ mod polled {
                 master,
                 dropped,
                 read_since: 0,
+                ended: false,
             }
+        }
+
+        /// Whether a read would not wait, found out within `limit`.
+        fn ready_within(&mut self, limit: Duration) -> io::Result<bool> {
+            let mut found = look(self.master.as_raw_fd(), limit)?;
+            if found == Look::TheEnd {
+                // Once more: the program may have written just before it let
+                // go of the terminal, after the look for output and before
+                // the one for a hang-up. And one that has opened the
+                // terminal again goes on.
+                found = look(self.master.as_raw_fd(), Duration::ZERO)?;
+                self.ended = found == Look::TheEnd;
+            }
+            Ok(found != Look::Nothing)
         }
     }
 
@@ -139,7 +184,7 @@ mod polled {
                 } else {
                     LOOK_FOR_A_DROP
                 };
-                match ready_within(self.master.as_raw_fd(), limit) {
+                match self.ready_within(limit) {
                     Ok(true) => return Waited::Ready,
                     Ok(false) if dropped => return Waited::Dropped,
                     Ok(false) => {}
@@ -154,10 +199,13 @@ mod polled {
         }
 
         fn more(&mut self) -> Option<bool> {
-            ready_within(self.master.as_raw_fd(), Duration::ZERO).ok()
+            self.ready_within(Duration::ZERO).ok()
         }
 
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.ended {
+                return Ok(0);
+            }
             match self.master.read(buf) {
                 Ok(n) => {
                     if self.dropped.load(Ordering::SeqCst) {
@@ -175,14 +223,24 @@ mod polled {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::io::Write;
+    #[cfg(target_os = "linux")]
+    use std::io::Read;
+    use std::io::{self, Write};
+    #[cfg(target_os = "linux")]
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::net::UnixStream;
+    #[cfg(target_os = "linux")]
+    use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use super::{Output, Polled, Waited};
+    use super::{Output, Polled, Waited, PTY_HOLDS};
+    #[cfg(target_os = "linux")]
+    use crate::terminal::dup_master;
+    use crate::terminal::open_pty;
 
     /// Far longer than anything here takes.
     const WATCHDOG: Duration = Duration::from_secs(30);
@@ -276,5 +334,144 @@ mod tests {
         let (all, by_the_drop) = read_out(output).recv_timeout(WATCHDOG).unwrap();
         assert_eq!((all.len(), by_the_drop), (20_000, true));
         drop(application);
+    }
+
+    /// Open the application's end of the PTY of `master`, or open it again.
+    fn slave(master: &dyn portable_pty::MasterPty) -> std::fs::File {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+            .open(master.tty_name().expect("a PTY has a name"))
+            .expect("the terminal opens")
+    }
+
+    /// What is taken for more than a PTY holds is: [`PTY_HOLDS`] bounds what
+    /// a program can have written by its exit and nobody has read (#921),
+    /// and what is read after a drop. However it was written.
+    #[test]
+    fn a_pty_holds_less_than_it_is_said_to() {
+        for size in [1, 100, 4096] {
+            let (pair, lifecycle) = open_pty(portable_pty::PtySize::default()).unwrap();
+            drop(lifecycle);
+            let mut application = slave(pair.master.as_ref());
+            let mut held = 0;
+            // Full once nothing has gone in for a while: Linux moves output
+            // from one buffer to the next behind the writer's back.
+            let mut last = Instant::now();
+            while last.elapsed() < Duration::from_millis(50) {
+                match application.write(&vec![b'x'; size]) {
+                    Ok(n) => {
+                        held += n;
+                        last = Instant::now();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::yield_now(),
+                    Err(e) => panic!("{e}"),
+                }
+                assert!(held < PTY_HOLDS, "{held} bytes, {size} at a time");
+            }
+            println!("a PTY holds {held} bytes, written {size} at a time");
+            assert!(held > 0);
+        }
+    }
+
+    /// A PTY's master, with a program that does something to the terminal
+    /// between one call on it and the next.
+    #[cfg(target_os = "linux")]
+    struct Meanwhile<F> {
+        master: std::fs::File,
+        calls: Arc<AtomicUsize>,
+        /// Told how many calls there were, this one included.
+        program: F,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl<F: Fn(usize)> AsRawFd for Meanwhile<F> {
+        /// A look at the master asks for the descriptor.
+        fn as_raw_fd(&self) -> RawFd {
+            (self.program)(self.calls.fetch_add(1, Ordering::SeqCst) + 1);
+            self.master.as_raw_fd()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl<F: Fn(usize)> Read for Meanwhile<F> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            (self.program)(self.calls.fetch_add(1, Ordering::SeqCst) + 1);
+            self.master.read(buf)
+        }
+    }
+
+    /// A program can let go of its terminal and open it again, so a hang-up
+    /// seen is not yet the end, and a read after it may have to wait for
+    /// output (#917, #921). It did, with input said to be held, so no wait
+    /// for quiet settled, and no drop ended the thread.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_terminal_let_go_of_and_opened_again_goes_on() {
+        let (pair, lifecycle) = open_pty(portable_pty::PtySize::default()).unwrap();
+        drop(lifecycle);
+        drop(pair.slave);
+        let master = Meanwhile {
+            master: dup_master(pair.master.as_ref()).unwrap(),
+            calls: Arc::default(),
+            program: {
+                let master = pair.master;
+                let terminal = std::sync::Mutex::new(None);
+                move |call| match call {
+                    // After the first look, which found it let go of.
+                    2 => *terminal.lock().unwrap() = Some(slave(master.as_ref())),
+                    // After the second.
+                    3 => {
+                        let mut terminal = terminal.lock().unwrap();
+                        terminal.as_mut().unwrap().write_all(b"back").unwrap();
+                    }
+                    _ => {}
+                }
+            },
+        };
+        let mut output = Polled::new(master, Arc::new(AtomicBool::new(false)));
+        let (done, read) = mpsc::channel();
+        thread::spawn(move || {
+            let waited = output.wait();
+            let mut buf = [0; 8];
+            let n = output.read(&mut buf).unwrap();
+            let _ = done.send((waited, buf[..n].to_vec(), output));
+        });
+        let (waited, bytes, _output) = read
+            .recv_timeout(WATCHDOG)
+            .expect("a read sleeps on a terminal that was opened again");
+        assert_eq!((waited, &bytes[..]), (Waited::Ready, &b"back"[..]));
+    }
+
+    /// The last output comes before the end, and no read is made for the end
+    /// itself: one could have to wait, as above.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_end_of_a_pty_is_found_without_a_read() {
+        let (pair, lifecycle) = open_pty(portable_pty::PtySize::default()).unwrap();
+        drop(lifecycle);
+        slave(pair.master.as_ref())
+            .write_all(b"last words")
+            .unwrap();
+        drop(pair.slave);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let master = Meanwhile {
+            master: dup_master(pair.master.as_ref()).unwrap(),
+            calls: Arc::clone(&calls),
+            program: |_| {},
+        };
+        let mut output = Polled::new(master, Arc::new(AtomicBool::new(false)));
+        let mut buf = [0; 64];
+        assert_eq!(output.wait(), Waited::Ready);
+        assert_eq!(output.read(&mut buf).unwrap(), 10);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a look and a read");
+        for _ in 0..2 {
+            assert_eq!(output.more(), Some(true), "the end");
+            assert_eq!(output.wait(), Waited::Ready);
+            let looks = calls.load(Ordering::SeqCst);
+            assert_eq!(output.read(&mut buf).unwrap(), 0);
+            assert_eq!(calls.load(Ordering::SeqCst), looks, "a read of the master");
+        }
     }
 }

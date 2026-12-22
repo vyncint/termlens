@@ -43,9 +43,19 @@ use crate::wait::{
 /// for output written by then alone: see [`Terminal::drain`].
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
-/// More output than can have been on its way to the screen at any one time:
-/// in the PTY, and in the reader's hands.
-const ON_ITS_WAY: u64 = (PTY_HOLDS + READ_AHEAD + READ_AT_ONCE) as u64;
+/// More output than can be on its way to the reader at any one time: in the
+/// PTY, and in a read that is just returning. On Windows the console keeps a
+/// picture of the screen, and may still have to draw all of it.
+fn on_its_way((cols, rows): (u16, u16)) -> u64 {
+    /// A cell with both its colours in 24 bits, its attributes and its text.
+    const CELL: u64 = 64;
+    let to_draw = if cfg!(windows) {
+        u64::from(cols) * u64::from(rows) * CELL
+    } else {
+        0
+    };
+    (PTY_HOLDS + READ_AT_ONCE) as u64 + to_draw
+}
 
 /// How long the reader waits for output before the PTY counts as empty, where
 /// nothing says whether it is (Windows). Output that is there is read at once,
@@ -89,12 +99,13 @@ struct ExitWatch {
     reaped: Option<Reaped>,
 }
 
-/// When the child was first seen reaped, and how many bytes of output had
-/// been applied by then.
+/// When the child was first seen reaped, and by which byte of the output all
+/// that it wrote has come: what the reader had taken in by then, and what may
+/// have been [`on_its_way`].
 #[derive(Clone, Copy)]
 struct Reaped {
     at: Instant,
-    bytes_read: u64,
+    output_ends_by: u64,
 }
 
 impl ExitWatch {
@@ -135,9 +146,9 @@ impl ExitWatch {
     /// When the child was first seen reaped: `at`, if nothing has said so
     /// before.
     fn reaped(&mut self, state: &EmuState, at: Instant) -> Reaped {
-        *self.reaped.get_or_insert(Reaped {
+        *self.reaped.get_or_insert_with(|| Reaped {
             at,
-            bytes_read: state.bytes_read,
+            output_ends_by: state.bytes_taken.load(Ordering::SeqCst) + on_its_way(state.size()),
         })
     }
 
@@ -150,8 +161,8 @@ impl ExitWatch {
     /// frame, costly on a large grid. Once it has caught up with it, at any
     /// moment since the reap, the child's output is in, whatever a helper
     /// that has the terminal open has written since (#921). One that writes
-    /// on and on never lets it catch up: the child's output is then what came
-    /// before the next [`ON_ITS_WAY`] bytes.
+    /// on and on never lets it catch up: the child's output is then in once
+    /// as much is as can have been written by the time it was reaped.
     fn output_is_in(&self, state: &EmuState, left: Option<bool>) -> bool {
         let Some(reaped) = self.reaped else {
             return false;
@@ -166,7 +177,7 @@ impl ExitWatch {
                     || (!held && state.last_activity.elapsed() >= EMPTY)
             }
         };
-        caught_up || state.bytes_read - reaped.bytes_read >= ON_ITS_WAY
+        caught_up || state.bytes_read >= reaped.output_ends_by
     }
 }
 
@@ -586,7 +597,7 @@ type SharedWriter = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
 /// alive, holding the master open in processes that have no business with
 /// it.
 #[cfg(unix)]
-fn dup_master(master: &dyn portable_pty::MasterPty) -> Option<std::fs::File> {
+pub(crate) fn dup_master(master: &dyn portable_pty::MasterPty) -> Option<std::fs::File> {
     let fd = master.as_raw_fd()?;
     // SAFETY: `fd` is the live master descriptor, owned by the master the
     // caller holds for the whole of this borrow.
@@ -1571,6 +1582,9 @@ struct EmuState {
     reads: u64,
     /// The bytes of output applied so far, as they came from the PTY.
     bytes_read: u64,
+    /// The bytes the reader has taken out of the PTY so far, applied or not:
+    /// counted as each read returns, without the state.
+    bytes_taken: Arc<AtomicU64>,
     /// When the reader last had to wait for output for [`EMPTY`] or longer,
     /// where nothing says whether there is any: it had applied all there was
     /// by then.
@@ -1683,6 +1697,7 @@ impl EmuState {
             replies_pending,
             reads: 0,
             bytes_read: 0,
+            bytes_taken: Arc::new(AtomicU64::new(0)),
             waited_at: None,
             since_frame: None,
             update: None,
@@ -3488,6 +3503,7 @@ fn reader_loop(
     // valid stream and a stray byte holds its column instead of vanishing
     // (#217). A character split across two reads is carried, not replaced.
     let mut sanitizer = Utf8Sanitizer::default();
+    let bytes_taken = Arc::clone(&shared.lock().bytes_taken);
     // Whether a stillness wait was in progress at the last read.
     let mut watched = false;
     // The silence since the last read, and until when it is known to have
@@ -3518,12 +3534,13 @@ fn reader_loop(
         loop {
             // Said before anything leaves the PTY: at every moment what the
             // application wrote is there, or held, or applied, and a look at
-            // the first two tells whether it all is (`all_applied`, #921).
+            // the first two tells whether it all is (`output_is_in`, #921).
             // Not so ahead of a read that may wait for output, which would
             // count as held all the while.
             let taken = (more == Some(true)).then(|| shared.take());
             let mut bytes = Vec::new();
             let read = read_into(&mut *output, &mut buf, &mut sanitizer, &mut bytes);
+            bytes_taken.fetch_add(read as u64, Ordering::SeqCst);
             at_eof = read == 0;
             read_at = Instant::now();
             came.get_or_insert(read_at);
@@ -3729,8 +3746,9 @@ fn reader_loop(
 const READ_AT_ONCE: usize = 8192;
 
 /// How much output the reader takes in before it applies any, for a stillness
-/// wait.
-const READ_AHEAD: usize = PTY_HOLDS;
+/// wait: more than a PTY holds, so that it stops only where the application
+/// paused, or writes on and on.
+const READ_AHEAD: usize = 64 * 1024;
 
 /// Read what is there onto the end of `chunk`, as valid UTF-8, and return how
 /// many bytes that was in the PTY: none at the end of the output.
@@ -3889,8 +3907,8 @@ pub struct Terminal {
     /// Where nothing else says the child is gone, when it was first seen
     /// reaped — across waits, not per wait (#593).
     exit_watch: ExitWatch,
-    /// [`drain`](Self::drain) has run: what the child wrote is on the
-    /// screen, or the wait for it has ended.
+    /// The child was reaped, and what it wrote is on the screen
+    /// ([`drain`](Self::drain)).
     drained: bool,
     command_desc: String,
     /// Index of the newest frame [`wait_frame`](Terminal::wait_frame) has
@@ -6144,9 +6162,10 @@ impl Terminal {
     /// table under [`TerminalBuilder::size`]).
     ///
     /// A child that has exited is `Ok` even if the deadline passes in the
-    /// meantime, with the screen as far as it has come. On Windows nothing
-    /// says when the output has ended, so the wait takes the 500 ms there,
-    /// and longer only while more output is there each time some is read.
+    /// meantime, with the screen as far as it has come, and the next call goes
+    /// on waiting for the rest. On Windows nothing says when the output has
+    /// ended, so the wait takes the 500 ms there, and longer only while more
+    /// output is there each time some is read.
     ///
     /// # Errors
     ///
@@ -6226,27 +6245,23 @@ impl Terminal {
     /// for the child's alone, up to `deadline`: see
     /// [`ExitWatch::output_is_in`].
     fn drain(&mut self, deadline: Instant) {
-        if std::mem::replace(&mut self.drained, true) {
+        if self.drained {
             return;
         }
         // Before the lock, which can take as long as the reader holds it.
         let now = Instant::now();
         let reaped = self.exit_watch.reaped(&self.shared.lock(), now);
         let grace = reaped.at + DRAIN_GRACE;
-        let drained = self.shared.wait_paced(deadline.max(grace), |state| {
+        let drained = self.shared.wait_until(deadline.max(grace), |state| {
             let left = || left_to_read(self.master.as_deref()?);
-            if state.eof {
-                Check::Done(())
-            } else if Instant::now() < grace {
-                Check::WaitUntil(grace)
-            } else if self.exit_watch.output_is_in(state, left()) {
-                Check::Done(())
-            } else {
-                Check::Wait
-            }
+            (state.eof || (Instant::now() >= grace && self.exit_watch.output_is_in(state, left())))
+                .then_some(())
         });
+        // Not where the deadline cut it short: a later wait has the rest to
+        // wait for.
+        self.drained = drained.is_ok();
         // Where no EOF was ever going to come, that is the terminal closing.
-        if drained.is_ok() && EXIT_CLOSES_THE_TERMINAL {
+        if self.drained && EXIT_CLOSES_THE_TERMINAL {
             self.shared.mutate(|state| state.eof = true);
         }
     }
@@ -7643,16 +7658,19 @@ mod tests {
         }
     }
 
-    /// vt100, counting the snapshots taken of it.
+    /// vt100, counting the snapshots taken of it, and taking its time.
     #[cfg(unix)]
     struct CountingEmulator {
         inner: Box<dyn Emulator>,
         snapshots: Arc<AtomicUsize>,
+        /// How long each call to `process` takes, on top.
+        pace: Duration,
     }
 
     #[cfg(unix)]
     impl Emulator for CountingEmulator {
         fn process(&mut self, bytes: &[u8]) -> Processed {
+            std::thread::sleep(self.pace);
             self.inner.process(bytes)
         }
         fn snapshot(&self) -> Screen {
@@ -7742,6 +7760,12 @@ mod tests {
     /// emulator here.
     #[cfg(unix)]
     fn counting_next_spawn() -> Arc<AtomicUsize> {
+        slowing_next_spawn(Duration::ZERO)
+    }
+
+    /// The same, for an emulator that takes `pace` over each read.
+    #[cfg(unix)]
+    fn slowing_next_spawn(pace: Duration) -> Arc<AtomicUsize> {
         let snapshots = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&snapshots);
         super::WRAP_EMULATOR.with(|wrap| {
@@ -7749,10 +7773,61 @@ mod tests {
                 Box::new(CountingEmulator {
                     inner,
                     snapshots: count,
+                    pace,
                 })
             }));
         });
         snapshots
+    }
+
+    /// `wait_exit` returns as the output ends, and not at some later look
+    /// (#921). The wait for the end slept through it, so whenever the reader
+    /// was not done as the child was reaped, as after these lines, it took
+    /// 50 ms: in a suite, once for every program.
+    #[cfg(unix)]
+    #[test]
+    fn wait_exit_returns_as_the_output_ends() -> crate::Result<()> {
+        let mut late = Vec::new();
+        for _ in 0..9 {
+            let mut t = crate::Terminal::builder()
+                .timeout(Duration::from_secs(10))
+                .args([
+                    "-c",
+                    "i=0; while [ $i -lt 200 ]; do echo line $i; i=$((i + 1)); done",
+                ])
+                .spawn("sh")?;
+            assert!(t.wait_exit()?.success());
+            // The end of the output is the last thing that happened.
+            late.push(t.shared.lock().last_activity.elapsed());
+        }
+        // One wake-up can be late on a busy machine, and one program's output
+        // can have ended before it was reaped.
+        late.sort_unstable();
+        assert!(late[2] < Duration::from_millis(25), "{late:?}");
+        Ok(())
+    }
+
+    /// A wait for the exit whose time is up with output still on its way to
+    /// the screen is `Ok`, and leaves the rest of it to the next one (#921).
+    /// That one returned at once, with the same part of the output on the
+    /// screen. Linux holds these 14,000 bytes for a program that has ended,
+    /// and they come in four reads, each half a second's work.
+    #[cfg(unix)]
+    #[test]
+    fn a_wait_exit_cut_short_leaves_the_rest_to_the_next() -> crate::Result<()> {
+        slowing_next_spawn(Duration::from_millis(500));
+        let mut t = crate::Terminal::builder()
+            .timeout(Duration::from_secs(60))
+            .args([
+                "-c",
+                "head -c 14000 /dev/zero | tr '\\0' x; echo; echo THE END",
+            ])
+            .spawn("sh")?;
+        while t.wait_exit_for(Duration::from_millis(20)).is_err() {}
+        assert!(t.wait_exit()?.success());
+        let screen = t.screen();
+        assert!(screen.contains("THE END"), "{screen}");
+        Ok(())
     }
 
     /// The snapshot of a frame the ring evicts before the read that
@@ -8621,7 +8696,7 @@ mod tests {
         }
 
         /// Output the reader takes in counts as held before it leaves the
-        /// PTY, so that `all_applied`, which looks at the PTY and then at
+        /// PTY, so that `output_is_in`, which looks at the PTY and then at
         /// what is held, cannot find it at neither (#921). A read that may
         /// have to wait for it is not announced: nothing is held then.
         #[test]
@@ -8669,6 +8744,38 @@ mod tests {
                 assert_eq!(*held.lock().unwrap(), [says; 5], "{says} {watched}");
                 assert!(!shared.input_held(), "{says} {watched}");
                 assert_eq!(shared.lock().bytes_read, 14, "{says} {watched}");
+            }
+        }
+
+        /// Beside a helper that writes on and on the reader never catches up
+        /// with the PTY. The child's output is in then once as much is as can
+        /// have been written when the child was reaped: what the reader had
+        /// taken in by then, applied or not, and what was on its way to it.
+        /// No sooner, and what the helper writes from then on is not waited
+        /// for (#921).
+        #[test]
+        fn a_child_s_output_is_in_once_all_that_can_be_its_own_is() {
+            use std::sync::atomic::Ordering;
+            use std::time::Instant;
+
+            use crate::terminal::{on_its_way, ExitWatch};
+
+            let shared = Arc::new(showing(""));
+            let mut watch = ExitWatch::new(Arc::clone(&shared));
+            let _held = shared.take();
+            let mut state = shared.lock();
+            state.bytes_read = 1_000;
+            state.bytes_taken.store(9_000, Ordering::SeqCst);
+            watch.reaped(&state, Instant::now());
+            state.bytes_taken.store(9_000_000, Ordering::SeqCst);
+            let all = 9_000 + on_its_way(state.size());
+            for (applied, is_in) in [(9_000, false), (all - 1, false), (all, true)] {
+                state.bytes_read = applied;
+                assert_eq!(
+                    watch.output_is_in(&state, Some(true)),
+                    is_in,
+                    "{applied} of {all} bytes"
+                );
             }
         }
 

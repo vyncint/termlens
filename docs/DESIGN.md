@@ -44,11 +44,15 @@ may hang `Drop`.
 It ends with the terminal too, whoever still has the PTY open. A `read(2)`
 already asleep cannot be ended from outside, so on Unix the thread waits for
 output in `poll(2)` (`select(2)` on macOS) and looks every 50 ms whether the
-terminal was dropped; if so it takes in what is there, 64 KB at most, and
-exits, and the writer thread after it (`output.rs`). It used to sleep in the
-read, and a helper that had left the program's group with `setsid` and kept
-its terminal then kept two threads, two descriptors and the PTY for as long
-as it ran, and a core busy if it wrote on (#917).
+terminal was dropped; if so it takes in what is there, no more than a PTY
+holds, and exits, and the writer thread after it (`output.rs`). It used to
+sleep in the read, and a helper that had left the program's group with
+`setsid` and kept its terminal then kept two threads, two descriptors and the
+PTY for as long as it ran, and a core busy if it wrote on (#917). For the same
+reason no read is made to find the end of the output where `poll` tells it, a
+hang-up with nothing left to read, found twice in a row: a program can let go
+of its terminal and open it again, and if it does so in between, that read
+sleeps until it writes.
 
 ### The reader answers queries
 
@@ -624,8 +628,10 @@ output 3 to 7% in a release build.
   takes bytes in before it does, so bytes that are neither in the PTY, which
   `poll` tells, nor held are on the screen. On Windows nothing tells what is
   in the PTY; there the reader has caught up once it had to wait for output.
-  A descendant that writes on and on never lets it, so no more than what can
-  have been on its way at the exit is waited for (`ON_ITS_WAY`). Idempotent
+  A descendant that writes on and on never lets it, so the wait also ends
+  once as much has been applied as can have been written by the reap: what
+  the reader had taken in, and what a PTY and one read hold (`on_its_way`).
+  Where the deadline cuts it short, the next call goes on waiting. Idempotent
   via a cached status.
 
 `Drop` kills + reaps the child unconditionally (unless already reaped):

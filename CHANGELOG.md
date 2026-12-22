@@ -152,9 +152,10 @@ reads that marker.
   output, kept the dropped terminal's two threads and two descriptors too,
   for as long as it ran, wherever the application had turned echo off; one
   that wrote on kept a core busy as well. The PTY is now closed within 50 ms
-  of the drop, as it was with echo on: the helper's reads end and its writes
-  fail with `EIO`. A test whose helper writes to the terminal after the drop
-  should have it write to a file. (#917)
+  of the drop, or once termlens is through with what was written by then: the
+  helper's reads end and its writes fail with `EIO`, as they did with echo on.
+  A test whose helper writes to the terminal after the drop should have it
+  write to a file. (#917)
 
 ### Fixed
 
@@ -210,10 +211,13 @@ reads that marker.
   gave the PTY half a second after the exit to reach its end, and where
   termlens was further behind than that, as with many frames on a large grid
   in a debug build, the screen after it was one from before the end, and
-  nothing said so. It can take longer now, up to its timeout. A helper that
-  keeps the terminal open costs it half a second, as before. On Windows the
-  other waits no longer take the terminal for closed either while output
-  written before the exit is on its way to the screen. (#921)
+  nothing said so. It can take longer now, up to its timeout, and where that
+  cuts it short the next call waits for the rest. A helper that keeps the
+  terminal open costs it half a second, as before. One that writes without a
+  pause costs it as long as termlens takes over what a terminal holds of
+  that, if this is longer. On Windows the other waits no longer take the
+  terminal for closed either while output written before the exit is on its
+  way to the screen. (#921)
 - On Windows `wait_idle` and `wait_stable` notice that the program has
   exited half a second after it did, as the other waits do. They looked for
   it only once their quiet time was over, so with one longer than half a
