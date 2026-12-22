@@ -19,6 +19,10 @@ reads that marker.
 
 ### Added
 
+- `assert_screen_snapshot!` accepts an inline snapshot after `after = …`,
+  `styles = …`, or both. For example, `assert_screen_snapshot!(t, after =
+  |s| s.contains("Ready"), styles = false, @"")` waits for "Ready" and
+  records the settled screen as plain text in the test file. (#1004)
 - The documentation now shows the two `Cargo.toml` lines that lift the
   large-screen limits of debug builds without running tests with
   `--release` — `[profile.dev.package.termlens]` and
