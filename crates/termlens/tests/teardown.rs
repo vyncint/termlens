@@ -198,6 +198,11 @@ impl Drop for Helper {
 /// reader asleep in `read(2)`, unless echo was on: the newline teardown
 /// writes was echoed then, and woke it. One that writes on kept it reading,
 /// a core's worth, for a screen nobody holds.
+///
+/// `<&1` gives the helper the terminal to read: the shell starts a command in
+/// the background with `/dev/null` as its input, so the one that waits for a
+/// key before it writes did not wait, and could overwrite its pid before the
+/// test had read it.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_dropped_terminal_holds_nothing_while_a_helper_has_its_pty_open() -> termlens::Result<()> {
@@ -211,7 +216,7 @@ fn a_dropped_terminal_holds_nothing_while_a_helper_has_its_pty_open() -> termlen
             .timeout(Duration::from_secs(10))
             .args([
                 "-c",
-                &format!("{stty}; setsid sh -c 'echo \"pid $$.\"; {helper}' & sleep 300"),
+                &format!("{stty}; setsid sh -c 'echo \"pid $$.\"; {helper}' <&1 & sleep 300"),
             ])
             .spawn("sh")?;
         t.wait_until(|s| s.row_text(0).trim_end().ends_with('.'))?;
