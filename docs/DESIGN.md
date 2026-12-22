@@ -858,13 +858,13 @@ An application hears of a new size only once it has a handler for
 nothing keeps it. crossterm installs the handler at the first `event::poll`
 or `event::read`, a moment after the first screen in most programs, and a
 test that waits for that screen and resizes at once can fall into the gap.
-The program then never draws at the new size, and the wait fails after its
-full time: 40 of 5,133 runs of a ratatui program on a busy machine, and none
-of 5,959 where the test first pressed a key and waited for its effect
-(#1014). So do that before the first resize. A timeout with nothing read
-since the resize names this as a possible reason. The fixtures close the gap
-themselves (#292), as any such program can: one `event::poll(Duration::ZERO)?`
-before the first draw.
+The program then does not draw at the new size until something else makes it
+draw, and the wait fails after its full time: 40 of 5,133 runs of a ratatui
+program on a busy machine, and none of 5,959 where the test first pressed a
+key and waited for its effect (#1014). So do that before the first resize. A
+timeout with nothing read since the resize names this as a possible reason.
+The fixtures close the gap themselves (#292), as any such program can: one
+`event::poll(Duration::ZERO)?` before the first draw.
 
 ### The resize stale-frame trap
 

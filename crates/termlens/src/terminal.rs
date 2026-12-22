@@ -6912,8 +6912,8 @@ impl Terminal {
     /// Show that the program is listening: press a key and wait for its
     /// effect. With crossterm, a program hears of a new size only once it has
     /// begun to look for events, a moment after its first screen. A resize
-    /// before that is lost, and the program never draws at the new size
-    /// (#1014).
+    /// before that is lost, and the program does not draw at the new size
+    /// until something else makes it draw (#1014).
     ///
     /// ```no_run
     /// # use termlens::Key;

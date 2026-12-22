@@ -20,9 +20,8 @@ pub(crate) const VS16: char = '\u{FE0F}';
 /// A cell of a saved screen can be longer, and a file may say anything. A
 /// selector is measured with the whole of the cell it joins, so a cell of
 /// nothing but selectors took the square of its length and more: 15 KB of
-/// them, minutes. A selector widens only the character right before it,
-/// which is the cell's first, so none past this length changes anything and
-/// none is measured.
+/// them, minutes. No cell of a live screen has a selector past this length,
+/// so one there is not measured.
 pub(crate) const CELL_BYTES: usize = 22;
 
 /// How many columns `text` takes when drawn on one row from the cursor,

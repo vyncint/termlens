@@ -19,7 +19,10 @@
 //! - `hide-only`: hide the cursor and draw nothing at all;
 //! - `same`: write `press q to quit` again where it already is, and nothing
 //!   else, so the repaint leaves every cell as it was;
-//! - `clear-only`: clear the screen and draw nothing else.
+//! - `clear-only`: clear the screen and draw nothing else;
+//! - `in-two-parts`: draw the size, ask where the cursor is and read the
+//!   answer, then draw `q quits`: a repaint that is half done for one round
+//!   trip, and for no time that a slow machine could stretch (#1013).
 //!
 //! The pause is what keeps the first write in a read of its own, as a real
 //! application's would be whenever it did any work between the two.
@@ -48,6 +51,7 @@ enum OnResize {
     HideOnly,
     Same,
     ClearOnly,
+    InTwoParts,
 }
 
 fn draw(out: &mut impl Write, cols: u16, rows: u16) -> io::Result<()> {
@@ -81,6 +85,18 @@ fn on_resize(out: &mut impl Write, what: OnResize, cols: u16, rows: u16) -> io::
             out.flush()
         }
         OnResize::ClearOnly => execute!(out, Clear(ClearType::All)),
+        OnResize::InTwoParts => {
+            queue!(
+                out,
+                Clear(ClearType::All),
+                MoveTo(0, 0),
+                Print(format!("size: {cols}x{rows}"))
+            )?;
+            out.flush()?;
+            cursor::position()?;
+            queue!(out, MoveTo(0, 1), Print("q quits"))?;
+            out.flush()
+        }
     }
 }
 
@@ -97,6 +113,7 @@ fn parse_args() -> io::Result<OnResize> {
             Some("hide-only") => OnResize::HideOnly,
             Some("same") => OnResize::Same,
             Some("clear-only") => OnResize::ClearOnly,
+            Some("in-two-parts") => OnResize::InTwoParts,
             other => {
                 return Err(io::Error::other(format!("unknown --on-resize {other:?}")));
             }
