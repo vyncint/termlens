@@ -169,6 +169,35 @@ fn the_cursor_strings_of_terminfo_are_not_listed() -> termlens::Result<()> {
     Ok(())
 }
 
+/// A `DCS`, `APC`, `PM` or `SOS` string nothing carried out is listed by its
+/// introducer and the start of its content. A program that brackets its
+/// frames with the older synchronized update, or wraps its output for a
+/// tmux that is not there, had an empty list (#934).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+)]
+fn a_string_nothing_carried_out_is_listed() -> termlens::Result<()> {
+    let mut t = emit(&[
+        "--raw",
+        r"\eP=1s\e\\frame\eP=2s\e\\\ePtmux;\e\e[1mwrapped\e\\\e^abc\e\\",
+        " DONE",
+        "--wait",
+    ])?;
+    t.wait_until(|s| s.contains("DONE"))?;
+    assert_eq!(
+        t.screen().unsupported(),
+        ["^[P=1s", "^[P=2s", "^[Ptmux;", "^[^abc"],
+        "{}",
+        t.screen()
+    );
+    assert!(t.screen().contains("framewrapped DONE"), "{}", t.screen());
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 /// The overflow counts distinct shapes: past the 32 retained, a shape sent
 /// three times counts once, and so does one SGR with two parameters nobody
 /// models, which vt100 reports once for each (#828).

@@ -93,7 +93,10 @@ CHANGELOG entry.
   plausible-looking wrong grid from a right one. An `OSC` is listed by the
   first 64 bytes of its content and at most its first sixteen parameters,
   ending in `…` where it was cut, so an iTerm2 inline image
-  (`OSC 1337 ; File=…`) is named there, not kept. ANSI-mode `DECRQM`
+  (`OSC 1337 ; File=…`) is named there, not kept. A `DCS`, `APC`, `PM` or
+  `SOS` string that is no picture and no question is listed the same way
+  (#934): a tmux passthrough as `^[Ptmux;…`, and the older synchronized
+  update, which completes no frame here, as `^[P=1s`. ANSI-mode `DECRQM`
   reports KAM, SRM and LNM as termlens carries them out, xterm's
   defaults (the keyboard unlocked, no local echo, a line feed without a
   carriage return), whatever the application set.

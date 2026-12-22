@@ -562,6 +562,16 @@ impl Vt100Emulator {
         }
     }
 
+    /// Put the DCS-class string the tracker has just read, or is about to
+    /// see cut short, on the record: nothing carried it out (#934). What
+    /// came before it has been fed, so the record stays in stream order.
+    fn record_string(&mut self) {
+        let (introducer, head, len) = self.tracker.string_opening();
+        self.parser
+            .callbacks_mut()
+            .record_string(introducer, head, len);
+    }
+
     /// Feed `before`, then `last` — the byte that completes RIS (`hard`) or
     /// ED 3 — on its own.
     ///
@@ -2201,6 +2211,13 @@ impl Emulator for Vt100Emulator {
                 self.feed_staged(&bytes[i..=i]);
                 fed = i + 1;
             }
+            // A DCS-class string this byte cuts short is put on record
+            // between the bytes before it and what it goes on to do (#934).
+            if self.tracker.cuts_string(byte) {
+                self.feed_staged(&bytes[fed..i]);
+                fed = i;
+                self.record_string();
+            }
             // Asked before the step, which leaves the sequence, and used
             // after it (#764).
             let misread = self.tracker.misread_csi(byte);
@@ -2448,6 +2465,12 @@ impl Emulator for Vt100Emulator {
                     self.feed_staged(&bytes[fed..i]);
                     self.feed(CSI_IGNORED);
                     fed = i + 1;
+                    None
+                }
+                SeqEvent::StringIgnored => {
+                    self.feed_staged(&bytes[fed..=i]);
+                    fed = i + 1;
+                    self.record_string();
                     None
                 }
                 SeqEvent::GivenUp => {
@@ -4383,24 +4406,157 @@ mod tests {
     /// came from it (charproc.c 3318-3335). Whole and split at every byte.
     #[test]
     fn a_0x9c_byte_inside_a_dcs_does_not_end_it() {
-        for stream in [
-            "\x1bP+q\u{201c}abc\x1b\\X",
-            "\x1bP+q\u{9c}abc\x1b\\X",
-            "\x1bP+q\u{41c}41\x1b\\X",
-            "\x1bP1$r\u{201c}abc\x1b\\X",
-            "\x1bPab\u{9c}cd\x1b\\X",
+        for (stream, listed) in [
+            ("\x1bP+q\u{201c}abc\x1b\\X", None),
+            ("\x1bP+q\u{9c}abc\x1b\\X", None),
+            ("\x1bP+q\u{41c}41\x1b\\X", None),
+            ("\x1bP1$r\u{201c}abc\x1b\\X", Some("^[P1$r\u{201c}abc")),
+            ("\x1bPab\u{9c}cd\x1b\\X", Some("^[Pab\\x9ccd")),
             // Unterminated: nothing of it is drawn, in the line-drawing set
             // or out of it.
-            "\x1b(0\x1bP+q\u{9c}qqq",
+            ("\x1b(0\x1bP+q\u{9c}qqq", None),
         ] {
             let (whole, bytewise) = whole_and_bytewise(2, 30, 0, stream.as_bytes());
             for emu in [whole, bytewise] {
                 let s = emu.snapshot();
                 let text = if stream.ends_with('X') { "X" } else { "" };
                 assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
-                assert!(s.unsupported().is_empty(), "{stream:?}");
+                assert_eq!(
+                    s.unsupported().iter().collect::<Vec<_>>(),
+                    listed.into_iter().collect::<Vec<_>>(),
+                    "{stream:?}"
+                );
             }
         }
+    }
+
+    /// A `DCS`, `APC`, `PM` or `SOS` string nothing carried out was
+    /// swallowed without a trace: vt100 has no callback for one (#934). It
+    /// is listed as an `OSC` is, by its introducer and the first 64 bytes
+    /// of its content, however it ended: by its terminator, by an ESC that
+    /// starts another sequence, or by CAN or SUB, which are listed
+    /// themselves. Between the sequences around it, whole and split at
+    /// every byte.
+    #[test]
+    fn a_string_nothing_carried_out_is_listed() {
+        let long = "a".repeat(200);
+        let cut = "a".repeat(super::super::unhandled::MAX_STRING_SHAPE);
+        let cases = [
+            // A tmux passthrough, the older synchronized update, XTSETTCAP
+            // and DECUDK.
+            ("P", "tmux;abc", "tmux;abc".to_owned()),
+            ("P", "=1s", "=1s".to_owned()),
+            ("P", "+p544e=61", "+p544e=61".to_owned()),
+            ("P", "1|17/0d", "1|17/0d".to_owned()),
+            ("_", "abc", "abc".to_owned()),
+            ("^", "abc", "abc".to_owned()),
+            ("X", "abc", "abc".to_owned()),
+            ("P", "", String::new()),
+            // The questions are a DCS's, and the pictures a DCS's or an
+            // APC's: the same content behind another introducer is neither.
+            ("_", "$qm", "$qm".to_owned()),
+            ("X", "+q544e", "+q544e".to_owned()),
+            ("^", "q#0~-", "q#0~-".to_owned()),
+            ("X", "Ga=q,i=1;AAAA", "Ga=q,i=1;AAAA".to_owned()),
+            // A control is written out, and the cut falls between two
+            // characters.
+            (
+                "^",
+                "a\n\x07\x7f\u{9b}\u{e9}",
+                "a^J^G^?\\x9b\u{e9}".to_owned(),
+            ),
+            ("P", &cut, cut.clone()),
+            ("P", &long, format!("{cut}…")),
+            (
+                "_",
+                &format!("{}\u{6771}b", &cut[1..]),
+                format!("{}…", &cut[1..]),
+            ),
+        ];
+        for (introducer, content, shape) in &cases {
+            for (end, more) in [
+                ("\x1b\\", None),
+                ("\x1b\x1b\\", None),
+                ("\x18", Some("^X")),
+                ("\x1a", Some("^Z")),
+                ("\x1b[23h", Some("^[[23h")),
+                ("\x1b\x1b[23h", Some("^[[23h")),
+                ("\x1b\x18", Some("^X")),
+            ] {
+                let stream = format!("\x1b[21h\x1b{introducer}{content}{end}\x1b[22hX");
+                let entry = format!("^[{introducer}{shape}");
+                let expected: Vec<&str> = ["^[[21h", &entry]
+                    .into_iter()
+                    .chain(more)
+                    .chain(["^[[22h"])
+                    .collect();
+                for cut in 0..stream.len() {
+                    if !stream.is_char_boundary(cut) {
+                        continue;
+                    }
+                    let mut emu = emu_with(b"");
+                    feed_all(&mut emu, &stream.as_bytes()[..cut]);
+                    feed_all(&mut emu, &stream.as_bytes()[cut..]);
+                    let s = emu.snapshot();
+                    assert_eq!(
+                        s.unsupported().iter().collect::<Vec<_>>(),
+                        expected,
+                        "{stream:?} cut at {cut}"
+                    );
+                    assert_eq!(s.text(), "X\n\n\n", "{stream:?} cut at {cut}");
+                }
+            }
+        }
+    }
+
+    /// A string termlens reads is on the list only where it was cut short,
+    /// so that nothing carried it out either: a sixel or a kitty image, and
+    /// the questions the responder answers or names, `XTGETXRES`
+    /// (`DCS + Q`) among them, which was neither named nor listed (#934).
+    #[test]
+    fn a_string_termlens_reads_is_listed_only_when_it_is_cut_short() {
+        for (string, questions) in [
+            ("\x1bPq#0;2;0;0;0#0~-", 0),
+            ("\x1b_Ga=T,f=24,s=1,v=1;AAAA", 0),
+            ("\x1b_Ga=q,i=1;AAAA", 1),
+            ("\x1bP+q544e", 1),
+            ("\x1bP$qm", 1),
+            ("\x1bP+Q616c74", 1),
+        ] {
+            for (end, cut_short) in [("\x1b\\", false), ("\x1b[m", true), ("\x1bc", true)] {
+                let stream = format!("{string}{end}");
+                for cut in 0..stream.len() {
+                    let mut emu = emu_with(b"");
+                    let mut asked = 0;
+                    for mut piece in [&stream.as_bytes()[..cut], &stream.as_bytes()[cut..]] {
+                        while !piece.is_empty() {
+                            let processed = emu.process(piece);
+                            if let Some(Stop::Query(_)) = processed.stop {
+                                asked += 1;
+                            }
+                            piece = &piece[processed.consumed..];
+                        }
+                    }
+                    let entry = string.replace('\x1b', "^[");
+                    let (listed, questions) = if cut_short {
+                        (vec![entry.as_str()], 0)
+                    } else {
+                        (vec![], questions)
+                    };
+                    let s = emu.snapshot();
+                    let at = format!("{stream:?} cut at {cut}");
+                    assert_eq!(s.unsupported().iter().collect::<Vec<_>>(), listed, "{at}");
+                    assert_eq!(asked, questions, "{at}");
+                }
+            }
+        }
+        // A tmux passthrough doubles every ESC inside it. The first pair
+        // ends the string, here as in xterm, and what it wraps is carried
+        // out.
+        let s = emu_with(b"\x1bPtmux;\x1b\x1b[31mred\x1b\\").snapshot();
+        assert_eq!(s.unsupported(), ["^[Ptmux;"]);
+        assert_eq!(s.text(), "red\n\n\n");
+        assert_eq!(s.cell(0, 0).unwrap().style().fg, Color::Indexed(1));
     }
 
     #[test]

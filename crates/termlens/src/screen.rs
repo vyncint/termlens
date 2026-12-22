@@ -1258,6 +1258,13 @@ impl Screen {
     /// of its payload, not by the whole payload. Two that agree in what is
     /// kept are one entry.
     ///
+    /// So is a `DCS`, `APC`, `PM` or `SOS` string that is no picture and no
+    /// question: a tmux passthrough is `^[Ptmux;…`, the older synchronized
+    /// update `^[P=1s`. A picture or a question is listed where the string
+    /// was cut short, by an ESC that starts another sequence, by CAN or by
+    /// SUB, since nothing carried it out then either. Control characters in
+    /// one are written out, as `^J`.
+    ///
     /// ```no_run
     /// # fn main() -> termlens::Result<()> {
     /// # let mut t = termlens::Terminal::builder()

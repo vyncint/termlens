@@ -207,6 +207,16 @@ reads that marker.
   `cursor_blink()` for a program that sends the mode without a `DECSCUSR`
   should expect `Some(true)` or `Some(false)`, and one that expected
   `^[[?12l` or `^[[?12h` in the list should drop it. (#933)
+- `Screen::unsupported()` lists a `DCS`, `APC`, `PM` or `SOS` string that
+  nothing carried out, by its introducer and the first 64 bytes of its
+  content: a tmux passthrough as `^[Ptmux;…`, the older synchronized
+  update as `^[P=1s`. A sixel, a kitty image or a question is listed only
+  where its string was cut short, by an ESC that starts another sequence,
+  by CAN or by SUB. None of these left a trace, so a test that asserts an
+  empty list passed for an application that wraps its whole output for
+  another terminal. `XTGETXRES` (`DCS + Q`) is a question, and the next
+  timeout names it. A test that pins the list of an application that sends
+  such a string should add its entry. (#934)
 
 ### Fixed
 

@@ -720,7 +720,8 @@ fn ansi_decrqm_and_origin_mode_are_answered() -> termlens::Result<()> {
 }
 
 /// The families we recognize but cannot answer are now named in the
-/// timeout instead of hanging silently.
+/// timeout instead of hanging silently. XTGETXRES, which asks for the value
+/// of an X resource, was named nowhere (#934).
 #[test]
 #[cfg_attr(
     windows,
@@ -729,6 +730,7 @@ fn ansi_decrqm_and_origin_mode_are_answered() -> termlens::Result<()> {
 fn decrqss_and_palette_queries_are_named() {
     for (label, query, shape) in [
         ("DECRQSS", r"\eP$qm\e\\", "^[P$qm"),
+        ("XTGETXRES", r"\eP+Q616c74\e\\", "^[P+Q616c74"),
         ("OSC 4", r"\e]4;1;?\a", "^[]4;1;?"),
         ("XTVERSION", r"\e[>q", "^[[>q"),
     ] {

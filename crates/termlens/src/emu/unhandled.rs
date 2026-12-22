@@ -23,6 +23,10 @@
 //! its parameters were left empty, which vte reports as 0 (#827), and says
 //! which `OSC` set an icon name (#760).
 //!
+//! And vt100 has no callback at all for a DCS, APC, PM or SOS string, so
+//! one that nothing carried out is listed on the tracker's word alone
+//! (#934).
+//!
 //! The same callback set counts the rows vt100 drops off the front of the
 //! main screen's history, which is the one thing its history cannot tell
 //! afterwards: at the retention bound the length stops changing (#671).
@@ -41,7 +45,7 @@ pub(super) const MAX_UNSUPPORTED: usize = 32;
 /// (#828). Past this many, a shape it does not remember counts each time.
 pub(super) const MAX_OVERFLOW_TRACKED: usize = 256;
 
-/// Bytes of an OSC string's content an entry keeps: enough for the command
+/// Bytes of a string's content an entry keeps: enough for an OSC's command
 /// number and its first parameters, which is what names the sequence, and
 /// an entry ends in `…` where it was cut.
 ///
@@ -49,8 +53,8 @@ pub(super) const MAX_OVERFLOW_TRACKED: usize = 256;
 /// OSC whole — an iTerm2 inline image (`OSC 1337 ; File=… : <base64>`) is
 /// one, so its whole payload, up to the 64 KiB the tracker lets through,
 /// sat in every snapshot's list, once per distinct image up to 32 (#695).
-/// No other string sequence reaches the list: vt100 has no callback for a
-/// DCS, APC, PM or SOS it declines.
+/// A DCS, APC, PM or SOS string, which the tracker hands over since vt100
+/// has no callback for one, is kept to as much (#934).
 pub(super) const MAX_STRING_SHAPE: usize = 64;
 
 /// The callback set the primary parser is built with.
@@ -243,6 +247,14 @@ impl Unhandled {
         self.icon_name = true;
     }
 
+    /// List a DCS, APC, PM or SOS string that nothing carried out: its
+    /// introducer, the opening bytes of its content as the tracker kept
+    /// them, and the length of the whole content. vt100 has no callback for
+    /// one, so none was ever listed (#934).
+    pub(super) fn record_string(&mut self, introducer: u8, head: &[u8], len: u64) {
+        self.record(string_shape(introducer, head, len));
+    }
+
     fn record(&mut self, shape: String) {
         if self.seen.iter().any(|s| **s == *shape) {
             return;
@@ -366,18 +378,44 @@ fn osc_shape(params: &[&[u8]], dropped: bool) -> String {
     // cut below falls where it would have.
     let lossy = String::from_utf8_lossy(&content);
     let text = super::vt100::restore_replacement(&lossy);
-    let mut shape = String::from("^[]");
-    if !dropped && total == content.len() && text.len() <= MAX_STRING_SHAPE {
-        shape.push_str(&text);
-    } else {
-        let mut end = MAX_STRING_SHAPE.min(text.len());
-        while !text.is_char_boundary(end) {
-            end -= 1;
+    format!("^[]{}", clipped(&text, !dropped && total == content.len()))
+}
+
+/// The entry of a DCS, APC, PM or SOS string: `^[`, its introducer and its
+/// content, clipped as an OSC's is. `head` is the start of a content of
+/// `len` bytes, longer than an entry keeps where it is not the whole.
+///
+/// vte drops the controls in an OSC, and these strings may hold any, which
+/// the entry writes out: C0 and DEL in caret form and C1 by number, as
+/// [`unhandled_control`](Callbacks::unhandled_control) lists them.
+fn string_shape(introducer: u8, head: &[u8], len: u64) -> String {
+    let mut text = String::new();
+    for c in String::from_utf8_lossy(head).chars() {
+        match c {
+            '\0'..='\x1f' | '\x7f' => {
+                text.push('^');
+                text.push(char::from(c as u8 ^ 0x40));
+            }
+            '\u{80}'..='\u{9f}' => text.push_str(&format!("\\x{:02x}", u32::from(c))),
+            _ => text.push(c),
         }
-        shape.push_str(&text[..end]);
-        shape.push('…');
     }
-    shape
+    let whole = u64::try_from(head.len()).is_ok_and(|kept| kept == len);
+    format!("^[{}{}", char::from(introducer), clipped(&text, whole))
+}
+
+/// The first [`MAX_STRING_SHAPE`] bytes of a string's content as an entry
+/// writes it, ending in `…` where that is not all of it: `text` is longer,
+/// or is itself not the whole content. The cut falls between two characters.
+fn clipped(text: &str, whole: bool) -> String {
+    if whole && text.len() <= MAX_STRING_SHAPE {
+        return text.to_owned();
+    }
+    let mut end = MAX_STRING_SHAPE.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
 }
 
 /// DEC private modes the sequence tracker keeps itself, so a set or reset

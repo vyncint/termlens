@@ -616,6 +616,12 @@ pub(crate) enum SeqEvent {
     /// tracking to xterm, not `SD`. The emulator hands vt100 a final byte
     /// vte ignores in place of this one, as it does for `REP`.
     Withheld,
+    /// A `DCS`, `APC`, `PM` or `SOS` string completed that is nothing this
+    /// tracker reads: no picture and no question. vt100 has no callback for
+    /// one, so the emulator puts it on the record of what was not carried
+    /// out (#934) — see [`string_opening`](SeqTracker::string_opening), and
+    /// [`cuts_string`](SeqTracker::cuts_string) for one that never completes.
+    StringIgnored,
     /// A character above U+00FF arrived inside an escape and ended it,
     /// with no effect and nothing drawn (#931) — see [`PassingChar`]. vte
     /// ignores such a character there and goes on with the escape, so the
@@ -775,7 +781,7 @@ pub(crate) enum Query {
         shape: String,
     },
     /// Recognized as a question, but one termlens has no answer for
-    /// (XTGETTCAP, kitty `CSI ? u`, DECRQSS, `OSC 4`/`OSC 52`, other
+    /// (kitty `CSI ? u`, DECRQSS, XTGETXRES, `OSC 4`/`OSC 52`, other
     /// DSR/DA/XTWINOPS reports, a kitty transmission or placement kitty
     /// would answer, …). Carries a printable rendering for diagnostics.
     Unanswerable(String),
@@ -1250,7 +1256,8 @@ pub(crate) struct SeqTracker {
     /// without keeping the payload.
     dcs_data_len: u64,
     /// The opening bytes of a DCS-class payload: enough to tell a kitty
-    /// escape by its `G`.
+    /// escape by its `G` and two of the questions by their first two bytes,
+    /// and to name a string nothing carries out in the record.
     dcs_head: [u8; 128],
     dcs_head_len: u8,
     /// An XTGETTCAP request's names, everything after the `q` of its
@@ -2925,12 +2932,39 @@ impl SeqTracker {
                 shape: self.seq_printable(),
             });
         }
-        // DECRQSS (`ESC P $ q … ST`, "what is the current setting of …?").
-        let body = &self.seq_buf[..usize::from(self.seq_len)];
-        if matches!(body.get(2..4), Some(b"+q" | b"$q")) {
+        // DECRQSS (`ESC P $ q … ST`, "what is the current setting of …?")
+        // and XTGETXRES (`ESC P + Q … ST`, the same of an X resource). Only
+        // a DCS asks: the same bytes in an APC, PM or SOS are ignored by
+        // xterm, and were named as a question here.
+        let head = &self.dcs_head[..usize::from(self.dcs_head_len)];
+        if self.dcs_introducer == b'P' && (head.starts_with(b"$q") || head.starts_with(b"+Q")) {
             return SeqEvent::Query(Query::Unanswerable(self.seq_printable()));
         }
-        SeqEvent::None
+        SeqEvent::StringIgnored
+    }
+
+    /// The DCS-class string that has just ended, or that the next byte cuts
+    /// short: its introducer, the opening bytes of its content, and how
+    /// many bytes of content it had.
+    pub(crate) fn string_opening(&self) -> (u8, &[u8], u64) {
+        let head = &self.dcs_head[..usize::from(self.dcs_head_len)];
+        (self.dcs_introducer, head, self.dcs_data_len)
+    }
+
+    /// Whether `b` ends a DCS-class string that will never complete, so
+    /// that nothing carries it out whatever it was: CAN or SUB inside it, or
+    /// after an ESC in it any byte but the `\` of its ST, which makes that
+    /// ESC the start of another sequence. A second ESC there decides
+    /// nothing: `ESC ESC \` ends the string too, in xterm as here.
+    ///
+    /// Consulted **before** the byte is stepped, as
+    /// [`withholds`](Self::withholds) is.
+    pub(crate) fn cuts_string(&self, b: u8) -> bool {
+        match self.state {
+            State::Dcs => matches!(b, 0x18 | 0x1a),
+            State::DcsEsc => !matches!(b, 0x1b | b'\\'),
+            _ => false,
+        }
     }
 
     /// The question an `OSC 10`–`19` string asks, if it asks one. xterm
