@@ -563,13 +563,17 @@ fn drop_stops_a_hangup_ignoring_job_an_interactive_shell_started() -> termlens::
 /// A program that saves its state as its terminal closes: its hang-up
 /// handler takes 20 ms, and then writes a file named `saved`. It ignores a
 /// second hang-up meanwhile, the kernel's own as the session leader exits.
+/// Until then it waits with `wait`, which a signal ends at once: a shell
+/// runs a trap only when the command before is over, and the shortest
+/// `sleep` can take a macOS runner 180 ms, of the 200 that a drop gives.
 #[cfg(unix)]
 const SAVES_ON_HUP: &str = "trap 'trap \"\" HUP; sleep 0.02; echo state > saved; exit 0' HUP; \
-     echo up; while :; do sleep 0.01; done\n";
+     echo up; while :; do sleep 5 & wait; done\n";
 
-/// Whether the program saves its state after `hang_up`: once in five tries,
+/// Whether the program saves its state after `hang_up`: once in 25 tries,
 /// since on a machine too busy to run it the handler can need more than the
-/// 200 ms a drop gives it.
+/// 200 ms a drop gives it. Five in a row did on a macOS runner; so many
+/// outlast the tests beside this one.
 #[cfg(unix)]
 fn saves_on(
     dir: &std::path::Path,
@@ -578,7 +582,7 @@ fn saves_on(
 ) -> termlens::Result<bool> {
     let saved = dir.join("saved");
     std::fs::write(dir.join("app.sh"), SAVES_ON_HUP)?;
-    for _ in 0..5 {
+    for _ in 0..25 {
         let mut t = sh_in(dir, start)?;
         t.wait_until(|s| s.contains("up"))?;
         hang_up(t)?;
