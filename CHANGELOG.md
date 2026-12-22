@@ -226,6 +226,12 @@ reads that marker.
   read has done the same, and the screen returned shows that frame's
   picture. An update left open, never ended or drawn across several reads,
   is waited for as before. (#907)
+- A send succeeds as soon as its own bytes are written, whatever is queued
+  behind them. The writer takes everything queued at once and told each
+  send of it only when all of it was out, so a key the application had
+  read, and drawn, failed at the deadline when more query replies were
+  queued behind it than the application read. A send that gives up behind
+  other input now says how many bytes of it are ahead of its own. (#944)
 
 ## [0.11.12] - 2026-12-06
 

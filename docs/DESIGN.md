@@ -170,7 +170,10 @@ first pieces of a burst are the large ones, 2 KiB and 1.5 KiB, so that a
 send still arrives in the reads it would, and the rest are 256 bytes. Where
 an application lets more pile up than one read can find (4,095 bytes on
 Linux) the kernel cuts at that place, wherever it falls, as it does in a
-real terminal.
+real terminal. Each send is acknowledged as soon as its own last byte is
+out, whatever is queued behind it in the same burst: a key the application
+had read already ran out its deadline, and failed, over the replies after
+it (#944).
 
 **What a send that gives up says of the application rests on when it was
 last seen to read.** That is when input went in that a full queue could
@@ -197,7 +200,8 @@ slowly, at any deadline of 150 ms or less (#919).
 The application counts as reading for a quarter of the deadline after it
 was seen to, or for twice as long as that read took to make room, whichever
 is longer. The send then says that it reads more slowly than the deadline
-allows, and how many of its bytes were written.
+allows, how many of its bytes were written and, when none were, how many are
+queued ahead of them.
 
 The thread writes through a duplicate of the master, so that the PTY
 layer's own writer can stay with the terminal and close under the

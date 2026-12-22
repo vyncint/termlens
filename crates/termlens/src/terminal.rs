@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -406,6 +406,11 @@ impl PtyInput for PtyWriter {
 struct InputFlow {
     /// Set while the writer thread has a burst to write.
     busy: AtomicBool,
+    /// How many bytes were handed to the writer thread, ever, and how many
+    /// of them it has written. A send notes the first as it queues its own,
+    /// so the difference is what is queued ahead of it.
+    queued: AtomicU64,
+    written: AtomicU64,
     /// When the application was last seen to read its input, and how long
     /// that had taken it: input went in that a terminal which had been full
     /// could take only because of a read.
@@ -1653,6 +1658,9 @@ struct EmuState {
     /// a plain timeout, with the replies stuck in the writer and nothing
     /// saying so.
     replies_pending: Arc<AtomicUsize>,
+    /// How the writer thread gets on with them, which the terminal's sends
+    /// ask as well.
+    flow: Arc<InputFlow>,
     /// Reads delivered by the PTY so far. A query last seen in an earlier
     /// read than this cannot be what the application is blocked on: it
     /// produced output after asking.
@@ -1797,6 +1805,7 @@ impl EmuState {
             latest_unanswered: None,
             replies_dropped: 0,
             replies_pending,
+            flow: Arc::default(),
             reads: 0,
             watch: Watch::Off,
             whole_after: None,
@@ -2954,7 +2963,7 @@ impl TerminalBuilder {
         // How far the writer thread has got, so a send that gives up can tell
         // a write held up from one not yet begun, and an application that is
         // still taking input in from one that has stopped.
-        let flow = Arc::new(InputFlow::default());
+        let flow = Arc::clone(&shared.lock().flow);
         // Everything written *to* the child goes through a thread of its
         // own: query replies from the drain, and typed input from the
         // test. A write into the PTY blocks whenever the application has
@@ -3597,8 +3606,12 @@ fn wait_for_room(
     }
 }
 
-/// Write `burst` a piece at a time, telling `flow` when the application was
-/// seen to read, and hand each request to `done` as its last byte is out.
+/// Write `burst` a piece at a time, telling `flow` how far it got, and hand
+/// each request to `done` as soon as its last byte is out.
+///
+/// As soon as that, and not when the burst is out: a send whose own bytes
+/// had all gone in ran out its deadline, and failed, when replies queued
+/// behind it were stuck (#944).
 fn write_burst(
     pty: &mut dyn PtyInput,
     burst: &mut Burst,
@@ -3630,6 +3643,8 @@ fn write_burst(
         let end = burst.piece_end(start, size);
         pty.write_all(&burst.bytes[start..end])?;
         let now = Instant::now();
+        flow.written
+            .fetch_add((end - start) as u64, Ordering::Relaxed);
         if full.is_none()
             && (end > QUEUE_HOLDS || (room == Room::Unknown && now - began >= HELD_UP))
         {
@@ -3704,39 +3719,40 @@ fn writer_loop(
             burst.push(next);
         }
         flow.busy.store(true, Ordering::Relaxed);
-        let mut requests = Vec::new();
         let result = write_burst(pty, &mut burst, flow, closing, |request| {
-            requests.push(request);
+            settle(request, Ok(()));
         });
         flow.busy.store(false, Ordering::Relaxed);
-        requests.extend(burst.requests.into_iter().map(|(_, request)| request));
-        for request in requests {
-            let outcome = match &result {
-                Ok(()) => Ok(()),
-                Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
-            };
-            settle(request, outcome);
-        }
-        if result.is_err() {
-            // Every sender above learned why; nothing more can be written.
+        if let Err(e) = result {
+            // Every sender left learns why, and nothing more can be written.
+            for (_, request) in burst.requests {
+                settle(request, Err(io::Error::new(e.kind(), e.to_string())));
+            }
             break;
         }
     }
 }
 
 /// What a send that gave up at its deadline says when input was still going
-/// in: `written` of its `total` bytes in `waited`, and the last of it `ago`.
-/// On Unix a terminal's input queue, once full, takes bytes in only as the
-/// application reads them, so bytes still going in mean the application is
-/// reading, slowly. ConPTY reads its input pipe whether or not the application reads
+/// in: `written` of its `total` bytes in `waited`, `ahead` naming what is
+/// queued before them if none were, and the last of it `ago`. On Unix a
+/// terminal's input queue, once full, takes bytes in only as the application
+/// reads them, so bytes still going in mean the application is reading,
+/// slowly. ConPTY reads its input pipe whether or not the application reads
 /// (#149): a program that never read took 800 KB in a second there. So on
 /// Windows the same observation says nothing about the application, and the
 /// message does not claim it is reading.
-fn still_going_in(written: usize, total: usize, waited: Duration, ago: Duration) -> String {
+fn still_going_in(
+    written: usize,
+    total: usize,
+    ahead: &str,
+    waited: Duration,
+    ago: Duration,
+) -> String {
     if cfg!(windows) {
         format!(
             "the input was still going in when the deadline came — {written} of {total} \
-             bytes were written in {waited:?}; ConPTY takes input in whether or not \
+             bytes were written in {waited:?}{ahead}; ConPTY takes input in whether or not \
              the application reads it, so this does not tell an application reading slowly \
              from one that stopped; what was not written stays queued and is written on \
              in order"
@@ -3744,7 +3760,7 @@ fn still_going_in(written: usize, total: usize, waited: Duration, ago: Duration)
     } else {
         format!(
             "the application is reading its input more slowly than the deadline allows — \
-             {written} of {total} bytes were written in {waited:?}, and it was last \
+             {written} of {total} bytes were written in {waited:?}{ahead}, and it was last \
              seen to read {} ms before the deadline; what was not written stays queued and \
              reaches the application as it reads",
             ago.as_millis()
@@ -3995,6 +4011,7 @@ fn queue_replies(
     // the write is blocked can say how many answers are stuck.
     pending.fetch_add(count, Ordering::Relaxed);
     queued_bytes.fetch_add(size, Ordering::Relaxed);
+    state.flow.queued.fetch_add(size as u64, Ordering::Relaxed);
     let request = WriteRequest {
         bytes: batch,
         ack: None, // fire and forget: never wait
@@ -5033,6 +5050,13 @@ impl Terminal {
             reply_bytes: 0,
             written: Some(Arc::clone(&written)),
         };
+        // What was handed over before these bytes, for a send that gives up
+        // to say how much is still ahead of them. Counted beside the queue
+        // and not in it: replies queued in this very moment may be missing.
+        let before = self
+            .flow
+            .queued
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         // The queue is unbounded, so handing off cannot block and there is
         // no full-queue case to retry. The deadline that matters is the
         // acknowledgement below: it is the write itself that can stall, when
@@ -5110,11 +5134,17 @@ impl Terminal {
             // nothing the application did lately let any input in: one still
             // taking bytes in is reading, if slowly.
             Err(mpsc::RecvTimeoutError::Timeout) if busy() => {
+                let ahead = before.saturating_sub(self.flow.written.load(Ordering::Relaxed));
+                let ahead = if written == 0 && ahead > 0 {
+                    format!(", with {ahead} bytes of input queued ahead of them")
+                } else {
+                    String::new()
+                };
                 Err(match self.flow.reading((waited / 4).max(ACK_FLOOR)) {
-                    Some(ago) => still_going_in(written, bytes.len(), waited, ago),
+                    Some(ago) => still_going_in(written, bytes.len(), &ahead, waited, ago),
                     None => format!(
                         "the application is not reading its input, and the PTY buffer is \
-                         full — a write into it was still blocked after {waited:?}; \
+                         full — a write into it was still blocked after {waited:?}{ahead}; \
                          what was not written stays queued and reaches the application if it \
                          reads again"
                     ),
@@ -8211,6 +8241,7 @@ mod tests {
         requests: std::sync::mpsc::Sender<super::WriteRequest>,
         began: std::sync::mpsc::Receiver<usize>,
         release: std::sync::mpsc::Sender<()>,
+        flow: Arc<super::InputFlow>,
         writer: std::thread::JoinHandle<()>,
     }
 
@@ -8222,24 +8253,30 @@ mod tests {
             let (requests, rx) = mpsc::channel();
             let (began_tx, began) = mpsc::channel();
             let (release, release_rx) = mpsc::channel();
-            let writer = std::thread::spawn(move || {
-                let mut pty = SteppedWriter {
-                    began: began_tx,
-                    release: release_rx,
-                };
-                super::writer_loop(
-                    &mut pty,
-                    &rx,
-                    &AtomicUsize::new(0),
-                    &AtomicUsize::new(0),
-                    &super::InputFlow::default(),
-                    &AtomicBool::new(false),
-                );
-            });
+            let flow = Arc::new(super::InputFlow::default());
+            let writer = {
+                let flow = Arc::clone(&flow);
+                std::thread::spawn(move || {
+                    let mut pty = SteppedWriter {
+                        began: began_tx,
+                        release: release_rx,
+                    };
+                    let none = AtomicUsize::new(0);
+                    super::writer_loop(
+                        &mut pty,
+                        &rx,
+                        &none,
+                        &AtomicUsize::new(0),
+                        &flow,
+                        &AtomicBool::new(false),
+                    );
+                })
+            };
             Self {
                 requests,
                 began,
                 release,
+                flow,
                 writer,
             }
         }
@@ -8320,6 +8357,7 @@ mod tests {
                 third_written.load(Ordering::Relaxed),
                 out.saturating_sub(second)
             );
+            assert_eq!(pty.flow.written.load(Ordering::Relaxed), 10 + out as u64);
             pty.take();
             out += piece;
         }
@@ -8331,6 +8369,45 @@ mod tests {
         }
         assert_eq!(third_written.load(Ordering::Relaxed), third);
         pty.finish();
+    }
+
+    /// A send is acknowledged once its own last byte is out, whatever is
+    /// queued behind it in the same burst (#944). It was told only when the
+    /// whole burst was out, so a key the application had read already ran
+    /// out its deadline, and failed, over the replies after it, which the
+    /// application did not read. A write error still reaches every sender
+    /// whose bytes are not out.
+    #[test]
+    fn a_send_is_acknowledged_when_its_own_bytes_are_out() {
+        const WATCHDOG: Duration = Duration::from_secs(30);
+
+        let pty = Stepped::start();
+        let (_, first) = pty.send(vec![b'x'; 10]);
+        assert_eq!(pty.piece(), 10);
+        // One burst from here on: a key, and more behind it than a piece.
+        let (_, key) = pty.send(b"A".to_vec());
+        let (behind_written, behind) = pty.send(vec![b'r'; 100_000]);
+        let (last_written, last) = pty.send(b"B".to_vec());
+        pty.take();
+        assert!(matches!(first.recv_timeout(WATCHDOG), Ok(Ok(()))));
+
+        // The piece that holds the key goes out, and the next one blocks.
+        let piece = pty.piece();
+        assert!(key.try_recv().is_err(), "the key is not out yet");
+        pty.take();
+        pty.piece();
+        assert!(
+            matches!(key.try_recv(), Ok(Ok(()))),
+            "the key is out, and only what is queued behind it is held up"
+        );
+        assert!(behind.try_recv().is_err());
+        assert_eq!(behind_written.load(Ordering::Relaxed), piece - 1);
+
+        // The terminal goes away under the rest.
+        pty.finish();
+        assert!(matches!(behind.recv_timeout(WATCHDOG), Ok(Err(_))));
+        assert!(matches!(last.recv_timeout(WATCHDOG), Ok(Err(_))));
+        assert_eq!(last_written.load(Ordering::Relaxed), 0);
     }
 
     /// An empty string is sent as soon as its turn comes: it has no last

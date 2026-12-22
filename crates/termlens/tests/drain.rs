@@ -327,6 +327,86 @@ fn a_send_to_an_application_reading_a_byte_at_a_time_says_it_is_reading() -> ter
     Ok(())
 }
 
+/// A send succeeds as soon as its own bytes are in, whatever is queued
+/// behind them (#944). The application asks where the cursor is 4,000 times,
+/// which is more answers than the input queue holds, and 20,000 times more
+/// while the test's key waits its turn. It then reads the first answers and
+/// the key, and nothing else. The writer had the key and the answers behind
+/// it in one burst, and told the send only when all of it was out: the send
+/// ran out its deadline, and failed, with its key on the screen.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn a_send_does_not_wait_for_the_replies_behind_it() -> termlens::Result<()> {
+    const DEADLINE: Duration = Duration::from_secs(10);
+    let first = r"\e[6n".repeat(4_000);
+    let more = r"\e[6n".repeat(10_000);
+    let mut t = common::spawn_emit(
+        Terminal::builder().timeout(DEADLINE),
+        &[
+            "--raw-mode",
+            "--raw",
+            &first,
+            "ready ",
+            // The key is typed in here, and waits behind the first answers.
+            "--sleep",
+            "1s",
+            "--raw",
+            &more,
+            "--raw",
+            &more,
+            "--skip",
+            // ESC [ 1 ; 1 R, 4,000 times.
+            "24000",
+            "--read",
+            "1",
+            "--idle",
+        ],
+    )?;
+    t.wait_until(|s| s.contains("ready"))?;
+    let start = Instant::now();
+    t.send(termlens::Key::Char('A'))?;
+    let took = start.elapsed();
+    t.wait_until(|s| s.contains("ready A"))?;
+    assert!(
+        took < DEADLINE / 2,
+        "the key was in long before the send returned, after {took:?}"
+    );
+    Ok(())
+}
+
+/// A send queued behind another says so, and does not claim that the
+/// application took none of it in for want of reading (#944). "0 of 1 bytes
+/// were written in 1s, and it was still taking them in" said nothing of the
+/// 200,000 bytes before it.
+#[cfg(unix)]
+#[test]
+fn a_send_behind_another_says_how_much_is_ahead_of_it() -> termlens::Result<()> {
+    const N: usize = 200_000;
+    let mut t = common::spawn_emit(
+        Terminal::builder().timeout(Duration::from_millis(500)),
+        &["--raw-mode", "ready", "--idle"],
+    )?;
+    t.wait_until_for(|s| s.contains("ready"), Duration::from_secs(10))?;
+    t.send_str(&"x".repeat(N))
+        .expect_err("nothing is read, and this is past what the queue holds");
+    match t.send(termlens::Key::Enter) {
+        Err(Error::Write { what, .. }) => {
+            let ahead: usize = what
+                .split(" bytes of input queued ahead of them")
+                .next()
+                .and_then(|head| head.rsplit(' ').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("no count of the bytes ahead: {what}"));
+            assert!((N / 2..N).contains(&ahead), "{ahead} of {N}: {what}");
+        }
+        other => panic!("the key waits behind the string: {other:?}"),
+    }
+    Ok(())
+}
+
 /// A send blocked on a full input queue ends when the application exits,
 /// and says so (#770). The write was waited for in one piece, and Linux
 /// does not wake a master write when the other side closes, so the send
