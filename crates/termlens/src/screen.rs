@@ -1476,6 +1476,12 @@ impl Screen {
     /// row has no [`Style`] and no [`cell`](Self::cell) addressing, which
     /// is what keeps a snapshot cheap enough to take on every wait.
     ///
+    /// A line scrolls off the main screen when a line feed or `CSI S`
+    /// moves the screen up past it, and also when the application deletes
+    /// it from the first row (`CSI H`, `CSI M`), as in xterm. Neither
+    /// happens where a scroll region leaves the first row out, or on the
+    /// alternate screen.
+    ///
     /// Each row keeps the width it was captured at. A
     /// [`resize`](crate::Terminal::resize) does not reflow history, so
     /// after a narrowing resize the rows captured before it are wider than

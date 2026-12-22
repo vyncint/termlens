@@ -231,6 +231,13 @@ reads that marker.
   it always sent. A test of a drag begun while a lower-numbered button is
   held should expect motions of that button; the press and the release are
   the dragged button's, as before. (#963)
+- Lines an application deletes from the top of the main screen (`CSI H`,
+  `CSI M`) go to the scrollback, as in xterm and as lines that scroll off
+  do. They were dropped, so `scrollback_text()` and `full_text()` held an
+  earlier line after one way to scroll a screen up and not after the
+  other. A test that pins the history of an application that scrolls this
+  way should expect these lines in it, and `scrollback_rows()` to count
+  them. (#952)
 
 ### Fixed
 

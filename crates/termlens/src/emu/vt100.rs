@@ -1548,6 +1548,28 @@ impl Vt100Emulator {
         self.in_colours(&ops);
     }
 
+    /// Carry out the `DL` whose final byte the tracker has just read, with
+    /// everything before that byte fed.
+    ///
+    /// xterm's `DeleteLine` (util.c) saves the lines it deletes from the
+    /// top of the main screen, wherever the scroll region ends, as it saves
+    /// the ones that scroll off. vt100 saves none for `DL`. It does for
+    /// `SU`, which leaves the same screen when the cursor is on row 0 and
+    /// the region starts there, so that is what it is given then (#952).
+    fn delete_lines(&mut self) {
+        let screen = self.parser.screen();
+        let at_top = screen.cursor_position().0 == 0
+            && !screen.alternate_screen()
+            && self.tracker.in_scroll_region(0);
+        match self.tracker.shift_written(b'M') {
+            Some(count) if at_top => {
+                self.feed(CSI_IGNORED);
+                self.feed(format!("\x1b[{count}S").as_bytes());
+            }
+            _ => self.feed(b"M"),
+        }
+    }
+
     /// Fill what the `IL`, `DL`, `SU` or `SD` that just ended on `b`
     /// brought in, with the colours in force, as xterm does (#818): vt100
     /// brings in default rows. Computed as vt100 carried it out, from the
@@ -2383,7 +2405,12 @@ impl Emulator for Vt100Emulator {
                     // A CR does both in vt100, and in the shadow with it.
                     // The row is read after the sequence, which never
                     // moves it.
-                    self.feed_staged(&bytes[fed..=i]);
+                    if byte == b'M' {
+                        self.feed_staged(&bytes[fed..i]);
+                        self.delete_lines();
+                    } else {
+                        self.feed_staged(&bytes[fed..=i]);
+                    }
                     fed = i + 1;
                     let row = self.parser.screen().cursor_position().0;
                     if self.tracker.in_scroll_region(row) {
@@ -4828,6 +4855,61 @@ mod tests {
         // The visible-screen queries stay visible-screen queries.
         assert!(!s.contains("one"));
         assert!(s.contains("seven"));
+    }
+
+    /// Deleting from the top of the main screen scrolls it up, and xterm
+    /// keeps the deleted lines as it keeps the ones a line feed scrolls off:
+    /// its `DeleteLine` (util.c) saves them where the cursor is on row 0,
+    /// wherever the scroll region ends. They were dropped, so an earlier
+    /// line was in the history after one of these and not after the other
+    /// (#952).
+    #[test]
+    fn lines_deleted_at_the_top_reach_the_history() {
+        let screen = "\x1b[31mone\x1b[m\r\n\x1b[5mtwo\x1b[m\r\nthree\r\nfour";
+        for (ops, history, text) in [
+            ("\x1b[2S", "one\ntwo", "three\nfour\n\n"),
+            ("\x1b[4;1H\n\n", "one\ntwo", "three\nfour\n\n"),
+            ("\x1b[H\x1b[2M", "one\ntwo", "three\nfour\n\n"),
+            ("\x1b[1;3r\x1b[H\x1b[M", "one", "two\nthree\n\nfour"),
+            ("\x1b[2;1H\x1b[M", "", "one\nthree\nfour\n"),
+            // From any column of the row, with a wrap pending too, and as
+            // many as the region holds at most.
+            ("\x1b[1;5H\x1b[0M", "one", "two\nthree\nfour\n"),
+            ("\x1b[HABCDEFGHIJ\x1b[M", "ABCDEFGHIJ", "two\nthree\nfour\n"),
+            ("\x1b[1;3r\x1b[H\x1b[99M", "one\ntwo\nthree", "\n\n\nfour"),
+            // Row 0 above the region, where nothing is deleted, and the
+            // alternate screen, which keeps no lines.
+            ("\x1b[2;4r\x1b[H\x1b[M", "", "one\ntwo\nthree\nfour"),
+            (
+                "\x1b[?1049h\x1b[Halt\x1b[H\x1b[M\x1b[?1049l",
+                "",
+                "one\ntwo\nthree\nfour",
+            ),
+            // An insert pushes lines off the bottom, which none keeps.
+            ("\x1b[H\x1b[2L", "", "\n\none\ntwo"),
+        ] {
+            let stream = format!("{screen}{ops}");
+            for cut in 0..stream.len() {
+                let mut emu = Vt100Emulator::new(4, 10, 9, crate::graphics::DEFAULT_CAPTURE, true);
+                feed_all(&mut emu, &stream.as_bytes()[..cut]);
+                feed_all(&mut emu, &stream.as_bytes()[cut..]);
+                let s = emu.snapshot();
+                let at = format!("{ops:?} cut at {cut}");
+                assert_eq!(s.scrollback_text(), history, "{at}");
+                assert_eq!(s.text(), text, "{at}");
+                let style = |row| s.scrollback_cell(row, 0).map(|cell| *cell.style());
+                if history.starts_with("one") {
+                    assert_eq!(style(0).unwrap().fg, Color::Indexed(1), "{at}");
+                }
+                if history.starts_with("one\ntwo") {
+                    assert!(style(1).unwrap().blink, "{at}");
+                }
+            }
+        }
+        // At the retention bound the oldest go, as with any other scroll.
+        let s = emu_with_history(2, format!("{screen}\x1b[H\x1b[3M").as_bytes()).snapshot();
+        assert_eq!(s.scrollback_text(), "two\nthree");
+        assert_eq!(s.text(), "four\n\n\n");
     }
 
     #[test]

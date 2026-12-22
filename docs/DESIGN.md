@@ -793,6 +793,11 @@ writes when the application moves content between a live region and
 native scrollback as it runs. Every other query on `Screen` (`contains`,
 `find`, `cell`, `text`) is visible-screen only, unchanged.
 
+A line deleted from the first row of the main screen (`CSI H`, `CSI M`)
+scrolls off like any other: xterm's `DeleteLine` saves it, and vt100 saves
+only what `SU` and a line feed move, so the emulator hands vt100 the `SU`
+that leaves the same screen (#952).
+
 Two design constraints shaped this. First, **a snapshot is a fixed
 observation**, and vt100 models scrollback as a *stateful view* —
 `set_scrollback(n)` moves an offset so the same accessors read history. So
