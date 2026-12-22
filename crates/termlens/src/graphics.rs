@@ -169,22 +169,26 @@ impl fmt::Display for GraphicsFormat {
 pub enum GraphicsTransmission {
     /// kitty `t=d`, and the default when a transmission names no medium:
     /// the bytes are in the escape.
+    #[cfg_attr(feature = "serde", serde(alias = "Direct"))]
     Direct,
     /// kitty `t=f`: the body is the path of a file to read.
     ///
-    /// 0.11 wrote this variant's JSON as `"File"` — the one spelling the
-    /// graphics enums did not write in `snake_case` (#984) — and the alias
-    /// keeps that document reading.
+    /// 0.11 wrote every variant's JSON with its Rust spelling — the one
+    /// graphics enum not written in `snake_case` (#984) — and the aliases
+    /// keep those documents reading.
     #[cfg_attr(feature = "serde", serde(alias = "File"))]
     File,
     /// kitty `t=t`: the body is the path of a temporary file, to be
     /// deleted after reading.
+    #[cfg_attr(feature = "serde", serde(alias = "TempFile"))]
     TempFile,
     /// kitty `t=s`: the body is the name of a POSIX shared-memory object.
+    #[cfg_attr(feature = "serde", serde(alias = "SharedMemory"))]
     SharedMemory,
     /// A kitty `t=` value this crate does not know. Decoding refuses it:
     /// an unknown medium is exactly as likely to be indirect as not, and
     /// guessing is how the body of one got decoded as pixels to begin with.
+    #[cfg_attr(feature = "serde", serde(alias = "Other"))]
     Other(u8),
 }
 
@@ -2935,6 +2939,20 @@ mod tests {
             GraphicsTransmission::File,
             "the spelling 0.11 wrote still reads"
         );
+        for (json, variant) in [
+            ("\"Direct\"", GraphicsTransmission::Direct),
+            ("\"File\"", GraphicsTransmission::File),
+            ("\"TempFile\"", GraphicsTransmission::TempFile),
+            ("\"SharedMemory\"", GraphicsTransmission::SharedMemory),
+            ("{\"Other\":0}", GraphicsTransmission::Other(0)),
+        ] {
+            let back = serde_json::from_str::<GraphicsTransmission>(json).unwrap();
+            assert_eq!(
+                std::mem::discriminant(&back),
+                std::mem::discriminant(&variant),
+                "{json}: the spelling 0.11 wrote still reads"
+            );
+        }
         let payload = kitty_payload(b"a=T,f=24,s=2,v=1,t=f", b"");
         let json = serde_json::to_string(&payload).unwrap();
         assert!(json.contains("\"transmission\":\"file\""), "{json}");
