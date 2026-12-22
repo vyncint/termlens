@@ -16,9 +16,9 @@
 //! That is still a sizeable part of a snapshot on a large grid, so where
 //! output follows output the reader compares the whole picture only now and
 //! then (`WATCH_SPACING` in `terminal.rs`). At the end of every read it
-//! compares the size, the cursor and a few rows kept cell by cell: the
-//! cursor's row, where an application that animates usually draws, and the
-//! last rows a change was found in.
+//! compares the size, the cursor and a few rows kept cell by cell, of the
+//! grid and of the shadow: the cursor's row, where an application that
+//! animates usually draws, and the last rows a change was found in.
 //!
 //! It reads what `Screen::same_picture` compares: the cells of the grid
 //! on display (text, width and style; the second column of a wide
@@ -52,8 +52,17 @@ pub(super) struct Picture {
     grid: Vec<String>,
     /// And of the shadow.
     shadow: Vec<String>,
-    /// Rows of the grid kept cell by cell, to compare at every read.
-    rows: Vec<(u16, Vec<Option<Cell>>)>,
+    /// Rows kept cell by cell, to compare at every read.
+    rows: Vec<KeptRow>,
+}
+
+/// One row of the grid and of the shadow, cell by cell. Without the shadow's,
+/// a word that only began to blink, or was struck through or concealed, read
+/// as unchanged at most reads of a large grid (#943).
+struct KeptRow {
+    row: u16,
+    grid: Vec<Option<Cell>>,
+    shadow: Vec<Option<Cell>>,
 }
 
 /// Every row of `screen` in vt100's rendering, each from its own cells
@@ -119,7 +128,11 @@ impl Picture {
             shadow: rendered(shadow).collect(),
             rows: kept
                 .into_iter()
-                .map(|row| (row, row_cells(primary, row, cols)))
+                .map(|row| KeptRow {
+                    row,
+                    grid: row_cells(primary, row, cols),
+                    shadow: row_cells(shadow, row, cols),
+                })
                 .collect(),
         }
     }
@@ -138,12 +151,11 @@ impl Picture {
         if size != self.size || !same_cursor(cursor, self.cursor) {
             return Some(Change::Frame);
         }
-        if let Some((row, _)) = self
-            .rows
-            .iter()
-            .find(|(row, cells)| row_differs(primary, *row, cells))
-        {
-            return Some(Change::Row(*row));
+        if let Some(kept) = self.rows.iter().find(|kept| {
+            row_differs(primary, kept.row, &kept.grid)
+                || row_differs(shadow, kept.row, &kept.shadow)
+        }) {
+            return Some(Change::Row(kept.row));
         }
         if !whole {
             return None;
@@ -248,6 +260,34 @@ mod tests {
         emu.keep_picture();
         feed(&mut emu, b"\x1b[HONE\x1b[3;1H");
         assert!(!emu.picture_changed(false), "forgotten with the copy");
+    }
+
+    /// It sees every attribute there, those that only the shadow carries as
+    /// well: strikethrough, blink and conceal (#943). It compared the grid
+    /// alone, so on a large grid, where the whole picture is compared now
+    /// and then, a wait settled on a word that began and ceased to blink.
+    #[test]
+    fn the_cheap_comparison_sees_every_attribute() {
+        for sgr in ["31", "44", "1", "3", "4", "7", "5", "8", "9"] {
+            let styled = |row: u16| format!("\x1b[{row}H\x1b[{sgr}mword\x1b[m\x1b[3H");
+            let plain = |row: u16| format!("\x1b[{row}Hword\x1b[3H");
+
+            let mut emu = emu_with(format!("\x1b[?25l{}", plain(3)).as_bytes());
+            emu.keep_picture();
+            feed(&mut emu, styled(3).as_bytes());
+            assert!(emu.picture_changed(false), "{sgr} on the cursor's row");
+            feed(&mut emu, plain(3).as_bytes());
+            assert!(!emu.picture_changed(false), "{sgr} gone from it");
+
+            let mut emu = emu_with(format!("\x1b[?25l{}", plain(1)).as_bytes());
+            emu.keep_picture();
+            feed(&mut emu, b"\x1b[HWORD\x1b[3H");
+            assert!(emu.picture_changed(true), "another word");
+            feed(&mut emu, plain(1).as_bytes());
+            emu.keep_picture();
+            feed(&mut emu, styled(1).as_bytes());
+            assert!(emu.picture_changed(false), "{sgr} on the row found before");
+        }
     }
 
     #[test]

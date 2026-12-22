@@ -145,7 +145,7 @@ reads that marker.
   however many reads a repaint of it takes. A wait that settled on such
   a screen now times out saying the screen did not hold still: wait on
   what the application shows with `wait_until`, or on frames with
-  `wait_frame`. (#899, #909, #926)
+  `wait_frame`. (#899, #909, #926, #943)
 - Dropping a `Terminal` closes its PTY whoever still has it open. A helper
   that left the program's process group with `setsid`, as the docs tell one
   that must outlive the terminal to, and kept the terminal as its input or
