@@ -258,6 +258,10 @@ CHANGELOG entry.
     with a question in the middle whose answer the application waits for,
     where what a piece leaves differs from the whole, the cursor's place
     included.
+  - Nor does one whose application begins its next DEC 2026 update before
+    it pauses, if another picture is on display for a moment between any two
+    of them, the cursor in another place included. The update that is open
+    then looks like one that is never ended.
   - In the middle of output only the size, the cursor, the cursor's row and
     the last rows a change was found in are always compared, and the whole
     picture as often as a quarter of the reader's time allows, at 300x300 in
