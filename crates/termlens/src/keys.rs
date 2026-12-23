@@ -200,10 +200,12 @@ pub trait Input: sealed::Sealed {
     /// Encode for the wire. `application_cursor` selects the DECCKM form
     /// where the key has one.
     #[doc(hidden)]
+    #[track_caller]
     fn encode_modal(&self, application_cursor: bool) -> Vec<u8>;
 }
 
 impl Input for Key {
+    #[track_caller]
     fn encode_modal(&self, application_cursor: bool) -> Vec<u8> {
         if application_cursor {
             // DECCKM: cursor keys send SS3 forms.
@@ -225,6 +227,7 @@ impl Input for Key {
 }
 
 impl Input for Chord {
+    #[track_caller]
     fn encode_modal(&self, _application_cursor: bool) -> Vec<u8> {
         self.encode()
     }
