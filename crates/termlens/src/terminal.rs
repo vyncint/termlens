@@ -4693,6 +4693,12 @@ impl Terminal {
     /// [`scroll`](Self::scroll), [`mouse_move`](Self::mouse_move),
     /// [`mouse_down`](Self::mouse_down) and [`mouse_up`](Self::mouse_up)
     /// share this contract.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a key with no encoding: `Key::F(n)` outside F1–F12, or
+    /// `Key::Ctrl(c)` for a character with no control code.
+    #[track_caller]
     pub fn send(&mut self, key: impl Input + fmt::Debug) -> Result<()> {
         let what = format!("{key:?}");
         self.ensure_deliverable(&what)?;
@@ -4744,6 +4750,11 @@ impl Terminal {
     /// # Errors
     ///
     /// Same contract as [`send`](Self::send), evaluated after the delay.
+    ///
+    /// # Panics
+    ///
+    /// As [`send`](Self::send) does, after the delay.
+    #[track_caller]
     pub fn send_after(&mut self, delay: Duration, key: impl Input + fmt::Debug) -> Result<()> {
         thread::sleep(delay);
         self.send(key)
