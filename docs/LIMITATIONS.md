@@ -7,6 +7,21 @@ the decisions behind two of these; `docs/DESIGN.md` has the mechanics. An
 entry here is a documented boundary, not a bug; a change to one is a
 CHANGELOG entry.
 
+## What a failed test can disclose
+
+SGR 8 sets `cell.style().conceal` and leaves the characters in the grid.
+SVG and HTML leave those cells blank. Plain text, error messages and ANSI
+renderings retain the characters, so a password can reach the test log.
+A JSON screen can also carry OSC 52 clipboard writes, the title, link
+destinations and unsupported sequences. The command line can appear in
+input diagnostics and in the header of a recording.
+
+GitHub Actions masks known secrets in logs. Uploaded artifacts get no
+such protection. Rows start in column one, where the runner can read
+`::error::` or `::add-mask::` as a command. Bracket untrusted output with
+`::stop-commands::TOKEN` and `::TOKEN::` on separate lines, choosing a
+fresh random token for each run.
+
 ## Grid and geometry
 
 - **Terminal dimensions are 2–1000 cells per axis.** At one column, a

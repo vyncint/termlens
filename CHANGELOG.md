@@ -17,6 +17,11 @@ reads that marker.
 
 ## [Unreleased]
 
+### Added
+
+- The documentation now explains what a failed test can disclose in
+  logs and artifacts, including text hidden by SGR 8. (#1011)
+
 ### Fixed
 
 - A panic over a wrong argument names the line that made the call, not a
