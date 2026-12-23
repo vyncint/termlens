@@ -71,11 +71,11 @@ Resource-exhaustion notes for the paranoid: every buffer a child's output
 can reach is bounded, and a hostile child can at worst waste its own test's
 time budget. The reader uses a fixed 8 KiB buffer; every wait is
 deadline-bounded; retained scrollback is capped at the configured length
-(1000 rows by default, `scrollback(0)` to disable) and stored as text, with cells
-kept too when `scrollback_styles(true)` is set. At most 8 completed frames
-and 512 frame timings are retained. A
-captured `OSC 52` payload is dropped past 64 KiB; an OSC string is kept to
-its first 64 KiB, and the rest of its body never reaches the emulator, which
+(1000 rows by default, `scrollback(0)` to disable) and stored as text, with
+cells kept too when `scrollback_styles(true)` is set. At most 8 completed
+frames and 512 frame timings are retained. A captured `OSC 52` payload is
+dropped past 64 KiB; an OSC string is kept to its first 64 KiB, and the
+rest of its body never reaches the emulator, which
 otherwise holds an unterminated one whole; the attribute rewriters hold at
 most 256 bytes of a CSI while they wait for its final byte; **undelivered
 query replies are capped at 1 MiB** and discarded past it, counted and named

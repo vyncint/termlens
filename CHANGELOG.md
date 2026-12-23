@@ -17,6 +17,11 @@ reads that marker.
 
 ## [Unreleased]
 
+### Added
+
+- The documentation now explains what a failed test can disclose in
+  logs and artifacts, including text hidden by SGR 8. (#1011)
+
 ### Fixed
 
 - A panic over a wrong argument names the line that made the call, not a
@@ -52,9 +57,6 @@ reads that marker.
   workspace root: in `docs/LIMITATIONS.md` beside the limits they lift,
   in the README under "Waiting without flakes", in the rustdoc of
   `TerminalBuilder::size`, and in `skills/termlens/SKILL.md`. (#981)
-
-- The documentation now explains what a failed test can disclose in
-  logs and artifacts, including text hidden by SGR 8. (#1011)
 
 ### Fixed
 
