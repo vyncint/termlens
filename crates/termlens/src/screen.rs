@@ -1296,10 +1296,10 @@ impl Screen {
     /// # }
     /// ```
     ///
-    /// (`no_run` because the doctest suite also runs on Windows, where
-    /// ConPTY drops the sequence before termlens sees it and the record is
-    /// the console's — the behaviour is pinned in `tests/unsupported.rs`,
-    /// which is `ignore`d there with that reason.)
+    /// On Windows the record is the console's: ConPTY drops such a sequence
+    /// before termlens sees it.
+    // `no_run` for that reason: the doctest suite also runs on Windows. The
+    // behaviour is pinned in `tests/unsupported.rs`, which is `ignore`d there.
     #[must_use]
     pub fn unsupported(&self) -> Unsupported<'_> {
         Unsupported {
@@ -1428,6 +1428,7 @@ impl Screen {
     /// indistinguishable from a blank row. Use [`cell`](Self::cell) when an
     /// out-of-bounds result is expected and should be represented by `None`.
     #[must_use]
+    #[track_caller]
     pub fn row_text(&self, row: u16) -> String {
         assert!(
             row < self.rows,
@@ -2186,6 +2187,7 @@ impl Screen {
     /// If either range runs backwards, as [`rect_text`](Self::rect_text)
     /// does and for the same reason.
     #[must_use]
+    #[track_caller]
     pub fn mask_rect(&self, cols: impl RangeBounds<u16>, rows: impl RangeBounds<u16>) -> Screen {
         let (col_start, col_end) = clamp_range(&cols, self.cols, "column", "mask_rect");
         let (row_start, row_end) = clamp_range(&rows, self.rows, "row", "mask_rect");
@@ -2226,6 +2228,7 @@ impl Screen {
     /// If `fill` is not one column wide: a wide fill would change the
     /// row's width, which is the one thing a mask exists not to do.
     #[must_use]
+    #[track_caller]
     pub fn mask_matching(&self, pattern: &str, fill: char) -> Screen {
         let pattern = nfc(pattern);
         if pattern.contains('\n') {
@@ -2247,6 +2250,7 @@ impl Screen {
 
     /// The multi-row half of [`mask_matching`](Self::mask_matching): every
     /// cell a row-spanning needle covers. `needle` is already folded.
+    #[track_caller]
     fn masked_multiline(&self, needle: &str, fill: char) -> Screen {
         let segments: Vec<&str> = needle.split('\n').collect();
         let width = usize::from(self.cols);
@@ -2299,6 +2303,7 @@ impl Screen {
     /// Mask by byte ranges of each row's searchable text — what a literal
     /// or a pattern match produces — mapped back to columns through the
     /// same map `find` reports columns with.
+    #[track_caller]
     fn masked_spans(
         &self,
         mut spans: impl FnMut(&str) -> Vec<(usize, usize)>,
@@ -2332,6 +2337,7 @@ impl Screen {
                 .is_some_and(Cell::is_wide_continuation)
     }
 
+    #[track_caller]
     fn apply_mask(&self, mut hits: Vec<bool>, fill: Option<char>) -> Screen {
         if let Some(fill) = fill {
             assert_eq!(
@@ -2436,6 +2442,7 @@ impl Screen {
     /// the edge wherever it is, so once the terminal is narrowed below
     /// `split` it reads an empty column range rather than panicking (#644).
     #[must_use]
+    #[track_caller]
     pub fn rect_text(&self, cols: impl RangeBounds<u16>, rows: impl RangeBounds<u16>) -> String {
         let (col_start, col_end) = clamp_range(&cols, self.cols, "column", "rect_text");
         let (row_start, row_end) = clamp_range(&rows, self.rows, "row", "rect_text");
@@ -2671,6 +2678,7 @@ impl Screen {
     ///
     /// If `fill` is not one column wide, as `mask_matching` does.
     #[must_use]
+    #[track_caller]
     pub fn mask_matches(&self, re: &regex::Regex, fill: char) -> Screen {
         let re = nfc_regex(re);
         self.masked_spans(
@@ -2858,6 +2866,7 @@ fn push_nfc(out: &mut String, s: &str) {
 ///
 /// If the range runs backwards, naming the caller and the axis. See
 /// [`Screen::rect_text`] for why this is a panic and not an error.
+#[track_caller]
 fn clamp_range(range: &impl RangeBounds<u16>, len: u16, axis: &str, caller: &str) -> (u16, u16) {
     let start = match range.start_bound() {
         Bound::Included(&s) => s,
@@ -3099,12 +3108,15 @@ impl fmt::Display for ScreenWithStyles<'_> {
 impl fmt::Debug for Screen {
     /// Deliberately compact: the header plus the rendered text, as
     /// [`Display`](fmt::Display) writes them, inside `Screen(…)`. The
-    /// derived alternative — thousands of [`Cell`]s on one line — makes
-    /// `Err(Error::Timeout { .. })` in a `Result`-returning test unreadable
-    /// (and long enough that CI log pipelines drop the line entirely). Use
-    /// [`Screen::cell`] to inspect individual cells.
+    /// derived alternative — thousands of [`Cell`]s on one line — would be
+    /// unreadable, and long enough that CI log pipelines drop the line
+    /// entirely. Use [`Screen::cell`] to inspect individual cells.
+    ///
+    /// The text has lines of its own, so that it can be copied out of a log
+    /// into `termlens render`: a `)` behind the last row was read as part of
+    /// it (#1001).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Screen({self})")
+        write!(f, "Screen(\n{self}\n)")
     }
 }
 

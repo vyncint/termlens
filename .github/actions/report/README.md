@@ -25,7 +25,7 @@ each on its own line, with a new random token for each run.
   env:
     TERMLENS_ARTIFACT_DIR: ${{ runner.temp }}/termlens
     INSTA_UPDATE: new
-- uses: vyncint/termlens/.github/actions/report@v0.11.15
+- uses: vyncint/termlens/.github/actions/report@v0.11.16
   if: failure()
   with:
     artifact-dir: ${{ runner.temp }}/termlens   # a step's env: reaches that step only

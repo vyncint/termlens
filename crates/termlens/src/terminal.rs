@@ -3408,6 +3408,7 @@ impl TerminalBuilder {
             command_desc,
             frame_cursor: 0,
             frame_cursor_resize: None,
+            last_resize: None,
             frames_offered: 0,
             frames_missed: 0,
             last_frame: None,
@@ -4427,6 +4428,22 @@ impl Resized {
     }
 }
 
+/// The reads the grid had seen when it was resized last, and the size it got.
+#[derive(Debug, Clone, Copy)]
+struct LastResize {
+    reads: u64,
+    cols: u16,
+    rows: u16,
+}
+
+/// Why an application that repaints when resized may not have done it, as the
+/// timeout of a wait after a resize says. Until it looks for events for the
+/// first time, `SIGWINCH` is ignored and nothing keeps it, which a test that
+/// resizes right after the first screen runs into now and then (#1014).
+const RESIZED_TOO_EARLY: &str = "the resize may have come before it looked for events for \
+                                 the first time: press a key and wait for its effect before \
+                                 you resize";
+
 /// Why a wait after a resize never asked its predicate, as its timeout
 /// says.
 #[derive(Debug, Clone, Copy)]
@@ -4487,6 +4504,10 @@ pub struct Terminal {
     /// what the application has not repainted since, and that is the resize
     /// then, not a frame this terminal returned (#705).
     frame_cursor_resize: Option<(u16, u16)>,
+    /// The size the last resize that changed it gave, and how many reads the
+    /// grid had seen by then. A wait that fails with none since says so: the
+    /// application may not have heard of that resize (#1014).
+    last_resize: Option<LastResize>,
     /// Index of the newest frame a `wait_frame` has offered its predicate,
     /// across calls: one that timed out returned no frame, and the next
     /// counted those it had been offered as gone unseen (#953).
@@ -4672,6 +4693,12 @@ impl Terminal {
     /// [`scroll`](Self::scroll), [`mouse_move`](Self::mouse_move),
     /// [`mouse_down`](Self::mouse_down) and [`mouse_up`](Self::mouse_up)
     /// share this contract.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a key with no encoding: `Key::F(n)` outside F1–F12, or
+    /// `Key::Ctrl(c)` for a character with no control code.
+    #[track_caller]
     pub fn send(&mut self, key: impl Input + fmt::Debug) -> Result<()> {
         let what = format!("{key:?}");
         self.ensure_deliverable(&what)?;
@@ -4723,6 +4750,11 @@ impl Terminal {
     /// # Errors
     ///
     /// Same contract as [`send`](Self::send), evaluated after the delay.
+    ///
+    /// # Panics
+    ///
+    /// As [`send`](Self::send) does, after the delay.
+    #[track_caller]
     pub fn send_after(&mut self, delay: Duration, key: impl Input + fmt::Debug) -> Result<()> {
         thread::sleep(delay);
         self.send(key)
@@ -5590,14 +5622,15 @@ impl Terminal {
     ///    [`screen`](Self::screen) taken at that moment is half-painted —
     ///    including for an application that brackets every repaint
     ///    correctly. `wait_idle` will not declare idleness while an update
-    ///    is open. [`snapshot_after`](Self::snapshot_after) is rules 1–3
+    ///    is open. [`snapshot_after`](Self::snapshot_after) is all three
     ///    as one call: the predicate, then a settle, then the screen.
     ///
-    /// Applications that emit DEC 2026 synchronized updates get rule 3 for
-    /// free from [`wait_frame`](Self::wait_frame), which sees only complete
-    /// frames and hands back the one it matched — but not rule 1: a
-    /// predicate true of a frame you did not mean returns that frame
-    /// (`docs/DESIGN.md` §2, the note on `wait_frame` under the rules).
+    /// An application that emits DEC 2026 synchronized updates needs no
+    /// settling: [`wait_frame`](Self::wait_frame) sees only complete frames
+    /// and hands back the one it matched. The predicate still has to say
+    /// what you mean, since one that is also true of an earlier frame
+    /// returns that frame (`docs/DESIGN.md` §2, the note on `wait_frame`
+    /// under the rules).
     /// After a [`resize`](Self::resize), also see the stale-frame trap
     /// documented there.
     ///
@@ -5740,7 +5773,7 @@ impl Terminal {
             Ok(inner) => inner,
             Err(Expired) => {
                 let screen = self.screen();
-                let (note, undrawn) = {
+                let (note, undrawn, unheard) = {
                     let state = self.shared.lock();
                     // Asked again here: a read can have come in after the
                     // wait last looked.
@@ -5753,25 +5786,36 @@ impl Terminal {
                             None
                         }
                     });
-                    (state.query_note(), undrawn)
+                    // A wait of its own after `resize`: nothing read since is
+                    // all it can tell, and all it says.
+                    let unheard = self
+                        .last_resize
+                        .filter(|last| resized.is_none() && state.reads == last.reads);
+                    (state.query_note(), undrawn, unheard)
                 };
                 // Nothing at all since the resize, or nothing that drew, is a
                 // different failure from a predicate that held on none of it,
                 // and the one an application that ignores the resize
                 // produces.
-                let silent = match undrawn {
-                    Some(Undrawn::NothingRead) => {
+                let silent = match (undrawn, unheard) {
+                    (Some(Undrawn::NothingRead), _) => format!(
                         " — no output has been read since the resize, so the application has \
                          not repainted; if it does not repaint when resized, wait with \
-                         wait_until on the screen as it is"
-                    }
-                    Some(Undrawn::NothingDrawn) => {
+                         wait_until on the screen as it is; if it does, {RESIZED_TOO_EARLY}"
+                    ),
+                    (Some(Undrawn::NothingDrawn), _) => format!(
                         " — output has been read since the resize, but none of it drew \
                          anything (no printable character, and no cell changed), so the \
                          application has not repainted; if it does not repaint when \
-                         resized, wait with wait_until on the screen as it is"
-                    }
-                    None => "",
+                         resized, wait with wait_until on the screen as it is; if it does, \
+                         {RESIZED_TOO_EARLY}"
+                    ),
+                    (None, Some(LastResize { cols, rows, .. })) => format!(
+                        " — no output has been read since the resize to {cols}x{rows}, so the \
+                         application has not repainted; if it does when resized, \
+                         {RESIZED_TOO_EARLY}"
+                    ),
+                    (None, None) => String::new(),
                 };
                 Err(Error::Timeout {
                     waiting_for: format!(
@@ -6086,7 +6130,8 @@ impl Terminal {
                             "{WHAT} — the application has not completed a repaint since the \
                              resize to {cols}x{rows} ({} in total), and a frame begun at \
                              the old size is not offered. If it does not repaint when \
-                             resized, assert on the screen with wait_until instead{note}",
+                             resized, assert on the screen with wait_until instead; if it \
+                             does, {RESIZED_TOO_EARLY}{note}",
                             frames_phrase(frames)
                         ),
                         None => format!(
@@ -6874,6 +6919,28 @@ impl Terminal {
     /// Resize the PTY (TIOCSWINSZ — the kernel delivers SIGWINCH to the
     /// child) and the emulated grid, atomically from the observer's side.
     ///
+    /// # Before the first resize
+    ///
+    /// Show that the program is listening: press a key and wait for its
+    /// effect. With crossterm, a program hears of a new size only once it has
+    /// begun to look for events, a moment after its first screen. A resize
+    /// before that is lost, and the program does not draw at the new size
+    /// until something else makes it draw (#1014).
+    ///
+    /// ```no_run
+    /// # use termlens::Key;
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.send(Key::Char('j'))?;
+    /// t.wait_until(|s| s.contains("> Second"))?; // it reads events now
+    /// t.resize(60, 14)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The program itself can close this gap, for its users too, by one
+    /// `event::poll(Duration::ZERO)?` before it draws for the first time.
+    ///
     /// # The stale-frame trap
     ///
     /// The grid resizes immediately — `s.cols()` reports the new width on
@@ -7081,6 +7148,11 @@ impl Terminal {
         self.frame_cursor = cursor;
         self.frame_cursor_resize = Some((cols, rows));
         self.frames_missed = 0;
+        self.last_resize = Some(LastResize {
+            reads: resized.reads,
+            cols,
+            rows,
+        });
         Ok(Some(resized))
     }
 
@@ -7121,22 +7193,32 @@ impl Terminal {
     /// # }
     /// ```
     ///
-    /// Assert on the returned `Screen`, as with
-    /// [`snapshot_after`](Self::snapshot_after): the live grid may have
-    /// moved on since. A resize to the size the grid already has sends the
+    /// # What to write
+    ///
+    /// The screen returned is the first one on which the condition is true.
+    /// The rest of the picture may still be on its way, and a program that
+    /// shows its size mostly draws it first, in its title. So:
+    ///
+    /// | You want | Write |
+    /// |---|---|
+    /// | a snapshot of the new layout | `t.resize(60, 14)?;` and then `assert_screen_snapshot!(t, after = \|s\| s.contains("60x14"));`, which waits until the picture holds still |
+    /// | one fact about the new layout | `t.resize_and_wait(60, 14, \|s\| s.contains("60x14") && s.contains("q quits"))?;` with the text that is drawn last |
+    ///
+    /// Before the first resize, show that the program is listening: press a
+    /// key and wait for its effect ([`resize`](Self::resize) says why).
+    ///
+    /// Assert on the returned `Screen`: the live grid may have moved on
+    /// since. A resize to the size the grid already has sends the
     /// application nothing and nothing repaints, so there the screen as it
     /// is answers the predicate, as `wait_until` would.
     ///
-    /// The wait is `wait_until`'s otherwise, and so is what it cannot know.
-    /// A predicate can hold on a repaint drawn halfway, where the rows drawn
-    /// so far left old text below them, so name the last thing the repaint
-    /// draws (rule 2 of `docs/DESIGN.md` §2). And what is drawn after the
-    /// resize is not always drawn for it: an application that paints on its
-    /// own, a clock or a spinner, can paint the old layout before it handles
-    /// the resize. Where that can happen, name what only the new layout
-    /// shows — the size as the application reports it, or text that needs
-    /// the new width; `s.size()` is new at once, so it tells nothing apart —
-    /// as the stale-frame trap advises for every resize.
+    /// What is drawn after the resize is not always drawn for it: an
+    /// application that paints on its own, a clock or a spinner, can paint
+    /// the old layout before it handles the resize. Where that can happen,
+    /// name what only the new layout shows — the size as the application
+    /// reports it, or text that needs the new width; `s.size()` is new at
+    /// once, so it tells nothing apart — as the stale-frame trap advises for
+    /// every resize.
     ///
     /// # On Windows
     ///
@@ -7157,9 +7239,9 @@ impl Terminal {
     /// [`Error::Eof`] as soon as the terminal closes with the predicate
     /// false, each carrying the screen, as from `wait_until`. On Linux and
     /// macOS a timeout says when nothing at all was read after the resize,
-    /// or when what was read drew nothing, which is what an application
-    /// that does not repaint when resized produces; on Windows ConPTY's own
-    /// repaint arrives regardless.
+    /// or when what was read drew nothing. An application that does not
+    /// repaint when resized produces that, and so does one that was not
+    /// listening yet; on Windows ConPTY's own repaint arrives regardless.
     pub fn resize_and_wait(
         &mut self,
         cols: u16,
@@ -7829,17 +7911,16 @@ impl Drop for Terminal {
     /// Closing the master and writer descriptors runs under the
     /// process-wide PTY lifecycle lock: on macOS, letting a master close
     /// overlap a concurrent `openpty()` can revoke the *other* terminal's
-    /// freshly recycled PTY device (see `PTY_LIFECYCLE` in this module).
+    /// freshly recycled PTY device.
     /// Stopping the child comes first and outside it: this terminal's
     /// master is still open then, so its device cannot be recycled under
     /// anyone, and every spawn in the binary used to wait out the child's
     /// shutdown (#589).
     ///
     /// Nothing after the stop may block either: an application that left
-    /// its input queue full would otherwise hold the lock forever (#628,
-    /// `unblock_teardown`).
+    /// its input queue full would otherwise hold the lock forever (#628).
     ///
-    /// The reap is bounded (`DROP_REAP_GRACE`). A child that cannot be
+    /// The reap is bounded, at two seconds. A child that cannot be
     /// reaped is a bad outcome; a test binary that never exits — which an
     /// unbounded `wait` here produced whenever the child was wedged — is a
     /// worse one, and unlike the first it cannot even be diagnosed.
@@ -7863,6 +7944,8 @@ impl Drop for Terminal {
         // lock (#589). Taking the PTY layer's writer out of the shared cell
         // closes its descriptor even though the reader thread keeps the
         // (now empty) cell alive.
+        //
+        // The lock itself, and why macOS needs it, is at `PTY_LIFECYCLE`.
         //
         // What orders them is `unblock_teardown` above, not each other. It
         // needs the master open, and it must come before the writer goes:

@@ -65,6 +65,7 @@ RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 .github/scripts/check-package-contents.sh                 # neither published crate ships its tests/, which cannot pass outside the workspace, and both ship LICENSE-MIT and LICENSE-APACHE
 .github/scripts/check-unsafe-blocks.sh                    # SECURITY.md's audited unsafe block count matches the codebase, and there is no other unsafe code
 .github/scripts/check-skill-snippets.sh                   # every Rust block in SKILL.md and README.md still compiles
+.github/scripts/check-quick-start.sh                      # the README's Quick start, followed from an empty folder: red, accepted, green, red again
 cargo deny check                          # cargo install cargo-deny
 pipx run zizmor==1.29.0 --persona=pedantic .github/   # workflow and action audit; needs GH_TOKEN for the online checks
 cargo +1.85 check --workspace --exclude ratatui-app --locked --all-targets    # the MSRV: `rust-version` in Cargo.toml (the ratatui fixture needs 1.88)
@@ -81,11 +82,12 @@ tools/preflight-selftest/run.sh                         # …and the runner acco
 tools/report-action-selftest/run.sh                     # …and the report action writes its summary past a directory it cannot read, a fence, a newline or CR in a name, a relative artifact directory, screens past 1 MiB, or a pair it cannot read
 tools/gates-listed-selftest/run.sh                      # …and the gates-listed gate, named, quoted and folded gates included
 tools/snippet-gate-selftest/run.sh                      # …and the snippet gate reads indented, tilde-fenced and variant-tagged Rust blocks
+tools/quick-start-gate-selftest/run.sh                  # …and the quick-start gate takes the blocks a reader takes, and fails a page that is wrong
 tools/release-notes-selftest/run.sh                     # …and the release notes carry the link definitions their section uses, and a candidate becomes a pre-release
 tools/unsafe-gate-selftest/run.sh                       # …and the unsafe gate counts two blocks on one line, and fails an `unsafe impl`
 tools/minimal-versions-selftest/run.sh                  # …and the minimal-versions gate fails a requirement that is too low
 tools/grep-pipes-gate-selftest/run.sh                   # …and the grep-pipes gate finds such a pipe, broken over two lines too
-.github/scripts/check-semver.sh 0.11.15                 # …and the public API is compatible with the last published release
+.github/scripts/check-semver.sh 0.11.16                 # …and the public API is compatible with the last published release
 ```
 
 The list is written out here rather than left as a pointer because a first
@@ -136,7 +138,8 @@ cargo insta review            # inspect and accept/reject each diff
   *with* termlens (`AGENTS.md` briefs agents working *on* it). Every Rust
   block in `SKILL.md` is compiled against the crate by
   `.github/scripts/check-skill-snippets.sh`, and so is every one in
-  `README.md`; run it after editing either file.
+  `README.md`; run it after editing either file. The README's Quick start is
+  followed for real, by `.github/scripts/check-quick-start.sh`.
   `.claude/skills/termlens` links to it so Claude Code finds it here.
 - `tools/` — contributor tooling. `preflight.sh` runs §1's gate list in
   order, one line per gate (`--fast` for fmt, clippy and the tests), and
@@ -162,12 +165,13 @@ cargo insta review            # inspect and accept/reject each diff
   load, or too long and slow on every run, and it names nothing: when it
   fails, the log says only that time passed. Wait on what you mean —
   `wait_until`, `wait_frame`, `wait_stable`, `wait_exit` — so a failure says
-  what never happened. This is rule 1 of `skills/termlens/SKILL.md`, and it
-  holds here too. Two sleeps are allowed, and each says so where it sits: a
-  sleep that is the *subject* of the assertion (`stable.rs` lets stillness
-  elapse to prove `wait_stable` returns at once on a grid already still —
-  remove the sleep and you remove the test), and the drain window in
-  `conpty_probe.rs`, a diagnostic on a raw PTY with no condition to wait on.
+  what never happened. `skills/termlens/SKILL.md` has the same rule for its
+  readers: "Never `thread::sleep`". Two sleeps are allowed here, and each
+  says so where it sits: a sleep that is the *subject* of the assertion
+  (`stable.rs` lets stillness elapse to prove `wait_stable` returns at once
+  on a grid already still — remove the sleep and you remove the test), and
+  the drain window in `conpty_probe.rs`, a diagnostic on a raw PTY with no
+  condition to wait on.
   A sleep inside the *program under inspection* — a child that must outlive
   a wait — is the program's behaviour, not the test's, and is fine.
 - **A short deadline belongs on the wait that must expire, and nowhere

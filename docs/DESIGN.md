@@ -692,8 +692,8 @@ is.
   recorder has it built (#926). What the watch does not see is in
   LIMITATIONS.
 - `snapshot_after(pred)` — `wait_until(pred)`, then `wait_stable` with a
-  fixed 100ms window, returning the settled screen: rules 1–3 below as one
-  call, for the common case of "wait for the app to show X, then snapshot
+  fixed 100ms window, returning the settled screen: the three rules below as
+  one call, for the common case of "wait for the app to show X, then snapshot
   the whole screen". Both halves run under the deadline, each on its own.
 - `wait_exit()` — polls `try_wait` on a capped backoff ladder (1→20ms),
   then waits until the screen shows all that the child wrote. EOF says so,
@@ -837,27 +837,43 @@ the PTY. Three rules make such waits deterministic:
    `wait_idle` first — or `wait_stable`, which an application's bells and
    no-op repaints cannot keep from settling. That is a heuristic (silence
    ≠ proof of a finished render — see above), and it is the honest tool
-   for the job. `snapshot_after(pred)` is rules 1–3 as one call: the
+   for the job. `snapshot_after(pred)` is all three as one call: the
    predicate, the settle, and the screen it settled on.
 
-**A note on `wait_frame`: it removes the torn-frame race, not rule 1.**
+**A note on `wait_frame`: it removes the torn-frame race, and the predicate
+still has to say what you mean.**
 This is not a fourth rule, since it asks for nothing the three do not. An
 application that brackets its repaints in DEC 2026 synchronized updates
 lets `wait_frame` evaluate predicates only on complete frames, so half a
 row can never match — but a predicate true of frames you did not mean
 returns one of them. `send(key)` then `wait_frame(|s| s.contains("MENU"))`
 hands back the oldest not-yet-returned frame showing a menu, which can be
-the one painted *before* the key. Name what the key changes, exactly as
-rule 1 asks. The frame you get carries its own `repaints()`, so how far
+the one painted *before* the key. Name what the key changes, in that one
+predicate. The frame you get carries its own `repaints()`, so how far
 behind the live screen it is can be checked rather than assumed.
+
+### The resize that nobody hears
+
+An application hears of a new size only once it has a handler for
+`SIGWINCH`. Before that the signal is ignored, which is its default, and
+nothing keeps it. crossterm installs the handler at the first `event::poll`
+or `event::read`, a moment after the first screen in most programs, and a
+test that waits for that screen and resizes at once can fall into the gap.
+The program then does not draw at the new size until something else makes it
+draw, and the wait fails after its full time: 40 of 5,133 runs of a ratatui
+program on a busy machine, and none of 5,959 where the test first pressed a
+key and waited for its effect (#1014). So do that before the first resize. A
+timeout with nothing read since the resize names this as a possible reason.
+The fixtures close the gap themselves (#292), as any such program can: one
+`event::poll(Duration::ZERO)?` before the first draw.
 
 ### The resize stale-frame trap
 
-Rule 1 has one non-obvious failure mode after `resize`. The emulated
-grid resizes immediately — but its *content* is still the old frame,
-merely clipped or padded to the new geometry (the backend reflows
-nothing), until the application handles SIGWINCH and repaints. Both halves of this predicate are true of
-the **stale** frame:
+One predicate for everything has a non-obvious failure mode after `resize`.
+The emulated grid resizes immediately — but its *content* is still the old
+frame, merely clipped or padded to the new geometry (the backend reflows
+nothing), until the application handles SIGWINCH and repaints. Both halves
+of this predicate are true of the **stale** frame:
 
 ```rust
 t.resize(50, 20)?;
@@ -888,10 +904,13 @@ repainted (#788). The counts it compares against, of reads and of printed
 characters, and the grid the resize left are taken under the lock that
 resizes, as the frame cursor is, so no read falls between them. After a
 no-op resize the screen as it is answers, as for `wait_frame`. It does not
-make the rule above optional. A repaint read half drawn can leave old text
-below the rows drawn so far, and what is drawn after the resize is not always
-drawn for it: an application that paints on its own can paint the old layout
-before it handles `SIGWINCH`.
+make the rule above optional. It returns the first screen the predicate holds
+on, and the rest of the repaint may still be on its way: with a program that
+draws its size first, `contains("60x15")` alone gave a complete screen 18
+times in 100, and with the text of the last row in the predicate too, or with
+`resize` and `snapshot_after`, 100 times (#1013). And what is drawn after the
+resize is not always drawn for it: an application that paints on its own can
+paint the old layout before it handles `SIGWINCH`.
 
 On Windows the stale frame comes back as output that draws. ConPTY repaints
 the screen itself after a resize, with the text from before it, so output

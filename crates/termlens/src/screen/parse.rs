@@ -175,7 +175,8 @@ impl Screen {
         if let Some((number, line)) = rest.find(|(_, line)| !line.trim().is_empty()) {
             if line.trim_end() != "styles:" {
                 return Err(Error::Parse(format!(
-                    "line {number}: expected `styles:` or the end of the text after the {rows}-row grid, got {line:?}"
+                    "line {number}: expected `styles:` or the end of the text after the {rows}-row grid, got {}",
+                    Quoted(line)
                 )));
             }
             parse_styles(rest, &mut screen)?;
@@ -184,10 +185,27 @@ impl Screen {
     }
 }
 
+/// A line as an error quotes it: with its control characters written out, and
+/// cut after 80 characters. A file that is no saved screen can be one line of
+/// any length, and the whole of it is no help in a message.
+struct Quoted<'a>(&'a str);
+
+impl std::fmt::Display for Quoted<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.char_indices().nth(80) {
+            Some((end, _)) => write!(f, "{:?}…", &self.0[..end]),
+            None => write!(f, "{:?}", self.0),
+        }
+    }
+}
+
 /// `size: <cols>x<rows>  cursor: <row>,<col>` or `cursor: hidden`.
 fn parse_header(line: &str) -> Result<(u16, u16, (u16, u16, bool))> {
     let bad = || {
-        Error::Parse(format!("line 1: expected `size: COLSxROWS  cursor: ROW,COL` (or `cursor: hidden`), got {line:?}"))
+        Error::Parse(format!(
+            "line 1: expected `size: COLSxROWS  cursor: ROW,COL` (or `cursor: hidden`), got {}",
+            Quoted(line)
+        ))
     };
     let rest = line.strip_prefix("size: ").ok_or_else(bad)?;
     let (size, cursor) = rest.split_once("cursor:").ok_or_else(bad)?;
@@ -360,6 +378,7 @@ fn lay_out_row(
                 && ch == crate::width::VS16
                 && owner + 1 == col
                 && !row[owner].wide
+                && row[owner].contents.len() <= crate::width::CELL_BYTES
                 && crate::width::cell_is_wide(&row[owner].contents)
             {
                 if col >= usize::from(cols) {
@@ -420,7 +439,7 @@ fn parse_styles<'a>(
         if line.is_empty() || line == "(none)" {
             continue;
         }
-        let bad = |what: &str| Error::Parse(format!("line {number}: {what} in {line:?}"));
+        let bad = |what: &str| Error::Parse(format!("line {number}: {what} in {}", Quoted(line)));
         let (row, spans) = line
             .split_once(": ")
             .ok_or_else(|| bad("expected `ROW: SPANS`"))?;
@@ -951,5 +970,30 @@ mod tests {
             .with_styles()
             .to_string();
         assert_eq!(trimmed, "size: 2x3  cursor: 0,0\nab\n\n\n\nstyles:\n(none)");
+    }
+
+    #[test]
+    fn an_error_quotes_the_start_of_a_long_line() {
+        let long = "\u{1b}".repeat(1_000_000);
+        for text in [
+            long.clone(),
+            format!("size: 2x1  cursor: 0,0\nab\n{long}"),
+            format!("size: 2x1  cursor: 0,0\nab\n\nstyles:\n{long}"),
+        ] {
+            let error = Screen::parse(&text).unwrap_err().to_string();
+            assert!(error.len() < 1_000, "{} bytes", error.len());
+        }
+    }
+
+    /// The cell was measured again at every selector in it, from its first
+    /// character on: 6 KB took ten seconds, and twice as much eight times as
+    /// long.
+    #[test]
+    fn a_cell_full_of_selectors_is_read_in_no_time() {
+        let began = std::time::Instant::now();
+        let text = format!("size: 2x1  cursor: 0,0\na{}\n", "\u{fe0f}".repeat(40_000));
+        let screen = Screen::parse(&text).unwrap();
+        assert_eq!(screen.cell(0, 0).unwrap().contents().len(), 120_001);
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
     }
 }

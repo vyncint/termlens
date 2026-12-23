@@ -17,6 +17,28 @@ reads that marker.
 
 ## [Unreleased]
 
+### Fixed
+
+- A panic over a wrong argument names the line that made the call, not a
+  line inside termlens: `send` and `send_after` with a key that has no
+  encoding, `Screen::row_text` with a row off the screen, `rect_text` and
+  `mask_rect` with a backwards range, and `mask_matching` and
+  `mask_matches` with a fill that is not one column wide. `send` and
+  `send_after` now document their panic. (#999)
+
+## [0.11.16] - 2026-12-23
+
+### Changed
+
+- A test that fails through `?`, `unwrap()` or `expect()` prints the
+  readable message with the screen under it: `Error: timed out after 5s
+  while waiting for …`, where it used to be `Error: Timeout { waiting_for:
+  "…", timeout: 5s, screen: Screen(…) }`. `Debug` for `Error` now writes
+  what `Display` writes. The screen consists of whole lines, so it can be
+  copied out of a log into `termlens render` and `termlens diff`, which
+  took the `) }` behind the last row for text. `Debug` for `Screen` gives
+  the screen lines of its own for the same reason. (#1015, #1001)
+
 ### Added
 
 - `assert_screen_snapshot!` accepts an inline snapshot after `after = …`,
@@ -36,7 +58,57 @@ reads that marker.
 
 ### Fixed
 
-- Unhandled OSC entries now show DEL as `^?` and C1 controls as `\xNN` (#1012).
+- The README's way to test a resize returned a half-drawn screen where the
+  program draws its size first: 82 times in 100 with a small ratatui program.
+  README, SKILL.md and the rustdoc of `resize_and_wait` now show two ways:
+  one for a snapshot of the new layout, one for a single fact. (#1013)
+- A wait that fails after a resize names a second possible reason: the
+  resize may have come before the application looked for events for the first
+  time, and then it is lost. `wait_until`, `snapshot_after` and
+  `assert_screen_snapshot!` say so too when nothing has been read since the
+  last resize. The documents say what to do before the first resize: press a
+  key and wait for its effect. (#1014)
+- `Screen::unsupported()` writes DEL as `^?` and C1 controls as `\xNN` in the
+  entry of an `OSC` it does not handle. They were handed on as they are, and
+  a terminal that prints the list acts on some of them. (#1012)
+- `termlens::bin!` in a test that is not under `tests/`, or with a name that
+  no program of the package has, says so in its compile error. Until now
+  Cargo's own advice came up, `std::env::var`, which leads nowhere there.
+  (#1016)
+- The README's Quick start is complete: a small program and its test with
+  their file names, a first run that is red, how to accept the snapshot, and
+  what to do next. CI follows it as written, from an empty folder, on Linux,
+  macOS and Windows. (#1017)
+- Eleven places in the documents contradicted each other or led nowhere:
+  "every failure carries the screen", which a plain `assert!` does not do; a
+  mask example that never matched a running clock; the third way in which a
+  wait ends, with the program; and "rule 1", which was one rule here and
+  another there. (#1018)
+
+### Security
+
+Three points about saved screens and files that may come from somebody else,
+such as a snapshot in a pull request:
+
+- An error message no longer hands control characters to the terminal. For
+  a JSON screen with an unknown colour or mouse mode, `termlens render` and
+  `termlens diff` quoted that name as the file has it, and they printed the
+  name of a file as it is. An escape sequence in either could change the
+  terminal or make up a line of output. Such characters are now written
+  out, as `\u{1b}`, and so they are in the error that reading a `Screen`
+  with serde gives. A message about a line quotes its first 80 characters
+  rather than all of it. (#1038)
+- A write that fails in `termlens render --out PATH` no longer deletes the
+  file that a link points at. 0.11.15 looked `PATH` up again to remove its
+  own unfinished file, and if a link had been put there in the meantime, the
+  file it pointed at was removed. The unfinished file is now removed by the
+  name it was made under. A file that is there already is opened as the
+  shell's `>` does it, so that Linux refuses another user's file in a
+  directory such as `/tmp` (`fs.protected_regular`). (#1038)
+- A saved screen with thousands of variation selectors (U+FE0F) in one cell
+  is read in no time. The cell was measured again at each of them, so 6 KB
+  took ten seconds, and twice as much eight times as long. A screen that a
+  terminal can show reads as before. (#1038)
 
 ## [0.11.15] - 2026-12-22
 
@@ -4754,7 +4826,8 @@ in the worst of them — hung itself.
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 [`Unsupported`]: https://docs.rs/termlens/0.11.0/termlens/struct.Unsupported.html
 
-[Unreleased]: https://github.com/vyncint/termlens/compare/v0.11.15...HEAD
+[Unreleased]: https://github.com/vyncint/termlens/compare/v0.11.16...HEAD
+[0.11.16]: https://github.com/vyncint/termlens/compare/v0.11.15...v0.11.16
 [0.11.15]: https://github.com/vyncint/termlens/compare/v0.11.12...v0.11.15
 [0.11.12]: https://github.com/vyncint/termlens/compare/v0.11.11...v0.11.12
 [0.11.11]: https://github.com/vyncint/termlens/compare/v0.11.10...v0.11.11
