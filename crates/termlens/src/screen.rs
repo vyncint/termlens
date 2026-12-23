@@ -342,7 +342,9 @@ pub(crate) fn with_cursor_blink(style: Option<u8>, blinks: bool) -> Option<u8> {
 /// clone, today — is not part of the public API. `Copy`, borrowing the
 /// screen; compares equal to an array or slice of `&str` when the retained
 /// shapes match in order and nothing overflowed, so a pin reads
-/// `assert_eq!(s.unsupported(), ["^[[59m"])`.
+/// `assert_eq!(s.unsupported(), ["^[[59m"])` (a `ratatui` 0.30 application
+/// resets underline colour on every frame, so `unsupported()` is
+/// `["^[[59m"]` rather than empty).
 #[derive(Clone, Copy)]
 pub struct Unsupported<'a> {
     retained: &'a [Arc<str>],
@@ -945,7 +947,7 @@ impl Screen {
         self.rows
     }
 
-    /// Screen size as `([cols](Self::cols), [rows](Self::rows))` — width ×
+    /// Screen size as ([`cols`](Self::cols), [`rows`](Self::rows)) — width ×
     /// height, matching [`TerminalBuilder::size`](crate::TerminalBuilder::size).
     /// Note the order differs from cell addressing, which is `(row, col)`;
     /// prefer the named accessors when in doubt.
@@ -1041,7 +1043,7 @@ impl Screen {
     ///
     /// ```text
     /// $ printf 'see \033]8;;https://example.invalid/a\033\\docs\033]8;;\033\\ here\n'
-    /// s.row_text(0)                      == "see docs here"
+    /// s.row_text(0).trim_end()           == "see docs here"
     /// s.links()[0].label()               == Some("docs")
     /// s.links()[0].uri()                 == "https://example.invalid/a"
     /// ```
@@ -1260,7 +1262,11 @@ impl Screen {
     /// Empty for an application that uses only what the emulator renders,
     /// which is what makes it worth asserting: the failure this catches is
     /// the one where a test passes against a plausible-looking wrong screen
-    /// because the sequence that would have made it right was dropped.
+    /// because the sequence that would have made it right was dropped. Note
+    /// that a `ratatui` 0.30 application resets the underline colour
+    /// (`CSI 59 m`) on every frame, so `unsupported()` is `["^[[59m"]`
+    /// rather than empty — pin it with `assert_eq!(s.unsupported(),
+    /// ["^[[59m"])` instead of `is_empty()`.
     /// Sequences termlens handles itself — the character sets, tab stops,
     /// insert mode, the queries it answers or names, the modes it tracks,
     /// the SGR attributes the shadow parser recovers — are not listed,

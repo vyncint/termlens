@@ -24,9 +24,11 @@ fast and precise, and it cannot see anything between `draw` and the user's
 eyes. termlens is the second layer, for a small number of end-to-end flows
 through the real binary:
 
-- **Terminal state** — raw mode and the alternate screen entered and left,
-  the cursor restored after `q` or a panic, the modes the application turned
-  on and whether it turned them off.
+- **Terminal state** — the alternate screen entered and left, the cursor
+  restored after `q` or a panic, the VT modes the application turned on and
+  whether it turned them off. (termlens does not inspect PTY raw mode
+  directly; to check that a program restored line editing and echo, run it
+  under `sh -c 'myapp; stty -a'` and look for `icanon` without a leading `-`.)
 - **What is actually drawn** — box drawing, colours, wide characters, a
   password field that is *concealed* rather than printed in clear, a stray
   `println!` or panic message that never went through the framework.
@@ -53,6 +55,40 @@ cargo install cargo-insta
 ```
 
 The last line is needed once: `cargo insta` shows snapshots and accepts them.
+
+> **Using `ratatui = "0.29"`?** `ratatui 0.29.0` pins `unicode-width = "=0.2.0"`,
+> while `termlens` (via `vt100`) needs `^0.2.2`, so `cargo add --dev termlens`
+> fails with:
+>
+> ```text
+> error: failed to select a version for `unicode-width`.
+>     ... required by package `termlens`
+> versions that meet the requirements `^0.2.2` are: 0.2.3, 0.2.2
+> all possible versions conflict with previously selected packages
+>   previously selected package `unicode-width v0.2.0`
+>     ... which satisfies dependency `unicode-width = "=0.2.0"` of package `ratatui v0.29.0`
+> ```
+>
+> `ratatui` 0.28 and 0.30 are unaffected. On 0.29, keep the tests in a separate
+> package beside the application with an empty `[workspace]` so it gets its own
+> lockfile ([#987](https://github.com/vyncint/termlens/issues/987)):
+>
+> ```toml
+> # e2e/Cargo.toml
+> [package]
+> name = "e2e"
+> version = "0.0.0"
+> edition = "2021"
+>
+> [dev-dependencies]
+> termlens = "0.11"
+>
+> [workspace]
+> ```
+>
+> Build the app first and run `cargo test --manifest-path e2e/Cargo.toml`,
+> spawning the built binary with `Terminal::builder().size(80, 24).env_clear().spawn(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug/myapp"))?`
+> (`bin!` only works in the package that owns the binary).
 
 `src/main.rs`, the program:
 
@@ -300,7 +336,7 @@ header — is also its input format. The `termlens` command reads a whole
 | What did it tell the terminal out of band? | `title()`, `clipboard()` (`OSC 52`), `links()` (`OSC 8`) |
 | Did something happen that changed no cell? | `repaints()`, `bells()`, `visual_bells()`, `graphics()`, `frame_timings()` |
 | What scrolled off? | `scrollback_text()`, `full_text()`, `locate(needle)`, `logical_text()`, `row_wrapped(row)` |
-| Did the emulator understand everything it was sent? | `unsupported()` — every sequence it did not implement, so a plausible grid can be told from a right one |
+| Did the emulator understand everything it was sent? | `unsupported()` — every sequence it did not implement, so a plausible grid can be told from a right one (a `ratatui` 0.30 app resets underline colour on every frame, so `s.unsupported()` is `["^[[59m"]`, not empty — pin it with `assert_eq!(s.unsupported(), ["^[[59m"])`) |
 
 **Input is mode-aware.** `send(Key)`, modifier chords, `paste`, `click`,
 `drag` (one motion per cell crossed), `mouse_move` (a hover) with
@@ -394,7 +430,7 @@ termlens assertion that does:
 
 | Invisible to `TestBackend` | The assertion that sees it |
 | --- | --- |
-| raw-mode entry and exit, the alternate screen | `t.wait_until(\|s\| s.alternate_screen())`, and `!alternate_screen()` after `q` |
+| alternate-screen entry and exit | `t.wait_until(\|s\| s.alternate_screen())`, and `!alternate_screen()` after `q` (this checks the alternate screen, not PTY raw mode; to verify raw mode was cleared on Unix, run `sh -c 'myapp; stty -a'` and check for `icanon` without a leading `-`) |
 | a resize reaching the application | `t.resize_and_wait(60, 14, \|s\| s.contains("60x14") && s.contains("q quits"))?` |
 | output outside ratatui — a `println!`, a logger, a panic | `s.contains("panicked")`, or a snapshot of the whole grid |
 | a torn frame, in an application that emits DEC 2026 synchronized updates (stock ratatui does not) | `wait_frame` returns complete DEC 2026 frames only |

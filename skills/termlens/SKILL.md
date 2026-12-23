@@ -33,8 +33,11 @@ pin a patch version or hedge for the next minor.
 
 Use it for the things an in-process mock cannot see:
 
-- raw-mode and alternate-screen entry and exit, and whether the terminal is
-  left broken after a panic or a `q`;
+- alternate-screen entry and exit, cursor visibility, and whether the
+  application restored the VT modes it enabled after a panic or a `q`
+  (termlens does not expose PTY raw mode; to check that raw mode was left
+  off on Unix, run `sh -c 'myapp; stty -a'` and look for `icanon` without a
+  leading `-`);
 - what the user actually sees — box drawing, colours, wide characters,
   cursor position — after the bytes have been through a terminal;
 - key, mouse, paste and resize handling as the terminal really encodes them
@@ -149,13 +152,15 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
     saved screen. Review changes with `cargo insta review`; never
     blind-accept with `INSTA_UPDATE=always`.
 
-11. **The environment is hermetic by default — set what the app reads.**
+11. **`bin!` runs in a hermetic environment — set what the app reads.**
     Under `env_clear()` (which `bin!` applies) the child sees only
     `TERM=xterm-256color`, `SHELL=/bin/sh` and what you set with `env(…)`.
     No `HOME`, no `LANG`, no `COLORTERM`, no `NO_COLOR`, no `PATH` — so a
     bare program name cannot resolve (use an absolute path or `bin!`), and
     an application that checks `NO_COLOR` or `COLORTERM` needs them set
-    explicitly for the case under test.
+    explicitly for the case under test. `Terminal::builder()` on its own
+    inherits the test process's environment (`NO_COLOR`, `HOME`, and the
+    rest) unless you call `.env_clear()`.
 
 12. **The grid is Unicode-aware; think in cells.** A double-width character
     (CJK, most emoji) occupies two cells: the leading one `is_wide()`, the
@@ -465,7 +470,7 @@ to `termlens render`. (Before 0.11.16, a test that failed through `?` or
 
 | First line says | Meaning | Do |
 |---|---|---|
-| `timed out after 5s while waiting for the screen predicate to hold` | the predicate never became true | look at the embedded grid; the text is usually spelled differently, on another row, or scrolled off (the note says how many rows scrolled) |
+| `timed out after 5s while waiting for the screen predicate to hold` | the predicate never became true | look at the embedded grid; the text is usually spelled differently, on another row, scrolled off (the note says how many rows scrolled), or ends in trailing spaces (e.g. `contains("> ")` at an empty prompt never matches because trailing blanks are stripped from row text — match `">"` instead) |
 | `… note: N rows have scrolled off the top` | the text went into history | assert with `full_text()` / `scrollback_text()`; where the note says the history keeps only the newest of them, or none, raise `.scrollback(rows)` |
 | `… note: the application queried the terminal (^[[?u …) and received no answer` | the app is blocked on a probe termlens deliberately does not answer | the app needs a fallback; see [the questions termlens leaves unanswered](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md#waits-frames-and-queries) |
 | `… no output has been read since the resize …` | the app does not repaint when resized, or the resize came before it looked for events for the first time and is lost | press a key and wait for its effect, then resize; for an app that never repaints, `wait_until` on the screen as it is |
@@ -554,7 +559,7 @@ navigation and function keys: `Key::Right.ctrl()`, `Key::F(5).ctrl().shift()`
 | `alternate_screen()`, `bracketed_paste()`, `application_cursor()`, `focus_events()` | mode flags |
 | `mouse_mode()` / `mouse_modes()` | reporting protocol / the set the app enabled |
 | `title()`, `clipboard()`, `links()`, `bells()`, `visual_bells()`, `repaints()`, `graphics()` | out-of-band state. `bells()` counts BEL; `visual_bells()` counts `ESC g`, a flash — a different event, so a test asserting on `bells()` alone passes against an app that complained the other way |
-| `unsupported()` / `insert_mode()` | an `Unsupported` view of the sequences the emulator did not implement (`^[[20h`…) — `is_empty()`, `contains("^[[5m")`, `iter()`, `overflow()`, and `assert_eq!(s.unsupported(), ["^[[59m"])` pins it — so a plausible grid can be told from a right one / IRM left on |
+| `unsupported()` / `insert_mode()` | an `Unsupported` view of the sequences the emulator did not implement (`^[[20h`…) — `is_empty()`, `contains("^[[5m")`, `iter()`, `overflow()`, and `assert_eq!(s.unsupported(), ["^[[59m"])` pins it (a `ratatui` 0.30 app resets underline colour on every frame, so `unsupported()` is `["^[[59m"]` rather than empty) — so a plausible grid can be told from a right one / IRM left on |
 | `with_styles()` | `ScreenWithStyles`, a `Display` with a `styles:` block; snapshot this to catch colour regressions |
 | `diff(&other)` | `ScreenDiff`: `is_empty()`, `cells()`, `changed_rows()`, `style_changes()`, and a `Display` of only the rows that changed |
 | `mask_rect(cols, rows)` / `mask_matching(literal, fill)` / `mask_cells(pred)` | a new `Screen` with those cells replaced, styles and columns intact. `mask_matching` is a literal (a needle with `\n` spans rows, as `find_all`'s does; a value split by a soft wrap is two rows and is not matched); `mask_cells` blanks by predicate |
@@ -592,6 +597,7 @@ directory (see §9b).
 | `let s = t.resize_and_wait(100, 30, \|s\| s.contains("100x30"))?; insta::assert_snapshot!(s);` | `t.resize(100, 30)?; termlens::assert_screen_snapshot!(t, after = \|s\| s.contains("100x30"));` — the first screen with the new size can be half drawn |
 | `.timeout(Duration::from_secs(60))` to stop a flake | find the race (rules 2 and 3); use `_for` on the one slow step |
 | `insta::assert_snapshot!(t.screen().text())` | `insta::assert_snapshot!(t.screen())` or `.with_styles()` |
+| `t.wait_until(\|s\| s.contains("> "))?;` at an empty prompt | `t.wait_until(\|s\| s.contains(">"))?;` — trailing spaces at the end of a row are not part of the text `contains` searches |
 | `assert!(t.screen().contains("done"))` after the app printed a lot | `t.screen().full_text().contains("done")` — it scrolled |
 | `.unwrap()` everywhere in a `fn test()` | `-> termlens::Result<()>` and `?` — the same message and screen, and helpers chain (rule 9) |
 | a test that never quits the app | send the quit key, `wait_exit()?`, assert `!alternate_screen()` |
@@ -614,7 +620,9 @@ directory (see §9b).
   The macro uses the `insta` termlens re-exports, so no separate `insta`
   dev-dependency is needed.
 - With the `serde` feature, `insta::assert_json_snapshot!(screen)` records
-  the structured form and takes insta's redactions per field.
+  the structured form and takes insta's redactions per field (using
+  redactions requires enabling `insta`'s `redactions` feature in
+  `Cargo.toml`: `insta = { version = "1", features = ["redactions"] }`).
 - Volatile content (a clock, a PID, a spinner) breaks whole-screen
   snapshots. insta's text filters are not grid-aware — a shorter replacement
   shifts every column after it — so prefer asserting the stable region with

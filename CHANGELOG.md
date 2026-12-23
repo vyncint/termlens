@@ -24,6 +24,16 @@ reads that marker.
 
 ### Fixed
 
+- Corrected fourteen documentation inaccuracies and omissions across
+  `README.md`, `skills/termlens/SKILL.md`, `docs/LIMITATIONS.md`,
+  `docs/STABILITY.md`, and the rustdoc of `Screen` and `Terminal`
+  (raw-mode observation, `wait_frame` and rule 1, `bin!` vs.
+  `Terminal::builder()` environment inheritance, `wait_stable` mid-repaint
+  queries, `FrameTiming` measurement factors, `Screen::links()` and
+  `Screen::size()` rustdoc, `insta` `redactions` feature, `unicode-width`
+  and builder defaults in `STABILITY.md`, `unsupported()` with `ratatui`
+  0.30, trailing spaces in `contains`, `HPR`/`VPR`/`DECALN` in
+  `LIMITATIONS.md`, and the `ratatui` 0.29 workaround). (#998)
 - A panic over a wrong argument names the line that made the call, not a
   line inside termlens: `send` and `send_after` with a key that has no
   encoding, `Screen::row_text` with a row off the screen, `rect_text` and
