@@ -66,6 +66,7 @@ RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 .github/scripts/check-unsafe-blocks.sh                    # SECURITY.md's audited unsafe block count matches the codebase, and there is no other unsafe code
 .github/scripts/check-skill-snippets.sh                   # every Rust block in SKILL.md and README.md still compiles
 .github/scripts/check-quick-start.sh                      # the README's Quick start, followed from an empty folder: red, accepted, green, red again
+.github/scripts/check-any-language.sh                  # docs/ANY-LANGUAGE.md, followed: its steps pass, then see a change
 cargo deny check                          # cargo install cargo-deny
 pipx run zizmor==1.29.0 --persona=pedantic .github/   # workflow and action audit; needs GH_TOKEN for the online checks
 cargo +1.85 check --workspace --exclude ratatui-app --locked --all-targets    # the MSRV: `rust-version` in Cargo.toml (the ratatui fixture needs 1.88)

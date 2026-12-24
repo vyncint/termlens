@@ -4,7 +4,8 @@
 app.** termlens spawns your real binary in a real pseudo-terminal, renders
 its output through a VT emulator into an in-memory screen grid, and lets a
 test wait on, assert against and snapshot that grid — what a user would
-*see*, not the bytes that produced it.
+*see*, not the bytes that produced it. It can
+[test a program written in any language](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md).
 
 [![CI](https://github.com/vyncint/termlens/actions/workflows/ci.yml/badge.svg)](https://github.com/vyncint/termlens/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/termlens.svg)](https://crates.io/crates/termlens)
@@ -481,6 +482,7 @@ Other agents take the same file — a Cursor rule, or a reference from
 
 | | |
 | --- | --- |
+| [docs/ANY-LANGUAGE.md](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md) | test a program in any language: Python, Go, C or anything else |
 | [docs/DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md) | the four layers, wait semantics and the three rules, the snapshot text format, why the emulator is where it is |
 | [docs/STABILITY.md](https://github.com/vyncint/termlens/blob/main/docs/STABILITY.md) | what 1.0 means, and what the promise covers |
 | [docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md) | everything termlens does not model or claim, with reasons |

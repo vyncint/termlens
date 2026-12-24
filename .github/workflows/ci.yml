@@ -506,6 +506,8 @@ jobs:
       # and Windows too, in `test` and `windows`.
       - run: tools/quick-start-gate-selftest/run.sh
       - run: .github/scripts/check-quick-start.sh
+      # The page about programs in other languages, followed the same way (#1024).
+      - run: .github/scripts/check-any-language.sh
 
   # Single stable job name for branch protection: require this one check and
   # matrix/job changes never break the required-checks configuration.
