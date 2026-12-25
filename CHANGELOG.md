@@ -32,6 +32,10 @@ reads that marker.
 
 ### Added
 
+- A page that shows how to test a program written in any language, with a
+  Python program as the example. CI follows it. `termlens inspect` also asks
+  whether you meant a command without quotes when you pass a whole command
+  line as one word. (#1024)
 - The documentation now explains what a failed test can disclose in
   logs and artifacts, including text hidden by SGR 8. (#1011)
 
