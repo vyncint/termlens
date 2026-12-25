@@ -17,6 +17,19 @@ reads that marker.
 
 ## [Unreleased]
 
+### Changed
+
+- `wait_frame` and `wait_frame_for` ask the predicate once about each frame
+  in a call, where a frame that arrived apart from the ones before it asked
+  about those again: with five frames 30 ms apart, a predicate that counted
+  to three was answered by the second frame, after fifteen questions for
+  five frames. A predicate that counts or keeps state sees different
+  frames than it did, and one that depends on the frame alone is
+  unaffected. A frame a call refused is still offered to the next call. The
+  rustdoc now says the predicate should depend on the frame alone, and that
+  it can be asked about up to eight frames after the deadline, so it should
+  be quick. (#990)
+
 ### Added
 
 - The documentation now explains what a failed test can disclose in
