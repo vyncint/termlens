@@ -5899,6 +5899,24 @@ impl Terminal {
     /// than 8 frames drops its oldest, so frames beyond that are gone
     /// before any predicate can see them.
     ///
+    /// # What the predicate is asked
+    ///
+    /// Within one call the predicate is asked **once about each frame**, in
+    /// the order they were drawn, whether the frames arrive in one read or
+    /// in several. It should therefore depend on the frame alone: a
+    /// predicate that counts its questions counts frames. The next call asks
+    /// again, and is offered the frames this one refused, as long as no call
+    /// has returned a frame past them.
+    ///
+    /// The deadline is looked at between looks at the frames, not between
+    /// the questions of one look, and a look asks about every frame there is
+    /// that was not asked about yet. So the predicate can be asked about up
+    /// to 8 frames after the deadline has passed, and a slow one makes the
+    /// call overrun it by that many answers: it should be quick.
+    /// [`wait_frame_for`](Self::wait_frame_for) with [`Duration::ZERO`] is
+    /// one look, and finds a match in any of the frames that are there,
+    /// the newest included.
+    ///
     /// ```
     /// # fn main() -> termlens::Result<()> {
     /// # #[cfg(unix)] {
@@ -5992,6 +6010,12 @@ impl Terminal {
         // earlier wait was offered did not go unseen (#953).
         let mut offered = self.frames_offered.max(cursor);
         let mut missed = self.frames_missed;
+        // The newest frame the predicate has been asked about in this call.
+        // The cursor cannot say: it moves only to a frame returned, and the
+        // next call must see the frames this one refused. So each look
+        // starts past it, or a frame that arrives apart from the ones
+        // before it asks about them again (#990).
+        let mut asked = cursor;
         let outcome = self.shared.wait_until(deadline, |state| {
             self.exit_watch
                 .tick(&mut self.child, &mut self.exit_status, state);
@@ -6012,10 +6036,13 @@ impl Terminal {
                 // sequence must see them in the order the application drew
                 // them. Frames at or behind the cursor were already handed
                 // to an earlier wait and are not offered twice.
-                let matched = state
-                    .frames
-                    .iter()
-                    .find(|(index, frame)| *index > cursor && predicate(frame));
+                let matched = state.frames.iter().find(|(index, frame)| {
+                    if *index <= cursor.max(asked) {
+                        return false;
+                    }
+                    asked = *index;
+                    predicate(frame)
+                });
                 offered = offered.max(matched.map_or(state.frames_seen, |(index, _)| *index));
                 if let Some((index, frame)) = matched {
                     let found = Ok((*index, frame.clone()));

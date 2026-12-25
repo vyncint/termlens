@@ -197,6 +197,162 @@ fn every_frame_of_a_burst_is_observable_in_order() -> termlens::Result<()> {
     Ok(())
 }
 
+/// The text of row 0, which is all a frame of this kind has.
+fn first_row(s: &termlens::Screen) -> String {
+    s.row_text(0).trim_end().to_owned()
+}
+
+/// Frame `n` of a sequence, complete in itself: row 0 reads `FRAME n`.
+fn frame_n(n: u32) -> String {
+    format!(r"\e[?2026h\e[2J\e[HFRAME {n}\e[?2026l")
+}
+
+/// What a predicate that counts is asked, as the first row of each frame
+/// and in order, until the third question, which it answers yes to. Asking
+/// the same frame twice would show as a repeat, and the third question
+/// would then land on the second frame (#990).
+fn third_question_is_the_third_frame(t: &mut Terminal) -> termlens::Result<()> {
+    let mut asked = Vec::new();
+    let frame = t.wait_frame(|s| {
+        asked.push(first_row(s));
+        asked.len() == 3
+    })?;
+    assert_eq!(asked, ["FRAME 1", "FRAME 2", "FRAME 3"]);
+    assert_eq!(first_row(&frame), "FRAME 3");
+    Ok(())
+}
+
+/// A predicate is asked about each frame once, however the frames arrive.
+/// Here they come in five reads, 100 ms apart, so the wait looks at each as
+/// it lands, and every look used to start again at the oldest frame it had
+/// not returned: five frames took fifteen questions, and a predicate that
+/// counted to three was answered by the second frame (#990). The spacing is
+/// the fixture's, and the assertion holds at any spacing: it only has to
+/// be wide enough for the bug to show.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
+fn a_predicate_is_asked_once_about_each_frame_when_they_arrive_apart() -> termlens::Result<()> {
+    let frames: Vec<String> = (1..=5).map(frame_n).collect();
+    let mut steps = Vec::new();
+    for frame in &frames {
+        steps.extend(["--raw", frame.as_str(), "--sleep", "100ms"]);
+    }
+    steps.push("--wait");
+    let mut t = emit(Terminal::builder().timeout(Duration::from_secs(30)), &steps)?;
+
+    third_question_is_the_third_frame(&mut t)?;
+
+    // The rest are asked once each too, to the end of what was drawn.
+    let mut asked = Vec::new();
+    t.wait_frame(|s| {
+        asked.push(first_row(s));
+        asked.len() == 2
+    })?;
+    assert_eq!(asked, ["FRAME 4", "FRAME 5"]);
+
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// The same five frames in one read: one look, and still one question each.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
+fn a_predicate_is_asked_once_about_each_frame_when_they_arrive_together() -> termlens::Result<()> {
+    let burst: String = (1..=5).map(frame_n).collect();
+    let mut t = emit(
+        Terminal::builder().timeout(Duration::from_secs(30)),
+        &["--raw", &burst, "--wait"],
+    )?;
+    t.wait_until(|s| s.contains("FRAME 5"))?;
+
+    third_question_is_the_third_frame(&mut t)?;
+
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// What a call was asked is its own: the next call asks again, and a frame
+/// the last one refused is offered to it, as one that timed out leaves the
+/// cursor where it was. A mark that outlived the call would have this one
+/// time out.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
+fn a_frame_one_call_refused_is_offered_to_the_next() -> termlens::Result<()> {
+    let mut t = emit(
+        Terminal::builder().timeout(Duration::from_secs(30)),
+        &["--raw", BURST_OF_THREE, "--wait"],
+    )?;
+    t.wait_until(|s| s.contains("STEP 3"))?;
+
+    let mut first = Vec::new();
+    let err = t
+        .wait_frame_for(
+            |s| {
+                first.push(first_row(s));
+                false
+            },
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Timeout { .. }), "{err}");
+    assert_eq!(first, ["STEP 1", "STEP 2", "STEP 3"]);
+
+    let mut second = Vec::new();
+    let frame = t.wait_frame(|s| {
+        second.push(first_row(s));
+        s.contains("STEP 2")
+    })?;
+    assert_eq!(second, ["STEP 1", "STEP 2"]);
+    assert_eq!(first_row(&frame), "STEP 2");
+
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// A wait with no time at all still looks once, and a look is at every
+/// frame there is, the newest included. A predicate that is slow is not cut
+/// short by the deadline, which is why `wait_frame` documents that it
+/// should be quick.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
+fn a_wait_of_no_time_finds_a_match_in_the_newest_frame_there_is() -> termlens::Result<()> {
+    let mut t = emit(
+        Terminal::builder().timeout(Duration::from_secs(30)),
+        &["--raw", BURST_OF_THREE, "--wait"],
+    )?;
+    t.wait_until(|s| s.contains("STEP 3"))?;
+
+    let mut asked = Vec::new();
+    let frame = t.wait_frame_for(
+        |s| {
+            asked.push(first_row(s));
+            s.contains("STEP 3")
+        },
+        Duration::ZERO,
+    )?;
+    assert_eq!(asked, ["STEP 1", "STEP 2", "STEP 3"]);
+    assert_eq!(first_row(&frame), "STEP 3");
+
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 /// The retention bound is real and documented: beyond it, the oldest
 /// frames are dropped.
 #[test]
