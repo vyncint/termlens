@@ -1022,6 +1022,33 @@ fn inspect_prints_the_screen_and_the_exit_trailer() -> termlens::Result<()> {
     Ok(())
 }
 
+/// A command line in quotes is one word, and no program has that name (#1024).
+#[test]
+#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
+fn inspect_asks_about_a_quoted_command_line() -> termlens::Result<()> {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut t = termlens::bin!(
+        "termlens",
+        size(200, 12),
+        env("PATH", &path),
+        args(["inspect", "sh -c true"])
+    )?;
+    assert_eq!(t.wait_exit()?.code(), Some(2), "{}", t.screen());
+    let hint = "did you mean `termlens inspect sh -c true`, without the quotes?";
+    assert!(t.screen().contains(hint), "{}", t.screen());
+
+    // No program is called `no-such-program` either, so there is no hint.
+    let mut t = termlens::bin!(
+        "termlens",
+        size(200, 12),
+        env("PATH", &path),
+        args(["inspect", "no-such-program here"])
+    )?;
+    assert_eq!(t.wait_exit()?.code(), Some(2), "{}", t.screen());
+    assert!(!t.screen().contains("did you mean"), "{}", t.screen());
+    Ok(())
+}
+
 /// The `--flag=value` spelling beside the two-argument one, as `diff
 /// --color=` and `render --out=` already have it (#366).
 #[test]

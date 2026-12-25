@@ -241,12 +241,19 @@ const FRAME_TIMING_HISTORY: usize = 512;
 /// application, the same fixture, a p99 that grew.
 ///
 /// It is also, precisely, the span between **our observations** of the two
-/// markers rather than the application's own clock, and the two can differ by
-/// the read latency at either end. A repaint that slept 150ms inside its
+/// markers rather than the application's own clock. Alongside the read
+/// latency at either end, it includes the time termlens spends processing
+/// and drawing what lies between the two markers — which depends on the
+/// build profile, on how much the frame writes, and on how the *test* is
+/// waiting. In a debug build, a 3 KB frame the application writes in
+/// 0.01 ms has measured 0.25 ms while the test sleeps and 1.15 ms while it
+/// is in [`Terminal::wait_stable`]; an 8 KB frame written in 0.02 ms has
+/// measured 2.0 ms and 3.3 ms. A repaint that slept 150ms inside its
 /// update has measured 149.72ms here — the opening bytes reached the reader a
 /// fraction late while the End still arrived 150ms after the application's
-/// flush. So compare spans with a tolerance; an exact expectation is a
-/// statement about scheduling.
+/// flush. So compare spans with a tolerance, and treat a p99 trend as
+/// comparable only within the same build profile and the same way of
+/// waiting; an exact expectation is a statement about scheduling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameTiming {
     index: u64,
@@ -5837,8 +5844,10 @@ impl Terminal {
     /// updates (`BeginSynchronizedUpdate` / `EndSynchronizedUpdate` in
     /// crossterm), the predicate is evaluated only on screens exactly as
     /// they stood when an update ended — never on a torn, half-painted
-    /// frame. This removes the discipline [`wait_until`](Self::wait_until)
-    /// demands (single predicate, wait on the last-painted region; see
+    /// frame. This removes the torn-frame half of the discipline
+    /// [`wait_until`](Self::wait_until) demands (waiting on the last-painted
+    /// region), but not rule 1: keep everything you assert about one instant
+    /// in a single predicate, or on the screen this returns (see
     /// `docs/DESIGN.md` §2).
     ///
     /// Returns the frame that matched. Assert on *that* `Screen` rather
@@ -5889,6 +5898,24 @@ impl Terminal {
     /// One honest limit follows from the retention bound: a burst longer
     /// than 8 frames drops its oldest, so frames beyond that are gone
     /// before any predicate can see them.
+    ///
+    /// # What the predicate is asked
+    ///
+    /// Within one call the predicate is asked **once about each frame**, in
+    /// the order they were drawn, whether the frames arrive in one read or
+    /// in several. It should therefore depend on the frame alone: a
+    /// predicate that counts its questions counts frames. The next call asks
+    /// again, and is offered the frames this one refused, as long as no call
+    /// has returned a frame past them.
+    ///
+    /// The deadline is looked at between looks at the frames, not between
+    /// the questions of one look, and a look asks about every frame there is
+    /// that was not asked about yet. So the predicate can be asked about up
+    /// to 8 frames after the deadline has passed, and a slow one makes the
+    /// call overrun it by that many answers: it should be quick.
+    /// [`wait_frame_for`](Self::wait_frame_for) with [`Duration::ZERO`] is
+    /// one look, and finds a match in any of the frames that are there,
+    /// the newest included.
     ///
     /// ```
     /// # fn main() -> termlens::Result<()> {
@@ -5983,6 +6010,12 @@ impl Terminal {
         // earlier wait was offered did not go unseen (#953).
         let mut offered = self.frames_offered.max(cursor);
         let mut missed = self.frames_missed;
+        // The newest frame the predicate has been asked about in this call.
+        // The cursor cannot say: it moves only to a frame returned, and the
+        // next call must see the frames this one refused. So each look
+        // starts past it, or a frame that arrives apart from the ones
+        // before it asks about them again (#990).
+        let mut asked = cursor;
         let outcome = self.shared.wait_until(deadline, |state| {
             self.exit_watch
                 .tick(&mut self.child, &mut self.exit_status, state);
@@ -6003,10 +6036,13 @@ impl Terminal {
                 // sequence must see them in the order the application drew
                 // them. Frames at or behind the cursor were already handed
                 // to an earlier wait and are not offered twice.
-                let matched = state
-                    .frames
-                    .iter()
-                    .find(|(index, frame)| *index > cursor && predicate(frame));
+                let matched = state.frames.iter().find(|(index, frame)| {
+                    if *index <= cursor.max(asked) {
+                        return false;
+                    }
+                    asked = *index;
+                    predicate(frame)
+                });
                 offered = offered.max(matched.map_or(state.frames_seen, |(index, _)| *index));
                 if let Some((index, frame)) = matched {
                     let found = Ok((*index, frame.clone()));
@@ -7981,12 +8017,23 @@ mod tests {
     use super::{
         cells_between, check_mouse_in_grid, check_size, history_note, paced_until, panic_detail,
         reader_loop, EmuState, Graphics, Monitor, ReadOnly, RecordingState, Responder, Scroll,
-        ScrollChord, Vt100Emulator, PACE_FROM,
+        ScrollChord, TerminalBuilder, Vt100Emulator, PACE_FROM,
     };
     use crate::emu::{Emulator, InputModes, KittyLoad, ModeState, MouseEncoding, Processed, Query};
     use crate::screen::{Cell, RowLog, Style, TermState};
     use crate::{Error, Screen};
     use std::time::{Duration, Instant};
+
+    /// `docs/STABILITY.md` promises these four, so the numbers are written
+    /// out here rather than taken from the constants (#998).
+    #[test]
+    fn the_builder_s_defaults_are_the_promised_ones() {
+        let builder = TerminalBuilder::default();
+        assert_eq!((builder.cols, builder.rows), (80, 24));
+        assert_eq!(builder.timeout, Duration::from_secs(5));
+        assert_eq!(builder.scrollback, 1000);
+        assert!(!builder.env_clear, "the environment is inherited");
+    }
 
     /// An evaluation that cost [`PACE_FROM`] or more puts the next off by as
     /// long again, and one that cost less does not, so an ordinary screen is

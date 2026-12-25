@@ -210,6 +210,23 @@ fn utf8(arg: OsString) -> Result<String, String> {
         .map_err(|arg| format!("{arg:?} is not valid UTF-8; termlens's own arguments must be"))
 }
 
+/// `program`, when it looks like a whole command line that was quoted into one
+/// word: it names no file, and its first word names a program (#1024).
+fn quoted_command(program: &str) -> Option<&str> {
+    let (first, _) = program.trim().split_once(char::is_whitespace)?;
+    let exists = |path: &Path| path.is_file();
+    let with_suffix = format!("{first}{}", std::env::consts::EXE_SUFFIX);
+    let found = if first.contains(std::path::MAIN_SEPARATOR) || first.contains('/') {
+        exists(Path::new(first))
+    } else {
+        std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path)
+                .any(|dir| exists(&dir.join(first)) || exists(&dir.join(&with_suffix)))
+        })
+    };
+    (found && !exists(Path::new(program))).then(|| program.trim())
+}
+
 /// The one-line string every `--version` flag prints.
 fn version() -> String {
     format!("termlens {}\n", env!("CARGO_PKG_VERSION"))
@@ -1935,7 +1952,15 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
 
     let mut t = match builder.spawn(&program) {
         Ok(t) => t,
-        Err(e) => return fail(&e.to_string()),
+        Err(e) => {
+            let mut message = e.to_string();
+            if let Some(words) = program.to_str().and_then(quoted_command) {
+                message.push_str(&format!(
+                    "\ndid you mean `termlens inspect {words}`, without the quotes?"
+                ));
+            }
+            return fail(&message);
+        }
     };
 
     // The screen to stdout, the trailer to stderr (#340): `inspect … > file`

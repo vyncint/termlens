@@ -34,14 +34,38 @@ reads that marker.
   and the `"file"` that the other graphics enums use (#984). It is still
   written as `"File"`, because 0.11.2 to 0.11.16 refuse a whole saved
   screen over the other one.
+- `wait_frame` and `wait_frame_for` ask the predicate once about each frame
+  in a call, where a frame that arrived apart from the ones before it asked
+  about those again: with five frames 30 ms apart, a predicate that counted
+  to three was answered by the second frame, after fifteen questions for
+  five frames. A predicate that counts or keeps state sees different
+  frames than it did, and one that depends on the frame alone is
+  unaffected. A frame a call refused is still offered to the next call. The
+  rustdoc now says the predicate should depend on the frame alone, and that
+  it can be asked about up to eight frames after the deadline, so it should
+  be quick. (#990)
 
 ### Added
 
+- A page that shows how to test a program written in any language, with a
+  Python program as the example. CI follows it. `termlens inspect` also asks
+  whether you meant a command without quotes when you pass a whole command
+  line as one word. (#1024)
 - The documentation now explains what a failed test can disclose in
   logs and artifacts, including text hidden by SGR 8. (#1011)
 
 ### Fixed
 
+- Corrected fourteen documentation inaccuracies and omissions across
+  `README.md`, `skills/termlens/SKILL.md`, `docs/LIMITATIONS.md`,
+  `docs/STABILITY.md`, and the rustdoc of `Screen` and `Terminal`
+  (raw-mode observation, `wait_frame` and rule 1, `bin!` vs.
+  `Terminal::builder()` environment inheritance, `wait_stable` mid-repaint
+  queries, `FrameTiming` measurement factors, `Screen::links()` and
+  `Screen::size()` rustdoc, `insta` `redactions` feature, `unicode-width`
+  and builder defaults in `STABILITY.md`, `unsupported()` with `ratatui`
+  0.30, trailing spaces in `contains`, `HPR`/`VPR`/`DECALN` in
+  `LIMITATIONS.md`, and the `ratatui` 0.29 workaround). (#998)
 - A panic over a wrong argument names the line that made the call, not a
   line inside termlens: `send` and `send_after` with a key that has no
   encoding, `Screen::row_text` with a row off the screen, `rect_text` and
