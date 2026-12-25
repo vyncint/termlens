@@ -195,6 +195,15 @@ to be short.
   [LIMITATIONS.md](LIMITATIONS.md). *Checked by* the `test` matrix and the
   required `windows` leg on every pull request, and `stress.yml` on all
   three before a release.
+- **The builder defaults and `TERMLENS_ARTIFACT_DIR`**: `TerminalBuilder`
+  defaults to an `80x24` terminal, a `5 s` wait timeout, `1,000` rows of
+  scrollback history and the test process's environment with
+  `TERM=xterm-256color` and without `COLUMNS` and `LINES` (`bin!` applies
+  `env_clear()`). When `TERMLENS_ARTIFACT_DIR` is set to a
+  directory, failed waits and failed writes record their screens there.
+  *Checked by* `the_builder_s_defaults_are_the_promised_ones` in
+  `crates/termlens/src/terminal.rs`, and by `basic.rs` and `artifact.rs` in
+  `crates/termlens/tests/`.
 - **The MSRV policy**: `rust-version` in `Cargo.toml` is real for every
   supported feature configuration, and a bump is a minor release. *Checked
   by* the `msrv` job, which compiles the workspace, `-p termlens
@@ -203,7 +212,7 @@ to be short.
 
 ### Third-party boundaries, named as such
 
-Three things follow a dependency's versioning rather than termlens's, and
+Four things follow a dependency's versioning rather than termlens's, and
 nothing else is delegated:
 
 - the `termlens::insta` re-export and what `assert_screen_snapshot!`
@@ -212,7 +221,11 @@ nothing else is delegated:
   `find_all_matches`, `mask_matches`, `wait_until_matches` and
   `wait_until_matches_for` follows **`regex`**'s major version;
 - the `Serialize`/`Deserialize` impls follow **`serde`** 1.x. The JSON
-  *shape* does not: it is termlens's, format-numbered above.
+  *shape* does not: it is termlens's, format-numbered above;
+- character display widths follow **`unicode-width`** in the version
+  resolved by the consumer's lockfile (for example, 1,029 characters
+  changed width between `unicode-width` 0.2.2 and 0.2.3, so a `cargo
+  update` can change a saved snapshot without a new termlens release).
 
 ### Not promised
 

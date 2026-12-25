@@ -241,12 +241,19 @@ const FRAME_TIMING_HISTORY: usize = 512;
 /// application, the same fixture, a p99 that grew.
 ///
 /// It is also, precisely, the span between **our observations** of the two
-/// markers rather than the application's own clock, and the two can differ by
-/// the read latency at either end. A repaint that slept 150ms inside its
+/// markers rather than the application's own clock. Alongside the read
+/// latency at either end, it includes the time termlens spends processing
+/// and drawing what lies between the two markers — which depends on the
+/// build profile, on how much the frame writes, and on how the *test* is
+/// waiting. In a debug build, a 3 KB frame the application writes in
+/// 0.01 ms has measured 0.25 ms while the test sleeps and 1.15 ms while it
+/// is in [`Terminal::wait_stable`]; an 8 KB frame written in 0.02 ms has
+/// measured 2.0 ms and 3.3 ms. A repaint that slept 150ms inside its
 /// update has measured 149.72ms here — the opening bytes reached the reader a
 /// fraction late while the End still arrived 150ms after the application's
-/// flush. So compare spans with a tolerance; an exact expectation is a
-/// statement about scheduling.
+/// flush. So compare spans with a tolerance, and treat a p99 trend as
+/// comparable only within the same build profile and the same way of
+/// waiting; an exact expectation is a statement about scheduling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameTiming {
     index: u64,
@@ -5837,8 +5844,10 @@ impl Terminal {
     /// updates (`BeginSynchronizedUpdate` / `EndSynchronizedUpdate` in
     /// crossterm), the predicate is evaluated only on screens exactly as
     /// they stood when an update ended — never on a torn, half-painted
-    /// frame. This removes the discipline [`wait_until`](Self::wait_until)
-    /// demands (single predicate, wait on the last-painted region; see
+    /// frame. This removes the torn-frame half of the discipline
+    /// [`wait_until`](Self::wait_until) demands (waiting on the last-painted
+    /// region), but not rule 1: keep everything you assert about one instant
+    /// in a single predicate, or on the screen this returns (see
     /// `docs/DESIGN.md` §2).
     ///
     /// Returns the frame that matched. Assert on *that* `Screen` rather
@@ -8008,12 +8017,23 @@ mod tests {
     use super::{
         cells_between, check_mouse_in_grid, check_size, history_note, paced_until, panic_detail,
         reader_loop, EmuState, Graphics, Monitor, ReadOnly, RecordingState, Responder, Scroll,
-        ScrollChord, Vt100Emulator, PACE_FROM,
+        ScrollChord, TerminalBuilder, Vt100Emulator, PACE_FROM,
     };
     use crate::emu::{Emulator, InputModes, KittyLoad, ModeState, MouseEncoding, Processed, Query};
     use crate::screen::{Cell, RowLog, Style, TermState};
     use crate::{Error, Screen};
     use std::time::{Duration, Instant};
+
+    /// `docs/STABILITY.md` promises these four, so the numbers are written
+    /// out here rather than taken from the constants (#998).
+    #[test]
+    fn the_builder_s_defaults_are_the_promised_ones() {
+        let builder = TerminalBuilder::default();
+        assert_eq!((builder.cols, builder.rows), (80, 24));
+        assert_eq!(builder.timeout, Duration::from_secs(5));
+        assert_eq!(builder.scrollback, 1000);
+        assert!(!builder.env_clear, "the environment is inherited");
+    }
 
     /// An evaluation that cost [`PACE_FROM`] or more puts the next off by as
     /// long again, and one that cost less does not, so an ordinary screen is

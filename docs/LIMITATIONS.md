@@ -116,7 +116,9 @@ fresh random token for each run.
   that left it on. A character that wraps pushes the next row right as
   well, as xterm does. One exception: the characters REP (`CSI n b`)
   repeats overwrite the row even in insert mode, where xterm inserts them.
-  Other ANSI modes the backend drops (`LNM` and the rest) are not
+  Other ANSI modes the backend drops (`LNM` and the rest) and cursor or
+  screen-fill sequences it does not carry out — including `HPR` (`CSI a`),
+  `VPR` (`CSI e`) and `DECALN` (`ESC # 8`) — are not
   modelled — and *say so*: `Screen::unsupported()` lists every sequence the emulator did
   not implement, in the form `^[[20h`, so a test can tell a
   plausible-looking wrong grid from a right one. An `OSC` is listed by the
@@ -273,7 +275,9 @@ fresh random token for each run.
     or a plain screen of 300x100 every 20 ms or of 300x200 every 40 ms. A
     release build settles on all of these.
   - Nor does one repainted in pieces with 2 ms or more between them, or
-    with a question in the middle whose answer the application waits for,
+    with a terminal query in the middle when 0.2 ms (release build) or 1 ms
+    (debug build) pass between the query and the rest of the repaint — the
+    application does not need to wait for the answer —
     where what a piece leaves differs from the whole, the cursor's place
     included.
   - Nor does one whose application begins its next DEC 2026 update before
