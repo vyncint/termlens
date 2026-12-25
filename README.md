@@ -69,9 +69,10 @@ The last line is needed once: `cargo insta` shows snapshots and accepts them.
 >     ... which satisfies dependency `unicode-width = "=0.2.0"` of package `ratatui v0.29.0`
 > ```
 >
-> `ratatui` 0.28 and 0.30 are unaffected. On 0.29, keep the tests in a separate
-> package beside the application with an empty `[workspace]` so it gets its own
-> lockfile ([#987](https://github.com/vyncint/termlens/issues/987)):
+> The line stays in `Cargo.toml`, so take it out again. `ratatui` 0.28 and 0.30
+> are unaffected. On 0.29, keep the tests in a separate package beside the
+> application with an empty `[workspace]` so it gets its own lockfile
+> ([#987](https://github.com/vyncint/termlens/issues/987)):
 >
 > ```toml
 > # e2e/Cargo.toml

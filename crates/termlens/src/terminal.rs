@@ -5847,8 +5847,8 @@ impl Terminal {
     /// frame. This removes the torn-frame half of the discipline
     /// [`wait_until`](Self::wait_until) demands (waiting on the last-painted
     /// region), but not rule 1: keep everything you assert about one instant
-    /// in a single predicate and on the returned screen (see `docs/DESIGN.md`
-    /// §2).
+    /// in a single predicate, or on the screen this returns (see
+    /// `docs/DESIGN.md` §2).
     ///
     /// Returns the frame that matched. Assert on *that* `Screen` rather
     /// than calling [`screen`](Self::screen) afterwards: the live grid can
@@ -8017,12 +8017,23 @@ mod tests {
     use super::{
         cells_between, check_mouse_in_grid, check_size, history_note, paced_until, panic_detail,
         reader_loop, EmuState, Graphics, Monitor, ReadOnly, RecordingState, Responder, Scroll,
-        ScrollChord, Vt100Emulator, PACE_FROM,
+        ScrollChord, TerminalBuilder, Vt100Emulator, PACE_FROM,
     };
     use crate::emu::{Emulator, InputModes, KittyLoad, ModeState, MouseEncoding, Processed, Query};
     use crate::screen::{Cell, RowLog, Style, TermState};
     use crate::{Error, Screen};
     use std::time::{Duration, Instant};
+
+    /// `docs/STABILITY.md` promises these four, so the numbers are written
+    /// out here rather than taken from the constants (#998).
+    #[test]
+    fn the_builder_s_defaults_are_the_promised_ones() {
+        let builder = TerminalBuilder::default();
+        assert_eq!((builder.cols, builder.rows), (80, 24));
+        assert_eq!(builder.timeout, Duration::from_secs(5));
+        assert_eq!(builder.scrollback, 1000);
+        assert!(!builder.env_clear, "the environment is inherited");
+    }
 
     /// An evaluation that cost [`PACE_FROM`] or more puts the next off by as
     /// long again, and one that cost less does not, so an ordinary screen is

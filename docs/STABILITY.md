@@ -197,11 +197,13 @@ to be short.
   three before a release.
 - **The builder defaults and `TERMLENS_ARTIFACT_DIR`**: `TerminalBuilder`
   defaults to an `80x24` terminal, a `5 s` wait timeout, `1,000` rows of
-  scrollback history and an inherited environment (`bin!` overrides the last
-  by applying `env_clear()`). When `TERMLENS_ARTIFACT_DIR` is set to a
+  scrollback history and the test process's environment with
+  `TERM=xterm-256color` and without `COLUMNS` and `LINES` (`bin!` applies
+  `env_clear()`). When `TERMLENS_ARTIFACT_DIR` is set to a
   directory, failed waits and failed writes record their screens there.
-  *Checked by* the crate's own builder and artifact tests
-  (`crates/termlens/tests/` and `crates/termlens/src/error.rs`).
+  *Checked by* `the_builder_s_defaults_are_the_promised_ones` in
+  `crates/termlens/src/terminal.rs`, and by `basic.rs` and `artifact.rs` in
+  `crates/termlens/tests/`.
 - **The MSRV policy**: `rust-version` in `Cargo.toml` is real for every
   supported feature configuration, and a bump is a minor release. *Checked
   by* the `msrv` job, which compiles the workspace, `-p termlens
