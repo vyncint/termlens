@@ -360,9 +360,10 @@ let bitmap = image.decode().expect("the payload decodes"); // DecodeError: no `?
 assert_eq!(bitmap.pixel(9, 9), Some([0x39, 0xd3, 0x53, 0xff]));
 ```
 
-**Scrollback is retained** (1,000 rows, or as many as `scrollback(rows)`
-says; text only unless `scrollback_styles(true)`), so pagers and log views
-that hand finished output back to the terminal stay testable.
+**Scrollback is retained** (1,000 rows by default, or as many as
+`scrollback(rows)` says; text only unless `scrollback_styles(true)`), so
+pagers and log views that hand finished output back to the terminal stay
+testable.
 
 ## Command line and CI
 
@@ -490,8 +491,9 @@ The short list; the full one, with the reason behind each entry, is
 - Terminal dimensions are 2–1000 cells per axis.
 - `wait_frame` needs the application to bracket repaints in DEC 2026
   synchronized updates; the last 8 completed frames are retained.
-- Scrollback is bounded (1,000 rows, or as many as `scrollback(rows)` says),
-  text-only unless asked, and **not reflowed** on resize.
+- Scrollback is bounded (1,000 rows by default, or as many as
+  `scrollback(rows)` says), text-only unless asked, and **not reflowed** on
+  resize.
 - Graphics are captured and decodable, never composited onto the grid;
   PNG payloads are reported as unsupported rather than decoded.
 - Hyperlinks are recorded as spans, not attributed to cells.
@@ -520,6 +522,7 @@ Other agents take the same file — a Cursor rule, or a reference from
 | | |
 | --- | --- |
 | [docs/ANY-LANGUAGE.md](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md) | test a program in any language: Python, Go, C or anything else |
+| [docs/CHEATSHEET.md](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) | keys, coordinates, colours, environment variables and defaults on one page |
 | [docs/DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md) | the four layers, wait semantics and the three rules, the snapshot text format, why the emulator is where it is |
 | [docs/STABILITY.md](https://github.com/vyncint/termlens/blob/main/docs/STABILITY.md) | what 1.0 means, and what the promise covers |
 | [docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md) | everything termlens does not model or claim, with reasons |
