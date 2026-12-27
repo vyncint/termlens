@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use termlens::{Color, Error, Key, Scroll, Terminal};
+#[cfg(unix)]
+use termlens::Scroll;
+use termlens::{Color, Error, Key, Terminal};
 
 mod common;
 use common as util;
