@@ -300,11 +300,12 @@ fn cheatsheet_environment_table() -> termlens::Result<()> {
     )?;
     t.wait_until(|s| s.contains("DONE"))?;
     let screen = t.screen();
-    assert!(screen.contains("TERM=xterm-256color"), "{screen}");
-    assert!(screen.contains("COLUMNS=unset"), "{screen}");
-    assert!(screen.contains("LINES=unset"), "{screen}");
-    assert!(screen.contains("NO_COLOR=1"), "{screen}");
-    assert!(!screen.contains("PATH=unset"), "{screen}");
+    let full = screen.full_text();
+    assert!(full.contains("TERM=xterm-256color"), "{full}");
+    assert!(full.contains("COLUMNS=unset"), "{full}");
+    assert!(full.contains("LINES=unset"), "{full}");
+    assert!(full.contains("NO_COLOR=1"), "{full}");
+    assert!(!full.contains("PATH=unset"), "{full}");
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
 
