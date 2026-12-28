@@ -105,6 +105,10 @@
 //! `CARGO_BIN_EXE_<name>` under the harness defaults — a fixed grid, a
 //! cleared environment, a deadline — with builder calls after the name to
 //! override any of them.
+//!
+//! For keys, coordinate orders, colour numbers, environment variables and
+//! defaults on one page, see the
+//! [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md).
 
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
