@@ -32,6 +32,12 @@ reads that marker.
 
 ### Added
 
+- The README answers "which wait?" with a picture and a time line, states the
+  three rules for race-free waits itself, and shows what to do with a screen
+  that never stands still, a message that is visible only for a short time,
+  and a picture of such a moment. The README, the rustdoc of `wait_until` and
+  DESIGN §2 now name the same calls for the third rule, `snapshot_after` and
+  `assert_screen_snapshot!`, where the rustdoc said `wait_idle`. (#1020)
 - A cheat sheet (`docs/CHEATSHEET.md`) covering keys, coordinate orders,
   colour numbers, environment variables and defaults on one page, backed by
   integration tests and linked from `README.md`, `docs.rs` and `SKILL.md`. (#1022)

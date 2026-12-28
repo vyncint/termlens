@@ -5622,15 +5622,17 @@ impl Terminal {
     /// 2. **Wait on the last thing your app paints** (the rightmost text
     ///    of the bottom row, the cursor's resting position) before
     ///    snapshotting a whole screen — not on a line drawn midway.
-    /// 3. **Settle before whole-screen snapshots**: a snapshot asserts on
-    ///    cells no predicate named, so [`wait_idle`](Self::wait_idle)
-    ///    first. This is also what keeps such a snapshot from being torn:
-    ///    a predicate here can become true *inside* a repaint, and
-    ///    [`screen`](Self::screen) taken at that moment is half-painted —
-    ///    including for an application that brackets every repaint
-    ///    correctly. `wait_idle` will not declare idleness while an update
-    ///    is open. [`snapshot_after`](Self::snapshot_after) is all three
-    ///    as one call: the predicate, then a settle, then the screen.
+    /// 3. **Let the screen come to rest before you compare all of it**: a
+    ///    snapshot asserts on cells no predicate named, so take it with
+    ///    [`snapshot_after`](Self::snapshot_after) or
+    ///    `assert_screen_snapshot!`, which wait for the predicate, then for
+    ///    100 ms without a change, and use that screen. This is also what
+    ///    keeps such a snapshot from being torn: a predicate here can become
+    ///    true *inside* a repaint, and [`screen`](Self::screen) taken at that
+    ///    moment is half-painted — including for an application that brackets
+    ///    every repaint correctly. `snapshot_after` judges the picture a
+    ///    terminal shows, which inside an open update is the one from before
+    ///    it. It is all three rules as one call.
     ///
     /// An application that emits DEC 2026 synchronized updates needs no
     /// settling: [`wait_frame`](Self::wait_frame) sees only complete frames

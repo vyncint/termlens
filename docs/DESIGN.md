@@ -832,13 +832,15 @@ the PTY. Three rules make such waits deterministic:
    cannot tell you. Waiting on an early marker and snapshotting is a
    race at chunk boundaries; the stress workflow found exactly that in
    our own suite.
-3. **Settle before whole-screen snapshots.** A snapshot asserts on cells
-   the test never named, so no targeted predicate can cover it; call
-   `wait_idle` first — or `wait_stable`, which an application's bells and
-   no-op repaints cannot keep from settling. That is a heuristic (silence
-   ≠ proof of a finished render — see above), and it is the honest tool
-   for the job. `snapshot_after(pred)` is all three as one call: the
-   predicate, the settle, and the screen it settled on.
+3. **Let the screen come to rest before you compare all of it.** A snapshot
+   asserts on cells the test never named, so no targeted predicate can cover
+   it; take it with `snapshot_after(pred)` or `assert_screen_snapshot!`,
+   which wait for the predicate, then for 100 ms without a change, and use
+   the screen that held still (`wait_stable` is that settle on its own).
+   Stillness is a heuristic (silence ≠ proof of a finished render — see
+   above), and it is the honest tool for the job. `snapshot_after(pred)` is
+   all three rules as one call: the predicate, the settle, and the screen it
+   settled on.
 
 **A note on `wait_frame`: it removes the torn-frame race, and the predicate
 still has to say what you mean.**

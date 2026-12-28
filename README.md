@@ -250,6 +250,32 @@ PTYs are asynchronous. No wait in termlens is a sleep: each one returns what
 you asked for as soon as it is there. Otherwise it fails with an error that
 carries the screen, at the deadline or as soon as the program has ended.
 
+**Which wait?** Start from what you want to check:
+
+```mermaid
+flowchart TD
+  q{"What do you want<br/>to check?"}
+  q -->|"one fact: a text,<br/>a colour, the cursor"| until["wait_until(…)"]
+  q -->|"the whole picture"| still{"Does the screen<br/>stand still?"}
+  still -->|"yes"| after["snapshot_after(…)<br/>or assert_screen_snapshot!"]
+  still -->|"no: a spinner,<br/>a fast clock"| mask["wait_until(…),<br/>then mask what moves"]
+  q -->|"that it redraws<br/>after a resize"| resize["resize_and_wait(…)"]
+  q -->|"that it ended"| exit["wait_exit()"]
+```
+
+The choice matters because a program draws a screen piece by piece. Here one
+draws three lines, 40 ms apart:
+
+```text
+time      0 ms          40 ms         80 ms                    180 ms
+program   draws title   draws list    draws status             (nothing more)
+          |                           |                        |
+          |                           |                        +- snapshot_after(title): all three lines,
+          |                           |                           because nothing changed for 100 ms
+          |                           +- wait_until(status): all three lines
+          +- wait_until(title): only the title. A snapshot now is half a picture.
+```
+
 | Call | Resolves when | Reach for it when |
 | --- | --- | --- |
 | `wait_until(pred)` | `pred(&screen)` is true — re-checked on every chunk of output | content appears; the default |
@@ -276,9 +302,63 @@ child that has exited, is an error carrying the screen rather than a hang.
 On Linux and macOS a wait that times out also says how many bytes of input
 the application left unread, when it left any; past the 4 KiB the Linux
 line discipline's read buffer holds, it says "at least" that many.
-The three rules for race-free waits — one predicate per instant, wait on
-the last thing painted, settle before whole-screen snapshots — are
-[docs/DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md) §2.
+Three rules keep a test from being flaky:
+
+1. **Ask for everything about one moment in one wait.**
+   `wait_until(|s| s.contains("NORMAL") && s.contains("1/10"))`, and not a
+   wait followed by an `assert!`.
+2. **Wait for what is drawn last,** usually the status line at the bottom.
+3. **Let the screen come to rest before you compare all of it.**
+   `snapshot_after(pred)` and `assert_screen_snapshot!` do that for you: they
+   wait until nothing has changed for 100 ms, and use that screen.
+   `snapshot_after` is all three rules in one call.
+
+### When the screen does not stand still
+
+**A spinner or a fast clock** never leaves 100 ms of rest, so
+`snapshot_after` ends in a timeout. Wait for what you need, keep the screen
+on which the condition was true, and mask what moves:
+
+```rust
+let mut seen = None;
+t.wait_until(|s| {
+    let ready = s.contains("tick ") && s.contains("q quits");
+    if ready {
+        seen = Some(s.clone());
+    }
+    ready
+})?;
+let screen = seen.expect("the wait returned");
+let (row, col) = screen.find("tick ").expect("the clock");
+// Columns first, then rows. Masked cells become blanks.
+let screen = screen.mask_rect(col + 5..col + 11, row..row + 1);
+termlens::assert_screen_snapshot!(&screen);
+```
+
+**Something that is visible only for a short time,** like "Saving…":
+`wait_until` sees it as long as the program pauses after drawing it. A text
+that is overwritten at once can be missed.
+
+```rust
+t.wait_until(|s| s.contains("Saving"))?;
+```
+
+**A picture of such a moment:** `snapshot_after`, and the macro built on it,
+ask for 100 ms of rest. Where the moment has a spinner, or is shorter than
+that, they return a later screen, without a hint. Keep the screen that the
+condition saw:
+
+```rust
+let mut saving = None;
+t.wait_until(|s| {
+    let shown = s.contains("Saving");
+    if shown {
+        saving = Some(s.clone());
+    }
+    shown
+})?;
+termlens::assert_screen_snapshot!(&saving.expect("the wait returned"));
+```
 
 On a large screen, `wait_stable` and its siblings have limits in a debug
 build that a release build does not — a repaint that keeps the reader
@@ -302,7 +382,9 @@ the project's own code stays unoptimized.
 
 A clock in the title bar or a PID in the status line would break a snapshot
 on every run, and a text filter over the rendering shifts every column after
-it. Mask the **grid** instead — width, styles and cursor stay put:
+it. Mask the **grid** instead — width, styles and cursor stay put. The recipe
+below needs a screen that stands still for 100 ms; for one that does not, see
+[When the screen does not stand still](#when-the-screen-does-not-stand-still).
 
 ```rust
 let s = t.snapshot_after(|s| s.contains("Ready"))?;
