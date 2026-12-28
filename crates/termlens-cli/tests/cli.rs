@@ -1,8 +1,32 @@
 //! The CLI driven the way its users' programs are: through a PTY, by
 //! termlens (#255). `diff` and `render` read the saved screens under
-//! `tests/data`; `inspect` runs a shell.
+//! `tests/data`; `inspect` runs the `emit` fixture.
 
 use termlens::{Color, Screen};
+
+/// The helpers of the library's suite, for its `emit` fixture: the program
+/// under inspection here, so that no test needs a shell (#979).
+#[path = "../../termlens/tests/common/mod.rs"]
+mod common;
+
+/// The path of the `emit` fixture, built if need be.
+fn emit() -> String {
+    let path = common::fixture_bin("emit").into_os_string();
+    path.into_string().expect("utf-8 path")
+}
+
+/// Whether `shown`, a directory as the inspected program printed it, is
+/// `dir`. The two can be spelt differently: /tmp on macOS is a link to
+/// /private/tmp, and Windows has a short and a verbatim form of a path.
+fn same_directory(shown: &str, dir: &std::path::Path) -> bool {
+    match (
+        std::fs::canonicalize(shown.trim()),
+        std::fs::canonicalize(dir),
+    ) {
+        (Ok(shown), Ok(dir)) => shown == dir,
+        _ => false,
+    }
+}
 
 fn data(name: &str) -> String {
     format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))
@@ -980,24 +1004,18 @@ fn render_and_diff_refuse_json_that_is_not_utf8_in_the_old_words() {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_prints_the_screen_and_the_exit_trailer() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
+    let emit = emit();
     let mut t = termlens::bin!(
         "termlens",
-        env("PATH", &path),
-        args(["inspect", "--size", "20x3", "sh", "-c", "printf 'hi there'"])
+        args(["inspect", "--size", "20x3", &emit, "hi there"])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(0), "{}", t.screen());
     let s = t.screen();
     assert!(s.contains("size: 20x3") && s.contains("hi there"), "{s}");
     assert!(s.contains("--- exited: exit code 0 ---"), "{s}");
 
-    let mut t = termlens::bin!(
-        "termlens",
-        env("PATH", &path),
-        args(["inspect", "--size", "12", "sh"])
-    )?;
+    let mut t = termlens::bin!("termlens", args(["inspect", "--size", "12", "sh"]))?;
     assert_eq!(t.wait_exit()?.code(), Some(2));
     assert!(
         t.screen().contains("expected e.g. 120x40"),
@@ -1007,11 +1025,7 @@ fn inspect_prints_the_screen_and_the_exit_trailer() -> termlens::Result<()> {
 
     // The `=` spelling reaches the same parse, so it keeps the same
     // diagnostic, naming the flag the user typed and not the whole token.
-    let mut t = termlens::bin!(
-        "termlens",
-        env("PATH", &path),
-        args(["inspect", "--size=12", "sh"])
-    )?;
+    let mut t = termlens::bin!("termlens", args(["inspect", "--size=12", "sh"]))?;
     assert_eq!(t.wait_exit()?.code(), Some(2));
     assert!(
         t.screen()
@@ -1024,24 +1038,28 @@ fn inspect_prints_the_screen_and_the_exit_trailer() -> termlens::Result<()> {
 
 /// A command line in quotes is one word, and no program has that name (#1024).
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_asks_about_a_quoted_command_line() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
+    // The hint is given when the first word is a program on PATH.
+    let emit = common::fixture_bin("emit");
+    let path = emit.parent().expect("a directory");
+    let path = path.to_str().expect("utf-8 path");
+    let name = format!("emit{}", std::env::consts::EXE_SUFFIX);
+    let quoted = format!("{name} --exit 0");
     let mut t = termlens::bin!(
         "termlens",
         size(200, 12),
-        env("PATH", &path),
-        args(["inspect", "sh -c true"])
+        env("PATH", path),
+        args(["inspect", &quoted])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(2), "{}", t.screen());
-    let hint = "did you mean `termlens inspect sh -c true`, without the quotes?";
-    assert!(t.screen().contains(hint), "{}", t.screen());
+    let hint = format!("did you mean `termlens inspect {quoted}`, without the quotes?");
+    assert!(t.screen().contains(&hint), "{}", t.screen());
 
     // No program is called `no-such-program` either, so there is no hint.
     let mut t = termlens::bin!(
         "termlens",
         size(200, 12),
-        env("PATH", &path),
+        env("PATH", path),
         args(["inspect", "no-such-program here"])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(2), "{}", t.screen());
@@ -1052,20 +1070,17 @@ fn inspect_asks_about_a_quoted_command_line() -> termlens::Result<()> {
 /// The `--flag=value` spelling beside the two-argument one, as `diff
 /// --color=` and `render --out=` already have it (#366).
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_accepts_the_flag_equals_value_spelling() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
+    let emit = emit();
     let mut t = termlens::bin!(
         "termlens",
-        env("PATH", &path),
         args([
             "inspect",
             "--size=60x3",
             "--timeout=5",
             "--idle=100",
-            "sh",
-            "-c",
-            "printf 'hi there'"
+            &emit,
+            "hi there"
         ])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(0), "{}", t.screen());
@@ -1098,36 +1113,36 @@ fn inspect_refuses_a_value_on_a_flag_that_takes_none() -> termlens::Result<()> {
 /// `--env=KEY=VALUE` splits on the *first* `=` only, and `--cwd=PATH` runs
 /// the program where it says, exactly as their two-argument forms do (#366).
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_env_equals_splits_on_the_first_equals() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
-    // A directory made here, so the assertion is not about /tmp's own name
-    // on a platform that symlinks it (macOS: /tmp -> /private/tmp).
+    let emit = emit();
     let dir = std::env::temp_dir().join(format!("termlens-eq-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
-    let real = std::fs::canonicalize(&dir)?;
     // Wide enough that the path is one row, as in the two-argument test.
     let cwd = format!("--cwd={}", dir.display());
     let mut t = termlens::bin!(
         "termlens",
-        env("PATH", &path),
         args([
             "inspect",
             "--size=200x3",
             &cwd,
             "--env=A=b=c",
-            "sh",
-            "-c",
-            "echo \"[$A] $(pwd)\""
+            &emit,
+            "[",
+            "--env",
+            "A",
+            "] ",
+            "--cwd"
         ])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(0), "{}", t.screen());
     let s = t.screen();
     assert!(s.contains("[b=c]"), "the value keeps its second `=`: {s}");
+    let text = s.text();
+    let shown = text.lines().find_map(|row| row.split_once("[b=c] "));
     assert!(
-        s.contains(real.to_str().expect("utf-8 path")),
+        shown.is_some_and(|(_, shown)| same_directory(shown, &dir)),
         "the program ran in {}: {s}",
-        real.display()
+        dir.display()
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -1226,12 +1241,11 @@ fn subcommand_version_prints_same_string_as_top_level() -> termlens::Result<()> 
 /// through one, both streams land on the same screen and the split is
 /// invisible.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_stdout_is_a_saved_screen_and_the_trailer_is_on_stderr() -> termlens::Result<()> {
     use std::process::Command;
     let bin = env!("CARGO_BIN_EXE_termlens");
     let out = Command::new(bin)
-        .args(["inspect", "--size", "20x3", "sh", "-c", "printf 'hi there'"])
+        .args(["inspect", "--size", "20x3", &emit(), "hi there"])
         .output()?;
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8(out.stdout).expect("utf-8");
@@ -1395,37 +1409,24 @@ fn inspect_double_dash_ends_the_options() {
 
     // And the everyday case: a program after `--` runs.
     let echo = Command::new(bin)
-        .args(["inspect", "--size", "20x2", "--", "sh", "-c", "printf hi"])
+        .args(["inspect", "--size", "20x2", "--", &emit(), "hi"])
         .output()
         .expect("termlens runs");
-    #[cfg(not(windows))]
-    {
-        assert_eq!(echo.status.code(), Some(0), "{echo:?}");
-        let screen = Screen::parse(&String::from_utf8_lossy(&echo.stdout)).expect("a saved screen");
-        assert_eq!(screen.find("hi"), Some((0, 0)), "{}", screen.text());
-    }
-    #[cfg(windows)]
-    let _ = echo; // no POSIX shell to run; the two refusals above are the contract
+    assert_eq!(echo.status.code(), Some(0), "{echo:?}");
+    let screen = Screen::parse(&String::from_utf8_lossy(&echo.stdout)).expect("a saved screen");
+    assert_eq!(screen.find("hi"), Some((0, 0)), "{}", screen.text());
 }
 
 /// `inspect --ansi > file` is still a saved screen (#478). `--ansi` paints
 /// on a terminal; a pipe writes `with_styles` so `render` and `diff` read
 /// the file back, including the colour the flag was asked to keep.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_ansi_redirect_is_a_saved_screen() -> termlens::Result<()> {
     use std::process::Command;
     let bin = env!("CARGO_BIN_EXE_termlens");
     let out = Command::new(bin)
-        .args([
-            "inspect",
-            "--size",
-            "30x3",
-            "--ansi",
-            "sh",
-            "-c",
-            r#"printf '\033[1;31mred\033[0m'"#,
-        ])
+        .args(["inspect", "--size", "30x3", "--ansi", &emit()])
+        .args(["--csi", "1;31m", "red", "--csi", "0m"])
         .output()?;
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8(out.stdout).expect("utf-8");
@@ -1469,20 +1470,12 @@ fn inspect_ansi_redirect_is_a_saved_screen() -> termlens::Result<()> {
 /// sees it rather than a `styles:` block. Through a PTY, stdout *is* a
 /// terminal, and the outer emulator consumes the SGR — the cell is red.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_ansi_paints_on_a_terminal() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
+    let emit = emit();
     let mut t = termlens::bin!(
         "termlens",
-        env("PATH", &path),
         args([
-            "inspect",
-            "--size",
-            "30x3",
-            "--ansi",
-            "sh",
-            "-c",
-            r#"printf '\033[1;31mred\033[0m'"#
+            "inspect", "--size", "30x3", "--ansi", &emit, "--csi", "1;31m", "red", "--csi", "0m"
         ])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(0), "{}", t.screen());
@@ -1515,20 +1508,11 @@ fn inspect_ansi_paints_on_a_terminal() -> termlens::Result<()> {
 /// here would notice the difference, because every other test in this file
 /// reads `inspect` through a pipe.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_on_a_terminal_stays_plain() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
+    let emit = emit();
     let mut t = termlens::bin!(
         "termlens",
-        env("PATH", &path),
-        args([
-            "inspect",
-            "--size",
-            "30x3",
-            "sh",
-            "-c",
-            r#"printf '\033[1;31mred\033[0m'"#
-        ])
+        args(["inspect", "--size", "30x3", &emit, "--csi", "1;31m", "red", "--csi", "0m"])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(0), "{}", t.screen());
     let s = t.screen();
@@ -1546,20 +1530,14 @@ fn inspect_on_a_terminal_stays_plain() -> termlens::Result<()> {
 /// and the file still round-trips through `render` — including one a
 /// 0.10 inspect saved, trailer on stdout.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_redirect_keeps_styles_so_diff_sees_a_colour_change() -> termlens::Result<()> {
     use std::process::Command;
     let bin = env!("CARGO_BIN_EXE_termlens");
+    let emit = emit();
     let inspect = |sgr: &str| {
         Command::new(bin)
-            .args([
-                "inspect",
-                "--size",
-                "20x2",
-                "sh",
-                "-c",
-                &format!(r#"printf '\033[{sgr}mred\033[0m'"#),
-            ])
+            .args(["inspect", "--size", "20x2", &emit])
+            .args(["--csi", &format!("{sgr}m"), "red", "--csi", "0m"])
             .output()
             .expect("inspect ran")
     };
@@ -2648,14 +2626,10 @@ fn render_refuses_a_second_format_or_a_second_out() -> termlens::Result<()> {
 /// `TerminalBuilder::current_dir` had no way through to the command line
 /// (#312).
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_runs_the_program_where_cwd_says() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
-    // A directory made here, so the assertion is not about /tmp's own name
-    // on a platform that symlinks it (macOS: /tmp -> /private/tmp).
+    let emit = emit();
     let dir = std::env::temp_dir().join(format!("termlens-cwd-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
-    let real = std::fs::canonicalize(&dir)?;
     // Wide enough that the path is one row. At 60 columns this went red on
     // the macOS leg and nowhere else: the temp directory there is
     // `/private/var/folders/36/tjdph2t965j8snz9_vkdnw0r0000gn/T/…`, which
@@ -2663,24 +2637,25 @@ fn inspect_runs_the_program_where_cwd_says() -> termlens::Result<()> {
     // about --cwd.
     let mut t = termlens::bin!(
         "termlens",
-        env("PATH", &path),
         args([
             "inspect",
             "--size",
             "200x3",
             "--cwd",
             dir.to_str().expect("utf-8 path"),
-            "sh",
-            "-c",
-            "pwd"
+            &emit,
+            "in: ",
+            "--cwd"
         ])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(0), "{}", t.screen());
     let s = t.screen();
+    let text = s.text();
+    let shown = text.lines().find_map(|row| row.split_once("in: "));
     assert!(
-        s.contains(real.to_str().expect("utf-8 path")),
+        shown.is_some_and(|(_, shown)| same_directory(shown, &dir)),
         "the program ran in {}: {s}",
-        real.display()
+        dir.display()
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -2721,9 +2696,14 @@ fn inspect_refuses_a_cwd_that_is_not_a_directory() -> termlens::Result<()> {
 /// no PATH either when there is none to inherit, so it is refused the same
 /// way; each of the two remedies then runs the program.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_without_path_names_what_the_cli_user_can_do() {
     use std::process::Command;
+    let emit = common::fixture_bin("emit");
+    let dir = emit.parent().expect("a directory");
+    let dir = dir.to_str().expect("utf-8 path");
+    let absolute = emit.to_str().expect("utf-8 path");
+    let name = format!("emit{}", std::env::consts::EXE_SUFFIX);
+    let name = name.as_str();
     let inspect = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_termlens"))
             .env_remove("PATH")
@@ -2733,15 +2713,17 @@ fn inspect_without_path_names_what_the_cli_user_can_do() {
             .expect("termlens runs")
     };
     for args in [
-        &["sh", "-c", "true"][..],
-        &["--inherit-env", "sh", "-c", "true"],
+        &[name, "--exit", "0"][..],
+        &["--inherit-env", name, "--exit", "0"],
     ] {
         let out = inspect(args);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(stderr.lines().count(), 1, "{args:?}: one line: {stderr}");
         assert!(
-            stderr.starts_with("termlens: `sh` is a bare program name and there is no PATH"),
+            stderr.starts_with(&format!(
+                "termlens: `{name}` is a bare program name and there is no PATH"
+            )),
             "{args:?}: {stderr}"
         );
         assert!(
@@ -2753,13 +2735,11 @@ fn inspect_without_path_names_what_the_cli_user_can_do() {
             "{args:?}: not the builder's advice: {stderr}"
         );
     }
-    let sh = ["/bin/sh", "/usr/bin/sh"]
-        .into_iter()
-        .find(|sh| std::path::Path::new(sh).exists())
-        .expect("a POSIX shell");
-    let dir = std::path::Path::new(sh).parent().unwrap().to_str().unwrap();
     let path = format!("--env=PATH={dir}");
-    for args in [&[sh, "-c", "true"][..], &[&path, "sh", "-c", "true"]] {
+    for args in [
+        &[absolute, "--exit", "0"][..],
+        &[&path, name, "--exit", "0"],
+    ] {
         let out = inspect(args);
         assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
     }
@@ -2770,39 +2750,40 @@ fn inspect_without_path_names_what_the_cli_user_can_do() {
 /// opt-in to the caller's (#367). A regression in either direction is
 /// silent: the screen still renders, it is simply the wrong one.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_clears_the_caller_env_unless_inherit_env_is_passed() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
+    let emit = emit();
     let mut t = termlens::bin!(
         "termlens",
-        env("PATH", &path),
         env("TERMLENS_INSPECT_CALLER", "zzz"),
         args([
             "inspect",
             "--size",
             "60x3",
-            "sh",
-            "-c",
-            "echo \"[$TERMLENS_INSPECT_CALLER]\""
+            &emit,
+            "[",
+            "--env",
+            "TERMLENS_INSPECT_CALLER",
+            "]"
         ])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(0), "{}", t.screen());
     let s = t.screen();
-    assert!(s.contains("[]"), "absent without --inherit-env: {s}");
+    assert!(s.contains("[unset]"), "absent without --inherit-env: {s}");
     assert!(!s.contains("zzz"), "the caller's variable leaked in: {s}");
 
     let mut t = termlens::bin!(
         "termlens",
-        env("PATH", &path),
         env("TERMLENS_INSPECT_CALLER", "zzz"),
         args([
             "inspect",
             "--size",
             "60x3",
             "--inherit-env",
-            "sh",
-            "-c",
-            "echo \"[$TERMLENS_INSPECT_CALLER]\""
+            &emit,
+            "[",
+            "--env",
+            "TERMLENS_INSPECT_CALLER",
+            "]"
         ])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(0), "{}", t.screen());
@@ -2815,18 +2796,28 @@ fn inspect_clears_the_caller_env_unless_inherit_env_is_passed() -> termlens::Res
 /// that exported them, the program laid out at the shell's size, not at
 /// `--size`. Given with `--env` they still reach it.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_inherit_env_leaves_out_the_callers_columns_and_lines() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
-    let probe = "echo \"[${COLUMNS-unset} ${LINES-unset}]\"; stty size";
+    let emit = emit();
+    let probe = [
+        "[",
+        "--env",
+        "COLUMNS",
+        " ",
+        "--env",
+        "LINES",
+        "]",
+        "CR",
+        "NL",
+        "--winsize",
+    ];
     let run = |extra: &[&str]| -> termlens::Result<String> {
         let mut args = vec!["inspect", "--size", "40x10", "--inherit-env"];
         args.extend(extra);
-        args.extend(["sh", "-c", probe]);
+        args.push(&emit);
+        args.extend(probe);
         let mut t = termlens::bin!(
             "termlens",
             size(60, 14),
-            env("PATH", &path),
             env("COLUMNS", "200"),
             env("LINES", "50"),
             args(args)
@@ -2839,7 +2830,7 @@ fn inspect_inherit_env_leaves_out_the_callers_columns_and_lines() -> termlens::R
         s.contains("[unset unset]"),
         "the caller's size leaked in: {s}"
     );
-    assert!(s.contains("10 40"), "{s}");
+    assert!(s.contains("40x10 px"), "{s}");
     let s = run(&["--env", "COLUMNS=40"])?;
     assert!(s.contains("[40 unset]"), "--env is not passed: {s}");
     Ok(())
@@ -2849,21 +2840,21 @@ fn inspect_inherit_env_leaves_out_the_callers_columns_and_lines() -> termlens::R
 /// environment, and splits on the **first** `=` so a value may contain
 /// more of them (#367).
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_env_sets_a_variable_and_splits_on_the_first_equals() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
+    let emit = emit();
     let mut t = termlens::bin!(
         "termlens",
-        env("PATH", &path),
         args([
             "inspect",
             "--size",
             "60x3",
             "--env",
             "TERMLENS_INSPECT_SET=zzz",
-            "sh",
-            "-c",
-            "echo \"[$TERMLENS_INSPECT_SET]\""
+            &emit,
+            "[",
+            "--env",
+            "TERMLENS_INSPECT_SET",
+            "]"
         ])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(0), "{}", t.screen());
@@ -2872,16 +2863,17 @@ fn inspect_env_sets_a_variable_and_splits_on_the_first_equals() -> termlens::Res
     // The first `=`, not the last: `A=b=c` means `A` is `b=c`.
     let mut t = termlens::bin!(
         "termlens",
-        env("PATH", &path),
         args([
             "inspect",
             "--size",
             "60x3",
             "--env",
             "TERMLENS_INSPECT_SPLIT=b=c",
-            "sh",
-            "-c",
-            "echo \"[$TERMLENS_INSPECT_SPLIT]\""
+            &emit,
+            "[",
+            "--env",
+            "TERMLENS_INSPECT_SPLIT",
+            "]"
         ])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(0), "{}", t.screen());
@@ -2890,11 +2882,10 @@ fn inspect_env_sets_a_variable_and_splits_on_the_first_equals() -> termlens::Res
     // The case where the two splits disagree: an empty key is refused, so
     // this cannot pass under both `split_once` and `rsplit_once` the way
     // the `[b=c]` assertion above can — the child sees `A=b=c` either way
-    // and the shell splits it itself. This is the assertion that bites.
+    // and reads it back the same way. This is the assertion that bites.
     let mut t = termlens::bin!(
         "termlens",
-        env("PATH", &path),
-        args(["inspect", "--size", "60x3", "--env", "=a=b", "sh", "-c", "echo hi"])
+        args(["inspect", "--size", "60x3", "--env", "=a=b", &emit, "hi"])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(2), "{}", t.screen());
     assert!(
@@ -2911,23 +2902,20 @@ fn inspect_env_sets_a_variable_and_splits_on_the_first_equals() -> termlens::Res
 /// is not on the snapshot (#367, #374). A regression here would be someone
 /// else's flake, so this test pins both sides of the window.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_idle_window_decides_what_the_deadline_snapshot_holds() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
+    let emit = emit();
     // `first` lands well before the 3s deadline, `second` four seconds in.
     // The two sides: a 300 ms window is satisfied a moment after `first`,
     // ending the wait there with `first` only; a five-second window can
     // never be satisfied inside the deadline, so the deadline ends the wait
     // — still with `first` only, because `second` lands a second after it.
     // Neither side races the 4 s mark that way.
-    // The trailing `sleep` keeps the child alive after its last write: a
+    // The trailing sleep keeps the child alive after its last write: a
     // write-then-exit races the platform's PTY teardown and the final bytes
     // can be lost (docs/DESIGN.md).
-    let child = "printf first; sleep 4; printf ' second'; sleep 30";
     let run = |idle: &str| {
         termlens::bin!(
             "termlens",
-            env("PATH", &path),
             // The harness deadline also covers the spawn (CONTRIBUTING §3),
             // so it is generous rather than tight around the CLI's own 3s.
             timeout(std::time::Duration::from_secs(30)),
@@ -2939,9 +2927,13 @@ fn inspect_idle_window_decides_what_the_deadline_snapshot_holds() -> termlens::R
                 "3",
                 "--idle",
                 idle,
-                "sh",
-                "-c",
-                child
+                &emit,
+                "first",
+                "--sleep",
+                "4s",
+                " second",
+                "--sleep",
+                "30s"
             ])
         )
     };
@@ -2990,12 +2982,10 @@ fn inspect_idle_window_decides_what_the_deadline_snapshot_holds() -> termlens::R
 /// deadline can never be satisfied inside it, so the deadline is once again
 /// the thing being measured, and the trailer says so.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_timeout_snapshots_a_program_that_outlives_it() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
+    let emit = emit();
     let mut t = termlens::bin!(
         "termlens",
-        env("PATH", &path),
         timeout(std::time::Duration::from_secs(30)),
         args([
             "inspect",
@@ -3005,9 +2995,13 @@ fn inspect_timeout_snapshots_a_program_that_outlives_it() -> termlens::Result<()
             "3",
             "--idle",
             "5000",
-            "sh",
-            "-c",
-            "printf first; sleep 4; printf ' second'; sleep 30"
+            &emit,
+            "first",
+            "--sleep",
+            "4s",
+            " second",
+            "--sleep",
+            "30s"
         ])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(0), "{}", t.screen());
@@ -3032,14 +3026,12 @@ fn inspect_timeout_snapshots_a_program_that_outlives_it() -> termlens::Result<()
 /// times it, so this goes red only if the wait itself moved; the harness
 /// timeout also covers the spawn (CONTRIBUTING §3).
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_resolves_on_the_idle_window_before_the_deadline() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
+    let emit = emit();
     let started = std::time::Instant::now();
     let mut t = termlens::bin!(
         "termlens",
         timeout(std::time::Duration::from_secs(60)),
-        env("PATH", &path),
         args([
             "inspect",
             "--size",
@@ -3048,9 +3040,10 @@ fn inspect_resolves_on_the_idle_window_before_the_deadline() -> termlens::Result
             "200",
             "--timeout",
             "30",
-            "sh",
-            "-c",
-            "printf READY; sleep 300"
+            &emit,
+            "READY",
+            "--sleep",
+            "300s"
         ])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(0), "{}", t.screen());
@@ -3077,14 +3070,12 @@ fn inspect_resolves_on_the_idle_window_before_the_deadline() -> termlens::Result
 /// the fix must not turn a program that prints and exits into one held for
 /// the silence window.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_reports_an_exit_without_waiting_for_the_idle_window() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
+    let emit = emit();
     let started = std::time::Instant::now();
     let mut t = termlens::bin!(
         "termlens",
         timeout(std::time::Duration::from_secs(30)),
-        env("PATH", &path),
         args([
             "inspect",
             "--size",
@@ -3093,9 +3084,8 @@ fn inspect_reports_an_exit_without_waiting_for_the_idle_window() -> termlens::Re
             "30000",
             "--timeout",
             "30",
-            "sh",
-            "-c",
-            "printf 'done here'"
+            &emit,
+            "done here"
         ])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(0), "{}", t.screen());
@@ -3119,14 +3109,16 @@ fn inspect_reports_an_exit_without_waiting_for_the_idle_window() -> termlens::Re
 /// deadline is the wait that must expire, and the child keeps it from
 /// opening — the outer deadline stays generous all the same.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
+#[cfg_attr(
+    windows,
+    ignore = "on Windows the terminal does not close with the program's handles"
+)]
 fn inspect_chatter_waits_for_the_deadline_and_says_still_running() -> termlens::Result<()> {
-    let path = std::env::var("PATH").unwrap_or_default();
+    let emit = emit();
     let started = std::time::Instant::now();
     let mut t = termlens::bin!(
         "termlens",
         timeout(std::time::Duration::from_secs(30)),
-        env("PATH", &path),
         args([
             "inspect",
             "--size",
@@ -3135,9 +3127,11 @@ fn inspect_chatter_waits_for_the_deadline_and_says_still_running() -> termlens::
             "500",
             "--timeout",
             "1",
-            "sh",
-            "-c",
-            "while :; do printf x; sleep 0.01; done"
+            &emit,
+            "--loop",
+            "x",
+            "--sleep",
+            "10ms"
         ])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(0), "{}", t.screen());
@@ -3164,7 +3158,6 @@ fn inspect_chatter_waits_for_the_deadline_and_says_still_running() -> termlens::
 /// the terminal is still its controlling terminal — and a child that never
 /// printed starts no silence window, so the deadline ends it, and says so.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_reports_still_running_when_the_child_closes_its_terminal() -> termlens::Result<()> {
     use std::process::Command;
     // The short deadline goes where it must expire, and only there
@@ -3311,12 +3304,12 @@ fn render_empty_separate_out_value_names_the_flag() -> termlens::Result<()> {
 /// run that ended normally left "failing test" screens there (#596). A
 /// program that inherits the environment is still handed the variable.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_leaves_the_artifact_dir_alone_on_a_normal_run() {
     use std::process::Command;
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("inspect-artifacts-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("an artifact directory");
+    let emit = emit();
     let inspect = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_termlens"))
             .args(args)
@@ -3325,15 +3318,8 @@ fn inspect_leaves_the_artifact_dir_alone_on_a_normal_run() {
             .expect("termlens runs")
     };
     for args in [
-        &["inspect", "true"][..],
-        &[
-            "inspect",
-            "--timeout",
-            "1",
-            "sh",
-            "-c",
-            "printf hi; sleep 30",
-        ][..],
+        &["inspect", &emit, "--exit", "0"][..],
+        &["inspect", "--timeout", "1", &emit, "hi", "--sleep", "30s"][..],
     ] {
         let out = inspect(args);
         assert_eq!(out.status.code(), Some(0), "termlens {args:?}: {out:?}");
@@ -3343,12 +3329,15 @@ fn inspect_leaves_the_artifact_dir_alone_on_a_normal_run() {
             .collect();
         assert!(left.is_empty(), "termlens {args:?} left {left:?}");
     }
+    // Wide enough that the whole path is one row.
     let out = inspect(&[
         "inspect",
+        "--size",
+        "500x3",
         "--inherit-env",
-        "sh",
-        "-c",
-        "printf '%s' \"${TERMLENS_ARTIFACT_DIR##*/}\"",
+        &emit,
+        "--env",
+        "TERMLENS_ARTIFACT_DIR",
     ]);
     let shown = String::from_utf8_lossy(&out.stdout);
     let name = dir
