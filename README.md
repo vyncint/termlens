@@ -398,6 +398,11 @@ snapshots are not rendered):
     name: termlens-report-${{ matrix.os }}      # one artifact per matrix leg
 ```
 
+The screens are text on the run's summary page, and coloured pictures (SVG,
+HTML) in a download on the same page.
+[The action's page](https://github.com/vyncint/termlens/blob/main/.github/actions/report/README.md)
+shows what you get, a whole workflow and where to click.
+
 The report step cannot see the test step's `env:`, so it is told the
 directory with `artifact-dir:`; leave that out only when
 `TERMLENS_ARTIFACT_DIR` is set for the whole job. Each matrix leg needs an
