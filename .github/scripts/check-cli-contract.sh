@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The published CLI's documented contract, as exit-code assertions.
 #
-# `termlens --help` states three exit codes -- 0 ran, 1 diff found a
+# `termlens --help` states three exit codes -- 0 done, 1 diff found a
 # difference, 2 termlens itself could not run -- and STABILITY.md promises
 # them. Nothing checked them against an *installed* binary until #326: the
 # `install` workflow verified `cargo add termlens` and never `cargo install

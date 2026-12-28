@@ -850,7 +850,7 @@ fn inspect_example_and_command_agree_on_help_and_version() {
             "example {flag}"
         );
         assert!(
-            String::from_utf8_lossy(&command.stdout).starts_with("usage: termlens inspect "),
+            String::from_utf8_lossy(&command.stdout).contains("\nUsage: termlens inspect "),
             "command {flag}"
         );
         // Both parsers take `--size=100x30` (#457), so both helps say so (#515).

@@ -1138,7 +1138,7 @@ fn help_and_version() -> termlens::Result<()> {
     let mut t = termlens::bin!("termlens", args(["--help"]))?;
     assert_eq!(t.wait_exit()?.code(), Some(0));
     assert!(
-        t.screen().contains("usage: termlens <command>"),
+        t.screen().contains("termlens inspect [options] <program>"),
         "{}",
         t.screen()
     );
@@ -1151,8 +1151,8 @@ fn help_and_version() -> termlens::Result<()> {
     // within one line of the 80-column help, so this pins the claim
     // rather than the line breaks.
     assert!(
-        help.contains("--ansi") && help.contains("gets a saved screen"),
-        "`inspect --help` must say a redirect gets a saved screen:\n{help}"
+        help.contains("--ansi") && help.contains("a list of colours and styles follows"),
+        "`inspect --help` must say what a redirect adds below the screen:\n{help}"
     );
     let mut t = termlens::bin!("termlens", args(["--version"]))?;
     assert_eq!(t.wait_exit()?.code(), Some(0));
@@ -3990,4 +3990,68 @@ fn no_message_carries_an_escape_from_a_file_or_its_name() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every help text fits a terminal of 80x24, so that no line breaks and the
+/// first ones don't scroll away (#1027).
+#[test]
+fn every_help_text_fits_80_columns_and_24_lines() -> termlens::Result<()> {
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_termlens");
+    for args in [
+        &["--help"][..],
+        &["inspect", "--help"],
+        &["diff", "--help"],
+        &["render", "--help"],
+    ] {
+        let out = Command::new(bin).args(args).output()?;
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let help = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            help.lines().count() <= 24,
+            "{args:?} has {} lines:\n{help}",
+            help.lines().count()
+        );
+        for line in help.lines() {
+            assert!(
+                line.chars().count() <= 80,
+                "{args:?}: {} columns: {line}",
+                line.chars().count()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The command's page has a table of options, and it lists exactly those
+/// that the program's parser names (#1027).
+#[test]
+fn the_page_lists_every_option_that_the_program_knows() -> termlens::Result<()> {
+    // Every string literal in the program that is an option and nothing else.
+    fn options<'a>(text: &'a str, open: &str, close: char) -> std::collections::BTreeSet<&'a str> {
+        text.match_indices(open)
+            .filter_map(|(at, _)| {
+                let rest = &text[at + 1..];
+                let end = rest.find(|c: char| c != '-' && !c.is_ascii_lowercase())?;
+                (end > 2 && rest[end..].starts_with(close)).then(|| &rest[..end])
+            })
+            .collect()
+    }
+    let source = include_str!("../src/main.rs");
+    let program = source.split("\n#[cfg(test)]").next().expect("the program");
+    let known = options(program, "\"--", '"');
+    assert!(
+        known.contains("--size") && known.contains("--out"),
+        "{known:?}"
+    );
+
+    let page = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))?;
+    let table: String = page
+        .lines()
+        .filter(|line| line.starts_with("| `"))
+        .map(|line| format!("{}\n", line.replace("` |", " ` |")))
+        .collect();
+    let listed: std::collections::BTreeSet<&str> = options(&table, "`--", ' ');
+    assert_eq!(listed, known, "the table of options in the command's page");
+    Ok(())
 }

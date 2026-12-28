@@ -10,7 +10,7 @@
 //! which of the two a file is. `diff` and `render` take `-` for standard
 //! input, and `render --out PATH` writes there instead of to stdout.
 //!
-//! Exit codes: 0 ran; `diff` exits 1 when the screens differ; 2 means the
+//! Exit codes: 0 done; `diff` exits 1 when the screens differ; 2 means the
 //! command itself could not run — bad arguments, an unreadable file, a
 //! program that could not be spawned. `inspect` is a viewer, not a gate:
 //! the program's own exit status is reported on stderr under the screen,
@@ -30,106 +30,94 @@ use std::time::{Duration, Instant};
 use termlens::{Screen, ScreenDiff, Terminal};
 
 const USAGE: &str = "\
-usage: termlens <command> [options]
+termlens runs a terminal program and shows its screen.
 
-commands:
-  inspect [options] <program> [args…]  run a program in a PTY and print its screen
-  diff [--color WHEN] [--] <a> <b>     compare two saved screens; exit 1 when they differ
-  render --svg|--html|--ansi|--text|--json [--out PATH] [--] <a>  render a saved screen
+Usage:
+  termlens inspect [options] <program> [args]   run a program, print its screen
+  termlens diff <before> <after>                what changed between two screens
+  termlens render --svg [--out PATH] <screen>   a saved screen as a picture
+                  (or --html, --ansi, --text, --json)
+  termlens --version                            print the version
 
-A saved screen is the snapshot text format termlens prints — what `inspect`
-writes to stdout, an insta .snap with or without its header, the block a
-wait error prints, a TERMLENS_ARTIFACT_DIR file — or the JSON the crate's
-`serde` feature writes. `diff` and `render` read `-` as standard input; only
-one of diff's two operands can be, since stdin is read once. Either refuses
-a screen in the text format larger than 1 GiB; JSON has no size limit.
+Examples:
+  termlens inspect htop
+  termlens inspect --size 120x40 python3 app.py > before.txt
+  termlens diff before.txt after.txt
+  termlens render --svg --out app.svg before.txt
 
-Exit code 0: the command ran (diff: the screens are the same picture).
-Exit code 1: diff found a difference. Exit code 2: termlens itself could not
-run — bad arguments, an unreadable file, a program that could not be spawned.
+A screen is a file that `inspect` wrote, an insta .snap file, or - for
+standard input. `inspect` shows the program as it looks after its start.
 
-  -h, --help     print this text (also after a command)
-      --version  print the version";
+Exit code: 0 done, 1 `diff` found a difference, 2 termlens could not do it.
+
+All options: termlens inspect --help (or diff, or render)
+Guide: https://github.com/vyncint/termlens/tree/main/crates/termlens-cli";
 
 const INSPECT_USAGE: &str = "\
-usage: termlens inspect [--size COLSxROWS] [--timeout SECONDS] [--idle MILLIS]
-                        [--cwd DIR] [--inherit-env] [--ansi]
-                        [--env KEY=VALUE]... [--] <program> [args…]
+Runs a program, waits until it has drawn its screen, and prints that screen.
 
-Runs <program> in an 80x24 pseudo-terminal (or --size) and prints the
-rendered screen. The wait ends on whichever comes first: the program
-exits, or, once it has drawn something, its output has been silent for
---idle milliseconds (default 300). --timeout (default 5 seconds) bounds
-both, and a program still running when the wait ends is killed.
-The child environment is cleared except for PATH, and gets
-TERM=xterm-256color and SHELL=/bin/sh; --inherit-env keeps the caller's
-environment instead, but for TERM, COLUMNS and LINES, and repeatable
---env sets selected values, those three included.
---cwd runs the program in DIR, which must be an existing directory. A
-relative DIR is taken from where inspect runs, and a relative program
-path such as ./myapp is then found inside DIR.
---ansi paints the screen in colour on a terminal.
--- ends the options; the program name follows. Options already stop at
-the first argument that does not begin with `-`, so this matters only for
-a program whose name does. Every option that takes a value also accepts
-it attached with `=`, as in --size=100x30 or --env=KEY=VALUE.
+Usage: termlens inspect [options] <program> [args]
+Example: termlens inspect --size 100x30 --env NO_COLOR=1 ./app --demo
 
-What goes to stdout depends on where stdout goes. A terminal gets what
-you came to look at: the plain text, or the painted screen with --ansi.
-Anything else — a redirect, a pipe — gets a saved screen with its
-styles: block, because that is the rendering that carries colour and the
-one `termlens diff` and `termlens render` read back. So a redirect never
-loses a style, and never writes an escape those two would refuse.
+  --size COLSxROWS    size of the window (80x24)
+  --ansi              in colour, to see what is selected (on a terminal)
+  --idle MILLIS       quiet time after which the screen counts as drawn (300)
+  --timeout SECONDS   stop waiting after this time (5)
+  --cwd DIR           run it in this folder
+  --env KEY=VALUE     set a variable; can be repeated
+  --inherit-env       hand on all your variables (without it: only PATH)
+  --                  end of the options
+A value can be attached with `=`, as in --size=100x30.
 
-The screen goes to stdout and nothing else does, so `inspect … > file`
-saves a screen that `termlens diff` and `termlens render` read back. The
-trailer that says what the program did — its exit status, or that it was
-still running when the wait ended — goes to stderr. Exit code 2 means inspect
-itself could not run: bad arguments, or a program that could not be spawned.";
+The screen goes to standard output, all else to standard error. In a file or a
+pipe, a list of colours and styles follows below the screen, for `diff` and
+`render`. \"still running (killed on exit)\" is normal for a full-screen program.
+
+Exit code: 0 the screen was printed, even if the program failed (the last line
+has the program's own exit code).
+Exit code 2 means inspect itself could not run: bad arguments, or a program
+that could not be started.";
 
 const DIFF_USAGE: &str = "\
-usage: termlens diff [--color auto|always|never] [--] <a> <b>
+Prints what changed between two saved screens: the changed rows side by side,
+and changes of size, cursor, colours and styles.
 
-Either <a> or <b> may be `-`, meaning standard input — not both, since
-stdin is read once. -- ends the options, so a file whose name begins with
-`-` can follow it; a `-` after it is still standard input. A text-format
-input larger than 1 GiB is refused, since no screen in that format is that
-large; JSON has no size limit.
+Usage: termlens diff [--color WHEN] [--] <before> <after>
+Example: termlens diff before.txt after.txt
 
-Parses two saved screens and prints what changed from <a> to <b>: the rows
-that differ side by side, the size and cursor deltas, the style runs before
-and after. On a terminal the changed cells are coloured (red in <a>, green
-in <b>) unless --color never or NO_COLOR is set; in a pipe the rendering is
-the plain one Screen::diff prints in a CI log. Every option that takes a
-value also accepts it attached with `=`, as in --color=never.
+  --color WHEN    auto (the default), always or never
+  --              end of the options
 
-Exit code 0 when the two are the same picture, 1 when they differ, 2 when
-diff itself could not run — bad arguments, or a file that is missing or not
-a saved screen.";
+Either screen can be `-`, standard input, but not both: it is read once.
+In a terminal the changed cells are red (before) and green (after), unless
+NO_COLOR is set. A value can be attached with `=`, as in --color=never.
+A file in the text format larger than 1 GiB is refused; JSON has no limit.
+
+Exit code: 0 the two are the same picture, 1 they differ.
+Exit code 2 means diff itself could not run: bad arguments, or a file that is
+missing or not a saved screen.";
 
 const RENDER_USAGE: &str = "\
-usage: termlens render (--svg | --html | --ansi | --text | --json) [--out PATH] [--] <a>
+usage: termlens render --svg|--html|--ansi|--text|--json [--out PATH] <screen>
+Turns a saved screen into a picture or another format.
+Example: termlens render --svg --out app.svg before.txt
 
-Prints a saved screen as an SVG image, an HTML fragment, the screen in ANSI
-colour for a terminal, the plain text format with its styles: block, or the
-format-1 JSON document the crate's `serde` feature writes.
+  --svg           an SVG picture
+  --html          an HTML fragment
+  --ansi          in colour, for a terminal
+  --text          the text format, with its list of colours and styles
+  --json          the JSON document of the crate's `serde` feature
+  --out PATH      write there instead of to standard output
+  --              end of the options
 
-<a> may be `-`, meaning standard input. -- ends the options, so a file
-whose name begins with `-` can follow it; a `-` after it is still standard
-input. A text-format input larger than 1 GiB is refused, since no screen in
-that format is that large; JSON has no size limit. --out writes to PATH
-instead of stdout; `--out -` is standard output, and a file named `-` is
-still `./-`.
---out creates nothing when the render fails, and a write that fails
-leaves a file already at PATH as it was — unlike a shell redirect, which
-truncates the file before termlens runs. Such a file is written into, not
-replaced, so it keeps its links, its owner and its permissions. Every
-option that takes a value also accepts it attached with `=`, as in
---out=screen.svg.
+<screen> can be `-`, standard input. A value can be attached with `=`, as in
+--out=screen.svg. --out creates nothing when the render fails, and a write
+that fails leaves a file already at PATH as it was.
+A file in the text format larger than 1 GiB is refused; JSON has no limit.
 
-Exit code 0: the screen was rendered. Exit code 2: render itself could not
-run — bad arguments, a file that is missing or not a saved screen, or an
---out path that cannot be written.";
+Exit code: 0 the screen was rendered.
+Exit code 2 means render itself could not run: bad arguments, a file that is
+missing or not a saved screen, or an --out path that cannot be written.";
 
 /// Where a rendering goes, so a reader that closed early (`termlens … |
 /// head`) is a clean exit rather than a panic on a broken pipe.
