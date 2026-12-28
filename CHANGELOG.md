@@ -32,6 +32,9 @@ reads that marker.
 
 ### Added
 
+- A cheat sheet (`docs/CHEATSHEET.md`) covering keys, coordinate orders,
+  colour numbers, environment variables and defaults on one page, backed by
+  integration tests and linked from `README.md`, `docs.rs` and `SKILL.md`. (#1022)
 - A page that shows how to test a program written in any language, with a
   Python program as the example. CI follows it. `termlens inspect` also asks
   whether you meant a command without quotes when you pass a whole command
