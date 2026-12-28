@@ -3109,10 +3109,6 @@ fn inspect_reports_an_exit_without_waiting_for_the_idle_window() -> termlens::Re
 /// deadline is the wait that must expire, and the child keeps it from
 /// opening — the outer deadline stays generous all the same.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "on Windows the terminal does not close with the program's handles"
-)]
 fn inspect_chatter_waits_for_the_deadline_and_says_still_running() -> termlens::Result<()> {
     let emit = emit();
     let started = std::time::Instant::now();
@@ -3158,6 +3154,10 @@ fn inspect_chatter_waits_for_the_deadline_and_says_still_running() -> termlens::
 /// the terminal is still its controlling terminal — and a child that never
 /// printed starts no silence window, so the deadline ends it, and says so.
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "on Windows the terminal does not close with the program's handles"
+)]
 fn inspect_reports_still_running_when_the_child_closes_its_terminal() -> termlens::Result<()> {
     use std::process::Command;
     // The short deadline goes where it must expire, and only there

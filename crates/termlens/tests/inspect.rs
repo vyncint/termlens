@@ -705,10 +705,6 @@ fn inspect_example_and_command_agree_when_the_silence_window_ends_the_wait() {
 /// silence window is the larger of the two, so the deadline is the only thing
 /// that can end it.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "on Windows the terminal does not close with the program's handles"
-)]
 fn inspect_example_and_command_agree_when_the_deadline_ends_the_wait() {
     let (stdout, stderr) = agree(&[
         "--size",
@@ -742,6 +738,10 @@ fn inspect_example_and_command_agree_when_the_deadline_ends_the_wait() {
 /// window, so the deadline ends it. There the deadline is the wait that must
 /// expire, and so the only one given a short value (CONTRIBUTING §3).
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "on Windows the terminal does not close with the program's handles"
+)]
 fn inspect_example_and_command_agree_on_a_child_that_closes_its_terminal() {
     let (timeout, trailer) = if cfg!(target_os = "macos") {
         (
