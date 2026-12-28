@@ -497,7 +497,7 @@ to `termlens render`. (Before 0.11.16, a test that failed through `?` or
 
 For the user-facing tables of keys, coordinate orders, colour numbers,
 environment variables and defaults, see
-[`docs/CHEATSHEET.md`](../../docs/CHEATSHEET.md).
+[`docs/CHEATSHEET.md`](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md).
 
 **Spawn** — `termlens::bin!("name" $(, method(args))*)` or
 `Terminal::builder()`:

@@ -2,7 +2,9 @@
 
 Keys, coordinates, colours, environment variables and defaults on one page.
 Every line in the tables below is exercised by the repository's test suite
-([`crates/termlens/tests/cheatsheet.rs`](../crates/termlens/tests/cheatsheet.rs)).
+([`crates/termlens/tests/cheatsheet.rs`](../crates/termlens/tests/cheatsheet.rs),
+and [`fixtures/ratatui-app/tests/colour_names.rs`](../fixtures/ratatui-app/tests/colour_names.rs)
+for the names in ratatui and crossterm).
 
 ## Keys
 
@@ -22,15 +24,23 @@ Every line in the tables below is exercised by the repository's test suite
 ## Row or column first?
 
 ```text
-             column 0       column 10
-             │              │
+             column 0  column 10
+             │         │
    row 0 ──  ....................
    row 1     ....................
-   row 2 ──  ..........X.........      what you read: row first       find("X") == Some((2, 10)), cell(2, 10), cursor()
-   row 3     ....................      mouse and sizes: column first  click(10, 2), scroll(10, 2, …), size(20, 4), resize(20, 4)
+   row 2 ──  ..........X.........
+   row 3     ....................
 ```
 
+| Order | Where |
+| --- | --- |
+| row first | a cell you look up: `find("X") == Some((2, 10))`, `cell(2, 10)`, `cursor()` |
+| column first | the mouse, sizes and rectangles: `click(10, 2)`, `scroll(10, 2, …)`, `size(20, 4)`, `resize(20, 4)`, `rect_text(10..11, 2..3)` |
+
 ## Colours in a saved screen
+
+A saved screen writes a colour as its number: `fg=6` is cyan text, `bg=1` a
+red background.
 
 | Number | Colour | in ratatui | in crossterm | | Number | Colour | in ratatui | in crossterm |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -54,7 +64,7 @@ on the terminal's theme, so termlens keeps the number.
 | Variable | `Terminal::builder()` | `termlens::bin!` or `env_clear()` |
 | --- | --- | --- |
 | `TERM` | `xterm-256color` | `xterm-256color` |
-| `SHELL` | yours | `/bin/sh` (Unix) |
+| `SHELL` | yours | `/bin/sh` |
 | `COLUMNS`, `LINES` | not set: the size comes from the terminal | not set |
 | `PATH`, `HOME`, `LANG`, `NO_COLOR`, `COLORTERM`, all others | yours | not set |
 | to set one | `.env("NO_COLOR", "1")` | `bin!("app", env("NO_COLOR", "1"))` |
