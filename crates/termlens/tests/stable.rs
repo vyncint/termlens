@@ -33,7 +33,7 @@ fn snapshot_after_returns_the_screen_once_it_holds_still() -> termlens::Result<(
     Ok(())
 }
 
-/// The predicate half fails first, with `wait_until`'s own message: a
+/// The predicate half fails first, with its own message: a
 /// snapshot was never taken of a screen that never showed the thing.
 #[test]
 fn snapshot_after_fails_on_the_predicate_before_it_settles() -> termlens::Result<()> {
@@ -43,7 +43,7 @@ fn snapshot_after_fails_on_the_predicate_before_it_settles() -> termlens::Result
         .unwrap_err();
     match &err {
         Error::Timeout { waiting_for, .. } => assert!(
-            waiting_for.starts_with("the screen predicate to hold"),
+            waiting_for.starts_with("the condition of `snapshot_after`"),
             "{waiting_for}"
         ),
         other => panic!("expected a timeout, got {other:?}"),

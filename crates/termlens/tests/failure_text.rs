@@ -76,13 +76,15 @@ fn a_failed_test_prints_the_message_and_a_screen_that_can_be_copied() -> termlen
     ] {
         let output = output_of(name, fails)?;
         let message = format!(
-            "{before}timed out after 200ms while waiting for the screen predicate to hold\n\
-             --- screen at timeout ---\n\
-             size: 35x2  cursor: 0,22\n"
+            "{before}timed out after 200ms: the condition of `wait_until` never became true ("
         );
-        let (_, screen) = output
+        let (_, rest) = output
             .split_once(&message)
             .unwrap_or_else(|| panic!("{message}\nis not in\n{output}"));
+        let (place, screen) = rest
+            .split_once(")\n--- screen at timeout ---\nsize: 35x2  cursor: 0,22\n")
+            .unwrap_or_else(|| panic!("no screen in\n{output}"));
+        assert!(place.contains("failure_text.rs:"), "{output}");
         assert!(!output.contains("Timeout {"), "{output}");
 
         // The lines from `size:` to the last row are a saved screen as they

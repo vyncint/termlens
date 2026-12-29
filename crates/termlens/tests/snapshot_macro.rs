@@ -151,3 +151,26 @@ fn a_screen_is_recorded_as_it_is_and_refuses_a_wait() -> termlens::Result<()> {
     assert!(t.wait_exit()?.success());
     Ok(())
 }
+
+/// The macro waits for the caller, so its failed wait names the macro's line.
+#[test]
+fn a_failed_wait_names_the_line_of_the_macro() -> termlens::Result<()> {
+    fn snapshot(t: &mut termlens::Terminal) -> (termlens::Result<()>, u32) {
+        let line = line!() + 2;
+        let result = (|| {
+            termlens::assert_screen_snapshot!(t, after = |_| false);
+            Ok(())
+        })();
+        (result, line)
+    }
+
+    let mut t = termlens::Terminal::builder()
+        .timeout(std::time::Duration::from_millis(100))
+        .args(["--wait"])
+        .spawn(common::fixture_bin("emit"))?;
+    let (result, line) = snapshot(&mut t);
+    let message = result.unwrap_err().to_string();
+    let place = format!("`snapshot_after` never became true ({}:{line})", file!());
+    assert!(message.contains(&place), "{place} is not in\n{message}");
+    Ok(())
+}
