@@ -74,6 +74,9 @@ termlens render --svg --out app.svg before.txt
 | `--ansi` | paint the screen in colour when it goes to a terminal, so that a selected entry shows |
 | `--idle MILLIS` | the screen counts as drawn once the output has been quiet this long (300) |
 | `--timeout SECONDS` | stop waiting after this time (5) |
+| `--wait TEXT` | wait until TEXT is on the screen; can be repeated |
+| `--press KEY` | press a key (`j`, `Enter`, `Esc`, `Space`, `Up`, `F5`, `Ctrl-c`, `Alt-x`) |
+| `--type TEXT` | type TEXT without pressing Enter |
 | `--cwd DIR` | run the program in this folder |
 | `--env KEY=VALUE` | set a variable for the program; can be repeated |
 | `--inherit-env` | hand on all your variables, not only `PATH` |

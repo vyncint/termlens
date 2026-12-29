@@ -63,20 +63,20 @@ Example: termlens inspect --size 100x30 --env NO_COLOR=1 ./app --demo
   --ansi              in colour, to see what is selected (on a terminal)
   --idle MILLIS       quiet time after which the screen counts as drawn (300)
   --timeout SECONDS   stop waiting after this time (5)
+  --wait TEXT         wait until TEXT is on the screen (can be repeated)
+  --press KEY         press a key (j, Enter, Esc, Space, Up, F5, Ctrl-c, Alt-x)
+  --type TEXT         type TEXT without pressing Enter
   --cwd DIR           run it in this folder
   --env KEY=VALUE     set a variable; can be repeated
   --inherit-env       hand on all your variables (without it: only PATH)
   --                  end of the options
 A value can be attached with `=`, as in --size=100x30.
 
-The screen goes to standard output, all else to standard error. In a file or a
-pipe, a list of colours and styles follows below the screen, for `diff` and
-`render`. \"still running (killed on exit)\" is normal for a full-screen program.
+Screen goes to stdout, all else to stderr. In a file or a pipe,
+a list of colours and styles follows below the screen.
 
-Exit code: 0 the screen was printed, even if the program failed (the last line
-has the program's own exit code).
-Exit code 2 means inspect itself could not run: bad arguments, or a program
-that could not be started.";
+Exit code: 0 screen printed, 1 `--wait` timed out.
+Exit code 2 means inspect could not run (bad arguments or failed start).";
 
 const DIFF_USAGE: &str = "\
 Prints what changed between two saved screens: the changed rows side by side,
@@ -1804,6 +1804,67 @@ fn shows_something(screen: &termlens::Screen) -> bool {
     (row, col) != (0, 0) || !screen.text().trim().is_empty()
 }
 
+enum InspectAction {
+    Wait(String),
+    Press(termlens::Key),
+    Type(String),
+}
+
+fn parse_key(spec: &str) -> Result<termlens::Key, String> {
+    use termlens::Key;
+    let mut chars = spec.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        return Ok(Key::Char(c));
+    }
+    match spec {
+        "Space" => return Ok(Key::Char(' ')),
+        "Enter" | "Return" => return Ok(Key::Enter),
+        "Esc" | "Escape" => return Ok(Key::Esc),
+        "Tab" => return Ok(Key::Tab),
+        "BackTab" | "Shift-Tab" => return Ok(Key::BackTab),
+        "Backspace" => return Ok(Key::Backspace),
+        "Insert" => return Ok(Key::Insert),
+        "Delete" | "Del" => return Ok(Key::Delete),
+        "Up" => return Ok(Key::Up),
+        "Down" => return Ok(Key::Down),
+        "Left" => return Ok(Key::Left),
+        "Right" => return Ok(Key::Right),
+        "Home" => return Ok(Key::Home),
+        "End" => return Ok(Key::End),
+        "PageUp" => return Ok(Key::PageUp),
+        "PageDown" => return Ok(Key::PageDown),
+        _ => {}
+    }
+    if let Some(rest) = spec.strip_prefix('F') {
+        if let Ok(n) = rest.parse::<u8>() {
+            if (1..=12).contains(&n) {
+                return Ok(Key::F(n));
+            }
+        }
+    }
+    if let Some(rest) = spec
+        .strip_prefix("Ctrl-")
+        .or_else(|| spec.strip_prefix("Ctrl+"))
+    {
+        let mut chars = rest.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            return Ok(Key::Ctrl(c));
+        }
+    }
+    if let Some(rest) = spec
+        .strip_prefix("Alt-")
+        .or_else(|| spec.strip_prefix("Alt+"))
+    {
+        let mut chars = rest.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            return Ok(Key::Alt(c));
+        }
+    }
+    Err(format!(
+        "bad --press {spec:?} (try a character, Enter, Esc, Space, Up, F5, Ctrl-c, Alt-x)"
+    ))
+}
+
 fn inspect(args: Vec<OsString>) -> ExitCode {
     // The library writes every screen-carrying error to
     // `TERMLENS_ARTIFACT_DIR`, which is right for a failing test. Here a
@@ -1822,6 +1883,7 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
     let mut ansi = false;
     let mut env = Vec::new();
     let mut cwd: Option<String> = None;
+    let mut actions = Vec::new();
 
     // Options come before the program; everything after it is the
     // program's own, however flag-like it looks.
@@ -1838,7 +1900,17 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
         // `--svg=1`; splitting it would apply the flag and drop the value.
         let (name, inline) = match flag.split_once('=') {
             Some((name, value))
-                if matches!(name, "--size" | "--timeout" | "--idle" | "--cwd" | "--env") =>
+                if matches!(
+                    name,
+                    "--size"
+                        | "--timeout"
+                        | "--idle"
+                        | "--cwd"
+                        | "--env"
+                        | "--wait"
+                        | "--press"
+                        | "--type"
+                ) =>
             {
                 (name, Some(value))
             }
@@ -1887,6 +1959,13 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
                 (!key.is_empty()).then(|| (key.to_owned(), value.to_owned()))
             })
             .map(|pair| env.push(pair)),
+            "--wait" => take(&mut args, "--wait", "TEXT", "Ready", |s| Some(s.to_owned()))
+                .map(|text| actions.push(InspectAction::Wait(text))),
+            "--press" => take(&mut args, "--press", "KEY", "Enter", |s| Some(s.to_owned()))
+                .and_then(|spec| parse_key(&spec))
+                .map(|key| actions.push(InspectAction::Press(key))),
+            "--type" => take(&mut args, "--type", "TEXT", "hello", |s| Some(s.to_owned()))
+                .map(|text| actions.push(InspectAction::Type(text))),
             _ => Err(format!(
                 "unknown option {flag:?} (try `termlens inspect --help`)"
             )),
@@ -1990,7 +2069,32 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
     // is `Eof` and keeps `inspect true` instant — and only then race the
     // exit against the silence, in whatever is left of the one deadline.
     let deadline = Instant::now() + timeout;
-    let trailer = match t.wait_until_for(shows_something, timeout) {
+    for action in actions {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match action {
+            InspectAction::Wait(text) => {
+                if let Err(e) = t.wait_until_for(|s| s.contains(&text), remaining) {
+                    let screen = inspect_render(&t.screen(), ansi);
+                    let _ = report(&format!(
+                        "termlens: --wait {text:?}: the text did not appear\n{e}\n--- screen at timeout ---\n{screen}"
+                    ));
+                    return ExitCode::from(1);
+                }
+            }
+            InspectAction::Press(key) => {
+                if let Err(e) = t.send(key) {
+                    return fail(&format!("--press failed: {e}"));
+                }
+            }
+            InspectAction::Type(text) => {
+                if let Err(e) = t.send_str(&text) {
+                    return fail(&format!("--type failed: {e}"));
+                }
+            }
+        }
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let trailer = match t.wait_until_for(shows_something, remaining) {
         Ok(()) => {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match t.wait_idle_for(idle, remaining) {
@@ -2020,10 +2124,24 @@ mod tests {
     use std::io::Read as _;
 
     use super::{
-        decode, json_body, open, read, read_bounded, rewrite, strip_inspect_trailer, Encoding,
-        Head, JsonText, NotText, Source, Utf16Text, Utf8Text, MAX_DEPTH, MAX_STRING,
+        decode, json_body, open, parse_key, read, read_bounded, rewrite, strip_inspect_trailer,
+        Encoding, Head, JsonText, NotText, Source, Utf16Text, Utf8Text, MAX_DEPTH, MAX_STRING,
     };
-    use termlens::Screen;
+    use termlens::{Key, Screen};
+
+    #[test]
+    fn parse_key_accepts_chars_named_keys_and_chords() {
+        assert_eq!(parse_key("j").unwrap(), Key::Char('j'));
+        assert_eq!(parse_key("Space").unwrap(), Key::Char(' '));
+        assert_eq!(parse_key("Enter").unwrap(), Key::Enter);
+        assert_eq!(parse_key("Esc").unwrap(), Key::Esc);
+        assert_eq!(parse_key("Up").unwrap(), Key::Up);
+        assert_eq!(parse_key("F5").unwrap(), Key::F(5));
+        assert_eq!(parse_key("Ctrl-c").unwrap(), Key::Ctrl('c'));
+        assert_eq!(parse_key("Alt-x").unwrap(), Key::Alt('x'));
+        assert!(parse_key("F99").is_err());
+        assert!(parse_key("Unknown").is_err());
+    }
 
     /// `text` as UTF-16 behind its byte-order mark.
     fn utf16(text: &str, big_endian: bool) -> Vec<u8> {
