@@ -19,10 +19,11 @@
 //! Fixture rules: **no timing but the explicit `--sleep` and `--sip`, the 2s
 //! of `--read-quiet`, and the 10 ms poll `--idle` waits for SIGTERM with; std,
 //! plus `libc` on Unix for the terminal-mode, ioctl and signal steps, one
-//! console call on Windows for `--winsize`, and nothing else.** A dependency with behaviour of its own
-//! would make this a second thing the suite tests; a clock would make it a
-//! second source of flakiness. Off Unix the terminal-mode steps are accepted
-//! and do nothing — the tests that need them are Unix-only for other reasons.
+//! console call on Windows for `--winsize`, and nothing else.** A dependency
+//! with behaviour of its own would make this a second thing the suite tests; a
+//! clock would make it a second source of flakiness. Off Unix the terminal-mode
+//! steps are accepted and do nothing — the tests that need them are Unix-only
+//! for other reasons.
 
 use std::io::{self, BufRead, Write};
 use std::process;

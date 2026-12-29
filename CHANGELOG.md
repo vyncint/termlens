@@ -44,10 +44,6 @@ reads that marker.
 
 ### Fixed
 
-- The `inspect` tests of the command and of the example no longer need a POSIX
-  shell, so they run on Windows too, but for the two whose program closes its
-  terminal. They start the `emit` fixture, whose `--winsize` now works on
-  Windows. (#979)
 - Corrected fourteen documentation inaccuracies and omissions across
   `README.md`, `skills/termlens/SKILL.md`, `docs/LIMITATIONS.md`,
   `docs/STABILITY.md`, and the rustdoc of `Screen` and `Terminal`
