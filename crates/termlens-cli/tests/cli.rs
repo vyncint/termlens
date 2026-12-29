@@ -4034,10 +4034,11 @@ fn every_help_text_fits_80_columns_and_24_lines() -> termlens::Result<()> {
     Ok(())
 }
 
-/// The command's page.
+/// The command's page. A checkout on Windows may have given it CRLF lines.
 fn the_page() -> String {
     std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))
         .expect("the page is there")
+        .replace("\r\n", "\n")
 }
 
 /// The page has a table of options for each command. It lists what the help
