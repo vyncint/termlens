@@ -302,7 +302,8 @@ child that has exited, is an error carrying the screen rather than a hang.
 On Linux and macOS a wait that times out also says how many bytes of input
 the application left unread, when it left any; past the 4 KiB the Linux
 line discipline's read buffer holds, it says "at least" that many.
-Three rules keep a test from being flaky:
+
+**Three rules keep a test from being flaky:**
 
 1. **Ask for everything about one moment in one wait.**
    `wait_until(|s| s.contains("NORMAL") && s.contains("1/10"))`, and not a
@@ -313,11 +314,29 @@ Three rules keep a test from being flaky:
    wait until nothing has changed for 100 ms, and use that screen.
    `snapshot_after` is all three rules in one call.
 
+On a large screen, `wait_stable` and its siblings have limits in a debug
+build that a release build does not — a repaint that keeps the reader
+busy may not settle, and a picture shown briefly between longer showings
+of another may be missed ([docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md)
+has the figures). A project need not run its tests with `--release` to
+lift them: Cargo can optimize single dependencies, in the `Cargo.toml`
+of the workspace root —
+
+```toml
+[profile.dev.package.termlens]
+opt-level = 3
+[profile.dev.package.vt100]
+opt-level = 3
+```
+
+This holds for `cargo test` too, whose profile inherits from `dev`, and
+the project's own code stays unoptimized.
+
 ### When the screen does not stand still
 
-**A spinner or a fast clock** never leaves 100 ms of rest, so
-`snapshot_after` ends in a timeout. Wait for what you need, keep the screen
-on which the condition was true, and mask what moves:
+**A spinner or a fast clock,** one that moves more often than every 100 ms,
+never comes to rest, so `snapshot_after` ends in a timeout. Wait for what you
+need, keep the screen on which the condition was true, and mask what moves:
 
 ```rust
 let mut seen = None;
@@ -359,24 +378,6 @@ t.wait_until(|s| {
 })?;
 termlens::assert_screen_snapshot!(&saving.expect("the wait returned"));
 ```
-
-On a large screen, `wait_stable` and its siblings have limits in a debug
-build that a release build does not — a repaint that keeps the reader
-busy may not settle, and a picture shown briefly between longer showings
-of another may be missed ([docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md)
-has the figures). A project need not run its tests with `--release` to
-lift them: Cargo can optimize single dependencies, in the `Cargo.toml`
-of the workspace root —
-
-```toml
-[profile.dev.package.termlens]
-opt-level = 3
-[profile.dev.package.vt100]
-opt-level = 3
-```
-
-This holds for `cargo test` too, whose profile inherits from `dev`, and
-the project's own code stays unoptimized.
 
 ## Snapshots that survive volatile content
 
