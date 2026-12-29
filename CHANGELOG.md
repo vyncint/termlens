@@ -34,6 +34,12 @@ reads that marker.
   and the `"file"` that the other graphics enums use (#984). It is still
   written as `"File"`, because 0.11.2 to 0.11.16 refuse a whole saved
   screen over the other one.
+- The `report` action heads each screen with the name of its test and what
+  happened, such as `main_screen`: changed, where it showed the path of the
+  file; the path now stands below. The first screen is open, and a `styles:`
+  block has a line that says how to read it. The action's page shows such a
+  result, a whole workflow, where to click and the questions people ask first,
+  and the README links it. (#1028)
 - `wait_frame` and `wait_frame_for` ask the predicate once about each frame
   in a call, where a frame that arrived apart from the ones before it asked
   about those again: with five frames 30 ms apart, a predicate that counted
@@ -44,9 +50,20 @@ reads that marker.
   rustdoc now says the predicate should depend on the frame alone, and that
   it can be asked about up to eight frames after the deadline, so it should
   be quick. (#990)
+- The help of the `termlens` command is shorter, shows examples and fits a
+  window of 80x24, where the main help had lines of 89 columns and `inspect
+  --help` had 34 lines. The command's page is in a new order, with real
+  output, a table of every option and how to read a saved screen, and the
+  README links it. (#1027)
 
 ### Added
 
+- The README answers "which wait?" with a picture and a time line, states the
+  three rules for race-free waits itself, and shows what to do with a screen
+  that never stands still, a message that is visible only for a short time,
+  and a picture of such a moment. The README, the rustdoc of `wait_until` and
+  DESIGN §2 now name the same calls for the third rule, `snapshot_after` and
+  `assert_screen_snapshot!`, where the rustdoc said `wait_idle`. (#1020)
 - A cheat sheet (`docs/CHEATSHEET.md`) covering keys, coordinate orders,
   colour numbers, environment variables and defaults on one page, backed by
   integration tests and linked from `README.md`, `docs.rs` and `SKILL.md`. (#1022)

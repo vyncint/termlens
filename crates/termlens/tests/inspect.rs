@@ -41,6 +41,13 @@ fn the_built_path_is_the_one_cargo_reports_for_the_target() {
     assert_eq!(common::built_executable(messages, "inspect"), None);
 }
 
+/// The path of the `emit` fixture, the program under inspection, so that
+/// these tests need no shell (#979).
+fn emit_bin() -> String {
+    let path = common::fixture_bin("emit").into_os_string();
+    path.into_string().expect("utf-8 path")
+}
+
 fn run_inspect(bin: &PathBuf, args: &[&str]) -> Output {
     Command::new(bin)
         .args(args)
@@ -65,7 +72,8 @@ fn both_streams(out: &Output) -> String {
 fn inspect_runs_and_reports_cli_failures() {
     let bin = inspect_bin();
 
-    let sized = run_inspect(bin, &["--size", "12x3", "sh", "-c", "stty size"]);
+    let emit = emit_bin();
+    let sized = run_inspect(bin, &["--size", "12x3", &emit, "--winsize"]);
     assert!(
         sized.status.success(),
         "inspect failed: {}",
@@ -74,7 +82,7 @@ fn inspect_runs_and_reports_cli_failures() {
     let stdout = String::from_utf8_lossy(&sized.stdout);
     let stderr = String::from_utf8_lossy(&sized.stderr);
     assert!(
-        stdout.contains("3 12"),
+        stdout.contains("12x3 px"),
         "terminal size missing from:\n{}",
         both_streams(&sized)
     );
@@ -95,12 +103,7 @@ fn inspect_runs_and_reports_cli_failures() {
     let ansi = run_inspect(
         bin,
         &[
-            "--size",
-            "30x3",
-            "--ansi",
-            "sh",
-            "-c",
-            r#"printf '\033[1;31mred\033[0m'"#,
+            "--size", "30x3", "--ansi", &emit, "--csi", "1;31m", "red", "--csi", "0m",
         ],
     );
     assert!(
@@ -147,10 +150,18 @@ fn inspect_runs_and_reports_cli_failures() {
 #[test]
 fn inspect_clears_and_selectively_sets_the_child_environment() {
     let bin = inspect_bin();
+    let emit = emit_bin();
     let output = Command::new(bin)
         .env("TERMLENS_INSPECT_LEAK", "secret")
         .args(["--env", "KEPT=yes"])
-        .args(["sh", "-c", "printf ${TERMLENS_INSPECT_LEAK-unset}:$KEPT"])
+        .args([
+            &emit,
+            "--env",
+            "TERMLENS_INSPECT_LEAK",
+            ":",
+            "--env",
+            "KEPT",
+        ])
         .output()
         .expect("inspect runs");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -166,11 +177,8 @@ fn inspect_clears_and_selectively_sets_the_child_environment() {
         .env("COLUMNS", "200")
         .env("LINES", "50")
         .args(["--inherit-env", "--size", "40x10"])
-        .args([
-            "sh",
-            "-c",
-            "printf inherited:$TERMLENS_INSPECT_INHERITED:${COLUMNS-unset}:${LINES-unset}",
-        ])
+        .args([&emit, "inherited:", "--env", "TERMLENS_INSPECT_INHERITED"])
+        .args([":", "--env", "COLUMNS", ":", "--env", "LINES"])
         .output()
         .expect("inspect runs");
     let stdout = String::from_utf8_lossy(&inherited.stdout);
@@ -190,7 +198,7 @@ fn inspect_survives_a_reader_that_closes_early() {
     // exit 101 (#223). A viewer piped into `head` must exit cleanly.
     let bin = inspect_bin();
     let mut child = Command::new(bin)
-        .args(["--size", "200x1000", "sh", "-c", "yes | head -n 2000"])
+        .args(["--size", "200x1000", &emit_bin(), "--seq", "2000"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -271,7 +279,7 @@ fn inspect_prints_its_usage_for_help_and_for_a_missing_program() {
     // `--flag=value` is for the flags that take a value; a value on a flag
     // that takes none is refused with the whole token named, so the example
     // and the command agree on the spelling they both gained (#366).
-    let sized = run_inspect(bin, &["--size=12x3", "sh", "-c", "stty size"]);
+    let sized = run_inspect(bin, &["--size=12x3", &emit_bin(), "--winsize"]);
     assert!(
         sized.status.success(),
         "the = spelling works as the two-argument form:\n{}",
@@ -279,7 +287,7 @@ fn inspect_prints_its_usage_for_help_and_for_a_missing_program() {
     );
     let stdout = String::from_utf8_lossy(&sized.stdout);
     assert!(
-        stdout.contains("3 12"),
+        stdout.contains("12x3 px"),
         "spawned at the given size:\n{}",
         both_streams(&sized)
     );
@@ -339,9 +347,11 @@ fn inspect_takes_its_deadline_and_silence_window_from_flags() {
             "1",
             "--idle",
             "50",
-            "sh",
-            "-c",
-            "echo painted; sleep 30",
+            &emit_bin(),
+            "painted",
+            "NL",
+            "--sleep",
+            "30s",
         ],
     );
     let elapsed = started.elapsed();
@@ -593,16 +603,16 @@ fn agree(args: &[&str]) -> (String, String) {
 /// which is why the second of delay here is spelled out rather than left to
 /// a slow machine.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_example_and_command_wait_for_a_program_slow_to_print() {
     let (screen, trailer) = agree(&[
         "--size",
         "20x2",
         "--idle",
         "300",
-        "sh",
-        "-c",
-        "sleep 1; echo late",
+        &emit_bin(),
+        "--sleep",
+        "1s",
+        "late",
     ]);
     assert!(
         screen.contains("late"),
@@ -618,17 +628,17 @@ fn inspect_example_and_command_wait_for_a_program_slow_to_print() {
 /// output. Nothing here waits on a clock: the EOF that says the child is
 /// gone ends the wait.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_example_and_command_agree_on_a_program_that_exits() {
+    let emit = emit_bin();
     for (args, screen, trailer) in [
         (
-            &["--size", "30x3", "sh", "-c", "printf hello"][..],
+            &["--size", "30x3", &emit, "hello"][..],
             "hello",
             "--- exited: exit code 0 ---\n",
         ),
         // A non-zero status is reported in the trailer, not propagated.
         (
-            &["--size", "30x3", "sh", "-c", "printf bye; exit 3"][..],
+            &["--size", "30x3", &emit, "bye", "--exit", "3"][..],
             "bye",
             "--- exited: exit code 3 ---\n",
         ),
@@ -636,20 +646,15 @@ fn inspect_example_and_command_agree_on_a_program_that_exits() {
         // `styles:` block, on both sides (#454, #478).
         (
             &[
-                "--size",
-                "30x3",
-                "--ansi",
-                "sh",
-                "-c",
-                r#"printf '\033[1;31mred\033[0m'"#,
+                "--size", "30x3", "--ansi", &emit, "--csi", "1;31m", "red", "--csi", "0m",
             ][..],
             "red",
             "--- exited: exit code 0 ---\n",
         ),
         // The `--flag=value` spelling, which both gained together (#366).
         (
-            &["--size=12x3", "sh", "-c", "stty size"][..],
-            "3 12",
+            &["--size=12x3", &emit, "--winsize"][..],
+            "12x3 px",
             "--- exited: exit code 0 ---\n",
         ),
     ] {
@@ -671,10 +676,9 @@ fn inspect_example_and_command_agree_on_a_program_that_exits() {
 /// This is the case the sequential wait got wrong: it spent the whole
 /// `--timeout` first, so it reported the deadline for a screen that had been
 /// complete for a second. The silence window is far above what a loaded
-/// runner needs to start `sh` and print a word (CONTRIBUTING §3), and the
+/// runner needs to start a program and print a word (CONTRIBUTING §3), and the
 /// deadline far above the window, so neither is what the test measures.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_example_and_command_agree_when_the_silence_window_ends_the_wait() {
     let (stdout, stderr) = agree(&[
         "--size",
@@ -683,9 +687,11 @@ fn inspect_example_and_command_agree_when_the_silence_window_ends_the_wait() {
         "1000",
         "--timeout",
         "10",
-        "sh",
-        "-c",
-        "echo painted; sleep 30",
+        &emit_bin(),
+        "painted",
+        "NL",
+        "--sleep",
+        "30s",
     ]);
     assert!(stdout.contains("painted"), "{stdout}");
     assert_eq!(
@@ -699,7 +705,6 @@ fn inspect_example_and_command_agree_when_the_silence_window_ends_the_wait() {
 /// silence window is the larger of the two, so the deadline is the only thing
 /// that can end it.
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
 fn inspect_example_and_command_agree_when_the_deadline_ends_the_wait() {
     let (stdout, stderr) = agree(&[
         "--size",
@@ -708,9 +713,11 @@ fn inspect_example_and_command_agree_when_the_deadline_ends_the_wait() {
         "30000",
         "--timeout",
         "3",
-        "sh",
-        "-c",
-        "echo painted; sleep 30",
+        &emit_bin(),
+        "painted",
+        "NL",
+        "--sleep",
+        "30s",
     ]);
     assert!(stdout.contains("painted"), "{stdout}");
     assert_eq!(
@@ -731,7 +738,10 @@ fn inspect_example_and_command_agree_when_the_deadline_ends_the_wait() {
 /// window, so the deadline ends it. There the deadline is the wait that must
 /// expire, and so the only one given a short value (CONTRIBUTING §3).
 #[test]
-#[cfg_attr(windows, ignore = "the program under inspection is a POSIX shell")]
+#[cfg_attr(
+    windows,
+    ignore = "on Windows the terminal does not close with the program's handles"
+)]
 fn inspect_example_and_command_agree_on_a_child_that_closes_its_terminal() {
     let (timeout, trailer) = if cfg!(target_os = "macos") {
         (
@@ -850,7 +860,7 @@ fn inspect_example_and_command_agree_on_help_and_version() {
             "example {flag}"
         );
         assert!(
-            String::from_utf8_lossy(&command.stdout).starts_with("usage: termlens inspect "),
+            String::from_utf8_lossy(&command.stdout).contains("\nUsage: termlens inspect "),
             "command {flag}"
         );
         // Both parsers take `--size=100x30` (#457), so both helps say so (#515).

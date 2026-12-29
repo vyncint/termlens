@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The published CLI's documented contract, as exit-code assertions.
 #
-# `termlens --help` states three exit codes -- 0 ran, 1 diff found a
+# `termlens --help` states three exit codes -- 0 done, 1 diff found a
 # difference, 2 termlens itself could not run -- and STABILITY.md promises
 # them. Nothing checked them against an *installed* binary until #326: the
 # `install` workflow verified `cargo add termlens` and never `cargo install
@@ -153,9 +153,11 @@ fi
 # `render`'s one operand is the whole input, and the last of several used to
 # win silently: with --out the wrong screen was written and nothing printed
 # to show it (#364). Refused with the usage, and no file is created.
+# `-i`: the releases up to 0.11.16, which `install` checks too, print it as
+# `usage:`.
 got=0
 "$BIN" render --text "$WORK/a.snap" "$WORK/b.snap" > "$WORK/out" 2> "$WORK/err" || got=$?
-if [ "$got" = 2 ] && grep -qF -- 'usage: termlens render' "$WORK/err"; then
+if [ "$got" = 2 ] && grep -qiF -- 'usage: termlens render' "$WORK/err"; then
   printf '  ok    %-46s exit 2, prints the usage\n' "render, two operands"
 else
   printf '  FAIL  %-46s exit %s, expected 2 with the usage\n' "render, two operands" "$got" >&2
@@ -289,7 +291,7 @@ fi
 # two-operand refusal above.
 got=0
 "$BIN" render --svg --html "$WORK/a.snap" > "$WORK/out" 2> "$WORK/err" || got=$?
-if [ "$got" = 2 ] && [ ! -s "$WORK/out" ] && grep -qF -- 'usage: termlens render' "$WORK/err"; then
+if [ "$got" = 2 ] && [ ! -s "$WORK/out" ] && grep -qiF -- 'usage: termlens render' "$WORK/err"; then
   printf '  ok    %-46s exit 2, nothing rendered\n' "render, two formats"
 else
   printf '  FAIL  %-46s exit %s, expected 2 and no output\n' "render, two formats" "$got" >&2

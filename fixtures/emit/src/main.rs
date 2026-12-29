@@ -18,11 +18,12 @@
 //!
 //! Fixture rules: **no timing but the explicit `--sleep` and `--sip`, the 2s
 //! of `--read-quiet`, and the 10 ms poll `--idle` waits for SIGTERM with; std,
-//! plus `libc` on Unix for the terminal-mode, ioctl and signal steps and
-//! nothing else.** A dependency with behaviour of its own
-//! would make this a second thing the suite tests; a clock would make it a
-//! second source of flakiness. Off Unix the terminal-mode steps are accepted
-//! and do nothing — the tests that need them are Unix-only for other reasons.
+//! plus `libc` on Unix for the terminal-mode, ioctl and signal steps, one
+//! console call on Windows for `--winsize`, and nothing else.** A dependency
+//! with behaviour of its own would make this a second thing the suite tests; a
+//! clock would make it a second source of flakiness. Off Unix the terminal-mode
+//! steps are accepted and do nothing — the tests that need them are Unix-only
+//! for other reasons.
 
 use std::io::{self, BufRead, Write};
 use std::process;
@@ -555,6 +556,41 @@ mod tty {
         Ok(out)
     }
 
+    /// The console window's size, as `COLSxROWS px 0x0`: a console has no
+    /// size in pixels.
+    #[cfg(windows)]
+    pub(super) fn winsize() -> io::Result<String> {
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+
+        /// `CONSOLE_SCREEN_BUFFER_INFO`, of which only `window` is read.
+        #[repr(C)]
+        #[derive(Default)]
+        struct Info {
+            _size: [i16; 2],
+            _cursor: [i16; 2],
+            _attributes: u16,
+            /// Left, top, right, bottom, all inclusive.
+            window: [i16; 4],
+            _max_window: [i16; 2],
+        }
+
+        #[allow(unsafe_code)]
+        extern "system" {
+            fn GetConsoleScreenBufferInfo(console: RawHandle, info: *mut Info) -> i32;
+        }
+
+        let mut info = Info::default();
+        let console = io::stdout().as_raw_handle();
+        // SAFETY: a live handle, and a struct laid out as the call fills it.
+        #[allow(unsafe_code)]
+        if unsafe { GetConsoleScreenBufferInfo(console, &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let [left, top, right, bottom] = info.window;
+        Ok(format!("{}x{} px 0x0", right - left + 1, bottom - top + 1))
+    }
+
+    #[cfg(not(windows))]
     pub(super) fn winsize() -> io::Result<String> {
         Ok("unsupported".to_owned())
     }

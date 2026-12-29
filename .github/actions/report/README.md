@@ -1,10 +1,63 @@
 # termlens report action
 
-Puts the screens a failing [termlens](https://crates.io/crates/termlens)
-suite left behind into the pull request: insta's `.snap.new` files (with the
-cell diff against the `.snap` beside each) and every screen the library
-wrote to `TERMLENS_ARTIFACT_DIR`, rendered as text in the step summary and
-as SVG/HTML in an uploaded artifact.
+When a [termlens](https://crates.io/crates/termlens) test fails in CI, this
+action puts the screen it failed on next to the run: as text on the run's
+summary page, and as SVG and HTML in a download.
+
+## What you get
+
+A run with a failed wait and a changed snapshot. The first screen is open, the
+others open with a click:
+
+> <details open><summary><code>main_screen</code>: changed</summary>
+>
+> <p><code>./tests/snapshots/menu__main_screen.snap.new</code></p>
+>
+> ```
+> size: 40x5  cursor: 4,7
+> menu  Counter: 0
+>
+> > Alpha
+>   Betta
+> q quits
+>
+> styles:
+> 2: 2-6 bold
+> ```
+>
+> <p>Under <code>styles:</code>, each line is a row: columns, then colour and style.</p>
+>
+> <p>Against <code>./tests/snapshots/menu__main_screen.snap</code>:</p>
+>
+> ```
+> size: 40x5   cursor: 4,7
+>   3 │  Beta                                  │  Betta
+>     │     ^^                                 │     ^^
+> … 4 rows unchanged
+> ```
+> </details>
+>
+> <details><summary><code>saving_shows_a_message</code>: screen at a failure</summary>
+>
+> <p><code>/home/runner/work/_temp/termlens/saving_shows_a_message-1.screen.txt</code></p>
+>
+> ```
+> size: 40x5  cursor: 2,9
+> menu  Counter: 1
+>
+> Saving...
+>
+>
+>
+> styles:
+> (none)
+> ```
+> </details>
+
+**Where to click:** on the pull request, open the failed check, then choose
+**Summary** at the top of the left column. The screens are on that page. The
+pictures are in the `termlens-report` download under **Artifacts**, on the same
+page: one `.svg` and one `.html` for each screen.
 
 **Check the text summary as well as the pictures.** SVG and HTML leave
 SGR 8 text blank. The summary, test errors and ANSI renderings still
@@ -20,17 +73,75 @@ a runner command such as `::error::` or `::add-mask::`. Print
 `::stop-commands::TOKEN` before the output and `::TOKEN::` afterwards,
 each on its own line, with a new random token for each run.
 
+## The smallest workflow
+
+This is a whole file, for example `.github/workflows/test.yml`:
+
 ```yaml
-- run: cargo test
-  env:
-    TERMLENS_ARTIFACT_DIR: ${{ runner.temp }}/termlens
-    INSTA_UPDATE: new
-- uses: vyncint/termlens/.github/actions/report@v0.11.16
-  if: failure()
-  with:
-    artifact-dir: ${{ runner.temp }}/termlens   # a step's env: reaches that step only
-    name: termlens-report-${{ matrix.os }}      # one artifact per matrix leg
+name: test
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test
+        env:
+          TERMLENS_ARTIFACT_DIR: ${{ runner.temp }}/termlens   # where failed waits leave their screen
+          INSTA_UPDATE: new                                    # makes insta write `.snap.new` on CI
+      - uses: vyncint/termlens/.github/actions/report@v0.11.16
+        if: failure()
+        with:
+          artifact-dir: ${{ runner.temp }}/termlens            # the same directory
 ```
+
+On more than one system, add a matrix and give each leg's download a name of
+its own:
+
+```yaml
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test
+        env:
+          TERMLENS_ARTIFACT_DIR: ${{ runner.temp }}/termlens
+          INSTA_UPDATE: new
+      - uses: vyncint/termlens/.github/actions/report@v0.11.16
+        if: failure()
+        with:
+          artifact-dir: ${{ runner.temp }}/termlens
+          name: termlens-report-${{ matrix.os }}
+```
+
+## Questions people ask first
+
+| Question | Answer |
+|---|---|
+| How long does it take? | 16 to 26 seconds in termlens's own workflow on Linux and macOS, compiling the command included. It runs only when a test has failed |
+| Do I have to install Rust? | Not on GitHub's own runners, `cargo` is there. On your own runners and in containers: yes |
+| Which permissions does it need? | Nothing beyond `contents: read`, which the checkout needs |
+| What happens when no test left a screen? | It says so in the summary, and the step doesn't fail |
+| Does it work without `cargo test`? | Yes. Every `*.snap.new` in the workspace, outside `target/`, is shown and compared with the `*.snap` beside it, also one that `termlens inspect` wrote |
+| Which failures leave a screen? | Failed waits and changed snapshots. A plain `assert!` leaves nothing |
+| How do I accept the new look? | On your machine: run the test, `cargo insta review`, commit |
+
+## Details
+
+Each screen is headed by the name of its test and what happened: `changed` or
+`new snapshot` for a `.snap.new`, and `screen at a failure` for a screen the
+library wrote. Below the heading stands the path of the file. A file in the
+directory with any other name is headed by its path.
 
 `INSTA_UPDATE: new` is what makes insta write a `.snap.new` on CI. Its
 default, `auto`, writes none when the `CI` variable is set, and GitHub sets
