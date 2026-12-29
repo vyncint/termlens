@@ -577,10 +577,11 @@ fn render_json_writes_the_document_render_text_reads_back() -> termlens::Result<
 
     let help = Command::new(bin).args(["render", "--help"]).output()?;
     let usage = String::from_utf8_lossy(&help.stdout);
-    let first = usage.lines().next().expect("a usage line");
+    let line = usage.lines().find(|line| line.starts_with("Usage: "));
+    let line = line.expect("a usage line");
     assert!(
-        first.contains("--json"),
-        "the usage line lists --json: {first}"
+        line.contains("--json"),
+        "the usage line lists --json: {line}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1154,7 +1155,7 @@ fn help_and_version() -> termlens::Result<()> {
     let mut t = termlens::bin!("termlens", args(["--help"]))?;
     assert_eq!(t.wait_exit()?.code(), Some(0));
     assert!(
-        t.screen().contains("usage: termlens <command>"),
+        t.screen().contains("termlens inspect [options] <program>"),
         "{}",
         t.screen()
     );
@@ -1167,8 +1168,8 @@ fn help_and_version() -> termlens::Result<()> {
     // within one line of the 80-column help, so this pins the claim
     // rather than the line breaks.
     assert!(
-        help.contains("--ansi") && help.contains("gets a saved screen"),
-        "`inspect --help` must say a redirect gets a saved screen:\n{help}"
+        help.contains("--ansi") && help.contains("a list of colours and styles follows"),
+        "`inspect --help` must say what a redirect adds below the screen:\n{help}"
     );
     let mut t = termlens::bin!("termlens", args(["--version"]))?;
     assert_eq!(t.wait_exit()?.code(), Some(0));
@@ -2499,7 +2500,7 @@ fn render_refuses_a_second_operand() -> termlens::Result<()> {
         .output()?;
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("usage: termlens render"), "{stderr}");
+    assert!(stderr.contains("Usage: termlens render"), "{stderr}");
     assert!(
         !String::from_utf8_lossy(&out.stdout).contains("bye"),
         "the last operand must not win: {out:?}"
@@ -2533,7 +2534,7 @@ fn render_refuses_a_second_operand() -> termlens::Result<()> {
     );
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("usage: termlens render"), "{stderr}");
+    assert!(stderr.contains("Usage: termlens render"), "{stderr}");
     assert!(!stderr.contains("<stdin>"), "stdin was read: {stderr}");
 
     // And one operand remains exactly the command it was.
@@ -2580,7 +2581,7 @@ fn render_refuses_a_second_format_or_a_second_out() -> termlens::Result<()> {
             stderr.contains(named),
             "{first} {second} must name the conflict: {stderr}"
         );
-        assert!(stderr.contains("usage: termlens render"), "{stderr}");
+        assert!(stderr.contains("Usage: termlens render"), "{stderr}");
         assert!(out.stdout.is_empty(), "nothing is rendered: {out:?}");
     }
 
@@ -3381,7 +3382,7 @@ fn render_and_diff_double_dash_ends_the_options() {
         Some(2),
         "`--text` after `--` is a file: {out:?}"
     );
-    assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: termlens render"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Usage: termlens render"));
 
     let out = run(&["diff", "--", "-x.snap", "-x.snap"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -3980,4 +3981,175 @@ fn no_message_carries_an_escape_from_a_file_or_its_name() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every help text says first what the command does, shows an example, and
+/// fits a terminal of 80x24, so that no line breaks and the first ones don't
+/// scroll away (#1027).
+#[test]
+fn every_help_text_fits_80_columns_and_24_lines() -> termlens::Result<()> {
+    use std::process::Command;
+    let bin = env!("CARGO_BIN_EXE_termlens");
+    for args in [
+        &["--help"][..],
+        &["inspect", "--help"],
+        &["diff", "--help"],
+        &["render", "--help"],
+    ] {
+        let out = Command::new(bin).args(args).output()?;
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let help = String::from_utf8_lossy(&out.stdout);
+        let first = help.lines().next().unwrap_or_default();
+        assert!(
+            !first.to_lowercase().starts_with("usage") && help.contains("\nUsage:"),
+            "{args:?} begins with {first:?}"
+        );
+        assert!(
+            help.contains("\nExample"),
+            "{args:?} has no example:\n{help}"
+        );
+        assert!(
+            help.lines().count() <= 24,
+            "{args:?} has {} lines:\n{help}",
+            help.lines().count()
+        );
+        for line in help.lines() {
+            assert!(
+                line.chars().count() <= 80,
+                "{args:?}: {} columns: {line}",
+                line.chars().count()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The command's page. A checkout on Windows may have given it CRLF lines.
+fn the_page() -> String {
+    std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))
+        .expect("the page is there")
+        .replace("\r\n", "\n")
+}
+
+/// The page has a table of options for each command. It lists what the help
+/// of that command lists, in the same words and with the same defaults, and
+/// together they name every option that the program's parser knows (#1027).
+#[test]
+fn the_page_lists_every_option_that_the_program_knows() -> termlens::Result<()> {
+    use std::collections::BTreeSet;
+    use std::process::Command;
+
+    // The number in parentheses at the end: `300` in `counts as drawn (300)`.
+    fn default(what: &str) -> Option<&str> {
+        let (_, value) = what.trim_end().strip_suffix(')')?.rsplit_once('(')?;
+        value
+            .starts_with(|c: char| c.is_ascii_digit())
+            .then_some(value)
+    }
+
+    let page = the_page();
+    let mut documented = BTreeSet::new();
+    for command in ["inspect", "diff", "render"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_termlens"))
+            .args([command, "--help"])
+            .output()?;
+        let help = String::from_utf8_lossy(&out.stdout);
+        let in_the_help: Vec<_> = help
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with("--"))
+            .filter_map(|line| line.split_once("  "))
+            .map(|(option, what)| (option, default(what)))
+            .collect();
+        let (_, table) = page
+            .split_once(&format!("| `{command}` | What it does |\n|---|---|\n"))
+            .unwrap_or_else(|| panic!("the page has no table for {command}"));
+        let on_the_page: Vec<_> = table
+            .lines()
+            .map_while(|row| {
+                row.strip_prefix("| `")?
+                    .strip_suffix(" |")?
+                    .split_once("` | ")
+            })
+            .map(|(option, what)| (option, default(what)))
+            .collect();
+        assert_eq!(on_the_page, in_the_help, "{command}: page, then help");
+        let names = on_the_page
+            .iter()
+            .filter_map(|(option, _)| option.split(' ').next());
+        documented.extend(names.map(str::to_owned));
+    }
+    for everywhere in ["--help", "--version"] {
+        assert!(page.contains(&format!("`{everywhere}` | ")), "{everywhere}");
+        documented.insert(everywhere.to_owned());
+    }
+
+    // Every string literal in the program that is an option and nothing else.
+    let source = include_str!("../src/main.rs");
+    let program = source.split("\n#[cfg(test)]").next().expect("the program");
+    let mut known: BTreeSet<String> = program
+        .split('"')
+        .filter(|literal| literal.starts_with("--"))
+        .filter(|literal| literal.chars().all(|c| c == '-' || c.is_ascii_lowercase()))
+        .map(str::to_owned)
+        .collect();
+    known.insert("--".to_owned());
+    assert_eq!(documented, known, "page, then program");
+    Ok(())
+}
+
+/// The page's examples print what the page shows, seen as its reader sees
+/// them: in a terminal, where `inspect` leaves the list of styles out. The
+/// colours that `diff` uses there are switched off, as a page cannot show
+/// them (#1027).
+#[cfg(unix)]
+#[test]
+fn the_pages_examples_print_what_the_page_shows() -> termlens::Result<()> {
+    // The page's program. The shell writes it, and not this process: a file
+    // that a fork of this process still holds open for writing cannot be run.
+    const TODO: &str = r#"cat > todo.sh <<'END'
+#!/bin/sh
+printf '\033[?1049h\033[1mtodo\033[0m   2 open\n\n  Alpha\n\033[7m> %-6s\033[0m\n\nq quits' "${1:-Beta}"
+read -r _
+END
+chmod +x todo.sh"#;
+    let page = the_page();
+    let mut script = vec![TODO];
+    let mut shown = Vec::new();
+    for example in page.split("```console\n").skip(1) {
+        let example = example.split("```").next().expect("the block");
+        for line in example.lines() {
+            match line.strip_prefix("$ ") {
+                Some(command) => script.push(command),
+                None => shown.push(line),
+            }
+        }
+    }
+    assert_eq!(
+        script.len(),
+        6,
+        "the commands of three examples: {script:?}"
+    );
+
+    let dir = scratch("page-examples");
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_termlens"));
+    let mut path = vec![bin.parent().expect("a directory").to_owned()];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let path = std::env::join_paths(path).expect("a PATH");
+    let mut t = termlens::Terminal::builder()
+        .size(100, 60)
+        .timeout(std::time::Duration::from_secs(60))
+        .current_dir(&dir)
+        .env("PATH", path)
+        .env("NO_COLOR", "1")
+        .args(["-c", &script.join("\n")])
+        .spawn("sh")?;
+    t.wait_exit()?;
+    let text = t.screen().text();
+    let seen: Vec<&str> = text.trim_end().lines().map(str::trim_end).collect();
+    assert_eq!(seen.join("\n"), shown.join("\n"), "terminal, then page");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
 }

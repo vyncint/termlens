@@ -459,6 +459,9 @@ termlens render --svg failing.snap       # a saved screen as SVG, HTML, ANSI, JS
 termlens render --svg --out shot.svg -   # …to a file, from a screen on stdin
 ```
 
+[The command's page](https://github.com/vyncint/termlens/blob/main/crates/termlens-cli/README.md)
+has examples with their output, every option and how to read a saved screen.
+
 In CI, set `TERMLENS_ARTIFACT_DIR` on the test step and every screen a
 failing wait embeds is also written there. Make it an absolute path:
 `cargo test` runs each test binary in its own package's directory, so a
