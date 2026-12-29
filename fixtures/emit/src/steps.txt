@@ -43,7 +43,8 @@ mouse report, a paste — which need the line discipline out of the way:
                  and write them as --read does
 --read-count N C read exactly N bytes and write how many were C
 --winsize        the tty's size as the kernel reports it:
-                 `COLSxROWS px WIDTHxHEIGHT`
+                 `COLSxROWS px WIDTHxHEIGHT`; on Windows the console
+                 window's, with `0x0` for the pixels
 --kill-self      raise SIGTERM against this process
 --on-term TEXT CODE  on SIGTERM, write TEXT and exit CODE …
 --idle           … and sit here until that happens
