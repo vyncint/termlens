@@ -54,10 +54,10 @@ others open with a click:
 > ```
 > </details>
 
-**Where to click:** on the pull request, choose **Details** beside the failed
-check, then **Summary** at the top of the left column. The screens are on that
-page. The pictures are in the `termlens-report` download under **Artifacts**,
-at the bottom of the same page: one `.svg` and one `.html` for each screen.
+**Where to click:** on the pull request, open the failed check, then choose
+**Summary** at the top of the left column. The screens are on that page. The
+pictures are in the `termlens-report` download under **Artifacts**, on the same
+page: one `.svg` and one `.html` for each screen.
 
 **Check the text summary as well as the pictures.** SVG and HTML leave
 SGR 8 text blank. The summary, test errors and ANSI renderings still
