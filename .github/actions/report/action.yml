@@ -217,10 +217,40 @@ runs:
           if [ "$unshown" -gt 0 ]; then unshown=$((unshown + 1)); continue; fi
           termlens render --text "$file" > "${work}/screen.txt" \
             || echo "(termlens could not read this file)" >> "${work}/screen.txt"
+          # The heading names the test and what happened (#1028). A snapshot
+          # is named after it, and so is a screen the library wrote,
+          # `<test>-<n>.screen.<ext>`; either has the module path ahead, `__`
+          # between. Any other file keeps its path for a heading. The path
+          # also stands inside the entry, to tell two tests of one name apart.
+          test="" what=""
+          library='^(.+)-[0-9]+\.screen\.(json|txt)$'
+          case "$name" in
+            *.snap.new)
+              test="${name%.snap.new}"
+              if [ -f "${file%.new}" ]; then what="changed"; else what="new snapshot"; fi ;;
+            *)
+              if [[ "$name" =~ $library ]]; then
+                test="${BASH_REMATCH[1]}"; what="screen at a failure"
+              fi ;;
+          esac
+          if [ -n "${test##*__}" ]; then test="${test##*__}"; fi
+          # The first entry is open, so that one screen is seen without a click.
+          open=""
+          if [ "$n" -eq 1 ]; then open=" open"; fi
           {
-            echo "<details><summary><code>$(html "$file")</code></summary>"
+            if [ -n "$test" ]; then
+              echo "<details${open}><summary><code>$(html "$test")</code>: ${what}</summary>"
+              echo
+              echo "<p><code>$(html "$file")</code></p>"
+            else
+              echo "<details${open}><summary><code>$(html "$file")</code></summary>"
+            fi
             echo
             fenced "${work}/screen.txt"
+            if awk 'styles && $0 != "(none)" { found = 1 } { styles = ($0 == "styles:") } END { exit !found }' "${work}/screen.txt"; then
+              echo
+              echo "<p>Under <code>styles:</code>, each line is a row: columns, then colour and style.</p>"
+            fi
             case "$file" in
               *.snap.new)
                 snap="${file%.new}"

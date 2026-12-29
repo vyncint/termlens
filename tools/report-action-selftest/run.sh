@@ -45,6 +45,11 @@
 #     found none has an empty one (#948); and the upload step takes the
 #     directory the render step names
 #
+#   - headings: the test's name and what happened for a snapshot and for a
+#     screen the library wrote, the path for any other file; the first entry
+#     alone is open; and a `styles:` block with spans gets a line that says
+#     how to read it, one without none (#1028)
+#
 # Root reads a chmod 000 directory anyway, so as root the first two cases
 # cannot fail and are skipped by name rather than passed.
 #
@@ -193,7 +198,7 @@ verbatim() {
     fence == 0 && ticks($0) >= 3 { fence = ticks($0); f = sprintf("%s/%d", dir, ++b); printf "" > f; next }
     fence > 0 && ticks($0) >= fence && $0 ~ /^`+$/ { fence = 0; close(f); next }
     fence > 0 { print > f; next }
-    /^<details>/ { d++ }
+    /^<details( open)?>/ { d++ }
     /^#/ && $0 != "## termlens: screens from the failing tests" { print "heading outside a block: " $0 > "/dev/stderr"; bad = 1 }
     END { if (fence) { print "a block is never closed" > "/dev/stderr"; bad = 1 }
           print d + 0 > (dir "/entries"); exit bad }
@@ -452,6 +457,42 @@ holds "  uploads nothing" ""
 uploaded="$first"
 holds "  and leaves the first one's as they were" 1-unit-one.txt.html \
   1-unit-one.txt.svg 2-unit-two.txt.html 2-unit-two.txt.svg
+
+# The heading of each entry was the path of a file, a long one below
+# RUNNER_TEMP, with every entry closed and nothing on how to read a styles
+# block (#1028).
+workspace headings
+mkdir -p "$ws/tests/snapshots"
+printf 'a screen\n\nstyles:\n1: 0-3 bold\n' > "$ws/tests/snapshots/app__tests__main_screen.snap.new"
+printf 'the old screen\n' > "$ws/tests/snapshots/app__tests__main_screen.snap"
+printf 'a screen\n\nstyles:\n(none)\n' > "$ws/tests/snapshots/app__first_run.snap.new"
+printf 'a screen\n' > "$artifacts/tests__saving_shows_a_message-2.screen.json"
+printf 'a screen\n' > "$artifacts/notes.txt"
+expect "a heading names the test and what happened" \
+  "<summary><code>main_screen</code>: changed</summary>" \
+  "<summary><code>first_run</code>: new snapshot</summary>" \
+  "<summary><code>saving_shows_a_message</code>: screen at a failure</summary>" \
+  "<summary><code>$artifacts/notes.txt</code></summary>" \
+  "<p><code>./tests/snapshots/app__tests__main_screen.snap.new</code></p>" \
+  "<p><code>$artifacts/tests__saving_shows_a_message-2.screen.json</code></p>"
+label="  and the first entry alone is open"
+if [ "$(grep -c '^<details open>' "$rt/summary.md")" -eq 1 ] \
+  && [ "$(grep -c '^<details>' "$rt/summary.md")" -eq 3 ] \
+  && [ "$(grep -m1 '^<details' "$rt/summary.md" | cut -c1-14)" = "<details open>" ]; then
+  printf '  ok    %-58s\n' "$label"
+else
+  printf '  FAIL  %-58s\n' "$label" >&2
+  sed 's/^/        /' "$rt/summary.md" >&2
+  status=1
+fi
+label="  and one styles block with spans gets one line of help"
+if [ "$(grep -c 'each line is a row: columns' "$rt/summary.md")" -eq 1 ]; then
+  printf '  ok    %-58s\n' "$label"
+else
+  printf '  FAIL  %-58s\n' "$label" >&2
+  sed 's/^/        /' "$rt/summary.md" >&2
+  status=1
+fi
 
 label="the upload step takes the directory the render step names"
 if awk '

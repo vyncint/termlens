@@ -19,6 +19,12 @@ reads that marker.
 
 ### Changed
 
+- The `report` action heads each screen with the name of its test and what
+  happened, such as `main_screen`: changed, where it showed the path of the
+  file; the path now stands below. The first screen is open, and a `styles:`
+  block has a line that says how to read it. The action's page shows such a
+  result, a whole workflow, where to click and the questions people ask first,
+  and the README links it. (#1028)
 - `wait_frame` and `wait_frame_for` ask the predicate once about each frame
   in a call, where a frame that arrived apart from the ones before it asked
   about those again: with five frames 30 ms apart, a predicate that counted
