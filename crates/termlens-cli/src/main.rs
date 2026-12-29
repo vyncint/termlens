@@ -98,8 +98,9 @@ Exit code 2 means diff itself could not run: bad arguments, or a file that is
 missing or not a saved screen.";
 
 const RENDER_USAGE: &str = "\
-usage: termlens render --svg|--html|--ansi|--text|--json [--out PATH] <screen>
 Turns a saved screen into a picture or another format.
+
+Usage: termlens render --svg|--html|--ansi|--text|--json [--out PATH] <screen>
 Example: termlens render --svg --out app.svg before.txt
 
   --svg           an SVG picture

@@ -172,7 +172,7 @@ to be short.
   and re-serialises to its own document, and the pending-wrap file the
   published 0.11.1 wrote still reads) and by `tests/export.rs`.
 - **The CLI's contract**: the commands `inspect`, `diff` and `render`, their
-  accepted flags, the exit-code meanings (0 ran, 1 `diff` found a
+  accepted flags, the exit-code meanings (0 done, 1 `diff` found a
   difference, 2 the tool could not run) and the saved-screen input formats
   — the text format with or without an insta header or a pre-0.11 `inspect`
   trailer, and the JSON. Flags may be added; `inspect`'s stdout is a saved

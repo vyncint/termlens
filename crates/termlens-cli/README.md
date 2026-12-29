@@ -45,6 +45,9 @@ size: 40x6   cursor: 5,7
 … 5 rows unchanged
 ```
 
+This is how it looks in a CI log. In a terminal, the changed letters are red
+and green instead, without the `^^` below them.
+
 **3. A program that fails.** `inspect` shows what was on its screen, and still
 exits with `0`: the last line has the program's own exit code.
 
@@ -54,9 +57,6 @@ size: 40x3  cursor: 1,0
 no config file
 
 
-
-styles:
-(none)
 --- exited: exit code 3 ---
 ```
 
