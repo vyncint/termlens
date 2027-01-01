@@ -12,6 +12,9 @@ mod common;
 /// How long a program may take to end before a test gives up on it.
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// The time of a wait that is meant to run out.
+const SHORT: Duration = Duration::from_millis(300);
+
 fn emit(steps: &[&str]) -> termlens::Result<Terminal> {
     common::spawn_emit(Terminal::builder().timeout(PATIENCE), steps)
 }
@@ -35,15 +38,16 @@ fn first_line(error: &Error) -> String {
 }
 
 /// What a program does, and how an error says that it ended. In raw mode, so
-/// that no key is echoed over its text.
+/// that no key is echoed over its text. A send that the end has overtaken goes
+/// on after that: with how much of it was still to be written.
 const ENDS: &[(&[&str], &str)] = &[
     (
         &["--raw-mode", "bye", "--exit", "0"],
-        "the program has ended: exit code 0 (",
+        "the program has ended: exit code 0",
     ),
     (
         &["--raw-mode", "bye", "--exit", "3"],
-        "the program has ended: exit code 3 (",
+        "the program has ended: exit code 3",
     ),
     // Without the end of the line: macOS says "Terminated: 15".
     #[cfg(unix)]
@@ -55,7 +59,7 @@ const ENDS: &[(&[&str], &str)] = &[
     #[cfg(windows)]
     (
         &["--raw-mode", "bye", "--exit", "-1073741819"],
-        "the program has ended: exit code 0xc0000005 (",
+        "the program has ended: exit code 0xc0000005",
     ),
 ];
 
@@ -90,6 +94,12 @@ fn every_wait_and_every_input_says_how_the_program_ended() -> termlens::Result<(
             assert!(
                 line.contains(ended),
                 "{name} on {steps:?}: {ended:?} in {line}"
+            );
+            let here = format!("{}:", file!());
+            assert_eq!(
+                line.matches(&here).count(),
+                1,
+                "{name} on {steps:?}: {line}"
             );
             assert!(
                 error.screen().is_some_and(|screen| screen.contains("bye")),
@@ -196,16 +206,20 @@ fn has_ended(pid: u32) -> bool {
 /// open, so that no wait sees it close. Each runs out of time, and says that
 /// the program is gone. It said nothing of that, and the screen looked as if
 /// the program were still at work.
+///
+/// On macOS the end of the program takes the terminal from its helpers too.
+/// So there the wait is over at once, and it says the same.
 #[cfg(unix)]
 #[test]
-fn a_wait_that_runs_out_of_time_says_that_the_program_has_ended() -> termlens::Result<()> {
+fn a_wait_says_that_the_program_has_ended_though_a_helper_goes_on() -> termlens::Result<()> {
     // The helper ignores the hang-up that the end of the program brings. It
     // counts on, so that no wait for quiet is over either, and ends when it
     // cannot write any more, after the drop.
     const SCRIPT: &str = "sh -c 'trap \"\" HUP; n=0; \
          while n=$((n + 1)) && echo \"helper $n\"; do sleep 0.01; done' 2>/dev/null & \
          read _; exit 3";
-    const TIME: Duration = Duration::from_millis(300);
+    const CLOSES: bool = cfg!(target_os = "macos");
+    const TIME: Duration = if CLOSES { PATIENCE } else { SHORT };
     let calls: [(&str, Call); 5] = [
         ("wait_until", |t| {
             t.wait_until_for(|_| false, TIME).map(drop)
@@ -234,24 +248,37 @@ fn a_wait_that_runs_out_of_time_says_that_the_program_has_ended() -> termlens::R
             assert!(start.elapsed() < PATIENCE, "the program does not end");
             std::thread::yield_now();
         }
-        let error = call(&mut t).expect_err("it cannot pass");
-        assert!(matches!(error, Error::Timeout { .. }), "{name}: {error}");
-        let line = first_line(&error);
-        assert!(
-            line.contains(
-                " — the program has ended: exit code 3, and something it started still has \
-                 the terminal open"
-            ),
-            "{name}: {line}"
-        );
+        match call(&mut t) {
+            // A closed terminal is quiet.
+            Ok(()) => assert!(CLOSES && matches!(name, "wait_idle" | "wait_stable")),
+            Err(error) => {
+                let (kind, says) = if CLOSES {
+                    (matches!(error, Error::Eof { .. }), " (")
+                } else {
+                    (
+                        matches!(error, Error::Timeout { .. }),
+                        ", and something it started still has the terminal open",
+                    )
+                };
+                assert!(kind, "{name}: {error}");
+                let says = format!(" — the program has ended: exit code 3{says}");
+                let line = first_line(&error);
+                assert!(line.contains(&says), "{name}: {says:?} in {line}");
+            }
+        }
         // It took nothing: the exit is still there to be waited for.
         assert_eq!(t.wait_exit()?.code(), Some(3), "{name}");
     }
-    // And nothing of one that runs.
+    Ok(())
+}
+
+/// A wait that fails, and a program that is at work: nothing about an end.
+#[test]
+fn a_wait_says_nothing_of_a_program_that_runs() -> termlens::Result<()> {
     let mut t = emit(&["up", "--wait"])?;
     t.wait_until(|s| s.contains("up"))?;
     let error = t
-        .wait_until_for(|_| false, TIME)
+        .wait_until_for(|_| false, SHORT)
         .expect_err("it cannot pass");
     assert!(
         first_line(&error).starts_with(
@@ -292,9 +319,12 @@ fn every_call_that_fails_names_its_line() -> termlens::Result<()> {
         fails_here!(t.mouse_up(left, 1, 1)),
         fails_here!(t.scroll(1, 1, Scroll::Up)),
         fails_here!(t.scroll_with(Scroll::Up, 1, 1)),
-        fails_here!(t.focus_in()),
-        fails_here!(t.focus_out()),
     ] {
+        assert!(line.starts_with("input not receivable: "), "{line}");
+    }
+    // The console of Windows asks for the focus by itself.
+    #[cfg(unix)]
+    for line in [fails_here!(t.focus_in()), fails_here!(t.focus_out())] {
         assert!(line.starts_with("input not receivable: "), "{line}");
     }
     let recorder = t.record();

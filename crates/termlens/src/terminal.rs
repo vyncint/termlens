@@ -5569,8 +5569,9 @@ impl Terminal {
     /// How much of it went is not said: what the terminal had taken in may
     /// never have been read, and is lost with it just the same.
     fn closed_mid_write(&mut self, len: usize) -> String {
+        let bytes = if len == 1 { "byte" } else { "bytes" };
         format!(
-            "{}; this write of {len} bytes had not finished, and nothing can read \
+            "{}; this write of {len} {bytes} had not finished, and nothing can read \
              the rest of it",
             self.fate()
         )
