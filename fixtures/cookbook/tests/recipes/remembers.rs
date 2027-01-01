@@ -14,7 +14,7 @@ fn hello(home: &Path) -> termlens::Result<Terminal> {
 
 #[test]
 fn it_asks_for_the_name_only_once() -> termlens::Result<()> {
-    // Empty at first, and deleted at the end. The crate is `tempfile`.
+    // Empty at first, and deleted at the end: `cargo add --dev tempfile`.
     let home = tempfile::tempdir()?;
 
     let mut t = hello(home.path())?;

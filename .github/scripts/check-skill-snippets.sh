@@ -205,8 +205,10 @@ run() {
 
 run "$skill" "$tmp/skill" test '' ''
 run "$readme" "$tmp/readme" fragment '"decode", "regex"' 'regex = "1"'
+# A recipe of the cookbook gives a program an empty folder of its own, by `tempfile`.
 for page in ${pages[@]+"${pages[@]}"}; do
-  run "$page" "$tmp/$(basename "$page" .md)" fragment '"decode", "regex"' 'regex = "1"'
+  run "$page" "$tmp/$(basename "$page" .md)" fragment '"decode", "regex"' \
+    $'regex = "1"\ntempfile = "3"'
 done
 
 if [ -n "${SNIPPETS_EXTRACT_ONLY:-}" ]; then
