@@ -5006,7 +5006,8 @@ mod tests {
     /// Deterministic: the seed is the whole corpus, so a failure reproduces.
     #[test]
     fn hostile_input_cannot_panic_or_grow_a_buffer_past_its_bound() {
-        let capture = crate::graphics::DEFAULT_CAPTURE;
+        // Small, so that a picture below can be larger.
+        let capture = 4096;
         let mut tracker = SeqTracker::new(capture, TEST_COLS);
         // (links, label, osc, dcs_body, kitty_control, termcap_names)
         // high-water marks.
@@ -5093,12 +5094,17 @@ mod tests {
             &mut peak,
         );
         feed(b"\x1b\\", &mut tracker, &mut peak);
+        // (f) one sixel picture twice as large as what is kept of it.
+        feed(b"\x1bPq", &mut tracker, &mut peak);
+        feed(&vec![b'~'; capture * 2], &mut tracker, &mut peak);
+        feed(b"\x1b\\", &mut tracker, &mut peak);
 
         // The corpus must actually have reached each bound, or every check
         // above was inert.
         assert_eq!(peak.0, LINK_HISTORY, "the link log was never filled");
         assert_eq!(peak.1, LINK_LABEL_MAX, "the label bound was never reached");
         assert_eq!(peak.2, OSC_CAPTURE_MAX, "the osc bound was never reached");
+        assert_eq!(peak.3, capture, "no picture was larger than what is kept");
         assert_eq!(
             peak.4, KITTY_CONTROL_MAX,
             "the kitty control bound was never reached"
