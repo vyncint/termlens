@@ -97,8 +97,10 @@ impl Case {
                 let steps = (400_000 / cells).clamp(12, 200);
                 (0..=steps)
                     .map(|n| frame(n, if n == 0 { Drawn::Everything } else { drawn }))
+                    .map(|frame| format!("\x1b[?2026h{frame}\x1b[?2026l"))
                     .collect()
             }
+            // Not in synchronized updates: termlens looks at the end of each.
             Case::Look(drawn) => vec![frame(0, Drawn::Everything), frame(1, drawn)],
             Case::Paint => {
                 let rows: Vec<String> = (0..rows)
@@ -244,8 +246,12 @@ fn program(index: usize) -> Result<()> {
             }
             let took = began.elapsed().as_secs_f64() * 1e3;
             write!(tty, "\x1b[0m\x1b[H\x1b[2J{took:.3}")?;
-            std::io::stdin().read_exact(&mut key)?;
         }
+    }
+    if !matches!(case, Case::Look(_)) {
+        // The thread that reads the output ends with this program, and `now`
+        // asks the threads that are there.
+        std::io::stdin().read_exact(&mut key)?;
     }
     Ok(())
 }
@@ -292,10 +298,10 @@ fn words(dice: &mut Dice, len: usize, first: usize) -> String {
     line
 }
 
-/// A frame as many programs draw it, in a synchronized update: a box, a
-/// list with a selected line, some colour, and a mark. Or two lines of it.
+/// A frame as many programs draw it: a box, a list with a selected line, some
+/// colour, and a mark. Or two lines of it.
 fn frame(cols: u16, rows: u16, n: usize, drawn: Drawn, dice: &mut Dice) -> String {
-    let mut out = String::from("\x1b[?2026h");
+    let mut out = String::new();
     let width = usize::from(cols) - 2;
     match drawn {
         Drawn::Everything => {
@@ -316,7 +322,7 @@ fn frame(cols: u16, rows: u16, n: usize, drawn: Drawn, dice: &mut Dice) -> Strin
             let _ = write!(out, "\x1b[4;3H\x1b[7m item {n:<6} \x1b[0m");
         }
     }
-    let _ = write!(out, "\x1b[2;30H{}\x1b[?2026l", mark(n));
+    let _ = write!(out, "\x1b[2;30H{}", mark(n));
     out
 }
 

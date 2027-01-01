@@ -42,8 +42,8 @@ for version in "$@"; do
   if [ -d "$version" ]; then
     termlens="$(cd "$version" && pwd)/crates/termlens"
     from="path = \"$termlens\""
-    name="$version"
-    [ "$version" != . ] && [ "$version" != "$root" ] || name="this checkout"
+    name="$(basename "$(dirname "$(dirname "$termlens")")")"
+    [ "$termlens" != "$root/crates/termlens" ] || name="this checkout"
   else
     from="version = \"=$version\""
     name="$version"
