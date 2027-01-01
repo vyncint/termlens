@@ -34,11 +34,9 @@ fresh random token for each run.
 
 ## Grid and geometry
 
-- **Terminal dimensions are 2–1000 cells per axis.** At one column, a
-  double-width character overflows the backend's arithmetic; at one row, a
-  line that wraps does the same (a one-row terminal that scrolls by newline
-  is fine). Larger grids are refused because a screen that is drawn anew costs
-  one entry per cell in every snapshot.
+- **Terminal dimensions are 2–1000 cells per axis.** In a single column there is
+  no room for a double-width character. Larger grids are refused because a screen
+  that is drawn anew costs one entry per cell in every snapshot.
 
 ## Scrollback
 

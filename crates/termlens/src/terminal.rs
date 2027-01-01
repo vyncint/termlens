@@ -2870,10 +2870,8 @@ impl TerminalBuilder {
     /// Both dimensions must be at least **2** and at most **1000**;
     /// [`spawn`](Self::spawn) rejects anything else with [`Error::Size`]
     /// rather than letting the emulator meet a size no terminal can have,
-    /// or one it can only serve slowly enough to look broken. The floor is
-    /// 2 rather than 1 on *both* axes because the emulator panics at one
-    /// column on a double-width character and at one row on a line that
-    /// wraps — `check_size` says why.
+    /// or one it can only serve slowly enough to look broken. In a single
+    /// column there is no room for a double-width character.
     ///
     /// # What a large grid costs
     ///
@@ -3791,33 +3789,15 @@ fn pixel_span(cells: u16, per_cell: Option<u16>) -> u16 {
 
 /// Reject a terminal size that cannot work, or cannot work usefully.
 ///
-/// Letting a zero reach the emulator is not a graceful degradation: in
-/// debug builds vt100 panics on an overflowing subtraction, and in release
-/// builds (the stress workflow runs `--release`) the arithmetic wraps,
-/// `spawn` and `resize` return `Ok`, and vt100 panics on the first
-/// printable byte — on the reader thread, where nothing propagates it. The
-/// drain dies silently, every later snapshot is blank, and a careless test
-/// goes green. Zeroes arrive from ordinary arithmetic (`resize(cols - 1, …)`
-/// in a loop), so this must be a typed error, not a panic in a dependency.
+/// A zero comes from ordinary arithmetic (`resize(cols - 1, …)` in a loop),
+/// and no terminal has such a size. So it is an error with a name here, and
+/// does not reach the grid, which has a row and a column at all times.
 ///
-/// The floor is **2 per axis**, not 1, and each axis has its own reason —
-/// the guard against zero was one value too low on both (#211):
-///
-/// - `cols == 1` and a double-width character: vt100 computes
-///   `size.cols - width` with `cols = 1` and `width = 2`. Rows are
-///   irrelevant; `1x8` printing `汉` is enough.
-/// - `rows == 1` and a line that *wraps* past the last column. Columns are
-///   irrelevant: an entirely ordinary `80x1` printing a 100-character line
-///   panics, and so do `20x1` and `2x1`. A one-row terminal that scrolls by
-///   newline rather than by wrapping is fine, which is what made this look
-///   like an exotic case rather than an everyday one.
-///
-/// Both panic on the reader thread, in both profiles, so the symptom is the
-/// one described above: a frozen screen and a wait that runs to its
-/// deadline. Measured at the floor: `2x8` and `2x2` with a wide character
-/// render correctly, and `1x2` with a wrap does too — so 2 per axis is the
-/// smallest guard that closes both, and the narrowest useful terminal is
-/// still allowed.
+/// The floor is **2 per axis**, not 1 (#211). In a single column a double-width
+/// character has no room: `汉` is not drawn at all, and `⚠`, which a U+FE0F
+/// behind it makes wide, would panic in the grid. A single row was refused for
+/// a panic of vt100 0.16 on a line that wraps. The grid has that no more, and
+/// draws one row as it should. But nobody has asked for it since.
 ///
 /// The upper bound exists for the mirror-image reason. Nothing rejected an
 /// implausible size, and a snapshot costs O(cells), so a transposed or
@@ -3827,11 +3807,14 @@ fn pixel_span(cells: u16, per_cell: Option<u16>) -> u16 {
 /// the problem. A named error at the call site is the whole fix.
 fn check_size(cols: u16, rows: u16) -> Result<()> {
     if cols < MIN_DIMENSION || rows < MIN_DIMENSION {
+        let why = if cols == 1 {
+            "; in a single column there is no room for a double-width character"
+        } else {
+            ""
+        };
         return Err(Error::size(format!(
             "a terminal needs at least {MIN_DIMENSION} columns and {MIN_DIMENSION} \
-             rows, got {cols}x{rows} (columns x rows); at one column the emulator \
-             panics on a double-width character, and at one row it panics on a line \
-             that wraps"
+             rows, got {cols}x{rows} (columns x rows){why}"
         )));
     }
     if cols > MAX_DIMENSION || rows > MAX_DIMENSION {
@@ -12887,8 +12870,7 @@ mod tests {
         assert_eq!(variable(&envs, "TERM"), None);
     }
 
-    /// One column panics on a wide character and one row panics on a wrap,
-    /// in both profiles, so the floor is two per axis (#211).
+    /// And one column has its reason beside it (#211).
     #[test]
     fn the_size_floor_is_two_on_both_axes() {
         for (cols, rows) in [
@@ -12903,6 +12885,10 @@ mod tests {
         ] {
             let err = check_size(cols, rows).expect_err(&format!("{cols}x{rows} must be refused"));
             assert!(matches!(err, Error::Size { .. }), "{cols}x{rows}: {err}");
+            let why = err
+                .to_string()
+                .contains("no room for a double-width character");
+            assert_eq!(why, cols == 1, "{cols}x{rows}: {err}");
         }
         for (cols, rows) in [(2, 2), (2, 8), (80, 24), (1000, 1000)] {
             assert!(
