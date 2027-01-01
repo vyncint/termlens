@@ -955,6 +955,219 @@ fn steps(steps: &[&str]) -> Vec<String> {
     steps.iter().map(|step| (*step).to_owned()).collect()
 }
 
+/// Something done with the mouse, and how a test writes it.
+type Gesture = (
+    &'static str,
+    fn(&mut termlens::Terminal) -> termlens::Result<()>,
+);
+
+const GESTURES: [Gesture; 4] = [
+    ("click(10, 5)", |t| t.click(10, 5)),
+    ("drag(Left, 2, 2, 5, 2)", |t| {
+        t.drag(termlens::MouseButton::Left, 2, 2, 5, 2)
+    }),
+    ("scroll(3, 2, Up)", |t| t.scroll(3, 2, termlens::Scroll::Up)),
+    // What `click(10, 5)` sends, whatever the mode is.
+    ("the same click with send_str", |t| {
+        t.send_str("\x1b[<0;11;6M\x1b[<0;11;6m")
+    }),
+];
+
+/// How long the console gets to hand on the last of what it has.
+const SETTLED: Duration = Duration::from_millis(300);
+
+/// Do each of [`GESTURES`], and print what `heard` says of it.
+fn use_the_mouse(
+    t: &mut termlens::Terminal,
+    heard: impl Fn(&mut termlens::Terminal, usize) -> io::Result<String>,
+) -> io::Result<()> {
+    for (n, (name, gesture)) in GESTURES.iter().enumerate() {
+        let done = match gesture(t) {
+            Ok(()) => String::new(),
+            Err(e) => {
+                let text = e.to_string();
+                format!("refused, {}; ", text.lines().next().unwrap_or_default())
+            }
+        };
+        println!("  {name}: {done}the program hears [{}]", heard(t, n)?);
+    }
+    Ok(())
+}
+
+fn modes(s: &termlens::Screen) -> String {
+    let all: Vec<_> = s.mouse_modes().iter().collect();
+    format!("mouse_mode() {:?}, mouse_modes() {all:?}", s.mouse_mode())
+}
+
+/// A program that takes the mouse from crossterm, and so on Windows by
+/// `SetConsoleMode`, not by a sequence.
+fn the_mouse_of_crossterm(crash: bool) -> io::Result<()> {
+    let mut t = termlens::Terminal::builder()
+        .size(200, 24)
+        .timeout(CASE_DEADLINE)
+        .args(["--mouse"])
+        .spawn(common::fixture_bin("form-echo"))
+        .map_err(other)?;
+    t.wait_until(|s| s.contains("heard:")).map_err(other)?;
+    println!("  on: {}", modes(&t.wait_idle(SETTLED).map_err(other)?));
+    if crash {
+        t.send(termlens::Key::F(4)).map_err(other)?;
+        t.wait_exit().map_err(other)?;
+        println!("  crashed: {}", modes(&t.screen()));
+        return Ok(());
+    }
+    let all = |t: &mut termlens::Terminal| -> io::Result<String> {
+        let s = t.wait_idle(SETTLED).map_err(other)?;
+        Ok(s.row_text(6).trim_end().to_owned())
+    };
+    let seen = std::cell::RefCell::new(all(&mut t)?);
+    use_the_mouse(&mut t, |t, _| {
+        let now = all(t)?;
+        let before = seen.replace(now.clone());
+        Ok(now.strip_prefix(&before).unwrap_or(&now).trim().to_owned())
+    })?;
+    t.send(termlens::Key::F(3)).map_err(other)?;
+    t.wait_until(|s| s.contains("mouse: off")).map_err(other)?;
+    println!(
+        "  switched off: {}",
+        modes(&t.wait_idle(SETTLED).map_err(other)?)
+    );
+    t.send(termlens::Key::Esc).map_err(other)?;
+    t.wait_exit().map_err(other)?;
+    println!("  ended: {}", modes(&t.screen()));
+    Ok(())
+}
+
+/// A program that writes the modes itself. It reads its input as escape
+/// sequences if it asked for that, and by the line if not.
+fn the_mouse_by_sequences(first: &[&str], crash: bool) -> io::Result<()> {
+    let mut program = steps(first);
+    program.extend(steps(&["--csi", "?1000h", "--csi", "?1006h", "ready", NL]));
+    if !crash {
+        for _ in GESTURES {
+            program.extend(steps(&["[", "--read-quiet", "64", "]", NL]));
+        }
+        program.extend(steps(&["--csi", "?1006l", "--csi", "?1000l", "off"]));
+    }
+    program.push("--wait".to_owned());
+    let mut t = termlens::Terminal::builder()
+        .size(200, 24)
+        .timeout(CASE_DEADLINE)
+        .args(program)
+        .spawn(common::fixture_bin("emit"))
+        .map_err(other)?;
+    t.wait_until(|s| s.contains("ready")).map_err(other)?;
+    println!("  on: {}", modes(&t.wait_idle(SETTLED).map_err(other)?));
+    if !crash {
+        use_the_mouse(&mut t, |t, n| {
+            let row = u16::try_from(n + 1).map_err(other)?;
+            let s = t
+                .wait_until(|s| s.row_text(row).trim_end().ends_with(']'))
+                .map_err(other)?;
+            let heard = s.row_text(row);
+            Ok(heard.trim_end().trim_matches(['[', ']']).to_owned())
+        })?;
+        t.wait_until(|s| s.contains("off")).map_err(other)?;
+        println!(
+            "  switched off: {}",
+            modes(&t.wait_idle(SETTLED).map_err(other)?)
+        );
+    }
+    t.send(termlens::Key::Enter).map_err(other)?;
+    t.wait_exit().map_err(other)?;
+    let how = if crash { "ended with it on" } else { "ended" };
+    println!("  {how}: {}", modes(&t.screen()));
+    Ok(())
+}
+
+const NL: &str = "NL";
+
+/// Prints whether a test learns that a program has the mouse on, and whether
+/// and how a click, a drag and the wheel reach it: a program with crossterm,
+/// and one that writes the modes itself. Then the same on the wire.
+#[test]
+#[ignore = "diagnostic: uses the mouse; run with --ignored --nocapture"]
+fn what_becomes_of_the_mouse() -> io::Result<()> {
+    println!();
+    println!("what becomes of the mouse on {}", std::env::consts::OS);
+    for crash in [false, true] {
+        println!();
+        println!("[crossterm] form-echo --mouse");
+        the_mouse_of_crossterm(crash)?;
+    }
+    // A line is all that such a program gets on Unix, and there is none.
+    let by_the_line: &[&[&str]] = if cfg!(windows) { &[&[]] } else { &[] };
+    for first in [&["--raw-mode"][..]].iter().chain(by_the_line) {
+        for crash in [false, true] {
+            println!();
+            println!("[sequences] emit {first:?} --csi ?1000h --csi ?1006h");
+            the_mouse_by_sequences(first, crash)?;
+        }
+    }
+
+    // What the console makes of it, beside what the program writes.
+    let form = || {
+        let mut form = CommandBuilder::new(common::fixture_bin("form-echo"));
+        form.arg("--mouse");
+        form
+    };
+    for crash in [false, true] {
+        println!();
+        println!("[crossterm on the wire]");
+        let run = Watched::program(form(), usize::MAX)?;
+        if !run.soon(CASE_DEADLINE, |all| contains(all, b"heard:")) {
+            return Err(other(format!("no form: {}", escape(&run.all()))));
+        }
+        thread::sleep(SETTLED);
+        println!("  on: {}", mouse_sequences(&run.take()));
+        if crash {
+            run.type_in(b"\x1bOS")?;
+        } else {
+            run.type_in(b"\x1bOR")?;
+            run.soon(CASE_DEADLINE, |all| contains(all, b"off"));
+            thread::sleep(SETTLED);
+            println!("  switched off: {}", mouse_sequences(&run.take()));
+            run.type_in(b"\x1b")?;
+        }
+        let (reads, ..) = run.finish()?;
+        let how = if crash { "crashed" } else { "ended" };
+        println!("  {how}: {}", mouse_sequences(&reads));
+    }
+    for first in [&["--raw-mode"][..], &[]] {
+        println!();
+        println!("[sequences on the wire] emit {first:?}");
+        let mut program = steps(first);
+        program.extend(steps(&["a", "--sleep", "300ms", "--csi", "?1000h"]));
+        program.extend(steps(&["--csi", "?1006h", "b", "--sleep", "300ms"]));
+        program.extend(steps(&["--csi", "?1006l", "--csi", "?1000l", "c"]));
+        let run = Watched::start(&program)?;
+        for (text, name) in [("a", "not asked for"), ("b", "on"), ("c", "switched off")] {
+            run.until(text, 1)?;
+            thread::sleep(Duration::from_millis(150));
+            println!("  {name}: {}", mouse_sequences(&run.take()));
+        }
+        let (reads, ..) = run.finish()?;
+        println!("  ended: {}", mouse_sequences(&reads));
+    }
+    Ok(())
+}
+
+/// The sequences that switch private modes in `reads`, in order.
+fn mouse_sequences(reads: &Reads) -> String {
+    let all: Vec<u8> = reads.iter().flat_map(|read| read.1.clone()).collect();
+    let mut found = Vec::new();
+    for (at, _) in all.windows(3).enumerate().filter(|(_, w)| *w == b"\x1b[?") {
+        let modes = &all[at + 3..];
+        let end = modes
+            .iter()
+            .position(|byte| !byte.is_ascii_digit() && *byte != b';');
+        if let Some(end) = end {
+            found.push(escape(&all[at..at + 3 + end + 1]));
+        }
+    }
+    found.join(" ")
+}
+
 /// Prints what comes besides what the program writes, and when: at the
 /// start, behind a reset, after the exit and as the terminal closes.
 #[test]
