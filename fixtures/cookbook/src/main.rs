@@ -65,9 +65,10 @@ fn main() -> io::Result<()> {
 
 /// Ask for a password without showing what is typed.
 fn login() -> io::Result<()> {
+    // Before the question: what is typed in between could be read.
+    terminal::enable_raw_mode()?;
     print!("Password: ");
     stdout().flush()?;
-    terminal::enable_raw_mode()?;
     let mut password = String::new();
     loop {
         match event::read()? {

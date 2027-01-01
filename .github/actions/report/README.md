@@ -4,6 +4,11 @@ When a [termlens](https://crates.io/crates/termlens) test fails in CI, this
 action puts the screen it failed on next to the run: as text on the run's
 summary page, and as SVG and HTML in a download.
 
+On this page:
+[What you get](#what-you-get) ·
+[The smallest workflow](#the-smallest-workflow) ·
+[Questions people ask first](#questions-people-ask-first) · [Details](#details)
+
 ## What you get
 
 A run with a failed wait and a changed snapshot. The first screen is open, the

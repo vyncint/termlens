@@ -14,7 +14,8 @@
 //! The JSON is a persisted artifact, not a wire between two copies of one
 //! version: `termlens diff` and `termlens render` read it back as a saved
 //! screen, and consumers commit it. So it carries a **format number**
-//! (#329). `"format": 1` is the shape specified in `docs/DESIGN.md` §3;
+//! (#329). `"format": 1` is the shape specified in
+//! `docs/SNAPSHOT-FORMAT.md`;
 //! a file written before the field existed (0.10) reads as format 1, since
 //! that is what it is; a number this build does not know is refused with
 //! a message naming it rather than read as far as the fields happen to

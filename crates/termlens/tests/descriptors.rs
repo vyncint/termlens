@@ -4,6 +4,8 @@
 //! change.
 #![cfg(unix)]
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::os::fd::AsRawFd;
 use std::process::Command;
@@ -65,13 +67,37 @@ fn a_live_terminal_leaks_no_descriptor_into_an_ordinary_child() -> termlens::Res
 }
 
 /// A child of termlens gets stdio and nothing else, even from a test process
-/// holding a descriptor that any other child would inherit. The PTY layer
-/// closed every such descriptor between fork and exec. termlens, which now
-/// spawns the child itself, marks them close-on-exec instead, so that a
-/// failed exec can still report through std's pipe (#563).
+/// holding a descriptor that any other child would inherit. Each way of
+/// starting one sees to that in its own manner: `posix_spawn` closes them
+/// all, and after a `fork` they are marked close-on-exec, so that a failed
+/// exec can still report through std's pipe (#563).
 #[test]
 fn a_termlens_child_inherits_nothing_but_its_terminal() -> termlens::Result<()> {
     let _table = TABLE.lock().unwrap_or_else(PoisonError::into_inner);
+    nothing_is_inherited()
+}
+
+/// The same on a Linux before 5.11, which has no `close_range` to mark them
+/// all at once: after a `fork` the descriptors are listed then, as on macOS
+/// (#1003).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_termlens_child_inherits_nothing_on_an_older_kernel_either() -> termlens::Result<()> {
+    let _table = TABLE.lock().unwrap_or_else(PoisonError::into_inner);
+    std::thread::spawn(|| {
+        if !common::refuse(libc::SYS_close_range, libc::ENOSYS) {
+            eprintln!("this system allows no system call filter, so this cannot be tried here");
+            return Ok(());
+        }
+        nothing_is_inherited()
+    })
+    .join()
+    .expect("the case does not panic")
+}
+
+/// Start a program each way while this process holds a descriptor that every
+/// child inherits by default, and let the program look for it.
+fn nothing_is_inherited() -> termlens::Result<()> {
     let file = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))?;
     let fd = file.as_raw_fd();
     // SAFETY: `fd` is open for as long as `file` lives, and F_SETFD changes
@@ -92,22 +118,25 @@ fn a_termlens_child_inherits_nothing_but_its_terminal() -> termlens::Result<()> 
         "an ordinary child must inherit {fd}, or this test proves nothing"
     );
 
-    // The child reads a line before it exits, so its answer cannot be lost
-    // to a teardown racing the read (DESIGN.md §2).
-    let mut t = Terminal::builder()
-        .timeout(Duration::from_secs(10))
-        .env_clear()
-        .env("PATH", path())
-        .args(["-c", &format!("{}; read _", probe(fd))])
-        .spawn("sh")?;
-    t.wait_until(|s| s.contains("closed") || s.contains("inherited"))?;
-    let screen = t.screen().text();
-    t.send(Key::Enter)?;
-    assert!(t.wait_exit()?.success());
-    assert!(
-        screen.contains("closed") && !screen.contains("inherited"),
-        "descriptor {fd} reached the child:\n{screen}"
-    );
+    for program in common::each_way(std::path::Path::new("/bin/sh")) {
+        // The child reads a line before it exits, so its answer cannot be
+        // lost to a teardown racing the read (DESIGN.md §2).
+        let mut t = Terminal::builder()
+            .timeout(Duration::from_secs(10))
+            .env_clear()
+            .env("PATH", path())
+            .args(["-c", &format!("{}; read _", probe(fd))])
+            .spawn(&program.name)?;
+        t.wait_until(|s| s.contains("closed") || s.contains("inherited"))?;
+        let screen = t.screen().text();
+        t.send(Key::Enter)?;
+        assert!(t.wait_exit()?.success());
+        assert!(
+            screen.contains("closed") && !screen.contains("inherited"),
+            "descriptor {fd} reached {}:\n{screen}",
+            program.name.display()
+        );
+    }
     drop(file);
     Ok(())
 }

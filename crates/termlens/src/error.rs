@@ -201,7 +201,8 @@ pub enum Error {
     },
 
     /// A saved screen could not be read back by [`Screen::parse`]: the text
-    /// is not the snapshot format of `docs/DESIGN.md` §3.
+    /// is not in the [format of a saved
+    /// screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md).
     #[error("could not parse a saved screen: {}", in_line(.line, .message))]
     #[non_exhaustive]
     Parse {

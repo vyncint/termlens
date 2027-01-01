@@ -1,5 +1,5 @@
 //! The snapshot text format read back into a [`Screen`] (#255): the
-//! `Display` rendering of `docs/DESIGN.md` §3, with or without the
+//! `Display` rendering of `docs/SNAPSHOT-FORMAT.md`, with or without the
 //! `styles:` block `with_styles` adds, so a saved screen — an insta `.snap`,
 //! a `TERMLENS_ARTIFACT_DIR` file, a block copied out of a CI log — can be
 //! diffed and rendered outside the test run that produced it.
@@ -93,8 +93,8 @@ impl Screen {
     /// keep their column numbers and so land one character left of what
     /// they marked. The file still renders back byte for byte, but its
     /// [`diff`](Self::diff) against the screen its JSON twin holds is not
-    /// empty. Keep the JSON where an old file's columns matter (DESIGN §3,
-    /// rule 4).
+    /// empty. Keep the JSON where an old file's columns matter
+    /// ([Files of older versions](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md#files-of-older-versions)).
     ///
     /// ```
     /// # fn main() -> termlens::Result<()> {
@@ -420,8 +420,8 @@ fn lay_out_row(
         }
         if width == 2 && col + 1 == usize::from(cols) {
             // A wide character in the last column, with no room for its
-            // second half: a narrowing resize strands one there (DESIGN
-            // §3), and releases on vt100 0.16 wrote the row that way. It
+            // second half: a narrowing resize stranded one there, and
+            // releases on vt100 0.16 wrote the row that way. It
             // is kept wide with no continuation cell, as the JSON reader
             // keeps it (`check_row`), so the file reads and renders back
             // as written (#643). The column count stops at the edge, so a

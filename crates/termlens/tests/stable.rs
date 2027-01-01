@@ -338,39 +338,39 @@ fn wait_stable_settles_on_a_large_screen_repainted_in_updates() -> termlens::Res
 
 /// Two pictures in turn, neither there for `quiet`, are not still however
 /// fast they follow each other and however many reads each takes (#899,
-/// #909): one cell, every millisecond, and a whole screen redrawn with one
-/// cell different, every five. A machine that runs the application late can
-/// leave one picture there for that long, or give the reader the same one
-/// at the end of every read, so each has a few tries, and one of them must
-/// time out. On Windows conhost draws at most once in 8 ms, and of two
-/// faster ones it shows either, by chance the same for a while: there each
-/// is on display for 30 ms.
+/// #909): one cell, and a whole screen redrawn with one cell different. The
+/// application goes on once its question behind a picture is answered, so
+/// termlens has each one in turn. A sleep of a millisecond takes more than 100
+/// on a busy macOS machine, and a picture there for so long does settle. Any
+/// machine can run the application late for once, so each has a few tries, and
+/// one of them must time out. On Windows conhost answers by itself and draws at
+/// most once in 8 ms, and of two faster ones it shows either, by chance the
+/// same for a while: there each is on display for 30 ms.
 #[test]
 fn two_pictures_in_turn_do_not_settle_however_they_are_drawn() -> termlens::Result<()> {
     let page = page(200, 0..50);
     let whole = |cell| format!(r"\e[?25l\e[H{page}\e[25;80H{cell}");
     let (one, other) = (whole("A"), whole("B"));
     let first = format!("{one}{}", r"\e[1;1H");
-    let cases: [(&str, [&str; 3], &str); 2] = [
-        ("a cell", [&first, r"\e[1;1HA", r"\e[1;1HB"], "1ms"),
-        ("a screen", [&first, &one, &other], "5ms"),
+    let cases: [(&str, [&str; 3]); 2] = [
+        ("a cell", [&first, r"\e[1;1HA", r"\e[1;1HB"]),
+        ("a screen", [&first, &one, &other]),
     ];
-    for (what, [first, one, other], pause) in cases {
-        let pause = if cfg!(windows) { "30ms" } else { pause };
+    // The answer is `ESC [ 1 ; 1 R`.
+    let (asked, pause) = if cfg!(windows) {
+        ("", ["--sleep", "30ms"])
+    } else {
+        (r"\e[1;1H\e[6n", ["--skip", "6"])
+    };
+    for (what, [first, one, other]) in cases {
+        let (one, other) = (format!("{one}{asked}"), format!("{other}{asked}"));
         let steps = [
-            "--raw-mode",
-            "--raw",
-            first,
-            "--loop",
-            "--raw",
-            one,
-            "--sleep",
-            pause,
-            "--raw",
-            other,
-            "--sleep",
-            pause,
-        ];
+            &["--raw-mode", "--raw", first, "--loop", "--raw", &one][..],
+            &pause,
+            &["--raw", &other],
+            &pause,
+        ]
+        .concat();
         let mut settled = 0;
         while settled < 5 {
             let mut t = emit_on(200, 50, &steps)?;
@@ -381,7 +381,7 @@ fn two_pictures_in_turn_do_not_settle_however_they_are_drawn() -> termlens::Resu
                 Ok(_) => settled += 1,
             }
         }
-        assert!(settled < 5, "{what} every {pause} settled on every try");
+        assert!(settled < 5, "{what} in turn settled on every try");
     }
     Ok(())
 }

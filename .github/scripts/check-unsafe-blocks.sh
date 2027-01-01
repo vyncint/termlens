@@ -15,6 +15,11 @@
 # `unsafe impl Send` passed at the old count, and two blocks on one line
 # counted as one, so only a wrong count passed (#864).
 #
+# One use is neither: the type of a function that is unsafe to call,
+# `unsafe extern "C" fn(…)`, which a C function looked up at run time has
+# (#1003). A type runs nothing, and a call through it takes a block, which is
+# counted. What tells it from an `unsafe fn` is that it has no name.
+#
 # Usage: .github/scripts/check-unsafe-blocks.sh [SECURITY.md [SRC_DIR ...]]
 #   SRC_DIR defaults to crates/*/src; tools/unsafe-gate-selftest/ passes its
 #   own.
@@ -62,7 +67,8 @@ PY
   exit 1
 }
 
-# One line per `unsafe` keyword: `block <file>:<line>` or `other <file>:<line>`.
+# One line per `unsafe` keyword: `block <file>:<line>`, `type <file>:<line>` or
+# `other <file>:<line>`.
 sites="$(python3 - "$@" <<'PY'
 import os, re, sys
 
@@ -72,6 +78,10 @@ import os, re, sys
 CHAR = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^\\'\n])'")
 RAW = re.compile(r'(?:br|cr|r)(#*)"')
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# `unsafe`, and what follows it: the brace of a block, or `fn(` with no name
+# before the parenthesis, a type. (Of `extern "C"` only `extern` is left, as
+# the "C" is a literal.)
+SITE = re.compile(r"\bunsafe\b(?:(?P<block>\s*\{)|(?P<type>\s+(?:extern\s+)?fn\s*\())?")
 
 def blank(s):
     return "".join(c if c == "\n" else " " for c in s)
@@ -123,14 +133,15 @@ for top in sys.argv[1:]:
         files += [os.path.join(d, f) for f in names if f.endswith(".rs")]
 for path in sorted(files):
     code = code_only(open(path, encoding="utf-8").read())
-    for m in re.finditer(r"\bunsafe\b(\s*\{)?", code):
+    for m in SITE.finditer(code):
         line = code.count("\n", 0, m.start()) + 1
-        print("block" if m.group(1) else "other", f"{path}:{line}")
+        print(m.lastgroup or "other", f"{path}:{line}")
 PY
 )"
 
 blocks="$(printf '%s\n' "$sites" | command grep -c '^block ' || true)"
 others="$(printf '%s\n' "$sites" | command grep -c '^other ' || true)"
+types="$(printf '%s\n' "$sites" | command grep -c '^type ' || true)"
 
 status=0
 if [ "$others" -ne 0 ]; then
@@ -145,4 +156,4 @@ if [ "$blocks" -ne "$documented" ]; then
 fi
 [ "$status" -eq 0 ] || exit 1
 
-echo "unsafe blocks: $doc documents $documented, matching $blocks in $*, with no other unsafe code"
+echo "unsafe blocks: $doc documents $documented, matching $blocks in $*, with no other unsafe code ($types function type(s), which run nothing)"
