@@ -226,8 +226,11 @@ def check():
 
 
 def run(part, parts):
+    # A mistake counts as noticed only if nothing is found without it: in run
+    # 16 a difference that was there anyway stood for half of them.
+    chosen = [("none: nothing is planted", MISTAKES[0][1], None, None), *MISTAKES[part::parts]]
     missed = 0
-    for rule, path, old, new in MISTAKES[part::parts]:
+    for rule, path, old, new in chosen:
         def compared():
             built = subprocess.run(
                 ["cargo", "build", "--quiet", "--locked", "--release", "-p", "xterm-compare"],
@@ -239,6 +242,14 @@ def run(part, parts):
                 ["tools/xterm-compare/run.sh", "--at-most", "1"],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             return done.returncode, time.time() - began, done.stdout
+        if old is None:
+            status, took, said = compared()
+            print(f"without a mistake: exit {status} after {took:5.1f} s", flush=True)
+            if status != 0:
+                print(said[-3000:], flush=True)
+                print("so what follows would prove nothing")
+                return 1
+            continue
         status, took, said = with_mistake(path, old, new, compared)
         red = status == 1 and ("A NEW DIFFERENCE" in said or "no longer true" in said)
         missed += not red

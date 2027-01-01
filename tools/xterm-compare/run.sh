@@ -27,9 +27,9 @@ xterm -version
 # Optimised, which takes longer to build and saves more than that.
 cargo build --locked --quiet --release -p xterm-compare || exit 2
 
-# `xvfb-run` starts such a server too. But it ended with 5 when it could not
-# remove its folder, whatever the comparison had said, and left the server
-# running. That was one run in six.
+# `xvfb-run` starts such a server too. But in four of thirty runs it could not
+# remove its folder. Then it ended with 5, whatever the comparison had said,
+# and left the server running.
 scratch="$(mktemp -d)"
 server=
 clean_up() {
@@ -41,11 +41,12 @@ clean_up() {
 }
 trap clean_up EXIT
 
-# It lets in whoever knows the cookie, and so nobody else on this machine. It
-# looks for a free display by itself, and names it once it is ready.
+# It lets in whoever knows the cookie, and so nobody else on this machine: the
+# cookie is never an argument, which others could see. The server looks for a
+# free display by itself, and names it once it is ready.
 cookie="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 touch "$scratch/server" "$scratch/client"
-xauth -q -f "$scratch/server" add :0 . "$cookie"
+echo "add :0 . $cookie" | xauth -q -f "$scratch/server" source -
 mkfifo "$scratch/display"
 Xvfb -displayfd 3 -auth "$scratch/server" -screen 0 1280x1024x24 -nolisten tcp \
   3> "$scratch/display" 2> "$scratch/log" &
@@ -55,7 +56,7 @@ if ! read -r -t 60 display < "$scratch/display"; then
   sed 's/^/  /' "$scratch/log" >&2
   exit 2
 fi
-xauth -q -f "$scratch/client" add ":$display" . "$cookie"
+echo "add :$display . $cookie" | xauth -q -f "$scratch/client" source -
 
 status=0
 DISPLAY=":$display" XAUTHORITY="$scratch/client" \

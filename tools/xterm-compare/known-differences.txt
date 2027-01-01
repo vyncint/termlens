@@ -44,7 +44,7 @@ size: 20x6
 stream: \033[1;20H漢
 parts: wrap history
 needs: <wide>
-with: <letter> <wide> <move> <edit> <switch>
+with: <letter> <wide> <move> <edit> <switch> \033[*b
 shows: row * goes on in the next row in xterm, and ends there in termlens |
   the history has other row ends: *
 why: termlens notes a wrap only where the last column held something, and a
@@ -220,8 +220,11 @@ why: A test can still look at the rows that had left the screen when a program
 size: 20x6
 stream: \033[?1000h\033[?1002h
 parts: mode
-needs: \033[?9h|\033[?100*h \033[?9h|\033[?100*h
-shows: mode * is off in xterm, on in termlens
+needs: \033[?*h \033[?*h
+shows: mode ?9 is off in xterm, on in termlens |
+  mode ?1000 is off in xterm, on in termlens |
+  mode ?1002 is off in xterm, on in termlens |
+  mode ?1003 is off in xterm, on in termlens
 why: termlens reports each mouse mode that was set and not reset, and xterm
   only the last one (docs/DESIGN.md says why).
 
@@ -229,8 +232,11 @@ why: termlens reports each mouse mode that was set and not reset, and xterm
 size: 20x6
 stream: \033[?1002;9h
 parts: mode
-needs: \033[?9;100*h|\033[?100*;9h|\033[?100*;100*h
-shows: mode * is off in xterm, on in termlens
+needs: \033[?9;*h|\033[?100*;*h|\033[?*;9h|\033[?*;100*h
+shows: mode ?9 is off in xterm, on in termlens |
+  mode ?1000 is off in xterm, on in termlens |
+  mode ?1002 is off in xterm, on in termlens |
+  mode ?1003 is off in xterm, on in termlens
 why: termlens reports each mouse mode that was set and not reset, and xterm
   only the last one (docs/DESIGN.md says why).
 
@@ -336,6 +342,19 @@ shows: *#* in xterm, *£* in termlens
 why: A program that asks for the British set gets its pound sign here, and in
   xterm only once it has allowed national sets.
 
+[the-blank-of-the-line-drawing-set]
+size: 20x6
+stream: \033(0_
+parts: text history
+needs: _ \033(0|\033)0|\033\0520|\033+0
+with: \016 \033n \033o \033N \033O <letter> <move> <edit>
+shows: row *, column * holds the second half of a wide character in xterm, a
+  blank in termlens | row * reads "*" in xterm, "*" in termlens |
+  the history prints as *
+why: The set has a blank there, and both show one. xterm keeps a zero in that
+  cell, as in the second half of a wide character, and leaves it out of the
+  text of the row.
+
 [a-set-in-g2]
 size: 20x6
 stream: \033*0漢
@@ -417,9 +436,10 @@ stream: \033[?6h\0337\033[2r\0338
 parts: cursor
 needs: \033[*r \033[?6h
 with: <move> <switch>
-shows: `CSI 6 n` is answered 0;* by xterm, *
-why: xterm answers that the cursor is in row 0, which is no row, when origin
-  mode counts from a margin below it.
+shows: `CSI 6 n` is answered 0;* by xterm, * |
+  `CSI 6 n` is answered 655*;* by xterm, *
+why: xterm answers that the cursor is in row 0 or 65535, which is no row, when
+  origin mode counts from a margin below it.
 
 [a-background-that-comes-back]
 size: 20x6
