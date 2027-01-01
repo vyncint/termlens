@@ -1172,39 +1172,62 @@ fn mouse_sequences(reads: &Reads) -> String {
     found.join(" ")
 }
 
+/// The rows 1 and 2 of a list, of which `selected` is highlighted with `on`
+/// and `off`, each with `spaces` behind its text, and `end` below them.
+fn list_rows(
+    selected: usize,
+    border: &str,
+    spaces: usize,
+    (on, off): (&str, &str),
+    end: &str,
+) -> String {
+    let row = |n: usize, text: &str| {
+        let (mark, on, off) = if n == selected {
+            (">", on, off)
+        } else {
+            (" ", "", "")
+        };
+        let at = n + 1;
+        let spaces = " ".repeat(spaces);
+        format!("\x1b[{at};1H{border}{on}{mark} {text}{spaces}{off}{border}")
+    };
+    format!("{}{}\x1b[5;1H{end}", row(1, "one"), row(2, "two"))
+}
+
 /// Prints what becomes of a row that is highlighted to its end, as a list
 /// draws the selected one, and of the next one, once that is selected: the
-/// bytes, and the cells that a test sees.
+/// bytes, and the styles that a test sees. And what becomes of a row that
+/// loses most of its text, and has a highlight in front of that.
 #[test]
 #[ignore = "diagnostic: draws highlighted rows; run with --ignored --nocapture"]
 fn what_becomes_of_a_highlighted_row() -> io::Result<()> {
-    const COLS: u16 = 30;
+    const REVERSE: (&str, &str) = ("\x1b[7m", "\x1b[27m");
     println!();
     println!(
         "what becomes of a highlighted row on {}",
         std::env::consts::OS
     );
-    for (name, before, spaces, after) in [
-        ("up to the edge", "", 25, ""),
-        ("up to a border at the edge", "|", 23, "|"),
-        ("a few spaces", "|", 3, "\x1b[2;30H|"),
+    let mut cases = Vec::new();
+    for (name, cols, border, spaces, on) in [
+        ("up to the edge", 30, "", 25, REVERSE),
+        ("up to a border at the edge", 30, "|", 23, REVERSE),
+        ("wide, up to the edge", 50, "", 45, REVERSE),
+        ("wide, up to a border", 50, "|", 43, REVERSE),
+        ("wide, underlined", 50, "|", 43, ("\x1b[4m", "\x1b[24m")),
+        ("wide, on red", 50, "|", 43, ("\x1b[41m", "\x1b[49m")),
     ] {
-        // The rows 1 and 2, of which one is selected, and what says so.
-        let drawing = |selected: usize, end: &str| {
-            let row = |n: usize, text: &str| {
-                let (on, off) = if n == selected {
-                    ("\x1b[7m>", "\x1b[27m")
-                } else {
-                    (" ", "")
-                };
-                let after = after.replace("[2;", &format!("[{};", n + 1));
-                let at = n + 1;
-                let spaces = " ".repeat(spaces);
-                format!("\x1b[{at};1H{before}{on} {text}{spaces}{off}{after}")
-            };
-            format!("{}{}\x1b[5;1H{end}", row(1, "one"), row(2, "two"))
-        };
-        let (first, then) = (drawing(1, "drawn"), drawing(2, "moved"));
+        let drawing = |selected, end| list_rows(selected, border, spaces, on, end);
+        cases.push((name, cols, drawing(1, "drawn"), drawing(2, "moved")));
+    }
+    let long = "a row with a lot of text, nearly to the edge";
+    cases.push((
+        "the text behind a highlight goes",
+        50,
+        format!("\x1b[2;1H{long}\x1b[3;1H{long}\x1b[5;1Hdrawn"),
+        "\x1b[2;1H\x1b[7m> one\x1b[27m\x1b[K\x1b[3;1H\x1b[7m> two\x1b[K\x1b[27m\x1b[5;1Hmoved"
+            .to_owned(),
+    ));
+    for (name, cols, first, then) in cases {
         println!();
         println!("[{name}] {}", escape(first.as_bytes()));
         let program = steps(&[
@@ -1217,39 +1240,28 @@ fn what_becomes_of_a_highlighted_row() -> io::Result<()> {
             "--wait",
         ]);
         let mut t = termlens::Terminal::builder()
-            .size(COLS, 6)
+            .size(cols, 6)
             .timeout(CASE_DEADLINE)
             .args(&program)
             .spawn(common::fixture_bin("emit"))
             .map_err(other)?;
         let mut cmd = CommandBuilder::new(common::fixture_bin("emit"));
         cmd.args(&program);
-        let run = Watched::sized(cmd, 64, COLS, 6)?;
+        let run = Watched::sized(cmd, 64, cols, 6)?;
         for end in ["drawn", "moved"] {
             t.wait_until(|s| s.contains(end)).map_err(other)?;
             let s = t.wait_idle(SETTLED).map_err(other)?;
             println!("  {end}");
-            for row in [1, 2] {
-                let reversed = |col: &u16| s.cell(row, *col).is_some_and(|c| c.style().reverse);
-                let all: Vec<u16> = (0..COLS).filter(reversed).collect();
-                let ends = all.first().zip(all.last());
-                println!(
-                    "    row {row}: {:?}, reversed {} cells {ends:?}",
-                    s.row_text(row),
-                    all.len()
-                );
+            println!("    row 1: {:?}", s.row_text(1));
+            println!("    row 2: {:?}", s.row_text(2));
+            let styled = s.with_styles().to_string();
+            for styles in styled.lines().skip_while(|line| *line != "styles:").skip(1) {
+                println!("    style of row {styles}");
             }
             run.until(end, 1)?;
             thread::sleep(SETTLED);
-            println!(
-                "    wire: {}",
-                escape(
-                    &run.take()
-                        .into_iter()
-                        .flat_map(|read| read.1)
-                        .collect::<Vec<u8>>()
-                )
-            );
+            let sent: Vec<u8> = run.take().into_iter().flat_map(|read| read.1).collect();
+            println!("    wire: {}", escape(&sent));
             t.send(termlens::Key::Enter).map_err(other)?;
             run.type_in(b"\r")?;
         }
