@@ -334,6 +334,16 @@ error of `spawn`. Before, a test could pass with it.
   reads `(MIT OR Apache-2.0) AND MIT`. If your `Cargo.toml` has the lines
   `[profile.dev.package.vt100]`, take them out: Cargo warns that they match
   nothing, and `[profile.dev.package.termlens]` alone is as fast. (#987)
+- The colours of blank cells are xterm's in three more places. The row that
+  comes in at the bottom where text wraps has the background in force to its
+  end, as it does after a line feed. The alternate screen has it when
+  `CSI ? 1049 h` opens it. And when a character is drawn over half of a wide
+  one, the other half is a blank in the colours in force, where it kept bold,
+  reverse and the other attributes too. A snapshot with a `styles:` block can
+  change: look at the difference, then accept the new one. (#818, #822, #997)
+- Insert mode pushes the row to the right in two more cases, where the row was
+  drawn over: for the characters that REP (`CSI n b`) repeats, and for one that
+  wraps in the last row, below the scroll region. (#997)
 - `Screen::unsupported()` names a colour that is cut short or malformed, such
   as `CSI 48 m`. Such a colour changes nothing, and the list said so only when
   blink, conceal or strikethrough stood in the same sequence. These three are

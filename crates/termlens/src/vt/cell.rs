@@ -38,6 +38,23 @@ impl Cell {
         }
     }
 
+    /// A cell with nothing on it, in the colors of `attrs` and without its
+    /// attributes: what xterm clears a cell to, and what it brings one in as.
+    pub(crate) fn blank(attrs: super::attrs::Attrs) -> Self {
+        Self {
+            attrs: attrs.colors_only(),
+            ..Self::new()
+        }
+    }
+
+    /// The second half of a wide character.
+    pub(crate) fn second_half() -> Self {
+        Self {
+            len: IS_WIDE_CONTINUATION,
+            ..Self::new()
+        }
+    }
+
     fn len(&self) -> usize {
         usize::from(self.len & LEN_BITS)
     }
@@ -77,15 +94,13 @@ impl Cell {
         self.append_char(self.len(), c);
     }
 
-    pub(crate) fn set_contents(&mut self, s: &str, a: super::attrs::Attrs) {
-        let mut chars = s.chars();
-        let Some(c) = chars.next() else {
-            return;
-        };
-        self.set(c, a);
-        for c in chars {
-            self.append(c);
-        }
+    pub(crate) fn set_attrs(&mut self, a: super::attrs::Attrs) {
+        self.attrs = a;
+    }
+
+    /// Takes the text away. The colors and attributes stay.
+    pub(crate) fn clear_text(&mut self) {
+        self.len = 0;
     }
 
     // Writes bytes representing c at start
@@ -99,11 +114,6 @@ impl Cell {
         if c == '\u{FE0F}' {
             self.set_wide(self.contents().width() > 1);
         }
-    }
-
-    pub(crate) fn clear(&mut self, attrs: super::attrs::Attrs) {
-        self.len = 0;
-        self.attrs = attrs;
     }
 
     /// Returns the text contents of the cell.
@@ -153,14 +163,6 @@ impl Cell {
             self.len |= IS_WIDE;
         } else {
             self.len &= !IS_WIDE;
-        }
-    }
-
-    pub(crate) fn set_wide_continuation(&mut self, wide: bool) {
-        if wide {
-            self.len |= IS_WIDE_CONTINUATION;
-        } else {
-            self.len &= !IS_WIDE_CONTINUATION;
         }
     }
 

@@ -596,11 +596,6 @@ pub(crate) enum SeqEvent {
     /// erase leaves it. Whether the cursor was pending is the grid's, so
     /// the emulator settles it (#809).
     Erased,
-    /// `IL` or `DL` (`CSI L`, `CSI M`) completed. vt100 moves the lines and
-    /// leaves the cursor; xterm also moves it to the left margin and clears
-    /// a pending wrap when the cursor is inside the scroll region, which
-    /// only the emulator can check, since the row is the grid's (#686).
-    LinesMoved,
     /// `REP` (`CSI Ps b`) completed, any form vt100 would carry out. vt100
     /// repeats the glyph it drew last, whatever came after it; xterm
     /// repeats the character printed just before the sequence, if one was,
@@ -615,13 +610,6 @@ pub(crate) enum SeqEvent {
     /// The emulator takes the escape from vt100 and feeds it the line feed,
     /// as it draws `REP`'s characters (#816).
     Index { next_line: bool },
-    /// `SU` or `SD` (`CSI S`, `CSI T`) completed, in a form vt100 carries
-    /// out. vt100 fills the rows each brings in with default cells; xterm
-    /// fills them with the colours in force (`ScrnClearLines`), so the
-    /// emulator, which holds the colours, fills them again (#818) — see
-    /// [`shift_written`](SeqTracker::shift_written). `ICH` and `DCH` are
-    /// [`Motion`]s, filled where the emulator carries them out.
-    Shifted,
     /// A CSI completed that vt100 carries out and xterm does not: `CSI 0 T`
     /// and `CSI T` with more than one parameter, which are mouse highlight
     /// tracking to xterm, not `SD`. The emulator hands vt100 a final byte
@@ -1179,9 +1167,6 @@ pub(crate) struct SeqTracker {
     csi_saw_1004: bool,
     /// The same for 12, the blinking of the cursor.
     csi_saw_blink: bool,
-    /// Whether a completed parameter of the current CSI was `4`: insert
-    /// mode, when the final byte turns out to be a plain `h` or `l`.
-    csi_saw_irm: bool,
     /// Whether the current CSI's parameter list names an alternate-screen
     /// mode (`47`, `1047`, `1049`), for [`SeqEvent::AlternateScreen`].
     csi_saw_alternate: bool,
@@ -1406,8 +1391,6 @@ pub(crate) struct SeqTracker {
     /// Where the tab stops are. Sized to the grid, so `set_size` follows
     /// every resize.
     tabs: TabStops,
-    /// `IRM` (`CSI 4 h`) is set — see [`insert_mode`](Self::insert_mode).
-    insert_mode: bool,
     /// The character `REP` would repeat, xterm's `lastchar`: the last one
     /// printed, forgotten by every byte that leaves the parser in ground
     /// without printing one — see [`printed`](Self::printed).
@@ -1418,20 +1401,6 @@ pub(crate) struct SeqTracker {
     rep_partial_len: u8,
     /// The character arriving inside the escape that is open.
     passing: PassingChar,
-    /// Whether a byte stepped since the emulator last looked may have put
-    /// the cursor on the second half of a wide character, where the next
-    /// character drawn must erase the character it splits — see
-    /// [`split_check_due`](Self::split_check_due). Any control or
-    /// completed sequence but a carriage return, which leaves the cursor
-    /// on column 0, never a second half, and a plain SGR, which moves
-    /// nothing. Drawing never leaves the cursor on one: vt100 blanks the
-    /// rest of a character it draws over the first half of.
-    split_check: bool,
-    /// Whether a character two columns wide, or the selector that widens
-    /// one (U+FE0F), has been printed: until one has, no cell is a wide
-    /// character's second half, so a stream with none never has the
-    /// cursor checked for one.
-    wide_printed: bool,
 }
 
 impl SeqTracker {
@@ -1460,7 +1429,6 @@ impl SeqTracker {
             csi_saw_2026: false,
             csi_saw_1004: false,
             csi_saw_blink: false,
-            csi_saw_irm: false,
             csi_saw_alternate: false,
             csi_saw_mouse: 0,
             csi_last_mouse: MouseMode::None,
@@ -1519,13 +1487,10 @@ impl SeqTracker {
             dcs_body_full: true,
             sixel_meter: SixelMeter::default(),
             tabs: TabStops::new(cols),
-            insert_mode: false,
             rep: None,
             rep_partial: [0; 4],
             rep_partial_len: 0,
             passing: PassingChar::default(),
-            split_check: false,
-            wide_printed: false,
         }
     }
 
@@ -1553,9 +1518,6 @@ impl SeqTracker {
         }
         (self.rows, self.cols) = size;
         self.tabs.set_cols(cols);
-        // A resize cuts rows and brings others back from the history, under
-        // a cursor it may move.
-        self.split_check = true;
         cleared
     }
 
@@ -1578,13 +1540,6 @@ impl SeqTracker {
         } else {
             0
         }
-    }
-
-    /// Whether `row` is inside the scroll region of the screen on display,
-    /// margins included: where vt100 carries out `IL` and `DL`.
-    pub(crate) fn in_scroll_region(&self, row: u16) -> bool {
-        let frame = self.frame();
-        (frame.top..=frame.bottom.unwrap_or(self.rows - 1)).contains(&row)
     }
 
     /// The bottom margin of the screen on display, 0-based: the region's
@@ -1862,13 +1817,11 @@ impl SeqTracker {
     /// Whether a character of plain ASCII that came now would be drawn as it
     /// is, with nothing to look at first and nothing to record but that it
     /// was. None of them changes that for the next.
-    fn draws_plain_ascii(&mut self) -> bool {
+    fn draws_plain_ascii(&self) -> bool {
         self.utf8_remaining == 0
             && !self.link_open
-            && !self.insert_mode
             && self.single_shift.is_none()
             && self.invoked_charset() == Charset::Ascii
-            && !self.split_check_due()
     }
 
     pub(crate) fn mid_sequence(&self) -> bool {
@@ -1893,55 +1846,6 @@ impl SeqTracker {
     /// True while the stream is inside a DEC 2026 synchronized update.
     pub(crate) fn in_sync_update(&self) -> bool {
         self.sync_update
-    }
-
-    /// The parameter of the erase the CSI that just ended on `b` is to
-    /// vt100, whose plain form is `CSI Ps J`, `CSI Ps K` or `CSI Ps X`, so
-    /// that the emulator can carry it out again in other attributes (#817)
-    /// and find the wide characters it splits (#930). Read right after the
-    /// step that returned [`SeqEvent::Erased`], while the scanner still
-    /// holds the sequence; the next `CSI` resets it.
-    ///
-    /// `None` for a shape vt100 carries out as no erase: one with an
-    /// intermediate, or a private marker other than DECSED's and DECSEL's
-    /// `?`, which vt100 carries out as `ED` and `EL`. The parameter is the
-    /// first, as vt100 reads it, and saturates where vte's does.
-    pub(crate) fn erase_written(&self, b: u8) -> Option<u16> {
-        let plain = match self.csi_collected {
-            [0, 0] => matches!(b, b'J' | b'K' | b'X'),
-            [b'?', 0] => matches!(b, b'J' | b'K'),
-            _ => false,
-        };
-        if !plain || self.state != State::Ground {
-            return None;
-        }
-        Some(if self.csi_param_count == 0 {
-            0
-        } else {
-            u16::try_from(self.csi_first_param).unwrap_or(u16::MAX)
-        })
-    }
-
-    /// The count of the `IL`, `DL`, `SU` or `SD` that just
-    /// ended on `b`, as vt100 reads it (its first parameter, 0 for 1,
-    /// saturating where vte's does), for the emulator to fill what it
-    /// brought in (#818). Read right after the step that returned
-    /// [`SeqEvent::Shifted`] or [`SeqEvent::LinesMoved`], as
-    /// [`erase_written`](Self::erase_written) is. `None` for a shape vt100
-    /// carries out as no edit: one with an intermediate or a private marker.
-    pub(crate) fn shift_written(&self, b: u8) -> Option<u16> {
-        if self.csi_collected != [0, 0]
-            || self.state != State::Ground
-            || !matches!(b, b'L' | b'M' | b'S' | b'T')
-        {
-            return None;
-        }
-        let ps = if self.csi_param_count == 0 {
-            0
-        } else {
-            u16::try_from(self.csi_first_param).unwrap_or(u16::MAX)
-        };
-        Some(ps.max(1))
     }
 
     /// The most recent `OSC 52` clipboard write, or `None` if the
@@ -2236,17 +2140,8 @@ impl SeqTracker {
     fn soft_reset(&mut self) {
         self.reset_charsets();
         self.cursor_style = None;
-        self.insert_mode = false;
         let frame = self.frame_mut();
         *frame = ScreenFrame::default();
-    }
-
-    /// Whether `IRM` (`CSI 4 h`) is set: a printable byte pushes the rest
-    /// of the row right instead of overwriting the cell under the cursor.
-    /// vt100 does not model the mode, so the emulator reserves the room
-    /// with an `ICH` it does dispatch (#261).
-    pub(crate) fn insert_mode(&self) -> bool {
-        self.insert_mode
     }
 
     /// Apply the final byte of an `ESC ( ) * + Ps` designation.
@@ -2327,7 +2222,6 @@ impl SeqTracker {
         self.csi_saw_2026 = false;
         self.csi_saw_1004 = false;
         self.csi_saw_blink = false;
-        self.csi_saw_irm = false;
         self.csi_saw_alternate = false;
         self.csi_saw_mouse = 0;
         self.csi_last_mouse = MouseMode::None;
@@ -2366,9 +2260,6 @@ impl SeqTracker {
         }
         if self.csi_param == 12 {
             self.csi_saw_blink = true;
-        }
-        if self.csi_param == 4 {
-            self.csi_saw_irm = true;
         }
         if matches!(self.csi_param, 47 | 1047 | 1049) {
             self.csi_saw_alternate = true;
@@ -2707,19 +2598,6 @@ impl SeqTracker {
             None => {}
         }
 
-        // Insert mode (`IRM`, ANSI mode 4): `smir`/`rmir` in the terminfo
-        // entry every child is handed, and the mode ncurses uses for
-        // `insch`. vt100 dispatches no ANSI mode at all, so the flag lives
-        // here and the emulator acts on it (#261). Any mode list naming 4
-        // counts, as it does for the private modes above.
-        if self.csi_prefix == 0 && self.csi_saw_irm {
-            match b {
-                b'h' => self.insert_mode = true,
-                b'l' => self.insert_mode = false,
-                _ => {}
-            }
-        }
-
         // Tab stops: `TBC` (`CSI g`), `CHT` (`CSI n I`) and `CBT`
         // (`CSI n Z`). All three are relative to the cursor column, so they
         // leave as requests rather than as changes.
@@ -2770,9 +2648,6 @@ impl SeqTracker {
                 // sub-parameter, which makes them no erase to xterm.
                 b'J' | b'K' if ps <= 2 && !self.csi_colon => return SeqEvent::Erased,
                 b'X' => return SeqEvent::Erased,
-                // IL and DL, whatever their parameters: vt100 dispatches
-                // every plain one.
-                b'L' | b'M' => return SeqEvent::LinesMoved,
                 // `CSI T` is `SD` to xterm only with one parameter, and not
                 // 0: `CASE_TRACK_MOUSE` takes the rest for mouse highlight
                 // tracking (charproc.c 4030-4053), which acts only on the
@@ -2784,12 +2659,6 @@ impl SeqTracker {
                     && (separated || (self.csi_param_count == 1 && self.csi_first_param == 0)) =>
                 {
                     return SeqEvent::Withheld;
-                }
-                // SU and SD bring in blank rows, which the emulator fills
-                // with the colours in force (#818). Not with an
-                // intermediate, which vt100 carries out as no edit.
-                b'S' | b'T' if self.csi_collected == [0, 0] => {
-                    return SeqEvent::Shifted;
                 }
                 _ => {}
             }
@@ -3469,39 +3338,9 @@ impl SeqTracker {
             } else {
                 self.rep = None;
                 self.rep_partial_len = 0;
-                let sgr = !in_ground && b == b'm' && self.csi_collected == [0, 0];
-                if !sgr && !(in_ground && b == b'\r') {
-                    self.split_check = true;
-                }
             }
         }
         event
-    }
-
-    /// Whether the cursor may stand on the second half of a wide character
-    /// now, so that the character about to be drawn must first erase the
-    /// character it splits, as xterm's `WriteText` does (util.c 1563-1572):
-    /// something since the last character drawn may have moved the cursor
-    /// or the cells under it, and a wide character has been printed. It
-    /// stays so past a character that draws nothing there, a combining mark
-    /// say, until [`settle_split_check`](Self::settle_split_check) (#911).
-    ///
-    /// Asked at the first byte of a character, before it is stepped.
-    pub(crate) fn split_check_due(&mut self) -> bool {
-        self.split_check &= self.wide_printed;
-        self.split_check
-    }
-
-    /// Whether a character two columns wide, or the selector that widens
-    /// one, has ever been printed: until one has, no edit splits one.
-    pub(crate) fn wide_printed(&self) -> bool {
-        self.wide_printed
-    }
-
-    /// The character about to be drawn has been looked at: see
-    /// [`split_check_due`](Self::split_check_due).
-    pub(crate) fn settle_split_check(&mut self) {
-        self.split_check = false;
     }
 
     /// Follow one byte of a character printed in ground: when it completes
@@ -3536,17 +3375,8 @@ impl SeqTracker {
         };
         self.rep_partial_len = 0;
         match complete.map(|c| (c, crate::width::char_columns(c))) {
-            Some((c, Some(0))) => {
-                if c == crate::width::VS16 {
-                    self.wide_printed = true;
-                }
-            }
-            Some((c, Some(width))) => {
-                self.rep = Some(c);
-                if width > 1 {
-                    self.wide_printed = true;
-                }
-            }
+            Some((_, Some(0))) => {}
+            Some((c, Some(_))) => self.rep = Some(c),
             _ => self.rep = None,
         }
     }
@@ -3744,7 +3574,6 @@ impl SeqTracker {
                     self.mouse_tracking = 0;
                     self.mouse_protocol = MouseMode::None;
                     self.mouse_encoding = MouseEncoding::Legacy;
-                    self.insert_mode = false;
                     self.tabs.reset();
                     self.close_link();
                     self.abandon_upload();
@@ -5667,19 +5496,12 @@ mod tests {
                 while let Some(&b) = rest.first() {
                     let run = runs.step_run(rest);
                     for &b in &rest[..run] {
-                        let drawn = !one_by_one.mid_sequence();
-                        assert!(!drawn || !one_by_one.split_check_due());
-                        assert!(!drawn || !one_by_one.insert_mode());
                         assert!(!one_by_one.asks_before(b));
                         assert_eq!(one_by_one.charset_glyph(b), None);
                         assert!(matches!(one_by_one.step(b), SeqEvent::None));
                     }
                     if run == 0 {
                         for tracker in [&mut runs, &mut one_by_one] {
-                            if !tracker.mid_sequence() && b >= 0x20 && b != 0x7f {
-                                // As the emulator asks before a character.
-                                tracker.split_check_due();
-                            }
                             tracker.step(b);
                         }
                     }

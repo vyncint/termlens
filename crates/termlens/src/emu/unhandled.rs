@@ -608,12 +608,6 @@ impl Callbacks for Unhandled {
             // Everything else in the family, the title stack included,
             // nobody honoured.
             (None, None, 't') => super::seq::is_window_report(first.map_or(0, u32::from)),
-            // Insert mode is the one ANSI mode honoured, so a list is
-            // handled only when it names nothing else: `CSI 4;20 h` sets
-            // LNM too, which nobody models, and checking the first
-            // parameter alone let it through while `CSI 20;4 h` was named
-            // (#625).
-            (None, None, 'h' | 'l') => params.iter().flat_map(|p| p.iter()).all(|&m| m == 4),
             // DECSTR, DECSCUSR, DECRQM and the mode reports.
             (None, Some(b'!'), 'p') | (None, Some(b' '), 'q') => true,
             (_, Some(b'$'), 'p' | 'y') => true,

@@ -1555,8 +1555,7 @@ many of these as follow each other are one step for the tracker (`step_run`,
 #1007), and the rewriter of colours copies them at once. The grid puts
 characters one column wide by, and draws them together as far as they fit into
 a row. Every other byte goes the long way, and so does a plain character where
-it may mean something else: in another character set, in insert mode, in a
-hyperlink.
+it may mean something else: in another character set or in a hyperlink.
 
 A short way that does less than the long one shows only now and then, where a
 read happens to end. So one unit test takes random output both ways and compares
@@ -1597,19 +1596,30 @@ left out (#755).
 
 ### What an edit leaves behind
 
-Where vt100's fill is not xterm's, the emulator puts it right. An erase stores
-the whole rendition in what it clears, where xterm's `ClearCells` keeps the
-colours alone, so the emulator carries the erase out again in the colours
-alone and sets the attributes in force back (#817). An erase, an insert, a
-delete or a character drawn that splits a wide character leaves the half it
-does not reach in that character's attributes, where xterm clears it in the
-colours in force, so the emulator reads which character the edit splits and
-erases it whole (#822, #891, #930). And what a scroll, `IL`, `DL`, `ICH`,
-`DCH`, `SU` or `SD` brings in is default in vt100, where xterm fills it with
-the colours in force (`bce`), so the emulator clears it again in those colours
-(#818). A line feed is the one of these that is not a sequence, so the feed
-splits at one only after an escape or while a colour is in force, which costs
-a stream of plain text nothing.
+The grid clears as xterm does. A cell that is erased, or that comes in with a
+scroll or an insert, is blank in the colours in force, without bold, reverse
+and the other attributes (`Cell::blank`, #817, #818). And no half of a wide
+character is left alone: before a write reaches one half, or an edit moves it
+away from the other, the whole character is cleared (`Row::clear_cut`, #822,
+#930).
+
+The crate does neither. It keeps all attributes in what it erases, and brings
+rows in without colours. Until 0.11 termlens put that right from outside, with
+sequences of its own behind the application's. Two cases had to stay wrong,
+because they would have meant a look at the cursor before every character: a
+row that comes in where text wraps, and a wide character with another one drawn
+over its first half.
+
+One scroll is not xterm's. kitty leaves the rows that an image of its protocol
+scrolls in without colours, so the emulator takes the colours away for it.
+
+### Insert mode
+
+The crate has none. In the copy a character makes room for itself where it is
+drawn (`IRM`, `CSI 4 h`), whether it was written, wrapped into the next row or
+was repeated by `REP`. Before, the emulator had to make room with an `ICH` in
+front of each run of text, which meant knowing beforehand where the text would
+land.
 
 ## 5. Environment policy
 

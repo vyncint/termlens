@@ -368,7 +368,6 @@ impl Vt100Emulator {
         let screen_rows = i64::from(size(self.parser.screen()).0);
         for _ in 0..scroll.min(screen_rows) {
             self.feed(b"\x1b[S");
-            self.fill_rows(bottom, bottom);
         }
         // `VPA`, which vt100 takes as an absolute row whatever the margins
         // and origin mode say, and which keeps the column, a pending wrap
@@ -390,8 +389,7 @@ impl Vt100Emulator {
     /// the line feeds, which first walk the cursor down to the margin:
     /// capped there, an image taller than the screen scrolled it by that
     /// walk too little (#765). kitty clears the rows its image scrolls in to
-    /// the default (`INDEX_UP`), whatever colours are in force, as vt100
-    /// leaves them.
+    /// the default (`INDEX_UP`), whatever colours are in force.
     ///
     /// Past the bottom margin of a scroll region, kitty does not leave the
     /// cursor on the margin, as line feeds do: `screen_handle_graphics_command`
@@ -419,7 +417,12 @@ impl Vt100Emulator {
         } else if across > u32::from(col) {
             bytes.extend_from_slice(format!("\x1b[{}C", across - u32::from(col)).as_bytes());
         }
+        let in_force = self.parser.screen().attrs();
+        self.parser
+            .screen_mut()
+            .set_attrs(crate::vt::Attrs::default());
         self.feed(&bytes);
+        self.parser.screen_mut().set_attrs(in_force);
         // Where kitty leaves it, clamped to the screen: the line feeds above
         // stopped short of it only by scrolling at the bottom margin, and
         // scrolled the region by exactly kitty's count.
@@ -888,230 +891,9 @@ impl Vt100Emulator {
         (row, col.min(size(screen).1.saturating_sub(1)))
     }
 
-    /// Feed an emoji-presentation selector (U+FE0F) at the live cursor.
-    ///
-    /// The selector joins the cell before the cursor, and when that makes
-    /// the cell two columns wide vt100 widens it in place — or, when the
-    /// cell is the last column's, moves it to the start of the next row,
-    /// as xterm does. Two cases are not left to vt100:
-    ///
-    /// - The last column's, always. vt100 0.18.1 takes the cell to move
-    ///   *before* the row scrolls, so at the bottom margin it moves the
-    ///   blank cell of the new row and leaves the real one wide in the last
-    ///   column of the row above, with no second column; the next write
-    ///   over it panics inside vt100 (#619). The move is written out
-    ///   instead, in steps vt100 gets right: erase the cell, line feed —
-    ///   which scrolls exactly where the wrap would have — and draw the
-    ///   cell again at the start of the row. That is vt100's own result
-    ///   for a row that does not scroll, the row above left unwrapped
-    ///   included.
-    /// - Insert mode, which reserves the column the widening takes.
-    fn draw_selector(&mut self) {
-        let screen = self.parser.screen();
-        let (_, cols) = size(screen);
-        let (row, col) = screen.cursor_position();
-        // vt100's base cell: the one before the cursor, or the first half of
-        // a wide character whose second half that is.
-        let base = match col.checked_sub(1) {
-            Some(prev)
-                if prev > 0
-                    && screen
-                        .cell(row, prev)
-                        .is_some_and(crate::vt::Cell::is_wide_continuation) =>
-            {
-                Some(prev - 1)
-            }
-            prev => prev,
-        };
-        let widened = base
-            .and_then(|base| screen.cell(row, base))
-            .filter(|cell| !cell.is_wide())
-            .map(|cell| cell.contents().to_owned())
-            .filter(|contents| widens(contents));
-        let insert = self.tracker.insert_mode();
-        match widened {
-            Some(contents) if col >= cols => {
-                self.feed(format!("\x1b[{cols}G\x1b[X\n\x1b[1G").as_bytes());
-                if insert {
-                    self.insert_blanks(2);
-                }
-                self.feed(format!("{contents}{}", crate::width::VS16).as_bytes());
-            }
-            Some(_) if insert => {
-                self.insert_blanks(1);
-                self.feed(VS16_BYTES);
-            }
-            _ => self.feed(VS16_BYTES),
-        }
-    }
-
-    /// Insert `n` blank columns at the cursor, as insert mode reserves
-    /// them, with the `ICH` vt100 dispatches, which leaves the cursor where
-    /// it is: off a pending wrap, as every reservation is made.
-    ///
-    /// A wide character the insert pushes across the right margin is
-    /// erased first, both halves, in the colours in force, as xterm's
-    /// `InsertChar` repairs "the text which will be shifted into the
-    /// right-margin" (util.c 1935-1952) before every character insert mode
-    /// draws: vt100's `Row::insert` left the half that stays a blank in
-    /// the character's own attributes — see
-    /// [`pushed_past_margin`].
-    fn insert_blanks(&mut self, n: usize) {
-        let n = u16::try_from(n).unwrap_or(u16::MAX);
-        let screen = self.parser.screen();
-        let (row, col) = screen.cursor_position();
-        if let Some(first) = pushed_past_margin(screen, row, col, n) {
-            self.erase_wide(first);
-            self.feed(format!("\x1b[{}G", col + 1).as_bytes());
-        }
-        self.feed(format!("\x1b[{n}@").as_bytes());
-    }
-
-    /// Before a character `width` columns wide is drawn with the cursor on
-    /// the second half of a wide character, erase the character, both
-    /// halves, in the colours in force, and put the cursor back. xterm's
-    /// `WriteText` "fill[s] the rest of it with blanks" (`DamagedCurCells`
-    /// and `ClearInLine`, util.c 1563-1572), in the colours alone, as every
-    /// erase; vt100's `text_cleanup` blanked the first half in the
-    /// character's own attributes, so `CSI 7 m` `東` `CSI 0 m` `CSI 2 G` `X`
-    /// left a reverse blank before the `X`. The half the cursor is on is
-    /// drawn over.
-    ///
-    /// A wide character with one column left is not drawn there: xterm's
-    /// `dotext` wraps it before it calls `WriteText`, and vt100 wraps it
-    /// too, so it splits nothing (#911).
-    ///
-    /// Nothing here ends the row's soft wrap in xterm, where only the
-    /// erases an application asks for do. vt100 ends it for any erase that
-    /// takes in the last column, so of a character that ends the row the
-    /// first half is drawn over with a space, which leaves no wide
-    /// character, and that one column erased (#915).
-    fn erase_split_wide(&mut self, width: usize) {
-        let screen = self.parser.screen();
-        let (_, cols) = size(screen);
-        let (row, col) = screen.cursor_position();
-        if col == 0
-            || usize::from(col) + width > usize::from(cols)
-            || !screen
-                .cell(row, col)
-                .is_some_and(crate::vt::Cell::is_wide_continuation)
-        {
-            return;
-        }
-        if col == cols - 1 {
-            self.feed(format!("\x1b[{col}G \x1b[{col}G").as_bytes());
-            self.in_colours("\x1b[X");
-        } else {
-            self.erase_wide(col - 1);
-        }
-        self.feed(format!("\x1b[{}G", col + 1).as_bytes());
-    }
-
-    /// Erase the wide character whose first half is column `first` of the
-    /// cursor's row, both halves, in the colours in force alone, as
-    /// xterm's `ClearInLine2` clears through `ClearCells` (#817). The
-    /// cursor is left on `first`.
-    fn erase_wide(&mut self, first: u16) {
-        self.feed(format!("\x1b[{}G\x1b[2X", first + 1).as_bytes());
-        self.erase_in_colours("\x1b[2X");
-    }
-
-    /// Make room, in insert mode, for the characters starting at `text`
-    /// that the cursor's row takes as it stands, and return how many bytes
-    /// of `text` that covers.
-    ///
-    /// vt100 does not model IRM, so the room is reserved with the `ICH` it
-    /// does dispatch, sized in the columns the grid gives each character —
-    /// its own layout, which no `unicode-width` measure is (#580). A
-    /// reservation per character is what a terminal does, and one for a
-    /// run of them that fits on the row is the same reservation made once.
-    /// So the run stops where a character would wrap, and at a selector,
-    /// which widens the character before it and reserves for itself (see
-    /// `draw_selector`). A character that wraps is reserved for on the row
-    /// it lands on — see `reserve_after_wrap` — so the result no longer
-    /// depends on whether the PTY delivered the run whole (#624).
-    fn reserve_insert(&mut self, text: &[u8]) -> usize {
-        let run = &text[..text
-            .iter()
-            .position(|&b| !is_printable(b))
-            .unwrap_or(text.len())];
-        let run = match std::str::from_utf8(run) {
-            Ok(run) => run,
-            Err(e) => std::str::from_utf8(&run[..e.valid_up_to()]).unwrap_or_default(),
-        };
-        let screen = self.parser.screen();
-        let (_, cols) = size(screen);
-        let (row, col) = screen.cursor_position();
-        let room = usize::from(cols.saturating_sub(col));
-        let mut width = 0;
-        let mut end = 0;
-        for (at, c) in run.char_indices() {
-            if c == crate::width::VS16 && at > 0 {
-                break;
-            }
-            // A character wider than the screen is not drawn at all.
-            let w = crate::width::char_columns(c)
-                .filter(|&w| w <= usize::from(cols))
-                .unwrap_or(0);
-            if w > 0 && width + w > room {
-                if at == 0 {
-                    self.reserve_after_wrap(w, row, col);
-                    return c.len_utf8();
-                }
-                break;
-            }
-            width += w;
-            end = at + c.len_utf8();
-        }
-        if width > 0 {
-            self.insert_blanks(width);
-        }
-        // Never zero, so the caller always moves on: a byte that is not
-        // UTF-8 cannot reach here past the reader's sanitizer, but if one
-        // did it would be fed as it always was.
-        end.max(1)
-    }
-
-    /// Reserve `width` columns for a character that wraps from `(row, col)`
-    /// onto the next row, where xterm inserts it: that row's text moves
-    /// right as any other row's does (#624).
-    ///
-    /// The wrap is vt100's: it scrolls, or not, and marks the row wrapped.
-    /// The reservation is made first, on the row the wrap lands on, and the
-    /// cursor put back where it was. A cursor down finds that row — it
-    /// stops where the wrap's line feed would scroll, and there the row the
-    /// character lands on is a new, blank one with nothing to move. A
-    /// cursor pending wrap cannot be put back by a cursor movement, only by
-    /// drawing the last column again, which is redrawn as it stands.
-    fn reserve_after_wrap(&mut self, width: usize, row: u16, col: u16) {
-        self.feed(b"\x1b[B");
-        if self.parser.screen().cursor_position().0 == row {
-            return;
-        }
-        self.feed(b"\x1b[1G");
-        self.insert_blanks(width);
-        self.feed(format!("\x1b[{}d", row + 1).as_bytes());
-        let (_, cols) = size(self.parser.screen());
-        if col < cols {
-            self.feed(format!("\x1b[{}G", col + 1).as_bytes());
-        } else {
-            self.redraw_last_column(row);
-        }
-    }
-
     /// Draw `glyph` `count` times at the cursor, as `REP` does, in the
     /// attributes in force.
-    ///
-    /// `REP` repeats what was printed just before it, so the cursor stands
-    /// on a wide character's second half only when a control inside the
-    /// sequence moved it there. The first repeat then erases the character
-    /// it splits, as any character drawn there does (#930).
     fn draw_repeated(&mut self, glyph: char, count: u16) {
-        if self.tracker.split_check_due() {
-            if let Some(width) = crate::width::char_columns(glyph) {
-                self.erase_split_wide(width);
-            }
-        }
         let mut one = [0; 4];
         let run = glyph.encode_utf8(&mut one).repeat(usize::from(count));
         self.feed(run.as_bytes());
@@ -1334,34 +1116,6 @@ impl Vt100Emulator {
         self.parser.process(hide);
     }
 
-    /// Carry `erase` out again, from where the erase just carried out left
-    /// the cursor, in the colours in force alone, when more than colours is
-    /// in force.
-    ///
-    /// xterm's `ClearCells` gives what it clears `TERM_COLOR_FLAGS`, the
-    /// colours and nothing else (screen.c 863), and every erase goes
-    /// through it; vt100's `Cell::clear` stores the whole rendition, so
-    /// `CSI 7m title CSI K` read as a reverse bar across the row (#817).
-    /// The erase is carried out again rather than ahead of time because
-    /// only its final byte says it is one, and by then the parser may be
-    /// inside it. The second pass clears what the first did: the cursor is
-    /// where the first left it, or, from a pending wrap, on the last
-    /// column, where the settling `ECH` cleared the one cell more.
-    fn erase_in_colours(&mut self, erase: &str) {
-        let attrs = self.parser.screen().attrs();
-        if attrs != attrs.colors_only() {
-            self.in_colours(erase);
-        }
-    }
-
-    /// Carry out `ops` in the colours in force alone, then set the
-    /// attributes in force back. `ops` must be complete sequences that
-    /// draw no character.
-    fn in_colours(&mut self, ops: &str) {
-        let colours = self.parser.screen().attrs().colors_only();
-        self.in_attrs(colours, ops);
-    }
-
     /// Carry out `ops` under `attrs`, then set the attributes in force
     /// back. `ops` must leave the parser where it was, between sequences.
     fn in_attrs(&mut self, attrs: crate::vt::Attrs, ops: &str) {
@@ -1482,138 +1236,6 @@ impl Vt100Emulator {
         }
         self.place_cursor(here_row, here_col);
     }
-
-    /// Whether a colour is in force on the grid: what xterm fills a row or
-    /// cell a scroll or an insert brings in with (`TERM_COLOR_FLAGS` and
-    /// the colour pair, screen.c 1096 and 863), and vt100 does not (#818).
-    fn colours_in_force(&self) -> bool {
-        self.parser.screen().attrs().colors_only() != crate::vt::Attrs::default()
-    }
-
-    /// Whether a line feed now scrolls a row in that must be filled: the
-    /// cursor is on the bottom margin, inside the region, where vt100's
-    /// `row_inc_scroll` scrolls, and a colour is in force.
-    fn scrolls_at_line_feed(&self) -> bool {
-        let row = self.parser.screen().cursor_position().0;
-        self.colours_in_force()
-            && row == self.tracker.bottom_margin()
-            && self.tracker.in_scroll_region(row)
-    }
-
-    /// Fill rows `first` to `last` of the grid on display, inclusive, with
-    /// the colours in force, as xterm's `ScrnClearLines` fills the rows a
-    /// scroll, `IL` or `DL` brings in (#818). `VPA` moves the cursor to
-    /// each and back, since vt100 reads it as an absolute row whatever
-    /// origin mode says, and keeps the column, a pending wrap included.
-    fn fill_rows(&mut self, first: u16, last: u16) {
-        if !self.colours_in_force() || first > last {
-            return;
-        }
-        let row = self.parser.screen().cursor_position().0;
-        if (first, last) == (row, row) {
-            // A line feed's row, the common case, needs no move.
-            self.in_colours("\x1b[2K");
-            return;
-        }
-        let mut ops = String::new();
-        for fill in first..=last {
-            ops.push_str(&format!("\x1b[{}d\x1b[2K", fill + 1));
-        }
-        ops.push_str(&format!("\x1b[{}d", row + 1));
-        self.in_colours(&ops);
-    }
-
-    /// Carry out the `DL` whose final byte the tracker has just read, with
-    /// everything before that byte fed.
-    ///
-    /// xterm's `DeleteLine` (util.c) saves the lines it deletes from the
-    /// top of the main screen, wherever the scroll region ends, as it saves
-    /// the ones that scroll off. vt100 saves none for `DL`. It does for
-    /// `SU`, which leaves the same screen when the cursor is on row 0 and
-    /// the region starts there, so that is what it is given then (#952).
-    fn delete_lines(&mut self) {
-        let screen = self.parser.screen();
-        let at_top = screen.cursor_position().0 == 0
-            && !screen.alternate_screen()
-            && self.tracker.in_scroll_region(0);
-        match self.tracker.shift_written(b'M') {
-            Some(count) if at_top => {
-                self.feed(CSI_IGNORED);
-                self.feed(format!("\x1b[{count}S").as_bytes());
-            }
-            _ => self.feed(b"M"),
-        }
-    }
-
-    /// Fill what the `IL`, `DL`, `SU` or `SD` that just ended on `b`
-    /// brought in, with the colours in force, as xterm does (#818): vt100
-    /// brings in default rows. Computed as vt100 carried it out, from the
-    /// cursor after it, which none of them moves but `IL` and `DL`'s
-    /// carriage return.
-    fn fill_shifted(&mut self, b: u8) {
-        let Some(count) = self.tracker.shift_written(b) else {
-            return;
-        };
-        if !self.colours_in_force() {
-            return;
-        }
-        let row = self.parser.screen().cursor_position().0;
-        let (top, bottom) = (self.tracker.top_margin(), self.tracker.bottom_margin());
-        let region = bottom - top + 1;
-        match b {
-            b'L' | b'M' if self.tracker.in_scroll_region(row) => {
-                let moved = count.min(bottom - row + 1);
-                if b == b'L' {
-                    self.fill_rows(row, row + moved - 1);
-                } else {
-                    self.fill_rows(bottom + 1 - moved, bottom);
-                }
-            }
-            b'S' => self.fill_rows(bottom + 1 - count.min(region), bottom),
-            b'T' => self.fill_rows(top, top + count.min(region) - 1),
-            _ => {}
-        }
-    }
-
-    /// Fill what a [`Motion`] just carried out brought in, with the colours
-    /// in force, as xterm does (#818): the cells `ICH` and `DCH` shift in,
-    /// which [`carry_out`](Self::carry_out) leaves the cursor on the
-    /// column of, and the row a line feed or `RI` scrolls in. `row` is the
-    /// cursor's row before the motion, and `scrolls` whether a line feed
-    /// scrolled from there.
-    fn fill_motion(&mut self, motion: Motion, row: u16, scrolls: bool) {
-        if !self.colours_in_force() {
-            return;
-        }
-        let (_, col) = self.parser.screen().cursor_position();
-        let (_, cols) = size(self.parser.screen());
-        match motion {
-            // `Row::insert` and `Row::remove` move the cells from the
-            // cursor's column on, which `carry_out` has put on the grid.
-            Motion::InsertChars(n) if col < cols => {
-                self.in_colours(&format!("\x1b[{}X", n.min(cols - col)));
-            }
-            Motion::DeleteChars(n) if col < cols => {
-                let width = n.min(cols - col);
-                self.in_colours(&format!(
-                    "\x1b[{}G\x1b[{width}X\x1b[{}G",
-                    cols - width + 1,
-                    col + 1
-                ));
-            }
-            Motion::LineFeed if scrolls => {
-                let bottom = self.tracker.bottom_margin();
-                self.fill_rows(bottom, bottom);
-            }
-            // At the top margin `RI` scrolls the region down; above it
-            // `carry_out` moves the cursor alone, and below it nothing
-            // scrolls.
-            Motion::ReverseIndex if row == self.tracker.top_margin() => {
-                self.fill_rows(row, row);
-            }
-            _ => {}
-        }
-    }
 }
 
 /// The final byte a CSI vt100 would carry out by misreading it reaches it
@@ -1637,38 +1259,6 @@ const REP_IGNORED: &[u8] = b" 0b";
 /// [`REP_IGNORED`], so vt100, which would list the escape, never sees it
 /// (#816).
 const ESC_IGNORED: &[u8] = b"[ 0b";
-
-/// U+FE0F as the bytes it arrives in. Its first byte is a UTF-8 lead byte,
-/// never a continuation or an ASCII byte, so matching it at a character
-/// boundary is enough, and no character-set glyph is ever staged from it.
-const VS16_BYTES: &[u8] = "\u{fe0f}".as_bytes();
-
-/// The character `text` starts with, as the bytes it takes and the columns
-/// the grid gives it: none for one that joins the cell before it, or that
-/// the grid does not draw at all, a C1 control. The emulator is handed whole
-/// characters; a byte that is not one takes no column here.
-fn leading_char(text: &[u8]) -> (usize, usize) {
-    if text[0].is_ascii() {
-        return (1, 1);
-    }
-    text[..text.len().min(4)]
-        .utf8_chunks()
-        .next()
-        .and_then(|chunk| chunk.valid().chars().next())
-        .map_or((1, 0), |c| {
-            (c.len_utf8(), crate::width::char_columns(c).unwrap_or(0))
-        })
-}
-
-/// Whether an emoji-presentation selector joining a cell that holds
-/// `contents` makes it two columns wide: vt100's own test, on the contents
-/// it would hold (an empty cell gains a space first). A cell already
-/// holding 18 bytes takes no more characters at all, so nothing widens it.
-fn widens(contents: &str) -> bool {
-    use unicode_width::UnicodeWidthStr as _;
-    let base = if contents.is_empty() { " " } else { contents };
-    contents.len() < 18 && format!("{base}{}", crate::width::VS16).width() > 1
-}
 
 /// The `DECOM` that sets origin mode to `on`. vt100 homes the cursor for
 /// either.
@@ -1699,60 +1289,6 @@ fn last_drawn(screen: &crate::vt::Screen, row: u16) -> Option<(u16, &crate::vt::
         .cell(row, col)
         .filter(|cell| cell.has_contents())
         .map(|cell| (col, cell))
-}
-
-/// The first half of the wide character an insert of `n` columns at
-/// column `at` of `row` pushes across the right margin, when one is: the
-/// character whose second half is the first column pushed out. xterm's
-/// `InsertChar` finds it with `DamagedCells` at `max_col - amount + 1` and
-/// clears both halves before it shifts the row (util.c 1935-1952), so the
-/// half that stays is a blank in the colours in force; vt100's
-/// `Row::insert` leaves it a blank in the character's own attributes. One
-/// whose first half is left of `at` is the character the cursor splits,
-/// which the insert repairs as its own (#822).
-fn pushed_past_margin(screen: &crate::vt::Screen, row: u16, at: u16, n: u16) -> Option<u16> {
-    let (_, cols) = size(screen);
-    let out = cols - n.min(cols.saturating_sub(at));
-    (out > at
-        && screen
-            .cell(row, out)
-            .is_some_and(crate::vt::Cell::is_wide_continuation))
-    .then(|| out - 1)
-}
-
-/// The first halves of the wide characters an erase splits: the one whose
-/// second half is the first cell it clears of the cursor's row, and the one
-/// whose first half is the last. The erase is the `ECH`, `EL` or `ED` that
-/// ends on `b` with the parameter `ps`, from the cursor at `(row, col)`,
-/// which starts from the last column when a wrap is pending. xterm's
-/// `ClearRight` and `ClearLeft` find both with `DamagedCurCells` and clear
-/// the halves the erase does not reach (util.c 2271-2342); vt100's
-/// `Row::erase` blanks them in the attributes they had (#930). An erase of
-/// whole rows splits nothing.
-fn split_by_erase(
-    screen: &crate::vt::Screen,
-    row: u16,
-    col: u16,
-    b: u8,
-    ps: u16,
-) -> [Option<u16>; 2] {
-    let (_, cols) = size(screen);
-    let at = col.min(cols - 1);
-    let (first, last) = match (b, ps) {
-        (b'X', count) => (at, at + count.clamp(1, cols - at) - 1),
-        (_, 0) => (at, cols - 1),
-        (_, 1) => (0, at),
-        _ => return [None; 2],
-    };
-    let second_half = |col| {
-        screen
-            .cell(row, col)
-            .is_some_and(crate::vt::Cell::is_wide_continuation)
-    };
-    [
-        first.checked_sub(1).filter(|_| second_half(first)),
-        second_half(last + 1).then_some(last),
-    ]
 }
 
 /// What ends a CSI the emulator carries out itself in place of its final
@@ -1811,81 +1347,13 @@ impl Vt100Emulator {
             return;
         }
         match motion {
-            Motion::InsertChars(n) => {
-                // xterm's `InsertChar` (util.c 1887) repairs a wide
-                // character the cursor splits before it shifts the row:
-                // `DamagedCurCells` finds it and `RepairInsertChar` clears
-                // it with `ClearInLine2`. vt100's `Row::insert` moves the
-                // continuation flag onto the inserted blank instead, and
-                // the character stayed whole on the far side of it (#822).
-                // So the character is erased first, by `ECH` from its first
-                // half in the colours in force, and the `ICH` follows,
-                // from the last column at a pending wrap (#814).
-                //
-                // xterm then repairs a character the insert pushes across
-                // the right margin the same way, which vt100's
-                // `Row::insert` left half there, a blank in the
-                // character's own attributes — see [`pushed_past_margin`].
-                let splits = at > 0
-                    && screen
-                        .cell(row, at)
-                        .is_some_and(crate::vt::Cell::is_wide_continuation);
-                let pushed = pushed_past_margin(screen, row, at, n);
-                if splits || pending || pushed.is_some() {
-                    self.feed(CSI_IGNORED);
-                    if splits {
-                        self.feed(format!("\x1b[{at}G\x1b[2X").as_bytes());
-                        // In the colours alone, as `ClearInLine2` clears
-                        // through `ClearCells` (#817).
-                        self.erase_in_colours("\x1b[2X");
-                    }
-                    if let Some(first) = pushed {
-                        self.erase_wide(first);
-                    }
-                    self.feed(format!("\x1b[{}G\x1b[{n}@", at + 1).as_bytes());
-                } else {
-                    self.feed(last);
-                }
+            Motion::InsertChars(n) if pending => {
+                self.feed(CSI_IGNORED);
+                self.feed(format!("\x1b[{cols}G\x1b[{n}@").as_bytes());
             }
-            Motion::DeleteChars(n) => {
-                // xterm's `DeleteChar` (util.c 1987) clears what the delete
-                // leaves of a wide character before it shifts the row:
-                // `DamagedCurCells` finds the first half of one the cursor
-                // is on the second half of, and the second half of one the
-                // range ends on the first half of (util.c 190-211), and
-                // `ClearInLine` blanks them (util.c 2036-2042), in the
-                // colours in force, as every erase is. vt100's
-                // `Row::remove` blanks them with `clear_wide`, which keeps
-                // each half's own attributes, the character's on the first
-                // and the default on the second (#891). So they are erased
-                // first, as for `ICH` (#822), and the `DCH` follows, which
-                // deletes the rest, from the last column at a pending wrap
-                // (#814).
-                let wide_continuation = |col| {
-                    screen
-                        .cell(row, col)
-                        .is_some_and(crate::vt::Cell::is_wide_continuation)
-                };
-                let splits = at > 0 && wide_continuation(at);
-                // The column after the range, where the second half of a
-                // character the range ends on the first half of stands. A
-                // range that runs to the last column has none.
-                let end = at + n.min(cols - at);
-                let leaves = wide_continuation(end);
-                if splits || leaves || pending {
-                    self.feed(CSI_IGNORED);
-                    if splits {
-                        self.feed(format!("\x1b[{at}G\x1b[2X").as_bytes());
-                        self.erase_in_colours("\x1b[2X");
-                    }
-                    if leaves {
-                        self.feed(format!("\x1b[{}G\x1b[X", end + 1).as_bytes());
-                        self.erase_in_colours("\x1b[X");
-                    }
-                    self.feed(format!("\x1b[{}G\x1b[{n}P", at + 1).as_bytes());
-                } else {
-                    self.feed(last);
-                }
+            Motion::DeleteChars(n) if pending => {
+                self.feed(CSI_IGNORED);
+                self.feed(format!("\x1b[{cols}G\x1b[{n}P").as_bytes());
             }
             // xterm's `CursorBack` goes left from the last column, without
             // reverse wrap, which termlens does not model.
@@ -1929,7 +1397,9 @@ impl Vt100Emulator {
                     self.feed(format!("\x1b[{cols}G").as_bytes());
                 }
             }
-            Motion::Up(_)
+            Motion::InsertChars(_)
+            | Motion::DeleteChars(_)
+            | Motion::Up(_)
             | Motion::Down(_)
             | Motion::NextLine(_)
             | Motion::PrevLine(_)
@@ -2039,15 +1509,6 @@ impl Emulator for Vt100Emulator {
         // it draws instead of being sliced through, and everything else is
         // fed in one go, exactly as before.
         let mut fed = 0;
-        // Where the bytes a reservation or a selector already accounted for
-        // end, so each character is looked at once.
-        let mut run_until = 0;
-        // Whether a sequence may have changed the colours since the grid
-        // was last read for a line feed: what decides whether the next line
-        // feed must split the feed to read them (#818). A stream with no
-        // colour in force and no escape since never splits; one the last
-        // read left inside a sequence may end it with no ESC in this one.
-        let mut unsettled = self.tracker.mid_sequence();
         // Nothing outside a read is tracked, so a read starts unsettled.
         self.wrap_settled = false;
         let mut next = 0;
@@ -2072,82 +1533,6 @@ impl Emulator for Vt100Emulator {
             }
             next += 1;
             let byte = bytes[i];
-            if byte == 0x1b {
-                unsettled = true;
-            }
-            // A line feed at the bottom margin scrolls a row in, which xterm
-            // fills with the colours in force and vt100 leaves default
-            // (#818). Whether it scrolls is the cursor's, so what came
-            // before it is fed first; when it does, it is fed too and the
-            // row filled. VT and FF are line feeds to both. One inside an
-            // escape is left alone: the parsers are in the sequence there.
-            // The grid's colours are as of the last feed, so with no escape
-            // since and none in force, there is nothing to read.
-            //
-            // A line feed with a wrap possibly pending is the `Motion` arm's,
-            // which carries it out and fills from there; this one handles
-            // the line feed that arm leaves to the bulk feed (#814). The
-            // feed here leaves the wrap as it was, since what it fed was
-            // read for it already.
-            if matches!(byte, b'\n' | 0x0b | 0x0c)
-                && !self.tracker.mid_sequence()
-                && (unsettled || self.colours_in_force())
-            {
-                let settled = self.wrap_settled;
-                self.feed_staged(&bytes[fed..i]);
-                self.wrap_settled = settled;
-                fed = i;
-                unsettled = false;
-                if settled && self.scrolls_at_line_feed() {
-                    self.feed(&bytes[i..=i]);
-                    self.wrap_settled = true;
-                    fed = i + 1;
-                    let bottom = self.tracker.bottom_margin();
-                    self.fill_rows(bottom, bottom);
-                }
-            }
-            // A character is handled at the live cursor, with everything
-            // owed to the grid fed first, wherever it falls in the read:
-            // the screen must not depend on where the PTY split the output
-            // (#624). Two kinds need it. The emoji-presentation selector can
-            // widen the cell before it, which vt100 lays out wrong at the
-            // bottom margin (#619) and which insert mode must make room for.
-            // And in insert mode every character pushes the rest of its row
-            // right — see `reserve_insert`.
-            //
-            // A third kind is the character drawn after something that may
-            // have put the cursor on a wide character's second half, which
-            // erases the character it splits first — see
-            // `erase_split_wide`. Text drawn in a run never lands on one.
-            // One that takes no column draws nothing there: it is let
-            // through alone, and the next one is asked about (#911).
-            if i >= run_until && !self.tracker.mid_sequence() && is_printable(byte) {
-                if bytes[i..].starts_with(VS16_BYTES) {
-                    self.feed_staged(&bytes[fed..i]);
-                    self.draw_selector();
-                    fed = i + VS16_BYTES.len();
-                    run_until = fed;
-                } else {
-                    let mut drawn = true;
-                    if self.tracker.split_check_due() {
-                        let (len, width) = leading_char(&bytes[i..]);
-                        drawn = width > 0;
-                        if drawn {
-                            self.tracker.settle_split_check();
-                            self.feed_staged(&bytes[fed..i]);
-                            fed = i;
-                            self.erase_split_wide(width);
-                        } else {
-                            run_until = i + len;
-                        }
-                    }
-                    if drawn && self.tracker.insert_mode() {
-                        self.feed_staged(&bytes[fed..i]);
-                        fed = i;
-                        run_until = i + self.reserve_insert(&bytes[i..]);
-                    }
-                }
-            }
             // What a byte does to the sequence it is in, for the few that
             // may do something to one.
             let (misread, omitted) = if self.tracker.asks_before(byte) {
@@ -2309,32 +1694,6 @@ impl Emulator for Vt100Emulator {
                     fed = i + 1;
                     None
                 }
-                SeqEvent::LinesMoved => {
-                    // xterm's `InsertLine` and `DeleteLine` move the cursor
-                    // to the left margin and reset a pending wrap, inside
-                    // the region only; vt100 moves the lines alone (#686).
-                    // A CR does both in vt100. The row is read after the
-                    // sequence, which never moves it.
-                    if byte == b'M' {
-                        self.feed_staged(&bytes[fed..i]);
-                        self.delete_lines();
-                    } else {
-                        self.feed_staged(&bytes[fed..=i]);
-                    }
-                    fed = i + 1;
-                    let row = self.parser.screen().cursor_position().0;
-                    if self.tracker.in_scroll_region(row) {
-                        self.feed(b"\r");
-                    }
-                    self.fill_shifted(byte);
-                    None
-                }
-                SeqEvent::Shifted => {
-                    self.feed_staged(&bytes[fed..=i]);
-                    fed = i + 1;
-                    self.fill_shifted(byte);
-                    None
-                }
                 SeqEvent::Erased => {
                     // xterm keeps a cursor pending wrap on the last column,
                     // erases from that column and resets the wrap
@@ -2348,35 +1707,16 @@ impl Emulator for Vt100Emulator {
                     // out on. Then the cursor goes back onto the last
                     // column, which is how vt100 cancels a wrap, and the
                     // cell there is erased as the erase would have erased
-                    // it, in the attributes in force. An erase that reached
-                    // the cell already leaves nothing to change.
-                    //
-                    // The wide characters it splits are read before it too,
-                    // and erased whole after it.
+                    // it. An erase that reached the cell already leaves
+                    // nothing to change.
                     self.feed_staged(&bytes[fed..i]);
-                    let erase = self.tracker.erase_written(byte);
                     let screen = self.parser.screen();
-                    let (row, col) = screen.cursor_position();
+                    let (_, col) = screen.cursor_position();
                     let (_, cols) = size(screen);
-                    let split = match erase {
-                        Some(ps) if self.tracker.wide_printed() => {
-                            split_by_erase(screen, row, col, byte, ps)
-                        }
-                        _ => [None; 2],
-                    };
                     self.feed_staged(&bytes[i..=i]);
                     fed = i + 1;
                     if col >= cols {
                         self.feed(format!("\x1b[{cols}G\x1b[X").as_bytes());
-                    }
-                    if let Some(ps) = erase {
-                        self.erase_in_colours(&format!("\x1b[{ps}{}", char::from(byte)));
-                    }
-                    if split != [None; 2] {
-                        for first in split.into_iter().flatten() {
-                            self.erase_wide(first);
-                        }
-                        self.feed(format!("\x1b[{}G", col.min(cols - 1) + 1).as_bytes());
                     }
                     None
                 }
@@ -2429,13 +1769,8 @@ impl Emulator for Vt100Emulator {
                     self.feed_staged(&bytes[fed..i]);
                     self.feed(ESC_IGNORED);
                     fed = i + 1;
-                    let scrolls = self.scrolls_at_line_feed();
                     self.cancel_pending_wrap();
                     self.feed(if next_line { b"\r\n" } else { b"\n" });
-                    if scrolls {
-                        let bottom = self.tracker.bottom_margin();
-                        self.fill_rows(bottom, bottom);
-                    }
                     None
                 }
                 // A line feed or a backspace with no wrap pending is vt100's
@@ -2444,10 +1779,7 @@ impl Emulator for Vt100Emulator {
                 SeqEvent::Motion(motion) => {
                     self.feed_staged(&bytes[fed..i]);
                     fed = i + 1;
-                    let row = self.parser.screen().cursor_position().0;
-                    let scrolls = motion == Motion::LineFeed && self.scrolls_at_line_feed();
                     self.carry_out(motion, &bytes[i..=i]);
-                    self.fill_motion(motion, row, scrolls);
                     None
                 }
                 SeqEvent::None => None,
@@ -2561,7 +1893,7 @@ impl Emulator for Vt100Emulator {
             scrollback_cells: self.history.cells.as_ref().map(RowLog::shared),
             // The backend's own record of a soft wrap, per row (#265).
             wrapped: screen.rows().map(crate::vt::Row::wrapped).collect(),
-            insert_mode: self.tracker.insert_mode(),
+            insert_mode: screen.insert_mode(),
             unsupported,
             unsupported_overflow,
             visual_bells,
@@ -2751,10 +2083,8 @@ impl Emulator for Vt100Emulator {
     /// other mode "not recognized", where xterm answers twenty of them.
     fn ansi_mode_state(&self, mode: u32) -> ModeState {
         match mode {
-            // Insert mode, which the tracker keeps and the emulator
-            // carries out (#261).
             4 => {
-                if self.tracker.insert_mode() {
+                if self.parser.screen().insert_mode() {
                     ModeState::Set
                 } else {
                     ModeState::Reset
@@ -2864,19 +2194,19 @@ impl Emulator for Vt100Emulator {
 }
 
 /// What `DECSTR` resets of the state vt100 holds, as the sequences vt100
-/// understands, following xterm's soft reset: cursor keys back to normal
-/// (`DECCKM`), the cursor visible (`DECTCEM`), the rendition cleared
-/// (`SGR 0`), the margins and origin mode cleared (`DECSTBM`, `DECOM`), and
-/// the cursor saved at home with all of that (`DECSC`), which is where
-/// xterm leaves its saved cursor. [`Vt100Emulator::soft_reset`] then puts
-/// the cursor back.
+/// understands, following xterm's soft reset: insert mode off (`IRM`), cursor
+/// keys back to normal (`DECCKM`), the cursor visible (`DECTCEM`), the
+/// rendition cleared (`SGR 0`), the margins and origin mode cleared
+/// (`DECSTBM`, `DECOM`), and the cursor saved at home with all of that
+/// (`DECSC`), which is where xterm leaves its saved cursor.
+/// [`Vt100Emulator::soft_reset`] then puts the cursor back.
 ///
 /// Mouse tracking and its encoding, bracketed paste and the alternate
 /// screen are left alone, as xterm leaves them: it resets the mouse modes
-/// and bracketed paste only on `RIS` (#687). The keypad mode is not replayed, since nothing on
-/// `Screen` reads it and a replay nothing can check is a claim nothing can
-/// catch.
-const SOFT_RESET_REPLAY: &[u8] = b"\x1b[?1l\x1b[?25h\x1b[0m\x1b[r\x1b[?6l\x1b7";
+/// and bracketed paste only on `RIS` (#687). The keypad mode is not replayed,
+/// since nothing on `Screen` reads it and a replay nothing can check is a
+/// claim nothing can catch.
+const SOFT_RESET_REPLAY: &[u8] = b"\x1b[4l\x1b[?1l\x1b[?25h\x1b[0m\x1b[r\x1b[?6l\x1b7";
 
 /// The rows that have scrolled off the top, oldest first, as snapshots share
 /// them: in sealed chunks, so that one costs a refcount until the history next
@@ -2990,12 +2320,6 @@ fn convert_cell(cell: &crate::vt::Cell) -> Cell {
         None => Cow::Owned(restore_replacement(text).into_owned()),
     };
     Cell::with_text(contents, style, cell.is_wide(), cell.is_wide_continuation())
-}
-
-/// A byte that draws: not a C0 control, not DEL, not ESC. Continuation
-/// bytes of a multi-byte character count, so a run is measured whole.
-fn is_printable(b: u8) -> bool {
-    b >= 0x20 && b != 0x7f
 }
 
 /// What the reader substitutes for a byte it could not decode (`utf8.rs`).
@@ -3790,9 +3114,7 @@ mod tests {
             let stream = format!("{stream}\x1b[0m");
             assert_eq!(styles_of(3, 8, &stream), styles, "{stream:?}");
         }
-        // A line feed reads the grid's colours only after an escape or with
-        // a colour in force; a read that ends inside the SGR leaves the
-        // next one to end it with no ESC of its own. Cut in two everywhere.
+        // A read may end anywhere, inside the SGR too.
         let stream = b"a\r\nb\r\nc\r\nd\x1b[44m\r\ne\x1b[0m\r\nf";
         let whole = emu_fed_in_pieces(stream, &[]);
         for cut in 1..stream.len() {
@@ -3801,6 +3123,67 @@ mod tests {
         }
         let text = whole.snapshot().with_styles().to_string();
         assert!(text.ends_with("styles:\n2: 0-9 bg=4"), "{text}");
+    }
+
+    /// So does the row that a character's wrap scrolls in, and the one that a
+    /// line feed inside a sequence does: xterm scrolls both as any other
+    /// (`WrapLine`, charproc.c 6966). Both were left in the default ones.
+    #[test]
+    fn what_a_wrap_scrolls_in_takes_the_colours_in_force() {
+        for (stream, text, styles) in [
+            (
+                "\x1b[2H\x1b[44mabcde",
+                "abcd\ne",
+                "0: 0-3 bg=4\n1: 0-3 bg=4",
+            ),
+            ("\x1b[2;4H\x1b[44m\u{6f22}", "\n\u{6f22}", "1: 0-3 bg=4"),
+            (
+                "\x1b[2;3H\x1b[44ma\x1b[2b",
+                "  aa\na",
+                "0: 2-3 bg=4\n1: 0-3 bg=4",
+            ),
+            (
+                "\x1b[2;4H\u{26a0}\x1b[44m\u{fe0f}",
+                "\n\u{26a0}\u{fe0f}",
+                "0: 3 bg=4\n1: 0-3 bg=4",
+            ),
+            ("top\x1b[2H\x1b[44m\x1b[\nC", "\n", "1: 0-3 bg=4"),
+            // The colours alone: the rest of the row is not reversed.
+            (
+                "\x1b[2H\x1b[7mabcde",
+                "abcd\ne",
+                "0: 0-3 reverse\n1: 0 reverse",
+            ),
+        ] {
+            assert_eq!(
+                styles_of(2, 4, &format!("{stream}\x1b[0m")),
+                styles,
+                "{stream:?}"
+            );
+            let s = emu_with_size(2, 4, stream.as_bytes()).snapshot();
+            assert_eq!(s.text(), text, "{stream:?}: {s}");
+        }
+    }
+
+    /// `?1049h` clears the alternate screen as `ED` does, in the colours in
+    /// force (charproc.c, `srm_OPT_ALTBUF_CURSOR`), when that is the one on
+    /// display already too. `?47h` shows it as it was left.
+    #[test]
+    fn the_alternate_screen_opens_in_the_colours_in_force() {
+        for (stream, styles) in [
+            ("\x1b[44;7m\x1b[?1049h", "0: 0-3 bg=4\n1: 0-3 bg=4"),
+            (
+                "\x1b[?1049h\x1b[7mab\x1b[44m\x1b[?1049h",
+                "0: 0-3 bg=4\n1: 0-3 bg=4",
+            ),
+            ("\x1b[44m\x1b[?47h", "(none)"),
+        ] {
+            assert_eq!(
+                styles_of(2, 4, &format!("{stream}\x1b[0m")),
+                styles,
+                "{stream:?}"
+            );
+        }
     }
 
     /// `CSI T` is `SD` only with one parameter, and not 0: xterm takes
@@ -6608,10 +5991,10 @@ mod tests {
     }
 
     #[test]
-    fn insert_mode_reserves_the_columns_the_grid_gives_the_run() {
-        // The reservation was the run's string width, and the grid lays a
-        // ZWJ family out as two wide cells and lam-alef as two letters:
-        // the difference was overwritten instead of pushed right (#580).
+    fn an_inserted_character_pushes_right_by_the_columns_it_takes() {
+        // The row moved by the width of the text as a whole, where the grid
+        // lays a ZWJ family out as two wide cells and lam-alef as two
+        // letters: the difference was overwritten (#580).
         for (run, expected) in [
             (
                 "\u{1f468}\u{200d}\u{1f469}",
@@ -8081,6 +7464,14 @@ mod tests {
             .map(|(row, col)| s.cell(row, col).unwrap().clone())
             .collect();
         let wrapped = (0..rows).map(|row| s.row_wrapped(row)).collect();
+        // Whatever was drawn, no half of a wide character is left alone.
+        for row in 0..rows {
+            let second = |col| s.cell(row, col).is_some_and(Cell::is_wide_continuation);
+            assert!(!second(0), "{s}");
+            for col in 0..cols {
+                assert_eq!(s.cell(row, col).unwrap().is_wide(), second(col + 1), "{s}");
+            }
+        }
         (s.text(), cells, s.cursor(), wrapped, s.scrollback_text())
     }
 
@@ -8272,6 +7663,8 @@ mod tests {
             ("\x1b[2;1H12345\x1b[1;5H\x1b[4h\u{6f22}", "\n\u{6f22}123"),
             // The bottom row: the wrap scrolls, and the new row is blank.
             ("\x1b[2;1H12345\x1b[2;4H\x1b[4hXYZ", "123XY\nZ"),
+            // What REP repeats is drawn as text is, so it is inserted too.
+            ("abc\x1b[H\x1b[4hx\x1b[b", "xxabc\n"),
             // A selector widening the last column's emoji in insert mode.
             (
                 "\x1b[2;1H12345\x1b[1;5H\x1b[4h\u{26a0}\u{fe0f}",
@@ -8285,10 +7678,20 @@ mod tests {
     }
 
     #[test]
+    fn an_inserted_character_below_the_margins_pushes_its_own_row_right() {
+        // A wrap in the last row, below the margins, scrolls nothing and
+        // starts that row again, and the character goes in there.
+        let stream = b"\x1b[1;2r\x1b[3Hcde\x1b[3;5H\x1b[4hab";
+        let (whole, bytewise) = whole_and_bytewise(3, 5, 0, stream);
+        assert_eq!(whole.snapshot().text(), "\n\nbcde");
+        assert_eq!(observed(&whole), observed(&bytewise));
+    }
+
+    #[test]
     fn an_inserted_character_that_wraps_keeps_the_row_marked_wrapped() {
-        // The wrap stays vt100's, so the row it leaves is marked as a soft
-        // wrap and `logical_text` joins the two — the last column is
-        // redrawn in its own attributes to put the cursor back past it.
+        // A wrap is a wrap in insert mode too: the row it leaves goes on in
+        // the next one, and `logical_text` joins the two. Nothing in the last
+        // column changes by it.
         let emu = emu_with_size(
             3,
             5,
@@ -8304,7 +7707,7 @@ mod tests {
             five.blink && five.bold && five.fg == Color::Indexed(1),
             "{five:?}"
         );
-        // The application's own attributes carry on after the redraw.
+        // The next character has the attributes in force.
         let x = *s.cell(1, 0).unwrap().style();
         assert!(!x.blink && !x.bold && x.fg == Color::Indexed(2), "{x:?}");
     }
@@ -8955,19 +8358,15 @@ mod tests {
                 homed.cursor_position().0,
                 "case {case}: {ops:?}"
             );
-            // The region `IL` and `DL` act in (#686): under origin mode
-            // vt100 homes the cursor to the top margin and clamps it to
-            // the bottom one, and no row past them is inside.
+            // The region: under origin mode vt100 homes the cursor to the
+            // top margin and clamps it to the bottom one.
             let top = run(b"\x1b[?6h").cursor_position().0;
             let bottom = run(b"\x1b[?6h\x1b[999H").cursor_position().0;
-            let (rows, _) = emu.size();
-            for row in 0..rows {
-                assert_eq!(
-                    emu.tracker.in_scroll_region(row),
-                    (top..=bottom).contains(&row),
-                    "case {case}, row {row}: {ops:?}"
-                );
-            }
+            assert_eq!(
+                (emu.tracker.top_margin(), emu.tracker.bottom_margin()),
+                (top, bottom),
+                "case {case}: {ops:?}"
+            );
         }
     }
 
@@ -9307,11 +8706,55 @@ mod tests {
             let stream = format!("abcdef\u{6771}NEXT{sgr}\x1b[1;8HX\x1b[0m");
             assert_eq!(styles_of(3, 8, &stream), styles, "{stream:?}");
         }
-        // Drawn over the first half by the right half of a wide character,
-        // the row's wrap is ended by vt100 itself (LIMITATIONS).
+        // The same when the right half of a wide character lands on the first
+        // half of one that ends the row.
         let s = emu_with_size(3, 8, "abcdef\u{6771}NEXT\x1b[1;6H\u{4eac}".as_bytes()).snapshot();
-        assert!(!s.row_wrapped(0), "{s}");
-        assert_eq!(s.logical_text(), "abcde\u{4eac}\nNEXT\n", "{s}");
+        assert!(s.row_wrapped(0), "{s}");
+        assert_eq!(s.text(), "abcde\u{4eac}\nNEXT\n", "{s}");
+    }
+
+    /// The half that is left when a character lands on a wide one is cleared
+    /// in the colours in force alone, whichever half it is and wherever in a
+    /// run of text the character stands (`WriteText`, util.c 1100). The
+    /// second half kept all the attributes in force.
+    #[test]
+    fn what_is_left_of_a_wide_character_keeps_the_colours_alone() {
+        for (stream, text, styles) in [
+            ("\u{6771}\u{4eac}\r\x1b[7mabc", "abc", "0: 0-2 reverse"),
+            (
+                "ab\u{6771}\r\x1b[44;7mxyz",
+                "xyz",
+                "0: 0-2 bg=4 reverse; 3 bg=4",
+            ),
+            (
+                "\u{6771}\u{4eac}\x1b[2G\x1b[44;7m\u{6f22}",
+                " \u{6f22}",
+                "0: 0 bg=4; 1-2 bg=4 reverse; 3 bg=4",
+            ),
+            (
+                "\u{6771}\u{4eac}\x1b[2G\x1b[44;7mab",
+                " ab",
+                "0: 0 bg=4; 1-2 bg=4 reverse; 3 bg=4",
+            ),
+            // A control inside the sequence before the character moved the
+            // cursor onto the half, and nothing took notice.
+            ("\u{6771}\x1b\x08[44;7mx", " x", "0: 0 bg=4; 1 bg=4 reverse"),
+            // The selector that makes a character wide takes the column of
+            // the one after it.
+            (
+                "\u{26a0}\u{6771}\x1b[2G\x1b[44;7m\u{fe0f}",
+                "\u{26a0}\u{fe0f}",
+                "0: 2 bg=4",
+            ),
+        ] {
+            assert_eq!(
+                styles_of(2, 6, &format!("{stream}\x1b[0m")),
+                styles,
+                "{stream:?}"
+            );
+            let s = emu_with_size(2, 6, stream.as_bytes()).snapshot();
+            assert_eq!(s.row_text(0).trim_end(), text, "{stream:?}: {s}");
+        }
     }
 
     /// The scroll region and origin mode move the cursor as xterm's do

@@ -52,7 +52,7 @@ impl Grid {
     pub fn allocate_rows(&mut self) {
         if self.rows.is_empty() {
             self.rows.resize_with(usize::from(self.size.rows()), || {
-                super::row::Row::new(self.size.cols())
+                super::row::Row::new(self.size.cols(), super::Cell::new())
             });
         }
     }
@@ -60,9 +60,7 @@ impl Grid {
     pub fn clear(&mut self) {
         self.pos = Pos::default();
         self.saved_pos = Pos::default();
-        for row in self.drawing_rows_mut() {
-            row.reset();
-        }
+        self.erase_all(super::Cell::new());
         self.scroll_top = 0;
         self.scroll_bottom = self.size.rows() - 1;
         self.origin_mode = false;
@@ -85,7 +83,7 @@ impl Grid {
         self.scroll_top = 0;
         self.scroll_bottom = self.size.rows() - 1;
 
-        let new_row = || super::row::Row::new(size.cols());
+        let new_row = || super::row::Row::new(size.cols(), super::Cell::new());
         let diff = self.size.rows().abs_diff(size.rows());
         // `rows` might be empty if this is the alternate screen and the rows
         // haven't been allocated (Self::allocate_rows) yet.
@@ -95,7 +93,7 @@ impl Grid {
         } else if size.rows() < self.size.rows() {
             let num_excess_bottom = self.size.rows() - self.pos.row - 1;
             let num_pushed = diff.saturating_sub(num_excess_bottom);
-            self.scroll_up(num_pushed, on_row);
+            self.scroll_up(num_pushed, super::Cell::new(), on_row);
             self.rows.truncate(size.rows().into());
             num_pushed
         } else if let Some(scrollback) = &mut self.scrollback {
@@ -188,16 +186,12 @@ impl Grid {
         self.rows.iter()
     }
 
-    pub fn drawing_rows_mut(&mut self) -> impl Iterator<Item = &mut super::row::Row> {
-        self.rows.iter_mut()
-    }
-
     pub fn drawing_row(&self, row: u16) -> Option<&super::row::Row> {
         self.drawing_rows().nth(usize::from(row))
     }
 
     pub fn drawing_row_mut(&mut self, row: u16) -> Option<&mut super::row::Row> {
-        self.drawing_rows_mut().nth(usize::from(row))
+        self.rows.get_mut(usize::from(row))
     }
 
     pub fn current_row_mut(&mut self) -> &mut super::row::Row {
@@ -208,11 +202,6 @@ impl Grid {
 
     pub fn drawing_cell(&self, pos: Pos) -> Option<&super::Cell> {
         self.drawing_row(pos.row).and_then(|r| r.get(pos.col))
-    }
-
-    pub fn drawing_cell_mut(&mut self, pos: Pos) -> Option<&mut super::Cell> {
-        self.drawing_row_mut(pos.row)
-            .and_then(|r| r.get_mut(pos.col))
     }
 
     pub fn scrollback_capacity(&self) -> usize {
@@ -229,28 +218,24 @@ impl Grid {
         rows.skip(from)
     }
 
-    pub fn erase_all(&mut self, attrs: super::attrs::Attrs) {
-        for row in self.drawing_rows_mut() {
-            row.clear(attrs);
+    pub fn erase_all(&mut self, blank: super::Cell) {
+        for row in &mut self.rows {
+            row.clear(blank);
         }
     }
 
-    pub fn erase_all_forward(&mut self, attrs: super::attrs::Attrs) {
-        let pos = self.pos;
-        for row in self.drawing_rows_mut().skip(usize::from(pos.row) + 1) {
-            row.clear(attrs);
+    pub fn erase_all_forward(&mut self, blank: super::Cell) {
+        for row in self.rows.iter_mut().skip(usize::from(self.pos.row) + 1) {
+            row.clear(blank);
         }
-
-        self.erase_row_forward(attrs);
+        self.erase_row_forward(blank);
     }
 
-    pub fn erase_all_backward(&mut self, attrs: super::attrs::Attrs) {
-        let pos = self.pos;
-        for row in self.drawing_rows_mut().take(usize::from(pos.row)) {
-            row.clear(attrs);
+    pub fn erase_all_backward(&mut self, blank: super::Cell) {
+        for row in self.rows.iter_mut().take(self.pos.row.into()) {
+            row.clear(blank);
         }
-
-        self.erase_row_backward(attrs);
+        self.erase_row_backward(blank);
     }
 
     pub fn erase_all_scrollback<F>(&mut self, mut on_row: F)
@@ -265,82 +250,73 @@ impl Grid {
         }
     }
 
-    pub fn erase_row(&mut self, attrs: super::attrs::Attrs) {
-        self.current_row_mut().clear(attrs);
+    pub fn erase_row(&mut self, blank: super::Cell) {
+        self.current_row_mut().clear(blank);
     }
 
-    pub fn erase_row_forward(&mut self, attrs: super::attrs::Attrs) {
-        let size = self.size;
-        let pos = self.pos;
-        let row = self.current_row_mut();
-        for col in pos.col..size.cols() {
-            row.erase(col, attrs);
-        }
+    pub fn erase_row_forward(&mut self, blank: super::Cell) {
+        self.erase_cells(self.size.cols(), blank);
     }
 
-    pub fn erase_row_backward(&mut self, attrs: super::attrs::Attrs) {
-        let size = self.size;
-        let pos = self.pos;
-        let row = self.current_row_mut();
-        for col in 0..=pos.col.min(size.cols() - 1) {
-            row.erase(col, attrs);
-        }
+    pub fn erase_row_backward(&mut self, blank: super::Cell) {
+        let end = self.pos.col.saturating_add(1).min(self.size.cols());
+        self.current_row_mut().erase(0..end, blank);
     }
 
-    pub fn insert_cells(&mut self, count: u16) {
-        let pos = self.pos;
-        let row = self.current_row_mut();
-        row.insert(pos.col, count);
+    pub fn insert_cells(&mut self, count: u16, blank: super::Cell) {
+        let col = self.pos.col;
+        self.current_row_mut().insert(col, count, blank);
     }
 
-    pub fn delete_cells(&mut self, count: u16) {
-        let size = self.size;
-        let pos = self.pos;
-        let row = self.current_row_mut();
-        row.remove(pos.col..pos.col.saturating_add(count).min(size.cols()));
+    pub fn delete_cells(&mut self, count: u16, blank: super::Cell) {
+        let col = self.pos.col;
+        self.current_row_mut().remove(col, count, blank);
     }
 
-    pub fn erase_cells(&mut self, count: u16, attrs: super::attrs::Attrs) {
-        let size = self.size;
-        let pos = self.pos;
-        let row = self.current_row_mut();
-        for col in pos.col..((pos.col.saturating_add(count)).min(size.cols())) {
-            row.erase(col, attrs);
-        }
+    pub fn erase_cells(&mut self, count: u16, blank: super::Cell) {
+        let col = self.pos.col;
+        let end = col.saturating_add(count).min(self.size.cols());
+        self.current_row_mut().erase(col..end, blank);
     }
 
-    pub fn insert_lines(&mut self, count: u16) {
-        if count == 0 {
+    /// Brings `count` rows in above the cursor's, which the last ones of the
+    /// region make room for. The cursor goes to the left margin, as xterm's
+    /// does (`InsertLine`, util.c). Nothing happens outside the region.
+    pub fn insert_lines(&mut self, count: u16, blank: super::Cell) {
+        if !self.in_scroll_region() {
             return;
         }
-        if !(self.scroll_top..=self.scroll_bottom).contains(&self.pos.row) {
-            return;
-        }
-        let between = &mut self.rows[usize::from(self.pos.row)..=usize::from(self.scroll_bottom)];
-        let num_between = between.len();
-        let num_removed = usize::from(count).min(num_between);
-        between.rotate_right(num_removed);
-        for row in &mut between[..num_removed] {
-            row.reset();
-        }
-        // self.scroll_bottom is maintained to always be a valid row
-        self.rows[usize::from(self.scroll_bottom)].wrap(false);
+        self.pos.col = 0;
+        self.bring_in_above(self.pos.row, count, blank);
     }
 
-    pub fn delete_lines(&mut self, count: u16) {
-        if !(self.scroll_top..=self.scroll_bottom).contains(&self.pos.row) {
+    /// Takes `count` rows out from the cursor's on, and brings as many in at
+    /// the end of the region. The cursor goes to the left margin, as xterm's
+    /// does (`DeleteLine`, util.c). Nothing happens outside the region.
+    ///
+    /// From the top of a screen with a history the rows go there, as those do
+    /// that scroll off.
+    pub fn delete_lines<F>(&mut self, count: u16, blank: super::Cell, on_row: F)
+    where
+        F: FnMut(&super::row::Row),
+    {
+        if !self.in_scroll_region() {
+            return;
+        }
+        self.pos.col = 0;
+        if self.pos.row == 0 && self.scrollback.is_some() {
+            self.scroll_up(count, blank, on_row);
             return;
         }
         let between = &mut self.rows[usize::from(self.pos.row)..=usize::from(self.scroll_bottom)];
-        let num_between = between.len();
-        let num_removed = usize::from(count).min(num_between);
+        let num_removed = usize::from(count).min(between.len());
         for row in &mut between[..num_removed] {
-            row.reset();
+            row.clear(blank);
         }
         between.rotate_left(num_removed);
     }
 
-    pub fn scroll_up<F>(&mut self, count: u16, mut on_row: F)
+    pub fn scroll_up<F>(&mut self, count: u16, blank: super::Cell, mut on_row: F)
     where
         F: FnMut(&super::row::Row),
     {
@@ -354,7 +330,7 @@ impl Grid {
 
         // Number of to-be-removed rows.
         let num_removed = count.min(num_between);
-        let new_row = || super::row::Row::new(self.size.cols());
+        let new_row = || super::row::Row::new(self.size.cols(), blank);
 
         if let Some(scrollback) = self.scrollback.as_mut().filter(|_| scrollback_enabled) {
             scrollback.unbounded_len = scrollback.unbounded_len.saturating_add(num_removed);
@@ -376,7 +352,7 @@ impl Grid {
 
             for row in &mut between[..num_reset] {
                 on_row(row);
-                row.reset();
+                row.clear(blank);
             }
 
             scrollback
@@ -390,7 +366,7 @@ impl Grid {
                 if scrollback_enabled {
                     on_row(row);
                 }
-                row.reset();
+                row.clear(blank);
             }
         }
 
@@ -399,17 +375,21 @@ impl Grid {
         between.rotate_left(num_removed);
     }
 
-    pub fn scroll_down(&mut self, count: u16) {
+    pub fn scroll_down(&mut self, count: u16, blank: super::Cell) {
+        self.bring_in_above(self.scroll_top, count, blank);
+    }
+
+    /// Brings `count` rows in above row `at` of the region, which the last
+    /// ones of the region make room for.
+    fn bring_in_above(&mut self, at: u16, count: u16, blank: super::Cell) {
         if count == 0 {
             return;
         }
-        let between =
-            &mut self.rows[usize::from(self.scroll_top)..=usize::from(self.scroll_bottom)];
-        let num_between = between.len();
-        let num_removed = usize::from(count).min(num_between);
+        let between = &mut self.rows[usize::from(at)..=usize::from(self.scroll_bottom)];
+        let num_removed = usize::from(count).min(between.len());
         between.rotate_right(num_removed);
         for row in &mut between[..num_removed] {
-            row.reset();
+            row.clear(blank);
         }
         // self.scroll_bottom is maintained to always be a valid row
         self.rows[usize::from(self.scroll_bottom)].wrap(false);
@@ -443,7 +423,7 @@ impl Grid {
         self.row_clamp_bottom(in_scroll_region);
     }
 
-    pub fn row_inc_scroll<F>(&mut self, count: u16, on_row: F) -> u16
+    pub fn row_inc_scroll<F>(&mut self, count: u16, blank: super::Cell, on_row: F) -> u16
     where
         F: FnMut(&super::row::Row),
     {
@@ -451,7 +431,7 @@ impl Grid {
         self.pos.row = self.pos.row.saturating_add(count);
         let lines = self.row_clamp_bottom(in_scroll_region);
         if in_scroll_region {
-            self.scroll_up(lines, on_row);
+            self.scroll_up(lines, blank, on_row);
             lines
         } else {
             0
@@ -464,14 +444,14 @@ impl Grid {
         self.row_clamp_top(in_scroll_region);
     }
 
-    pub fn row_dec_scroll(&mut self, count: u16) {
+    pub fn row_dec_scroll(&mut self, count: u16, blank: super::Cell) {
         let in_scroll_region = self.in_scroll_region();
         // need to account for clamping by both row_clamp_top and by
         // saturating_sub
         let extra_lines = count.saturating_sub(self.pos.row);
         self.pos.row = self.pos.row.saturating_sub(count);
         let lines = self.row_clamp_top(in_scroll_region);
-        self.scroll_down(lines + extra_lines);
+        self.scroll_down(lines + extra_lines, blank);
     }
 
     pub fn row_set(&mut self, i: u16) {
@@ -503,7 +483,7 @@ impl Grid {
         self.col_clamp();
     }
 
-    pub fn col_wrap<F>(&mut self, width: u16, wrap: bool, on_row: F)
+    pub fn col_wrap<F>(&mut self, width: u16, wrap: bool, blank: super::Cell, on_row: F)
     where
         F: FnMut(&super::row::Row),
     {
@@ -514,7 +494,7 @@ impl Grid {
 
         let mut prev_pos = self.pos;
         self.pos.col = 0;
-        let scrolled = self.row_inc_scroll(1, on_row);
+        let scrolled = self.row_inc_scroll(1, blank, on_row);
         if prev_pos.row == 0 && scrolled > 0 {
             // we're trying to scroll but we're already at the top of the
             // grid - this can happen when the grid height is set to 1. in
