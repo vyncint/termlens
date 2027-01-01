@@ -16,17 +16,19 @@ use crate::lens::Lens;
 use crate::picture::Picture;
 use crate::relay;
 use crate::stream::Stream;
+use crate::table::tables;
 use crate::xterm::Xterm;
 
 const USAGE: &str = "\
 usage: xterm-compare [OPTION]...
 
 Writes the same output to a real xterm and to termlens, and compares the two
-screens. Without an option it does what CI does: every known difference, the
-output that this repository's tests write, and random streams of fixed seeds.
+screens. Without an option it does what CI does: every known difference, each
+sequence by itself, the output that this repository's tests write, and random
+streams of fixed seeds.
 
   --seed N         the first seed of the random streams (1)
-  --seeds N        how many seeds (4)
+  --seeds N        how many seeds (2)
   --streams N      how many random streams for each seed (5000)
   --minutes N      random streams alone, one seed after another, for so long
   --stream TEXT    this stream alone, in the escapes of printf, with both screens
@@ -35,6 +37,8 @@ output that this repository's tests write, and random streams of fixed seeds.
   --termlens-only  with --stream or --number, and without an xterm
   --workers N      how many xterms at a time (one for each processor)
   --at-most N      stop after so many new differences (25)
+  --known-only     the known differences alone: whether each is still true
+  --known FILE     another list of them than known-differences.txt
 
 It ends with 0 when nothing differs but what known-differences.txt lists, with
 1 when something else does or an entry there is no longer true, and with 2 when
@@ -53,13 +57,15 @@ struct Options {
     termlens_only: bool,
     workers: usize,
     at_most: usize,
+    known: Option<PathBuf>,
+    known_only: bool,
 }
 
 impl Options {
     fn read(mut words: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut out = Self {
             seed: 1,
-            seeds: 4,
+            seeds: 2,
             streams: 5000,
             minutes: None,
             stream: None,
@@ -68,6 +74,8 @@ impl Options {
             termlens_only: false,
             workers: std::thread::available_parallelism().map_or(1, usize::from),
             at_most: 25,
+            known: None,
+            known_only: false,
         };
         while let Some(word) = words.next() {
             let mut value = || words.next().ok_or_else(|| format!("{word} needs a value"));
@@ -83,6 +91,8 @@ impl Options {
                 "--stream" => out.stream = Some(value()?),
                 "--number" => out.number = Some(number(value()?)?),
                 "--size" => out.size = Some(value()?.parse()?),
+                "--known" => out.known = Some(value()?.into()),
+                "--known-only" => out.known_only = true,
                 "--termlens-only" => out.termlens_only = true,
                 "--workers" => {
                     out.workers = usize::try_from(number(value()?)?)
@@ -238,8 +248,14 @@ enum Outcome {
 }
 
 fn command(options: &Options) -> io::Result<bool> {
-    let known = known::read(crate::KNOWN_DIFFERENCES)
-        .map_err(|says| io::Error::other(format!("known-differences.txt: {says}")))?;
+    let known = match &options.known {
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|list| known::read(&list))
+            .map_err(|says| io::Error::other(format!("{}: {says}", path.display()))),
+        None => known::read(crate::KNOWN_DIFFERENCES)
+            .map_err(|says| io::Error::other(format!("known-differences.txt: {says}"))),
+    }?;
     let folder = Folder::new()?;
     if let Some(text) = &options.stream {
         let stream = Stream::read(text).map_err(io::Error::other)?;
@@ -268,7 +284,10 @@ fn command(options: &Options) -> io::Result<bool> {
         left_out.len(),
         left_out.join(" ")
     );
-    let mut jobs: Box<dyn Iterator<Item = Job> + Send> = if let Some(minutes) = options.minutes {
+    let listed = (0..known.len()).map(Job::Known);
+    let mut jobs: Box<dyn Iterator<Item = Job> + Send> = if options.known_only {
+        Box::new(listed)
+    } else if let Some(minutes) = options.minutes {
         let until = began + Duration::from_secs(60 * minutes);
         let streams = options.streams;
         let first = options.seed;
@@ -278,12 +297,19 @@ fn command(options: &Options) -> io::Result<bool> {
                 .take_while(move |_| Instant::now() < until),
         )
     } else {
-        let collected = collect(crate::repository())?;
+        let (tables, collected) = (tables(), collect(crate::repository())?);
         let (streams, seed) = (options.streams, options.seed);
+        println!(
+            "{} known differences, {} streams of the tables, {} of this repository, and {streams} \
+             random ones from each of {} seeds",
+            known.len(),
+            tables.len(),
+            collected.len(),
+            options.seeds
+        );
         Box::new(
-            (0..known.len())
-                .map(Job::Known)
-                .chain(collected.into_iter().map(|c| Job::Stream {
+            listed
+                .chain(tables.into_iter().chain(collected).map(|c| Job::Stream {
                     from: c.from,
                     stream: c.stream,
                     size: c.size,

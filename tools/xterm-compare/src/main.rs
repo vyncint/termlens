@@ -25,6 +25,8 @@ mod shrink;
 #[cfg(unix)]
 mod stream;
 #[cfg(unix)]
+mod table;
+#[cfg(unix)]
 mod xterm;
 
 /// The list of known differences, as it is in this checkout.
