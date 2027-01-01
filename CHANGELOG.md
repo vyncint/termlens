@@ -19,6 +19,21 @@ reads that marker.
 
 ### Changed
 
+- **Breaking:** a needle matches whole characters. `contains`, `find`,
+  `find_all`, `find_all_styled`, `locate` and `mask_matching` found a base
+  under a mark wherever Unicode has no single character for the two: `q` in
+  `q` with U+0353 under it, or a Thai consonant without its vowel sign, but
+  not `e` in `é`. Now none of them is found. The presentation selectors
+  U+FE0E and U+FE0F are left out on both sides, so `⚠ Low` finds `⚠️ Low`.
+  `locate` follows the same rules in the history, and `mask_matching` masks
+  what `find_all` finds. The `regex` methods are unchanged. (#983)
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `s.contains("q")` is true where the screen shows `q` with U+0353 under it | false; write the whole character, `s.contains("q\u{353}")` |
+  | `s.contains("\u{353}")` looks for a mark alone | `s.text().contains('\u{353}')` |
+  | `s.contains("⚠ Low")` is false where the screen shows `⚠️ Low` | true |
+
 - The `report` action installs the version of the `termlens` command that it
   was released with, where it installed the newest one. An action pinned to a
   commit or a tag now runs the same program every day. `cli-version: latest`

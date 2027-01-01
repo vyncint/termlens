@@ -8,20 +8,19 @@ use std::fmt;
 use std::ops::{Bound, Range, RangeBounds};
 use std::sync::Arc;
 
-use unicode_normalization::UnicodeNormalization;
-
 use crate::graphics::GraphicsSeen;
-use crate::width::{char_columns, columns};
 pub(crate) use history::{HistoryRows, RowLog};
 
 mod diff;
 mod history;
 mod parse;
 mod render;
+mod search;
 #[cfg(feature = "serde")]
 mod serde_impl;
 
 pub use diff::ScreenDiff;
+use search::Line;
 
 /// A terminal color, as reported by the emulator.
 ///
@@ -1588,9 +1587,9 @@ impl Screen {
     /// needle in, so a wait can be written that does not depend on where a
     /// block currently sits.
     ///
-    /// The grid is searched first, with [`find`](Self::find)'s semantics
-    /// (NFC on both sides, trailing whitespace trimmed, real columns); then
-    /// history, oldest row first, with the same folding. A history column is
+    /// The grid is searched first, as [`find`](Self::find) searches it; then
+    /// history, oldest row first, by the same rules, so a line is found
+    /// before and after it scrolls off, or not at all. A history column is
     /// a display column of the row **as it was captured**, the one `find`
     /// gave the needle while the row was on screen: history is not
     /// reflowed, so it does not survive a narrowing resize, and it is not a
@@ -1615,31 +1614,14 @@ impl Screen {
         if let Some((row, col)) = self.find(needle) {
             return Some(Location::Screen { row, col });
         }
-        if needle.is_empty() || needle.contains('\n') {
-            return None;
-        }
-        let needle = nfc(needle);
-        for (row, line) in self.state.scrollback.iter().enumerate() {
-            let folded = nfc(line);
-            let Some(byte_off) = folded.find(needle.as_str()) else {
-                continue;
-            };
-            // The columns the grid gave the text before the match (#580),
-            // which end at the cell the match starts in: a zero-width
-            // character is in the cell of the last one before it that has a
-            // width, and `find` reports that cell on the screen (#965).
-            let mut before = &folded[..byte_off];
-            if needle.starts_with(|c| char_columns(c) == Some(0)) {
-                let owner = before.rfind(|c| char_columns(c).is_some_and(|width| width > 0));
-                before = &before[..owner.unwrap_or(0)];
-            }
-            let col = columns(before);
-            return Some(Location::History {
-                row,
-                col: u16::try_from(col).unwrap_or(u16::MAX),
-            });
-        }
-        None
+        let needle = search::literal(needle).filter(|needle| !needle.contains('\n'))?;
+        let mut history = self.state.scrollback.iter().enumerate();
+        history.find_map(|(row, line)| {
+            let line = Line::of_history(line);
+            let found = line.find(&needle, 0)?;
+            let col = line.col(found.start)?;
+            Some(Location::History { row, col })
+        })
     }
 
     /// History **and** visible screen, as one text block: the retained
@@ -1686,54 +1668,47 @@ impl Screen {
     /// soft-wrapped rows back together, using the wrap record the backend
     /// keeps ([`row_wrapped`](Self::row_wrapped)).
     ///
-    /// # Normalization
+    /// # Which text matches
     ///
-    /// Both sides are folded to **NFC** before comparing, so a needle finds
-    /// text the application normalized the other way. A terminal draws
-    /// `caf\u{e9}` and `cafe\u{301}` identically, and so does the failure
-    /// output and the diff — which is what made the mismatch a trap rather
-    /// than a limitation. A test author types NFC (that is what editors
-    /// produce); text from a filesystem path, a git author name, or macOS
-    /// input is frequently NFD.
+    /// A needle is compared with what the terminal draws and not with how it
+    /// is spelled:
     ///
-    /// Folding is unconditional here and needs no escape hatch, because the
-    /// raw form is never taken away: [`text`](Self::text),
-    /// [`row_text`](Self::row_text), [`rect_text`](Self::rect_text),
-    /// [`cell`](Self::cell) and [`title`](Self::title) all return exactly
-    /// the codepoints the application sent, so a test that means to assert
-    /// on normalization compares those directly. A snapshot is an
-    /// observation; only the search over it is forgiving.
-    ///
-    /// The match itself is a substring search over the folded text — the
-    /// rows of [`text`](Self::text) joined by `\n` — and no more
-    /// grapheme-aware than NFC is. Where Unicode has a precomposed
-    /// character, the fold makes base and mark one character: on a screen
-    /// showing `cafe\u{301}`, `contains("cafe")` is **false**, because it
-    /// is compared against `caf\u{e9}`. Most marks have none — U+0353
-    /// under `q`, Thai and Devanagari vowel signs, most stacked marks — and
-    /// stay a character of their own after the fold, so a needle matches
-    /// the base character without its mark: `contains("q")` is **true** on
-    /// a screen that shows only `q\u{353}`, and
-    /// [`mask_matching`](Self::mask_matching) masks that cell, mark and
-    /// all. A multi-row needle meets the same text at a row's end, where
-    /// the mark is the row's last character: every line of the needle
-    /// before a `\n` must run to the end of its row, so it must include
-    /// the mark, and only its last line may stop before one, as a
-    /// single-row needle may.
+    /// - **Whole characters.** A match begins where a cell begins and ends
+    ///   where a cell ends. Where the screen shows `e\u{301}` or `q\u{353}`,
+    ///   no `e` and no `q` is found: the mark makes it another character.
+    /// - **NFC on both sides.** `caf\u{e9}` in one character and
+    ///   `cafe\u{301}` in two look alike, and each finds the other. An editor
+    ///   writes the first; file names, git author names and input on macOS
+    ///   are often the second.
+    /// - **Without the presentation selectors**, U+FE0E and U+FE0F, on both
+    ///   sides. `⚠` and `⚠\u{fe0f}` are hard to tell apart in an editor, and
+    ///   each finds the other.
+    /// - What **shows nothing of its own** at the end of a cell, such as a
+    ///   joiner (U+200D, U+200C) or a direction mark, does not stand in the
+    ///   way of a match that ends before it. So the first person of a family
+    ///   emoji is found, and a Persian word in front of its plural ending.
+    ///   Between two characters of the needle it is compared as written.
     ///
     /// ```
     /// # fn main() -> termlens::Result<()> {
-    /// let s = termlens::Screen::parse("size: 6x2  cursor: 0,0\nq\u{353}\nq\u{353}\n")?;
-    /// assert!(s.contains("q"), "the base, under a mark NFC cannot compose");
-    /// assert_eq!(s.find_all("q"), [(0, 0), (1, 0)]);
-    /// assert!(!s.contains("q\nq"), "row 0 ends with the mark, not `q`");
-    /// assert!(s.contains("q\u{353}\nq"));
+    /// use termlens::Screen;
     ///
-    /// let composed = termlens::Screen::parse("size: 6x1  cursor: 0,0\ne\u{301}\n")?;
-    /// assert!(!composed.contains("e"), "NFC made it `\u{e9}`");
+    /// let s = Screen::parse("size: 12x2  cursor: 0,0\ncafe\u{301} q\u{353}\n⚠\u{fe0f} Low\n")?;
+    /// assert!(s.contains("caf\u{e9}"));
+    /// assert!(!s.contains("cafe"), "the screen shows caf\u{e9}");
+    /// assert!(!s.contains("q"), "the screen shows q with a mark under it");
+    /// assert!(s.contains("q\u{353}"));
+    /// assert!(s.contains("⚠ Low"), "typed without the selector");
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// So a needle that is a mark alone, or a selector, is found nowhere. To
+    /// ask for a code point and not for a character, ask the text:
+    /// [`text`](Self::text), [`row_text`](Self::row_text),
+    /// [`rect_text`](Self::rect_text), [`cell`](Self::cell) and
+    /// [`title`](Self::title) return exactly the code points that the
+    /// application sent.
     ///
     /// Text pulled out as a `String` and matched with `str` methods —
     /// `full_text().contains(..)` — is byte-exact, since the comparison is
@@ -1749,7 +1724,7 @@ impl Screen {
         if self.is_ascii() && needle.is_ascii() {
             return self.text().contains(needle);
         }
-        self.nfc_text().contains(&nfc(needle))
+        self.find(needle).is_some()
     }
 
     /// Locate the first occurrence of `needle` scanning rows top to bottom;
@@ -1774,19 +1749,10 @@ impl Screen {
     /// Columns account for double-width characters: a match after a CJK
     /// character reports the real terminal column.
     ///
-    /// Matching folds both sides to NFC, exactly as
-    /// [`contains`](Self::contains) does and for the same reasons — a needle
-    /// is found here precisely when `contains` is true. The reported column
-    /// is the real one: folding happens per cell, so the byte-to-column map
-    /// stays exact even where a composition shortened the text.
-    ///
-    /// It is the same substring search, with the same result for a mark
-    /// NFC cannot compose: on a row reading `q\u{353}`, `find("q")` is that
-    /// cell, though the cell shows `q` with a mark under it, while a
-    /// multi-row needle has to include the mark on any row it runs to the
-    /// end of, so on two such rows `find("q\nq")` is `None` and
-    /// `find("q\u{353}\nq")` is `(0, 0)`. [`contains`](Self::contains) has
-    /// the example.
+    /// [`contains`](Self::contains) says which text matches: whole
+    /// characters, however they are spelled. A needle is found here
+    /// precisely when `contains` is true, and the column is that of the cell
+    /// the match begins with.
     ///
     /// Trailing whitespace is trimmed per row before either searches, so
     /// the blank padding past a row's last glyph is never matched: on a
@@ -1800,7 +1766,7 @@ impl Screen {
         self.for_each_match(
             needle,
             |_, _| true,
-            |at| {
+            |at, _| {
                 first = Some(at);
                 false
             },
@@ -1811,8 +1777,9 @@ impl Screen {
     /// Every occurrence of `needle`, in reading order — the `(row, col)` of
     /// each match's first character. Matching is identical to
     /// [`find`](Self::find), which is the first element of this same scan:
-    /// NFC on both sides, trailing whitespace trimmed per row, real columns
-    /// across double-width characters, the visible screen only.
+    /// whole characters as [`contains`](Self::contains) compares them,
+    /// trailing whitespace trimmed per row, real columns across double-width
+    /// characters, the visible screen only.
     ///
     /// Two decisions, written down so they need not be discovered:
     ///
@@ -1854,7 +1821,7 @@ impl Screen {
         self.for_each_match(
             needle,
             |_, _| true,
-            |at| {
+            |at, _| {
                 all.push(at);
                 true
             },
@@ -1882,10 +1849,10 @@ impl Screen {
     /// # Ok::<(), termlens::Error>(())
     /// ```
     ///
-    /// Matching is `find_all`'s: NFC on both sides, a substring of each
-    /// row with trailing whitespace trimmed, real columns across
-    /// double-width characters, multi-row needles as `contains` reads them,
-    /// the visible screen only. `style` is asked about each cell the match
+    /// Matching is `find_all`'s: whole characters however they are spelled,
+    /// trailing whitespace trimmed, real columns across double-width
+    /// characters, multi-row needles as `contains` reads them, the visible
+    /// screen only. `style` is asked about each cell the match
     /// covers, the cell holding a character with all its marks, and a wide
     /// character is judged by the cell that holds it: its second column
     /// goes with it. One cell `style` refuses and the occurrence is not a
@@ -1912,7 +1879,7 @@ impl Screen {
                     .get(usize::from(col))
                     .is_some_and(|&taken| taken)
             },
-            |at| {
+            |at, _| {
                 all.push(at);
                 true
             },
@@ -1993,8 +1960,9 @@ impl Screen {
         taken
     }
 
-    /// The one scan behind [`find`](Self::find), [`find_all`](Self::find_all)
-    /// and [`find_all_styled`](Self::find_all_styled): every non-overlapping
+    /// The one scan behind [`find`](Self::find), [`find_all`](Self::find_all),
+    /// [`find_all_styled`](Self::find_all_styled) and
+    /// [`mask_matching`](Self::mask_matching): every non-overlapping
     /// match of `needle` in reading order, handed to `visit` until it
     /// returns `false`. One implementation, so they can never disagree about
     /// what matches — `find`'s rustdoc promises it agrees with `contains`,
@@ -2002,43 +1970,38 @@ impl Screen {
     ///
     /// `takes(row, col)` says whether the cell there may be part of a
     /// match. An occurrence covering a cell it refuses is not a match and
-    /// uses up nothing, so the scan looks again one character on; for
-    /// `find` and `find_all` it takes every cell, and the scan is
-    /// `str::match_indices`'s.
+    /// uses up nothing, so the scan looks again one character on.
+    ///
+    /// `visit(at, cells)` gets the place of the match's first character, and
+    /// the cells it covers: each row it touches, with the column of each byte
+    /// it has there, so a cell of several bytes comes several times.
     fn for_each_match(
         &self,
         needle: &str,
         mut takes: impl FnMut(u16, u16) -> bool,
-        mut visit: impl FnMut((u16, u16)) -> bool,
+        mut visit: impl FnMut((u16, u16), &[(u16, &[u16])]) -> bool,
     ) {
         if needle.is_empty() {
-            visit((0, 0));
+            visit((0, 0), &[]);
             return;
         }
-        let needle = &nfc(needle);
+        let Some(needle) = search::literal(needle) else {
+            return;
+        };
         if !needle.contains('\n') {
             for row in 0..self.rows {
-                let (text, cols) = self.searchable_row(row);
-                // Search the row as `contains` sees it — trailing whitespace
-                // trimmed — not the grid padded out to `cols`. The trimmed
-                // string is a prefix, so the byte-to-column map is unchanged
-                // and an interior space still matches (#212).
-                let hay = text.trim_end();
+                let line = self.searchable_row(row, search::push_literal);
                 let mut from = 0;
-                while let Some(found) = hay[from..].find(needle.as_str()) {
-                    let start = from + found;
-                    let end = start + needle.len();
-                    if !(start..end).all(|byte| cols.get(byte).is_some_and(|&c| takes(row, c))) {
-                        from = start + hay[start..].chars().next().map_or(1, char::len_utf8);
+                while let Some(found) = line.find(&needle, from) {
+                    let cols = line.cols(found.clone());
+                    if !cols.iter().all(|&col| takes(row, col)) {
+                        from = line.after(found.start);
                         continue;
                     }
-                    let Some(&col) = cols.get(start) else {
-                        return;
-                    };
-                    if !visit((row, col)) {
+                    if !visit((row, cols[0]), &[(row, cols)]) {
                         return;
                     }
-                    from = end;
+                    from = found.end;
                 }
             }
             return;
@@ -2051,43 +2014,33 @@ impl Screen {
         let Ok(extra) = u16::try_from(segments.len() - 1) else {
             return;
         };
-        let rows = self.searchable_rows();
+        let rows: Vec<Line> = (0..self.rows)
+            .map(|row| self.searchable_row(row, search::push_literal))
+            .collect();
         let accepts = |row: u16| {
-            multirow_spans(&rows, &segments, row)
-                .into_iter()
-                .all(|(at, mut bytes)| {
-                    let cols = &rows[usize::from(at)].1;
-                    bytes.all(|byte| cols.get(byte).is_some_and(|&c| takes(at, c)))
-                })
+            multirow_cells(&rows, &segments, row)
+                .iter()
+                .all(|&(at, cols)| cols.iter().all(|&col| takes(at, col)))
         };
         self.for_each_multirow_match(&rows, &segments, accepts, |row| {
-            let (first_line, cols) = &rows[usize::from(row)];
-            let first = first_line.trim_end();
             // The needle's first character: on this row for a non-empty
             // first segment, else the first character after the leading
             // newlines (start of a following row).
-            let at = match segments.iter().position(|s| !s.is_empty()) {
-                Some(0) => {
-                    let byte_off = first.len() - segments[0].len();
-                    match cols.get(byte_off) {
-                        Some(&col) => (row, col),
-                        None => return false,
-                    }
-                }
-                Some(k) => match u16::try_from(k) {
-                    Ok(k) => (row + k, 0),
-                    Err(_) => return false,
-                },
+            let cells = multirow_cells(&rows, &segments, row);
+            let at = match cells.iter().position(|(_, cols)| !cols.is_empty()) {
+                Some(k) => (cells[k].0, cells[k].1[0]),
                 None => (row + extra, 0),
             };
-            visit(at)
+            visit(at, &cells)
         });
     }
 
     /// Every non-overlapping multi-row match of `segments`, reported as the
     /// row its **first** segment sits on. The shape such a needle has to
     /// have: the first segment ends a row (after the trailing-whitespace
-    /// trim), the middle segments are whole rows, the last starts one.
+    /// trim), the middle segments are whole rows, the last starts one. The
+    /// first has to begin where a cell does, and the last to end where one
+    /// does, as a match on one row has to.
     ///
     /// Non-overlapping in cells. After a match the scan resumes on the row
     /// it ended on, not below it — that row's last-segment cells are spent
@@ -2096,12 +2049,7 @@ impl Screen {
     /// previous match used (#670). On `xxxa`, `axxxa`, `axxx`, `"a\na"` is
     /// found at rows 0 and 1, sharing row 1 and no cell.
     ///
-    /// One engine, two callers — [`find_all`](Self::find_all) and
-    /// [`mask_matching`](Self::mask_matching) — so they cannot disagree
-    /// about what matched, which is exactly how a mask came to leave a
-    /// needle `find_all` reported (#300).
-    ///
-    /// `rows` is [`searchable_rows`](Self::searchable_rows), built once per
+    /// `rows` is every row in searchable form, built once per
     /// call and shared with the caller, which needs the column maps. Each
     /// row used to be rebuilt for every candidate start row it was compared
     /// from, so the cost grew with the needle's height times the screen's
@@ -2111,7 +2059,7 @@ impl Screen {
     /// per candidate.
     fn for_each_multirow_match(
         &self,
-        rows: &[(String, Vec<u16>)],
+        rows: &[Line],
         segments: &[&str],
         mut accept: impl FnMut(u16) -> bool,
         mut visit: impl FnMut(u16) -> bool,
@@ -2127,7 +2075,7 @@ impl Screen {
             // callers never pass one, and `row += extra` would not advance.
             return;
         }
-        let lines: Vec<&str> = rows.iter().map(|(text, _)| text.trim_end()).collect();
+        let lines: Vec<&str> = rows.iter().map(Line::text).collect();
         let (first, last) = (segments[0], segments[usize::from(extra)]);
         let middle = whole_rows_at(&lines, &segments[1..usize::from(extra)]);
         // The row the previous match ended on, and the column of the last
@@ -2139,9 +2087,9 @@ impl Screen {
         let mut row = 0;
         while row < last_start {
             let at = usize::from(row);
-            let matched = lines[at].ends_with(first) // first segment: suffix
+            let matched = rows[at].ends_with(first) // first segment: suffix
                 && middle[at + 1] // middle segments: whole rows
-                && lines[at + usize::from(extra)].starts_with(last); // last: prefix
+                && rows[at + usize::from(extra)].starts_with(last); // last: prefix
 
             // On the previous match's last row, a match may start only to
             // the right of the last cell that match used: its first segment
@@ -2152,7 +2100,8 @@ impl Screen {
             let shares_a_cell = matched
                 && !first.is_empty()
                 && spent.is_some_and(|(spent_row, spent_col)| {
-                    spent_row == row && rows[at].1[lines[at].len() - first.len()] <= spent_col
+                    let starts = rows[at].col(lines[at].len() - first.len());
+                    spent_row == row && starts.is_some_and(|col| col <= spent_col)
                 });
             // A candidate `accept` refuses is no match, so it spends
             // nothing: the next may start on the row below.
@@ -2167,7 +2116,8 @@ impl Screen {
             // spent. The scan resumes on that row, whose cells to the right
             // of the last segment are still free for the next match's first.
             row += extra;
-            spent = (!last.is_empty()).then(|| (row, rows[usize::from(row)].1[last.len() - 1]));
+            let used = last.len().checked_sub(1);
+            spent = used.and_then(|byte| Some((row, rows[usize::from(row)].col(byte)?)));
         }
     }
 
@@ -2236,43 +2186,18 @@ impl Screen {
     #[must_use]
     #[track_caller]
     pub fn mask_matching(&self, pattern: &str, fill: char) -> Screen {
-        let pattern = nfc(pattern);
-        if pattern.contains('\n') {
-            // A needle that spans rows is matched by the engine `find_all`
-            // uses. The per-row scan below is handed one row at a time and
-            // never sees a newline, so it matched nothing and masked
-            // nothing — while `find_all` reported the hit (#300).
-            return self.masked_multiline(&pattern, fill);
-        }
-        self.masked_spans(
-            |hay| {
-                hay.match_indices(pattern.as_str())
-                    .map(|(start, _)| (start, start + pattern.len()))
-                    .collect()
-            },
-            fill,
-        )
-    }
-
-    /// The multi-row half of [`mask_matching`](Self::mask_matching): every
-    /// cell a row-spanning needle covers. `needle` is already folded.
-    #[track_caller]
-    fn masked_multiline(&self, needle: &str, fill: char) -> Screen {
-        let segments: Vec<&str> = needle.split('\n').collect();
+        // The matches are `find_all`'s: a scan of its own once masked
+        // nothing of a needle that spans rows, which `find_all` reported
+        // (#300).
         let width = usize::from(self.cols);
         let mut hits = vec![false; self.cells.len()];
-        let rows = self.searchable_rows();
-        self.for_each_multirow_match(
-            &rows,
-            &segments,
-            |_| true,
-            |row| {
-                for (at, bytes) in multirow_spans(&rows, &segments, row) {
-                    let cols = &rows[usize::from(at)].1;
-                    for byte in bytes {
-                        if let Some(&col) = cols.get(byte) {
-                            hits[usize::from(at) * width + usize::from(col)] = true;
-                        }
+        self.for_each_match(
+            pattern,
+            |_, _| true,
+            |_, cells| {
+                for &(row, cols) in cells {
+                    for &col in cols {
+                        hits[usize::from(row) * width + usize::from(col)] = true;
                     }
                 }
                 true
@@ -2304,30 +2229,6 @@ impl Screen {
             })
             .collect();
         self.apply_mask(hits, fill)
-    }
-
-    /// Mask by byte ranges of each row's searchable text — what a literal
-    /// or a pattern match produces — mapped back to columns through the
-    /// same map `find` reports columns with.
-    #[track_caller]
-    fn masked_spans(
-        &self,
-        mut spans: impl FnMut(&str) -> Vec<(usize, usize)>,
-        fill: char,
-    ) -> Screen {
-        let width = usize::from(self.cols);
-        let mut hits = vec![false; self.cells.len()];
-        for row in 0..self.rows {
-            let (text, cols) = self.searchable_row(row);
-            for (start, end) in spans(text.trim_end()) {
-                for byte in start..end {
-                    if let Some(&col) = cols.get(byte) {
-                        hits[usize::from(row) * width + usize::from(col)] = true;
-                    }
-                }
-            }
-        }
-        self.apply_mask(hits, Some(fill))
     }
 
     /// Whether the cell at `(row, col)` is a stranded wide character: wide,
@@ -2518,23 +2419,8 @@ impl Screen {
         self.cells.iter().all(|c| c.contents().is_ascii())
     }
 
-    /// The whole grid in searchable form: rows joined with `\n`, trailing
-    /// whitespace stripped per row, each row folded the same way
-    /// [`searchable_row`](Self::searchable_row) folds it — so `contains` and
-    /// `find` can never disagree about what matches.
-    fn nfc_text(&self) -> String {
-        let mut out = String::new();
-        for row in 0..self.rows {
-            if row > 0 {
-                out.push('\n');
-            }
-            let (line, _) = self.searchable_row(row);
-            out.push_str(line.trim_end());
-        }
-        out
-    }
-
-    /// One row in searchable form, plus the column that produced each byte.
+    /// One row in searchable form: each cell folded by `fold`, and the
+    /// column that produced each byte.
     ///
     /// Folding is **per cell**, not over the joined string, and that is the
     /// load-bearing detail: a cell holds a base character together with its
@@ -2547,39 +2433,14 @@ impl Screen {
     /// it is cheap there: an ASCII cell is NFC already. Deciding it for the
     /// whole screen, a pass over every cell, on each row visited is what
     /// made every search quadratic (#584).
-    fn searchable_row(&self, row: u16) -> (String, Vec<u16>) {
+    fn searchable_row(&self, row: u16, fold: fn(&mut String, &str)) -> Line {
         #[cfg(test)]
         search_work::tick();
-        let mut text = String::with_capacity(usize::from(self.cols));
-        let mut cols = Vec::with_capacity(usize::from(self.cols));
-        for col in 0..self.cols {
-            let Some(cell) = self.cell(row, col) else {
-                break;
-            };
-            if cell.is_wide_continuation() {
-                continue;
-            }
-            let before = text.len();
-            if cell.contents().is_empty() {
-                text.push(' ');
-            } else {
-                push_nfc(&mut text, cell.contents());
-            }
-            cols.resize(text.len(), col);
-            debug_assert!(text.len() > before || cell.is_wide_continuation());
-        }
-        // One extra entry, so an empty match at the very end of the row maps
-        // to the column a character printed next would start at, one past
-        // the last cell the text covers, instead of falling off the map.
-        cols.push(self.cols);
-        (text, cols)
-    }
-
-    /// Every row's [`searchable_row`](Self::searchable_row), top to bottom:
-    /// built once for a multi-row search, which reads each row from many
-    /// candidate starts (#647).
-    fn searchable_rows(&self) -> Vec<(String, Vec<u16>)> {
-        (0..self.rows).map(|row| self.searchable_row(row)).collect()
+        let cells = (0..self.cols)
+            .filter_map(|col| Some((col, self.cell(row, col)?)))
+            .filter(|(_, cell)| !cell.is_wide_continuation())
+            .map(|(col, cell)| (col, cell.contents()));
+        Line::of_cells(cells, self.cols, fold)
     }
 
     /// This screen rendered **with its styles**: the normal
@@ -2608,11 +2469,16 @@ impl Screen {
 /// The crate's position — assert on the rendered screen, not the byte
 /// stream — is not weakened by matching a pattern against a *row of that
 /// screen*: the match still lands on cells with coordinates. Matching is
-/// per row over the row's text as [`contains`](Self::contains) sees it —
-/// NFC-folded, trailing whitespace trimmed — so a pattern never spans rows
+/// per row over the row's text, NFC-folded and with the trailing whitespace
+/// trimmed, so a pattern never spans rows
 /// (a terminal has no row boundary a user reads across), and the column
 /// reported is a cell column, mapped back through wide characters exactly
 /// as [`find`](Self::find) does.
+///
+/// A pattern sees the characters of that text one by one, where a needle of
+/// [`contains`](Self::contains) matches whole cells: `q` matches the base of
+/// `q\u{353}`, and a presentation selector (U+FE0F) has to be in the
+/// pattern, as in `⚠\u{fe0f}? Low`.
 ///
 /// The pattern's literal text is folded to NFC as well, as a needle is, so
 /// `regex::escape` of decomposed text (the form macOS keeps file names in)
@@ -2687,10 +2553,17 @@ impl Screen {
     #[track_caller]
     pub fn mask_matches(&self, re: &regex::Regex, fill: char) -> Screen {
         let re = nfc_regex(re);
-        self.masked_spans(
-            |hay| re.find_iter(hay).map(|m| (m.start(), m.end())).collect(),
-            fill,
-        )
+        let width = usize::from(self.cols);
+        let mut hits = vec![false; self.cells.len()];
+        for row in 0..self.rows {
+            let line = self.searchable_row(row, search::push_nfc);
+            for m in re.find_iter(line.text()) {
+                for &col in line.cols(m.range()) {
+                    hits[usize::from(row) * width + usize::from(col)] = true;
+                }
+            }
+        }
+        self.apply_mask(hits, Some(fill))
     }
 
     fn for_each_regex_match(
@@ -2700,9 +2573,9 @@ impl Screen {
     ) {
         let re = nfc_regex(re);
         for row in 0..self.rows {
-            let (text, cols) = self.searchable_row(row);
-            for m in re.find_iter(text.trim_end()) {
-                let Some(&col) = cols.get(m.start()) else {
+            let line = self.searchable_row(row, search::push_nfc);
+            for m in re.find_iter(line.text()) {
+                let Some(col) = line.col(m.start()) else {
                     return;
                 };
                 if !visit((row, col, m.as_str().to_owned())) {
@@ -2822,6 +2695,7 @@ fn push_folded_run(
     edits: &mut Vec<(usize, usize, String)>,
 ) {
     use std::fmt::Write as _;
+    use unicode_normalization::UnicodeNormalization as _;
     let (Some(first), Some(last)) = (run.first(), run.last()) else {
         return;
     };
@@ -2846,24 +2720,6 @@ fn push_folded_run(
         out.push(')');
     }
     edits.push((first.span.start.offset, last.span.end.offset, out));
-}
-
-/// `s` folded to NFC, the form a needle and the screen are compared in.
-fn nfc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    push_nfc(&mut out, s);
-    out
-}
-
-/// Append `s` folded to NFC. ASCII is NFC already — no ASCII character
-/// decomposes, or composes with the one after it — so it is copied, and
-/// that is the shape of virtually every cell and every needle.
-fn push_nfc(out: &mut String, s: &str) {
-    if s.is_ascii() {
-        out.push_str(s);
-    } else {
-        out.extend(s.nfc());
-    }
 }
 
 /// Clamp any range expression to `0..len`, as `(start, end)` exclusive.
@@ -2898,16 +2754,10 @@ fn clamp_range(range: &impl RangeBounds<u16>, len: u16, axis: &str, caller: &str
 }
 
 /// The cells a multi-row match starting on `row` covers, as each of its
-/// rows with the byte span of that row's searchable text, top to bottom:
+/// rows with the column of each byte matched there, top to bottom:
 /// the shape [`Screen::for_each_multirow_match`] matches, where the first
 /// segment ends its row, the last starts one and the rest are whole rows.
-/// One description of it, for the mask that blanks a match and the search
-/// that asks a predicate about one, so the two cover the same cells.
-fn multirow_spans(
-    rows: &[(String, Vec<u16>)],
-    segments: &[&str],
-    row: u16,
-) -> Vec<(u16, Range<usize>)> {
+fn multirow_cells<'a>(rows: &'a [Line], segments: &[&str], row: u16) -> Vec<(u16, &'a [u16])> {
     let last = segments.len().saturating_sub(1);
     segments
         .iter()
@@ -2916,15 +2766,16 @@ fn multirow_spans(
             // The matcher took this match only where all its rows exist,
             // so `row + index` is a row of the screen.
             let at = row + index as u16;
-            let line = rows[usize::from(at)].0.trim_end();
+            let line = &rows[usize::from(at)];
+            let len = line.text().len();
             let bytes = if index == 0 {
-                line.len().saturating_sub(segment.len())..line.len()
+                len.saturating_sub(segment.len())..len
             } else if index == last {
                 0..segment.len()
             } else {
-                0..line.len()
+                0..len
             };
-            (at, bytes)
+            (at, line.cols(bytes))
         })
         .collect()
 }
@@ -3344,38 +3195,6 @@ mod tests {
         let on_nfd = screen(10, 1, &["cafe\u{301}"]);
         assert!(!on_nfd.contains("cafe"), "the screen shows caf\u{e9}");
         assert!(on_nfd.contains("caf"));
-    }
-
-    /// A mark with none stays its own character after the fold, and the
-    /// search is a substring search, so the bare base matches under it
-    /// (#726). Pinned as documented on `contains` and `find`, not as a
-    /// promise of grapheme matching: a row's end is where the two shapes
-    /// of needle part, since a multi-row needle must run to the end of
-    /// every row but its last.
-    #[test]
-    fn a_mark_with_no_precomposed_form_does_not_stop_its_base_matching() {
-        let s = screen(6, 2, &["q\u{353}", "q\u{353}"]);
-        assert!(s.contains("q"));
-        assert_eq!(s.find_all("q"), [(0, 0), (1, 0)]);
-        let masked = s.mask_matching("q", '*');
-        assert_eq!(
-            masked.cell(0, 0).map(Cell::contents),
-            Some("*"),
-            "mark and all"
-        );
-        assert!(!s.contains("q\nq"));
-        assert_eq!(s.find("q\nq"), None);
-        assert_eq!(s.find("q\u{353}\nq"), Some((0, 0)));
-        let shifted = screen(6, 2, &["xq\u{353}", "q\u{353}x"]);
-        assert!(shifted.find_all("q\nq").is_empty());
-        assert_eq!(shifted.find_all("q\u{353}\nq"), [(0, 1)]);
-        // Thai: the vowel sign U+0E34 has no composed form with U+0E01.
-        let thai = screen(6, 1, &["\u{e01}\u{e34}\u{e19}"]);
-        assert!(thai.contains("\u{e01}"));
-        assert!(
-            !thai.contains("\u{e01}\u{e19}"),
-            "the sign is still between"
-        );
     }
 
     /// Columns must survive folding: NFD text is longer in bytes than its
