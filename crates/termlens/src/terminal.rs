@@ -14,7 +14,7 @@ use std::fmt;
 // anonymous import keeps `Write` meaning `io::Write` everywhere else.
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
-use std::panic::{self, AssertUnwindSafe};
+use std::panic::{self, AssertUnwindSafe, Location};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError, Weak};
@@ -26,7 +26,7 @@ use portable_pty::{native_pty_system, CommandBuilder, PtyPair, PtySize};
 use crate::emu::{
     Emulator, InputModes, KittyLoad, MouseEncoding, Query, Stop, Vt100Emulator, TERMCAP_NAMES_MAX,
 };
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, CONDITION_OF};
 use crate::intake::{Intake, Piece, READ_AT_ONCE};
 use crate::keys::Input;
 use crate::keys::{mouse_legacy, mouse_sgr, mouse_urxvt, mouse_utf8};
@@ -5648,8 +5648,12 @@ impl Terminal {
     /// [`Error::Timeout`] / [`Error::Eof`], each carrying the screen.
     /// [`Error::Emulator`] if the emulation itself failed, in which case the
     /// grid stopped advancing and no predicate over it means anything.
+    #[track_caller]
     pub fn wait_until(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<()> {
-        self.wait_until_deadline(predicate, self.default_timeout)
+        placed(
+            self.wait_until_deadline(predicate, self.default_timeout),
+            Location::caller(),
+        )
     }
 
     /// [`wait_until`](Self::wait_until) with a per-call timeout — for the
@@ -5659,12 +5663,16 @@ impl Terminal {
     /// # Errors
     ///
     /// [`Error::Timeout`] / [`Error::Eof`], each carrying the screen.
+    #[track_caller]
     pub fn wait_until_for(
         &mut self,
         predicate: impl FnMut(&Screen) -> bool,
         timeout: Duration,
     ) -> Result<()> {
-        self.wait_until_deadline(predicate, timeout)
+        placed(
+            self.wait_until_deadline(predicate, timeout),
+            Location::caller(),
+        )
     }
 
     fn wait_until_deadline(
@@ -5672,7 +5680,7 @@ impl Terminal {
         predicate: impl FnMut(&Screen) -> bool,
         timeout: Duration,
     ) -> Result<()> {
-        self.wait_screen_deadline(predicate, timeout, None)
+        self.wait_screen_deadline(predicate, timeout, None, "wait_until")
             .map(drop)
     }
 
@@ -5686,7 +5694,7 @@ impl Terminal {
         timeout: Duration,
         what: String,
     ) -> Result<Screen> {
-        self.wait_screen_inner(predicate, timeout, None, Some(what))
+        self.wait_screen_inner(predicate, timeout, None, what)
     }
 
     /// `wait_until`'s wait, returning the screen the predicate held on.
@@ -5700,8 +5708,10 @@ impl Terminal {
         predicate: impl FnMut(&Screen) -> bool,
         timeout: Duration,
         resized: Option<Resized>,
+        waiter: &str,
     ) -> Result<Screen> {
-        self.wait_screen_inner(predicate, timeout, resized, None)
+        let what = format!("{CONDITION_OF}{waiter}`");
+        self.wait_screen_inner(predicate, timeout, resized, what)
     }
 
     fn wait_screen_inner(
@@ -5709,17 +5719,13 @@ impl Terminal {
         mut predicate: impl FnMut(&Screen) -> bool,
         timeout: Duration,
         resized: Option<Resized>,
-        described: Option<String>,
+        what: String,
     ) -> Result<Screen> {
-        let what = match (&resized, described) {
-            (None, Some(what)) => what,
-            (Some(Resized { cols, rows, .. }), Some(what)) => {
+        let what = match &resized {
+            None => what,
+            Some(Resized { cols, rows, .. }) => {
                 format!("{what} on output read after the resize to {cols}x{rows}")
             }
-            (None, None) => "the screen predicate to hold".to_owned(),
-            (Some(Resized { cols, rows, .. }), None) => format!(
-                "the screen predicate to hold on output read after the resize to {cols}x{rows}"
-            ),
         };
         let deadline = deadline_after(timeout);
         let mut seen_generation = None;
@@ -5973,8 +5979,12 @@ impl Terminal {
     /// a read or on a query's reply, is named as that instead, as
     /// [`wait_idle`](Self::wait_idle) names it.
     /// [`Error::Eof`] as soon as the PTY closes with no matching frame.
+    #[track_caller]
     pub fn wait_frame(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<Screen> {
-        self.wait_frame_deadline(predicate, self.default_timeout)
+        placed(
+            self.wait_frame_deadline(predicate, self.default_timeout),
+            Location::caller(),
+        )
     }
 
     /// [`wait_frame`](Self::wait_frame) with a per-call timeout, for the
@@ -5984,12 +5994,16 @@ impl Terminal {
     /// # Errors
     ///
     /// Same as [`wait_frame`](Self::wait_frame).
+    #[track_caller]
     pub fn wait_frame_for(
         &mut self,
         predicate: impl FnMut(&Screen) -> bool,
         timeout: Duration,
     ) -> Result<Screen> {
-        self.wait_frame_deadline(predicate, timeout)
+        placed(
+            self.wait_frame_deadline(predicate, timeout),
+            Location::caller(),
+        )
     }
 
     fn wait_frame_deadline(
@@ -6253,8 +6267,12 @@ impl Terminal {
     /// [`Error::Timeout`] when the overall deadline (builder `timeout`)
     /// expires first — e.g. when `quiet` exceeds the timeout, or the child
     /// keeps chattering.
+    #[track_caller]
     pub fn wait_idle(&mut self, quiet: Duration) -> Result<()> {
-        self.wait_idle_deadline(quiet, self.default_timeout)
+        placed(
+            self.wait_idle_deadline(quiet, self.default_timeout),
+            Location::caller(),
+        )
     }
 
     /// [`wait_idle`](Self::wait_idle) with a per-call timeout.
@@ -6277,8 +6295,9 @@ impl Terminal {
     /// # Errors
     ///
     /// Same as [`wait_idle`](Self::wait_idle), against `timeout`.
+    #[track_caller]
     pub fn wait_idle_for(&mut self, quiet: Duration, timeout: Duration) -> Result<()> {
-        self.wait_idle_deadline(quiet, timeout)
+        placed(self.wait_idle_deadline(quiet, timeout), Location::caller())
     }
 
     fn wait_idle_deadline(&mut self, quiet: Duration, timeout: Duration) -> Result<()> {
@@ -6412,8 +6431,12 @@ impl Terminal {
     /// picture keeps changing, or the application is inside an unfinished
     /// synchronized update — the message says which. [`Error::Emulator`]
     /// if the emulation itself failed.
+    #[track_caller]
     pub fn snapshot_after(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<Screen> {
-        self.snapshot_after_deadline(predicate, self.default_timeout)
+        placed(
+            self.snapshot_after_deadline(predicate, self.default_timeout),
+            Location::caller(),
+        )
     }
 
     /// [`snapshot_after`](Self::snapshot_after) with a per-call deadline,
@@ -6422,12 +6445,16 @@ impl Terminal {
     /// # Errors
     ///
     /// Same as [`snapshot_after`](Self::snapshot_after), against `timeout`.
+    #[track_caller]
     pub fn snapshot_after_for(
         &mut self,
         predicate: impl FnMut(&Screen) -> bool,
         timeout: Duration,
     ) -> Result<Screen> {
-        self.snapshot_after_deadline(predicate, timeout)
+        placed(
+            self.snapshot_after_deadline(predicate, timeout),
+            Location::caller(),
+        )
     }
 
     fn snapshot_after_deadline(
@@ -6435,7 +6462,7 @@ impl Terminal {
         predicate: impl FnMut(&Screen) -> bool,
         timeout: Duration,
     ) -> Result<Screen> {
-        self.wait_until_deadline(predicate, timeout)?;
+        self.wait_screen_deadline(predicate, timeout, None, "snapshot_after")?;
         self.wait_stable_deadline(Self::SETTLE, timeout)
     }
 
@@ -6500,8 +6527,12 @@ impl Terminal {
     /// the application is inside an unfinished synchronized update, escape
     /// sequence or UTF-8 character, which the message names.
     /// [`Error::Emulator`] if the emulation failed.
+    #[track_caller]
     pub fn wait_stable(&mut self, quiet: Duration) -> Result<Screen> {
-        self.wait_stable_deadline(quiet, self.default_timeout)
+        placed(
+            self.wait_stable_deadline(quiet, self.default_timeout),
+            Location::caller(),
+        )
     }
 
     /// [`wait_stable`](Self::wait_stable) with a per-call timeout. As with
@@ -6512,8 +6543,12 @@ impl Terminal {
     /// # Errors
     ///
     /// Same as [`wait_stable`](Self::wait_stable), against `timeout`.
+    #[track_caller]
     pub fn wait_stable_for(&mut self, quiet: Duration, timeout: Duration) -> Result<Screen> {
-        self.wait_stable_deadline(quiet, timeout)
+        placed(
+            self.wait_stable_deadline(quiet, timeout),
+            Location::caller(),
+        )
     }
 
     /// How long before its deadline, at least, a stillness wait takes its
@@ -6859,8 +6894,12 @@ impl Terminal {
     ///
     /// [`Error::Timeout`] (with screen) if the child is still running at the
     /// deadline; [`Error::Io`] if the OS wait itself fails.
+    #[track_caller]
     pub fn wait_exit(&mut self) -> Result<ExitStatus> {
-        self.wait_exit_deadline(self.default_timeout)
+        placed(
+            self.wait_exit_deadline(self.default_timeout),
+            Location::caller(),
+        )
     }
 
     /// [`wait_exit`](Self::wait_exit) with a per-call timeout — for the
@@ -6870,8 +6909,9 @@ impl Terminal {
     /// # Errors
     ///
     /// Same as [`wait_exit`](Self::wait_exit), against `timeout`.
+    #[track_caller]
     pub fn wait_exit_for(&mut self, timeout: Duration) -> Result<ExitStatus> {
-        self.wait_exit_deadline(timeout)
+        placed(self.wait_exit_deadline(timeout), Location::caller())
     }
 
     fn wait_exit_deadline(&mut self, timeout: Duration) -> Result<ExitStatus> {
@@ -7280,6 +7320,7 @@ impl Terminal {
     /// or when what was read drew nothing. An application that does not
     /// repaint when resized produces that, and so does one that was not
     /// listening yet; on Windows ConPTY's own repaint arrives regardless.
+    #[track_caller]
     pub fn resize_and_wait(
         &mut self,
         cols: u16,
@@ -7296,6 +7337,7 @@ impl Terminal {
     ///
     /// Same as [`resize_and_wait`](Self::resize_and_wait), against
     /// `timeout`.
+    #[track_caller]
     pub fn resize_and_wait_for(
         &mut self,
         cols: u16,
@@ -7304,7 +7346,10 @@ impl Terminal {
         timeout: Duration,
     ) -> Result<Screen> {
         let resized = self.resize_counted(cols, rows, true)?;
-        self.wait_screen_deadline(predicate, timeout, resized)
+        placed(
+            self.wait_screen_deadline(predicate, timeout, resized, "resize_and_wait"),
+            Location::caller(),
+        )
     }
 }
 
@@ -7338,6 +7383,7 @@ impl Terminal {
     /// # Errors
     ///
     /// [`Error::Timeout`] / [`Error::Eof`], each carrying the screen.
+    #[track_caller]
     pub fn wait_until_matches(&mut self, re: &regex::Regex) -> Result<Screen> {
         self.wait_until_matches_for(re, self.default_timeout)
     }
@@ -7348,6 +7394,7 @@ impl Terminal {
     /// # Errors
     ///
     /// [`Error::Timeout`] / [`Error::Eof`], each carrying the screen.
+    #[track_caller]
     pub fn wait_until_matches_for(
         &mut self,
         re: &regex::Regex,
@@ -7357,8 +7404,22 @@ impl Terminal {
         // but a pattern can, and a CI log of a failed regex wait should
         // say which one it was (#840).
         let what = format!("a row matching `{}`", re.as_str());
-        self.wait_screen_described(|screen| screen.matches(re), timeout, what)
+        placed(
+            self.wait_screen_described(|screen| screen.matches(re), timeout, what),
+            Location::caller(),
+        )
     }
+}
+
+/// Adds the file and line of the wait to a failed wait's message, so that a
+/// test ending in `?` says which of its waits it was (#995). It goes at the
+/// end of the first line: `wait_frame` can put a comparison of frames below.
+fn placed<T>(mut result: Result<T>, place: &Location<'_>) -> Result<T> {
+    if let Err(Error::Timeout { waiting_for, .. } | Error::Eof { waiting_for, .. }) = &mut result {
+        let end = waiting_for.find('\n').unwrap_or(waiting_for.len());
+        waiting_for.insert_str(end, &format!(" ({}:{})", place.file(), place.line()));
+    }
+    result
 }
 
 /// Whether a wait's error means the child was reaped by someone else:

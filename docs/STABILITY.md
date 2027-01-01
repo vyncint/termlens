@@ -230,7 +230,8 @@ nothing else is delegated:
 ### Not promised
 
 - Human-readable prose: timeout and error messages (the prefixes in the
-  skill's failure table are kept, the rest is prose), `inspect`'s trailer,
+  skill's failure table, such as `timed out after` and
+  `terminal closed (EOF)`, are kept; the rest is prose), `inspect`'s trailer,
   the painting of `termlens diff` on a terminal, `Debug` output.
 - Internal representation: the `Emulator` trait and everything under
   `emu/`, the storage behind any accessor (which is why `unsupported()`

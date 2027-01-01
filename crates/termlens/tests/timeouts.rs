@@ -212,3 +212,76 @@ fn a_builder_timeout_of_duration_max_reaches_every_wait() -> termlens::Result<()
         Ok(())
     })
 }
+
+/// A test that ends in `?` prints only the message, so the message says
+/// which of its waits failed: the file and line that called it (#995).
+#[test]
+fn a_failed_wait_names_the_line_that_called_it() -> termlens::Result<()> {
+    /// Fails in a helper, which `#[track_caller]` leaves out of the message.
+    #[track_caller]
+    fn helper(t: &mut Terminal) -> termlens::Result<()> {
+        t.wait_until(|_| false)
+    }
+
+    fn names(result: termlens::Result<impl std::fmt::Debug>, line: u32) {
+        let message = result.unwrap_err().to_string();
+        let first = message.lines().next().unwrap_or_default();
+        let place = format!("({}:{line})", file!());
+        assert!(first.ends_with(&place), "{place} is not in\n{message}");
+    }
+
+    let mut t = slow_app(&["--wait"]);
+    let short = Duration::from_millis(100);
+    let long = Duration::from_secs(10);
+
+    names(t.wait_until(|_| false), line!());
+    names(t.wait_until_for(|_| false, short), line!());
+    names(t.wait_frame(|_| false), line!());
+    names(t.wait_frame_for(|_| false, short), line!());
+    names(t.wait_idle(long), line!());
+    names(t.wait_idle_for(long, short), line!());
+    names(t.snapshot_after(|_| false), line!());
+    names(t.snapshot_after_for(|_| false, short), line!());
+    names(t.wait_stable(long), line!());
+    names(t.wait_stable_for(long, short), line!());
+    names(t.wait_exit(), line!());
+    names(t.wait_exit_for(short), line!());
+    names(t.resize_and_wait(81, 24, |_| false), line!());
+    names(t.resize_and_wait_for(82, 24, |_| false, short), line!());
+    names(helper(&mut t), line!());
+
+    let message = t.wait_until(|_| false).unwrap_err().to_string();
+    assert!(
+        message
+            .starts_with("timed out after 150ms: the condition of `wait_until` never became true"),
+        "{message}"
+    );
+
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit_for(long)?.success());
+    let message = t.wait_until(|_| false).unwrap_err().to_string();
+    assert!(
+        message
+            .starts_with("terminal closed (EOF) before the condition of `wait_until` became true"),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "regex")]
+#[test]
+fn a_failed_pattern_wait_names_the_line_that_called_it() {
+    let mut t = slow_app(&["--wait"]);
+    let never = regex::Regex::new("never").expect("a pattern");
+    for (result, line) in [
+        (t.wait_until_matches(&never), line!()),
+        (
+            t.wait_until_matches_for(&never, Duration::from_millis(100)),
+            line!() - 1,
+        ),
+    ] {
+        let message = result.unwrap_err().to_string();
+        let place = format!("a row matching `never` ({}:{line})", file!());
+        assert!(message.contains(&place), "{place} is not in\n{message}");
+    }
+}
