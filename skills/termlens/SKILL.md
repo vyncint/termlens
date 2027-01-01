@@ -118,6 +118,8 @@ enough that the program pauses after drawing it, even for a millisecond.
 6. **`bin!` hands down no environment.** The program sees `TERM`, `SHELL` and
    what you add with `env(…)`: no `HOME`, `PATH`, `LANG`, `NO_COLOR`. A plain
    `Terminal::builder()` hands down everything unless you call `env_clear()`.
+   Then a shell or an editor writes into your home folder: give it another one
+   with `env("HOME", dir)`.
 7. **Think in cells.** 漢 or an emoji fills two. A line that wraps is two
    rows: `contains` does not join them, `logical_text()` does. What has
    scrolled away is in `full_text()`.

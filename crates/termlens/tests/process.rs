@@ -758,6 +758,10 @@ fn drop_stops_a_job_where_the_kernel_does_not_say_whose_it_is() -> termlens::Res
 
 /// The same with an interactive `bash`, the shell a suite most often
 /// drives with job control: the job is typed at its prompt (#835).
+///
+/// Such a shell saves its history when it is hung up, and cuts the file to 500
+/// lines if no `~/.bashrc` tells it otherwise. So it gets a file of its own, or
+/// each run would push a line out of the history of whoever runs the tests.
 #[cfg(unix)]
 #[test]
 #[cfg_attr(
@@ -771,6 +775,8 @@ fn drop_stops_a_hangup_ignoring_job_an_interactive_shell_started() -> termlens::
         .timeout(Duration::from_secs(10))
         .current_dir(&dir)
         .env("PS1", "ready> ")
+        .env("HOME", &dir)
+        .env("HISTFILE", dir.join("history"))
         .args(["--norc", "--noprofile", "-i"])
         .spawn("bash")?;
     t.wait_until(|s| s.contains("ready>"))?;
