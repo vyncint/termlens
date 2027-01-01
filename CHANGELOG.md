@@ -185,10 +185,12 @@ error of `spawn`. Before, a test could pass with it.
   0`, or `killed by signal: Segmentation fault`, or that the program closed its
   terminal and is still running. A wait that runs out of time says it too,
   where something that the program started holds the terminal open, or where
-  termlens is still at work on what the program wrote last. The status is only
-  looked at: `wait_exit` returns it afterwards, and the drop stops helpers that
-  were left behind, as before. An exit code of Windows with the first bit set,
-  its way to report a crash, is written as `0xc0000005`. (#996)
+  termlens is still at work on what the program wrote last.
+
+  The status is only looked at: `wait_exit` returns it afterwards, and the drop
+  stops helpers that were left behind, as before. An exit code of Windows with
+  the first bit set, its way to report a crash, is written as `0xc0000005`.
+  (#996)
 - A wait that runs out of time names the last thing the application wrote,
   where that is a sequence that termlens does not carry out: the application
   may be waiting for an answer to it. Only the questions that termlens knows
@@ -335,8 +337,8 @@ error of `spawn`. Before, a test could pass with it.
   line as one word. (#1024)
 - The documentation now explains what a failed test can disclose in
   logs and artifacts, including text hidden by SGR 8. (#1011)
-- `assert_screen_snapshot!` takes `after = …` and `styles = …` in either order. With
-  `styles` first, the compiler refused the other.
+- `assert_screen_snapshot!` takes `after = …` and `styles = …` in either order.
+  With `styles` first, the compiler refused the other.
 
 ### Fixed
 
@@ -500,15 +502,16 @@ error of `spawn`. Before, a test could pass with it.
   of modes such as `CSI ? 6 ; 1049 h` is carried out one by one. A saved screen
   can change by this: look at the difference, then accept the new one. (#997)
 - A line that goes on in the next row stays one line for
-  `Screen::row_wrapped` and `Screen::logical_text` as long as it does in xterm,
-  but for a row that is erased as a whole (`CSI 2 K`), which still ends its line.
+  `Screen::row_wrapped` and `Screen::logical_text` as long as it does in xterm.
   They took it for two after a character was inserted into it, and after
   `Terminal::resize` to another width. They also did where a wide character,
   such as 漢, had to go to the next row because only one column was left. And
-  `CSI X` in a row now ends its line there, as `CSI K` does. Where the screen
-  has become wider, `logical_text` has no gap between the two rows. Both can
-  give another answer now, and the `wrapped` of a screen saved as JSON with
-  them: look at the difference, then accept the new one. (#994)
+  `CSI X` in a row now ends its line there, as `CSI K` does. `CSI 2 K` ends it
+  too, as before, though it does not in xterm.
+
+  Where the screen has become wider, `logical_text` has no gap between the two
+  rows. Both can give another answer now, and the `wrapped` of a screen saved as
+  JSON with them: look at the difference, then accept the new one. (#994)
 - A saved cursor (`ESC 7`) is at its text again after the window was shorter for
   a while. If the text was in the history meanwhile, `ESC 8` went to a row too
   far down. And a program that has saved nothing goes to the top left corner,
