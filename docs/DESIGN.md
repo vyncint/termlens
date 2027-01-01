@@ -759,6 +759,18 @@ group is killed all the same, since POSIX reuses no process group id while
 a member of the group exists, and a member that ignored the hang-up is
 what the kill is for (#774). `signal` still reaches the child alone.
 
+An error that says how the program ended looks at its status the same way,
+and leaves it where it is (#996). The first try took it with `try_wait`, and
+so the drop after a failed wait signalled nothing any more: a helper that
+ignores the hang-up, started by a program that then failed, stayed behind in
+5 of 5 runs, and no test noticed. A program that exits closes its terminal a
+moment before it is a zombie, so the first error gives it up to 100 ms; the
+ones after it look once. What can still be said of a program is one of four
+things, in the same words in every error: it has ended with an exit code, or
+by a signal, or something else took its status, or it closed its terminal and
+is still running. A wait that runs out of time says it only of a program that
+has ended. Its terminal is open then, so a helper must have it.
+
 The grace is for a program's SIGHUP handler, which may save its state, so
 it lasts until nothing in the group is left running, not until the child
 has exited (#920). Where a shell started the program (`sh -c 'app; true'`,

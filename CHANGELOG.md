@@ -111,6 +111,20 @@ reads that marker.
   `wait_until` never became true`` and ``terminal closed (EOF) before the
   condition of `wait_until` became true``. They begin as before, with
   `timed out after` and `terminal closed (EOF)`. (#995)
+- An error says how the program ended. A wait or an input that met a closed
+  terminal said the same of a program that had finished too early and of one
+  that had crashed. Now its first line says `the program has ended: exit code
+  0`, or `killed by signal: Segmentation fault`, or that the program closed its
+  terminal and is still running. A wait that runs out of time says it too,
+  where something that the program started holds the terminal open. The status
+  is only looked at: `wait_exit` returns it afterwards, and the drop stops
+  helpers that were left behind, as before. An exit code of Windows with the
+  first bit set, its way to report a crash, is written as `0xc0000005`. (#996)
+- All errors of a `Terminal` but `Error::Io` name the file and line of the
+  call, as the failed waits do: a key, a paste, the mouse, the focus, a signal
+  and a resize, and so does `Recorder::stop`. In the message of a failed send
+  the reason follows a colon: ``failed to send Char('x') to `app`: the program
+  has ended: exit code 7 (tests/app.rs:12)``. (#996)
 - The `report` action heads each screen with the name of its test and what
   happened, such as `main_screen`: changed, where it showed the path of the
   file; the path now stands below. The first screen is open, and a `styles:`
