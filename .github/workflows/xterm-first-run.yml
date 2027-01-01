@@ -42,6 +42,9 @@ jobs:
             explained) time tools/xterm-compare/run.sh --at-most 400 --show-known ;;
             search) time tools/xterm-compare/run.sh --seed "${PART}000" --minutes 20 --at-most 1000 ;;
             mistakes) time python3 -I tools/xterm-compare/mistakes.py run "$PART" 5 ;;
+            clipboard)
+              python3 -I tools/xterm-compare/clipboard.py "$PART"
+              time tools/xterm-compare/run.sh --streams 100 --at-most 400 ;;
           esac
   explained:
     name: what the list explains
@@ -55,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [46, 47, 48]
+        part: [49, 50]
     steps: *steps
   mistakes:
     name: mistakes ${{ matrix.part }}
@@ -65,4 +68,13 @@ jobs:
       fail-fast: false
       matrix:
         part: [0, 1, 2, 3, 4]
+    steps: *steps
+  clipboard:
+    name: clipboard ${{ matrix.part }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [before, answers, now]
     steps: *steps

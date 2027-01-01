@@ -238,7 +238,7 @@ def check():
 def run(part, parts):
     # A mistake counts as noticed only if nothing is found without it: in run
     # 16 a difference that was there anyway stood for half of them.
-    chosen = [("none: nothing is planted", MISTAKES[0][1], None, None), *MISTAKES[part::parts]]
+    chosen = [("none: nothing is planted", None, None, None), *MISTAKES[part::parts]]
     missed = 0
     for rule, path, old, new in chosen:
         def compared():
@@ -252,7 +252,7 @@ def run(part, parts):
                 ["tools/xterm-compare/run.sh", "--at-most", "1"],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             return done.returncode, time.time() - began, done.stdout
-        if old is None:
+        if path is None:
             status, took, said = compared()
             print(f"without a mistake: exit {status} after {took:5.1f} s", flush=True)
             if status != 0:
