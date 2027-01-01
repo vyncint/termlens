@@ -58,9 +58,9 @@ reads that marker.
   program's end, where that could take 20 ms, because the thread that reads
   the output notices the end first and now wakes the wait. Windows, macOS,
   musl and a glibc before 2.34 keep the old intervals. On Linux, dropping a
-  `Terminal` whose program still waits for input takes 1.6 ms instead of 6, in
-  a debug build on a machine with 570 processes. 300 terminals on 12 threads
-  take 1.3 s instead of 3.9 with this and the faster start. (#1008)
+  `Terminal` whose program still waits for input takes 0.9 ms instead of 4.3,
+  in a debug build on a machine with 540 processes. 300 terminals on 12
+  threads take 0.7 s instead of 2.1 with this and the faster start. (#1008)
 
 ### Added
 

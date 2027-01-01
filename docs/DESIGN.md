@@ -770,8 +770,10 @@ is.
   with the program. And where a start is a `fork` (macOS, musl, glibc before
   2.34), terminals that end sooner make more starts meet, which slows each of
   them down. There 300 terminals on 12 threads, every third with 5,000 rows of
-  history, took 3.8 s before, 4.3 s with the faster drop described below, and
-  no less with the wake-up. With `posix_spawn` they take 1.3 s.
+  history, took 2.1 s before, and 1.6 s with the faster drop described below.
+  On a busy machine it was 3.8 s before and 4.3 s after. The wake-up gained
+  nothing in either case. With `posix_spawn` they take 0.7 s, and 1.3 s on the
+  busy machine.
   Then it waits until the screen shows all that the child wrote. EOF says so,
   right after the exit where nothing else has the PTY open. A descendant
   that does holds it back, and gets 500ms (`DRAIN_GRACE`) for output of its
@@ -876,9 +878,9 @@ only, so a job that ignores SIGHUP was never a member the group kill
 reached. The drop asks the kernel for the session of every process that
 `/proc` lists, with `getsid`, before the hang-up and again after it. That is
 one call for most processes, where their `/proc/<pid>/stat` takes three, and a
-text to write and to read: a drop with both looks takes 1.6 ms in a debug
-build on a machine with 570 processes, where one look at the files took 6
-(#1008). And the kernel answers for the numbers that `kill` takes. The files
+text to write and to read: a drop with both looks takes 0.9 ms in a debug
+build on a machine with 540 processes, where one with a look at the files took
+4.3 (#1008). And the kernel answers for the numbers that `kill` takes. The files
 need not: in a sandbox with process ids of its own that shows the `/proc` of
 the system outside, they led the hang-up to a program that had nothing to do
 with the terminal (#1009). Three details:
