@@ -314,6 +314,13 @@ fn rarer_messages() -> termlens::Result<()> {
         "`failed to spawn …: cannot execute …: its #! interpreter \"/bin/zsh\" does not exist`",
         builder().spawn(script.to_str().expect("a UTF-8 path")),
     );
+    let empty = dir.join("empty");
+    common::write_script(&empty, "");
+    row(
+        &mut table,
+        "`failed to spawn …: cannot execute …: Exec format error …`",
+        builder().spawn(empty.to_str().expect("a UTF-8 path")),
+    );
     let plain = dir.join("plain");
     std::fs::write(&plain, "no program")?;
     row(

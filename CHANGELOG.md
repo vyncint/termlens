@@ -27,6 +27,10 @@ wait, or look for a letter without the mark on it.
 [docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md)
 shows what to write instead.
 
+**Better without a change of yours:** a terminal starts and ends faster on
+Linux. A program file that is empty, or built for another processor, is an
+error of `spawn`. Before, a test could pass with it.
+
 ### Changed
 
 - **Breaking:** a needle matches whole characters. `contains`, `find`,

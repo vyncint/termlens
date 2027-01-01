@@ -96,6 +96,7 @@ that end in `.snap.new`, and `cargo insta accept` takes all of them.
 | `input not receivable: the application has not enabled focus reporting …` | The program did not ask to hear when its window is selected. | Wait for that first: `t.wait_until(\|s\| s.focus_events())?` |
 | ``input not receivable: cannot deliver Term to `myapp`: the program has ended: exit code 0`` | The signal came after the program had ended. | Wait for something it shows while it runs, and send the signal then. |
 | `failed to spawn …: cannot execute …: its #! interpreter "/bin/zsh" does not exist` | The first line of the script names a program that is not there. | Install it, or correct the line. A name that ends in `\r` means Windows line ends: save the script with those of Linux. |
+| `failed to spawn …: cannot execute …: Exec format error …` | The file is no program for this machine. It is empty, or it was built for another processor. | Build it again, for this machine. |
 | `failed to spawn …: … is not executable …` | The file may not be run. | `chmod +x` on the file. |
 | `failed to spawn …: current_dir(…) is not an existing directory` | There is no such folder. | A path without `/` in front starts in the folder of the package. |
 | `invalid terminal size: …` | A size below 2 or above 1,000. | Columns come first: `size(80, 24)`. |
