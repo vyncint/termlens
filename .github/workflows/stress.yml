@@ -132,14 +132,14 @@ jobs:
         # On Unix this only adds `pipefail`, which the loop does not use.
         shell: bash
     # A shard is 10 to 25 iterations, weighted so that each takes a similar
-    # wall time: 21 to 37 minutes on the suite of 0.11.15, longest on Linux.
-    # The limit is half again the longest, and no more: a shard that hangs
-    # should say so while the run is still worth watching. Linux and macOS had
-    # 30 minutes, set when a shard took a few, and a healthy run lost three
-    # shards to it at their 23rd to 25th iteration of 25 (run 47656416541) —
-    # a timeout that fires on a healthy run is a false alarm that costs more
-    # than the minutes it saves.
-    timeout-minutes: 60
+    # wall time: 38 to 51 minutes on the suite of 0.12.0, and 49 to 65 with
+    # Windows' own console, which is slower in every test. The limit is a good
+    # third above the longest, and no more: a shard that hangs should say so
+    # while the run is still worth watching. A limit that fires on a healthy
+    # run is a false alarm, and it costs more than the minutes it saves. It has
+    # fired twice: at 30 minutes, on three shards (run 47656416541), and at 60,
+    # on two that were in their last iterations (run 53132162328).
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
