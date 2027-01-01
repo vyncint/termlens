@@ -1564,10 +1564,9 @@ fn a_normally_exited_child_still_reports_its_code() -> termlens::Result<()> {
     Ok(())
 }
 
-/// The README's "What `TestBackend` cannot see" table promises a panic is
-/// assertable with `s.contains("panicked")`, and `skills/termlens/SKILL.md`
-/// §1 says the same; until #311 nothing in `fixtures/` ever panicked, so
-/// neither claim had a test. This is the case users reach for when their
+/// A panic can be found on the screen with `s.contains("panicked")`, as the
+/// README has promised since early on; until #311 nothing in `fixtures/` ever
+/// panicked, so the claim had no test. This is the case users reach for when their
 /// TUI dies in CI, and the alternate screen is the part that could have
 /// eaten the message.
 ///

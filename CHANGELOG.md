@@ -160,6 +160,12 @@ error of `spawn`. Before, a test could pass with it.
   rustdoc now says the predicate should depend on the frame alone, and that
   it can be asked about up to eight frames after the deadline, so it should
   be quick. (#990)
+- The skill for coding agents is a folder. An agent reads its `SKILL.md` for
+  every task, and that is a fifth of its former size. Seven pages in
+  `references/` are read when a task needs them: the cookbook, all messages,
+  all methods, faults to look for in a review, and more. Install it again with
+  the command in the README, because the one file alone is no longer enough.
+  (#1029)
 - The help of the `termlens` command is shorter, shows examples and fits a
   window of 80x24, where the main help had lines of 89 columns and `inspect
   --help` had 34 lines. The command's page is in a new order, with real

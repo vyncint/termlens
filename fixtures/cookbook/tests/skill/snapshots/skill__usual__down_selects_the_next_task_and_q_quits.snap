@@ -1,0 +1,33 @@
+---
+source: fixtures/cookbook/tests/skill/usual.rs
+expression: t
+---
+size: 80x24  cursor: hidden
+Tasks                                                                     3 open
+┌──────────────────────────────────────────────────────────────────────────────┐
+│> Buy milk                                                                    │
+│  Call Ada                                                                    │
+│  Water the plants                                                            │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Up/Down move   a add   d done   q quit
+
+styles:
+0: 0-79 fg=6 bold
+2: 1-78 reverse

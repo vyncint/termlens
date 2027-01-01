@@ -596,17 +596,22 @@ The short list; the full one, with the reason behind each entry, is
 
 ## For coding agents
 
-Agents write terminal tests badly in predictable ways — a `sleep` where a
-wait belongs, a snapshot taken mid-repaint, `(row, col)` handed to a method
-that wants `(col, row)`. [`skills/termlens/SKILL.md`](https://github.com/vyncint/termlens/blob/main/skills/termlens/SKILL.md)
-is the counter to each: the model, the rules, the API on one page and five
-recipes. Every Rust block in it is compiled against the crate in CI.
+An agent without help writes terminal tests with the same mistakes each time:
+it sleeps instead of waiting, it saves a screen that is half drawn, and it
+gives the row where the column belongs. The folder
+[`skills/termlens`](https://github.com/vyncint/termlens/tree/main/skills/termlens)
+teaches it better. It has the rules with their reasons, ten complete tests,
+every message with its remedy, and all methods. CI compiles each example.
+
+This installs it for Claude Code, in the version of this release:
 
 ```sh
-mkdir -p ~/.claude/skills/termlens && curl -sSL https://raw.githubusercontent.com/vyncint/termlens/main/skills/termlens/SKILL.md -o ~/.claude/skills/termlens/SKILL.md
+mkdir -p ~/.claude && curl -sSL https://github.com/vyncint/termlens/archive/refs/tags/v0.11.16.tar.gz \
+  | tar -xz -C ~/.claude --strip-components=1 termlens-0.11.16/skills/termlens
 ```
 
-Other agents take the same file — a Cursor rule, or a reference from
+Other agents take the same folder. Put it where yours looks for skills, or name
+its `SKILL.md` in the file with your instructions, such as `AGENTS.md` or
 `.github/copilot-instructions.md`.
 
 ## Documentation
@@ -623,7 +628,7 @@ Other agents take the same file — a Cursor rule, or a reference from
 | [docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md) | what to change in your tests for a new version: before and now |
 | [docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md) | everything termlens does not model or claim, with reasons |
 | [docs/BACKENDS.md](https://github.com/vyncint/termlens/blob/main/docs/BACKENDS.md) | the emulator comparison behind keeping `vt100` |
-| [skills/termlens/SKILL.md](https://github.com/vyncint/termlens/blob/main/skills/termlens/SKILL.md) | the agent skill: rules, API cheat sheet, recipes |
+| [skills/termlens](https://github.com/vyncint/termlens/tree/main/skills/termlens) | the skill for coding agents: rules, recipes, messages, all methods |
 | [CHANGELOG.md](https://github.com/vyncint/termlens/blob/main/CHANGELOG.md) | every release, breaking changes under **Changed** / **Removed** |
 | [docs.rs](https://docs.rs/termlens) | the API reference |
 

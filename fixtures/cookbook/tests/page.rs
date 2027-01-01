@@ -70,6 +70,27 @@ fn no_recipe_is_left_out() {
     assert_eq!(files, shown);
 }
 
+/// The tests on the skill's own pages are files that run here as well.
+#[test]
+fn the_tests_of_the_skill_run_here_too() {
+    for (path, heading, file) in [
+        ("SKILL.md", "## The usual shape of a test", "usual"),
+        (
+            "references/api.md",
+            "## A complete test with many of them",
+            "screen",
+        ),
+    ] {
+        let path = format!("skills/termlens/{path}");
+        let file = format!("fixtures/cookbook/tests/skill/{file}.rs");
+        assert_eq!(
+            page::blocks(&path, heading, "rust"),
+            [page::read(&file)],
+            "{path}, {heading}: not what is in {file}"
+        );
+    }
+}
+
 /// The one screen that the page shows under `heading`, without what is
 /// blank at its end.
 #[track_caller]
