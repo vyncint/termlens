@@ -6,14 +6,19 @@
 #
 # For every commit in the range this fails on any of:
 #   * message (subject + body + trailers, case-insensitive):
-#       - Co-authored-by trailers naming an AI/agent/bot vendor
-#       - "Generated with/by" watermarks
+#       - Co-authored-by trailers with the name or the address of a tool
+#       - "Generated with/by" watermarks: at the start of a line, or naming a
+#         tool
 #       - the robot emoji watermark
-#       - noreply.anthropic.com anywhere
+#       - noreply@anthropic.com anywhere
 #   * author/committer identity:
-#       - *[bot]@users.noreply.github.com, *@noreply.anthropic.com,
-#         actions@github.com emails
-#       - names containing claude/copilot/devin/aider/codex/gemini
+#       - the address of a tool, *[bot]@users.noreply.github.com and
+#         actions@github.com
+#       - a name that is, as a whole, a tool's
+#
+# A person can be called Claude Martin or Devin Smith, and can work where such
+# a tool is made. So a name counts only if all of it is a tool's, and an address
+# only if tools sign with it.
 #
 # One carve-out: a named dependency bot, from the identity rules and from a
 # co-author trailer naming itself (which GitHub writes into a squash message).
@@ -38,16 +43,27 @@ range="${1:?usage: check-no-ai-attribution.sh <range>}"
 
 POLICY="AI assistance is welcome; AI attribution is not. Remove the trailer and recommit — you are the author of record."
 
+# The names that tools sign with, and their addresses (ERE).
+tool_names='claude([ -](code|opus|sonnet|haiku|fable|instant|[0-9]).*)?|anthropic'
+tool_names+='|(github )?copilot( .*)?|chatgpt( .*)?|gpt-?[0-9].*|openai|(openai )?codex( .*)?'
+tool_names+='|devin( ai)?|cursor( agent)?|aider( \(.*\))?|gemini( (cli|code assist|pro|flash|[0-9]).*)?'
+tool_names+='|windsurf|jetbrains ai( .*)?|amazon q( .*)?|sweep( ai)?'
+tool_addresses='noreply[@.]anthropic\.com|(codex|noreply)@openai\.com|cursoragent@cursor\.com'
+tool_addresses+='|(aider|noreply)@aider\.chat|copilot@users\.noreply\.github\.com'
+tool_addresses+='|\[bot\]@users\.noreply\.github\.com'
+
 # Message patterns, matched case-insensitively (ERE).
 msg_patterns=(
-  'co-authored-by:[[:space:]]*.*\b(claude|anthropic|copilot|chatgpt|gpt|openai|cursor|devin|aider|codex|gemini|windsurf|jetbrains ai|amazon q|sweep|bot)\b'
-  'generated (with|by)\b'
-  'noreply\.anthropic\.com'
+  "^[[:space:]]*co-authored-by:[[:space:]]*(${tool_names})[[:space:]]*(<|\$)"
+  "^[[:space:]]*co-authored-by:.*(${tool_addresses})"
+  '^[^[:alnum:]]*generated (with|by)\b'
+  'generated (with|by)\b.*\b(claude|anthropic|copilot|chatgpt|openai|devin|aider|codex|gemini|windsurf|an? (ai|llm))\b'
+  'noreply[@.]anthropic\.com'
 )
 
 # Identity patterns (ERE). Emails are lowercased before matching.
-email_pattern='(\[bot\]@users\.noreply\.github\.com$|@noreply\.anthropic\.com$|^actions@github\.com$)'
-name_pattern='\b(claude|copilot|devin|aider|codex|gemini)\b'
+email_pattern="(${tool_addresses})\$|^actions@github\.com\$"
+name_pattern="^(${tool_names})\$"
 
 # Automation identities exempt from the *identity* rules above (never from the
 # message rules). Anchored at both ends and matched against the whole
@@ -59,8 +75,8 @@ trusted_bot_emails='^([0-9]+\+)?(dependabot|dependabot-preview)\[bot\]@users\.no
 # The same addresses as they appear inside a trailer. GitHub composes a
 # squash-merge message itself and appends a Co-authored-by naming the pull
 # request's author — so a Dependabot pull request that passed this check
-# lands on main carrying `Co-authored-by: dependabot[bot] <...>`, and `bot`
-# is in the vendor list above. The very commit the carve-out exists to permit
+# lands on main carrying `Co-authored-by: dependabot[bot] <...>`, and such an
+# address is in the list above. The very commit the carve-out exists to permit
 # would fail, on main, after passing on the branch, and main cannot be
 # repaired. Such a trailer is dropped before the message rules are matched;
 # every other co-author trailer is matched exactly as before.
@@ -122,7 +138,7 @@ while IFS= read -r sha; do
       fail=1
     fi
     if grep -Eiq "$name_pattern" <<<"$name"; then
-      echo "::error::Commit ${sha} ${role} name '${name}' is an AI/agent identity."
+      echo "::error::Commit ${sha} ${role} name '${name}' is the name of a tool. If it is yours, sign with your family name as well."
       fail=1
     fi
   done

@@ -22,6 +22,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # with every branch, for the next step
+      # A tag can stand on any commit, and the one of a branch would be
+      # published like any other. Only main has been through a pull request.
+      - name: Check that the tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::${GITHUB_REF_NAME} stands on a commit that is not on main. Tag the merged commit of the release (docs/RELEASING.md)."
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
