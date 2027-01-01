@@ -350,7 +350,7 @@ stream: \033(A#
 parts: text history
 needs: \033(A|\033)A #
 with: \016 <letter> <wide> <move> <edit> \033[!p
-shows: *#* in xterm, *£* in termlens
+shows: *#* in xterm, *£* in termlens*
 why: A program that asks for the British set gets its pound sign here, and in
   xterm only once it has allowed national sets.
 
