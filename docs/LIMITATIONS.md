@@ -99,30 +99,28 @@ fresh random token for each run.
   slot per screen as xterm keeps it, and `?1049h`/`l` save and restore it
   around the alternate screen. So do the attributes and colours a save
   keeps, and the alternate screen's saved position survives `?1049h`
-  (#819). xterm's other cursor saves, `CSI s`/`CSI u` without parameters
-  and `?1048h`/`l`, save and restore the sets too, but the backend moves
-  no cursor for them, and `unsupported()` names them. Locking shifts
+  (#819). `CSI s`/`CSI u` and `?1048h`/`l` are other names for the same save
+  and restore. With numbers `CSI s` sets a left and a right margin in xterm,
+  which termlens does not have, and `unsupported()` names it. Locking shifts
   remain G0/G1 only (`LS2`/`LS3` are not modelled).
 - **Insert mode (`IRM`, `CSI 4 h`) pushes the rest of the row right**, as
   ncurses's `insch` expects on a terminal advertising `smir`; `RIS` and
   `DECSTR` clear it, and `Screen::insert_mode()` reports an application
   that left it on. A character that wraps pushes the next row right as
-  well, as xterm does. Other ANSI modes the backend drops (`LNM` and the
-  rest) and cursor or screen-fill sequences it does not carry out —
-  including `HPR` (`CSI a`),
-  `VPR` (`CSI e`) and `DECALN` (`ESC # 8`) — are not
-  modelled — and *say so*: `Screen::unsupported()` lists every sequence the emulator did
-  not implement, in the form `^[[20h`, so a test can tell a
-  plausible-looking wrong grid from a right one. An `OSC` is listed by the
-  first 64 bytes of its content and at most its first sixteen parameters,
-  ending in `…` where it was cut, so an iTerm2 inline image
+  well, as xterm does. New line mode (`LNM`, `CSI 20 h`) is modelled too: a
+  line feed then goes to the start of the next row, and Enter sends `\r\n`.
+  The other ANSI modes are not modelled — and *say so*: `Screen::unsupported()`
+  lists every sequence that asks for something termlens does not have, in the
+  form `^[[2h`, so a test can tell a plausible-looking wrong grid from a right
+  one. One that asks for what there is anyway, such as `CSI 2 l`, is not listed.
+  An `OSC` is listed by the first 64 bytes of its content and at most its first
+  sixteen parameters, ending in `…` where it was cut, so an iTerm2 inline image
   (`OSC 1337 ; File=…`) is named there, not kept. A `DCS`, `APC`, `PM` or
   `SOS` string that is no picture and no question is listed the same way
   (#934): a tmux passthrough as `^[Ptmux;…`, and the older synchronized
   update, which completes no frame here, as `^[P=1s`. ANSI-mode `DECRQM`
-  reports KAM, SRM and LNM as termlens carries them out, xterm's
-  defaults (the keyboard unlocked, no local echo, a line feed without a
-  carriage return), whatever the application set.
+  reports KAM and SRM as termlens carries them out, xterm's defaults (the
+  keyboard unlocked, no local echo), whatever the application set.
 - **REP (`CSI n b`) repeats what xterm repeats**: the character printed
   just before it, drawn through the character set invoked now, and
   nothing when any other byte came between — a control, an SGR, a
@@ -140,19 +138,14 @@ fresh random token for each run.
   `Screen::logical_text()` joins wrapped rows back together for the
   assertion that spans one. The record is xterm's: text that is drawn over
   a wrapped row leaves it, and an erase to the right ends it (#994).
-- **Autowrap cannot be turned off.** `CSI ? 7 l` (DECAWM reset) is not
-  modelled: text past the right margin still wraps, and `unsupported()`
-  names the sequence. `CSI ? 7 h`, which every ncurses program sends, asks
-  for what the emulator already does and is not named. `DECRQM` reports the
-  mode permanently set (`CSI ? 7 ; 3 $ y`, #959).
 - **A pending wrap is xterm's.** After a character in the last column the
   cursor stays on that column, and the next character starts the next row.
   Motions, edits and erases end the wrap and work from that column. Tabs,
   a scroll, a resize and a switch of screens keep it (#809, #814, #997).
 - **A switch of screens keeps the cursor, the scroll region and origin
   mode**, as xterm's does: `?1049h`, `?47h` and `?47l` leave the cursor
-  where it was, and `?1049l` restores the one `?1049h` saved. `?1047` is
-  not carried out at all, and `unsupported()` names it.
+  where it was, and `?1049l` restores the one `?1049h` saved. `?1047` does
+  what `?47` does, and its reset clears the alternate screen first.
 - **A character up to U+00FF inside an escape sequence is ignored.** One
   above it, such as an ellipsis, ends the sequence with no effect, as in
   xterm (#931). But xterm reads one from U+00A0 to U+00FF as the ASCII
@@ -426,9 +419,12 @@ fresh random token for each run.
   mode is not modelled. A reset taken at a pending wrap keeps the wrap,
   and so does the cursor it saves, as in xterm: after a `DECRC` the next
   character starts the second row.
-- **Two SGR style attributes are not modelled.** Overline (`SGR 53`) and
-  double underline (`SGR 21`) do not reach [`Style`](https://docs.rs/termlens/latest/termlens/struct.Style.html),
-  so `with_styles()` cannot distinguish those attributes from a plain cell.
+- **A line above the text is not modelled, and the kind of an underline is
+  not kept.** An overline (`SGR 53`) does not reach
+  [`Style`](https://docs.rs/termlens/latest/termlens/struct.Style.html), so
+  `with_styles()` cannot distinguish it from a plain cell. An underline does,
+  whether it is one line, two (`SGR 21`), or a curly, dotted or dashed one
+  (`SGR 4:3` to `4:5`), and every picture shows one line.
   Blink reaches the ANSI, HTML and SVG renderings. The HTML one stops
   animating under `prefers-reduced-motion`; the SVG one cannot, since SMIL
   is not reachable from CSS — take the HTML rendering if the motion has to

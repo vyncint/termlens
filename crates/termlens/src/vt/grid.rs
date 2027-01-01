@@ -3,10 +3,7 @@ pub struct Grid {
     size: Size,
     /// Where the cursor is, which is always on the screen.
     pos: Pos,
-    /// The character drawn last has filled its row, so the next one starts
-    /// the row below. The cursor stays on the last column until then. This is
-    /// xterm's `do_wrap`, and what ends it there ends it here.
-    wrap_next: bool,
+    filled: Filled,
     saved: SavedCursor,
     rows: Vec<super::row::Row>,
     scroll_top: u16,
@@ -15,12 +12,26 @@ pub struct Grid {
     scrollback: Option<ScrollbackState>,
 }
 
+/// Whether the character drawn last has filled its row. It is in the cursor's
+/// column then, as the cursor stays on the last one, and otherwise before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Filled {
+    /// Or the cursor has moved since.
+    #[default]
+    No,
+    /// The next character starts the row below. This is xterm's `do_wrap`, and
+    /// what ends it there ends it here.
+    WrapNext,
+    /// No wrap is to come any more: see [`Grid::stay_in_row`].
+    Stay,
+}
+
 /// What `ESC 7` saves and `ESC 8` brings back. Each screen has its own, and
 /// one that was never saved is at the top left corner with no attributes.
 #[derive(Clone, Copy, Debug, Default)]
 struct SavedCursor {
     pos: Pos,
-    wrap_next: bool,
+    filled: Filled,
     origin_mode: bool,
     attrs: super::attrs::Attrs,
 }
@@ -49,7 +60,7 @@ impl Grid {
         Self {
             size,
             pos: Pos::default(),
-            wrap_next: false,
+            filled: Filled::No,
             saved: SavedCursor::default(),
             rows: Vec::new(),
             scroll_top: 0,
@@ -147,19 +158,19 @@ impl Grid {
     /// The column after the character before the cursor: the cursor's, or the
     /// one after it when that character has filled the row.
     pub fn end(&self) -> u16 {
-        self.pos.col + u16::from(self.wrap_next)
+        self.pos.col + u16::from(self.filled != Filled::No)
     }
 
     /// Whether the next character starts the row below.
     #[cfg(test)]
     pub fn wrap_next(&self) -> bool {
-        self.wrap_next
+        self.filled == Filled::WrapNext
     }
 
     /// How many columns the row has left for the next character. None when a
     /// wrap is to come, which a tab or a resize can leave in any column.
     pub fn room(&self) -> u16 {
-        if self.wrap_next {
+        if self.filled == Filled::WrapNext {
             0
         } else {
             self.size.cols() - self.pos.col
@@ -188,7 +199,7 @@ impl Grid {
             row: pos.row.saturating_add(first).min(last),
             col: pos.col.min(self.size.cols() - 1),
         };
-        self.wrap_next = false;
+        self.filled = Filled::No;
     }
 
     /// Puts the cursor at a position counted from the corner of the screen,
@@ -206,7 +217,7 @@ impl Grid {
     pub fn save_cursor(&mut self, attrs: super::attrs::Attrs) {
         self.saved = SavedCursor {
             pos: self.pos,
-            wrap_next: self.wrap_next,
+            filled: self.filled,
             origin_mode: self.origin_mode,
             attrs,
         };
@@ -227,7 +238,7 @@ impl Grid {
             row: saved.pos.row.min(last),
             ..saved.pos
         });
-        self.wrap_next = saved.wrap_next;
+        self.filled = saved.filled;
         saved.attrs
     }
 
@@ -237,7 +248,7 @@ impl Grid {
     /// 9564).
     pub fn take_cursor(&mut self, from: &Self) {
         self.pos = from.pos;
-        self.wrap_next = from.wrap_next;
+        self.filled = from.filled;
         (self.scroll_top, self.scroll_bottom) = from.scroll_region();
         self.origin_mode = from.origin_mode;
     }
@@ -250,7 +261,7 @@ impl Grid {
         (self.scroll_top, self.scroll_bottom) = (0, self.size.rows() - 1);
         self.origin_mode = false;
         self.saved = SavedCursor {
-            wrap_next: self.wrap_next,
+            filled: self.filled,
             ..SavedCursor::default()
         };
     }
@@ -284,9 +295,19 @@ impl Grid {
     }
 
     pub fn erase_all(&mut self, blank: super::Cell) {
-        self.wrap_next = false;
+        self.filled = Filled::No;
         for row in &mut self.rows {
             row.clear(blank);
+        }
+    }
+
+    /// Puts `cell` in every place of the screen. A line that goes on in the
+    /// next row still does.
+    pub fn fill(&mut self, cell: super::Cell) {
+        for row in &mut self.rows {
+            let wrapped = row.wrapped();
+            row.clear(cell);
+            row.wrap(wrapped);
         }
     }
 
@@ -326,7 +347,7 @@ impl Grid {
     /// The line still goes on in the next row if it did: xterm ends it only
     /// where it erases to the right (`ClearLine` and `ClearRight`, util.c).
     pub fn erase_row(&mut self, blank: super::Cell) {
-        self.wrap_next = false;
+        self.filled = Filled::No;
         let cols = self.size.cols();
         self.current_row_mut().erase(0..cols, blank);
     }
@@ -338,19 +359,19 @@ impl Grid {
     /// The line goes on in the next row if it did, as after
     /// [`erase_row`](Self::erase_row).
     pub fn erase_row_backward(&mut self, blank: super::Cell) {
-        self.wrap_next = false;
+        self.filled = Filled::No;
         let end = self.pos.col + 1;
         self.current_row_mut().erase(0..end, blank);
     }
 
     pub fn insert_cells(&mut self, count: u16, blank: super::Cell) {
-        self.wrap_next = false;
+        self.filled = Filled::No;
         let col = self.pos.col;
         self.current_row_mut().insert(col, count, blank);
     }
 
     pub fn delete_cells(&mut self, count: u16, blank: super::Cell) {
-        self.wrap_next = false;
+        self.filled = Filled::No;
         let col = self.pos.col;
         self.current_row_mut().remove(col, count, blank);
     }
@@ -359,7 +380,7 @@ impl Grid {
     /// then, also when cells are left behind them: in xterm this and an erase
     /// to the end of the row are one function (`ClearRight`, util.c).
     pub fn erase_cells(&mut self, count: u16, blank: super::Cell) {
-        self.wrap_next = false;
+        self.filled = Filled::No;
         let col = self.pos.col;
         let end = col.saturating_add(count).min(self.size.cols());
         let row = self.current_row_mut();
@@ -530,7 +551,7 @@ impl Grid {
     /// Goes down, and not past the bottom margin, unless the cursor is below
     /// it already (`CursorDown`, cursor.c 251).
     pub fn row_inc_clamp(&mut self, count: u16) {
-        self.wrap_next = false;
+        self.filled = Filled::No;
         let last = if self.pos.row > self.scroll_bottom {
             self.size.rows() - 1
         } else {
@@ -547,7 +568,7 @@ impl Grid {
     {
         let scrolls = self.pos.row == self.scroll_bottom;
         if scrolls {
-            self.wrap_next = false;
+            self.filled = Filled::No;
             self.scroll_up(1, blank, on_row);
         } else {
             self.row_inc_clamp(1);
@@ -558,7 +579,7 @@ impl Grid {
     /// Goes up, and not past the top margin, unless the cursor is above it
     /// already (`CursorUp`, cursor.c 271).
     pub fn row_dec_clamp(&mut self, count: u16) {
-        self.wrap_next = false;
+        self.filled = Filled::No;
         let first = if self.pos.row < self.scroll_top {
             0
         } else {
@@ -571,7 +592,7 @@ impl Grid {
     /// (`RevIndex`, cursor.c 319).
     pub fn row_dec_scroll(&mut self, blank: super::Cell) {
         if self.pos.row == self.scroll_top {
-            self.wrap_next = false;
+            self.filled = Filled::No;
             self.scroll_down(1, blank);
         } else {
             self.row_dec_clamp(1);
@@ -587,13 +608,30 @@ impl Grid {
         });
     }
 
+    /// Goes `count` rows down without a scroll. Other than in
+    /// [`row_inc_clamp`](Self::row_inc_clamp), the bottom margin stops it in
+    /// origin mode alone (`CASE_VPR`, charproc.c 3958).
+    pub fn row_add(&mut self, count: u16) {
+        self.filled = Filled::No;
+        let last = if self.origin_mode {
+            self.scroll_bottom
+        } else {
+            self.size.rows() - 1
+        };
+        self.pos.row = self.pos.row.saturating_add(count).min(last);
+    }
+
     /// Goes behind what was drawn up to column `end`. When that is the end of
     /// the row the cursor stays on the last column, and the next character
     /// starts the row below.
     pub fn col_end(&mut self, end: u16) {
         let last = self.size.cols() - 1;
         self.pos.col = end.min(last);
-        self.wrap_next = end > last;
+        self.filled = if end > last {
+            Filled::WrapNext
+        } else {
+            Filled::No
+        };
     }
 
     pub fn col_inc_clamp(&mut self, count: u16) {
@@ -613,7 +651,15 @@ impl Grid {
 
     pub fn col_set(&mut self, i: u16) {
         self.pos.col = i.min(self.size.cols() - 1);
-        self.wrap_next = false;
+        self.filled = Filled::No;
+    }
+
+    /// Ends a wrap that is to come, and the next character takes the place of
+    /// the one that filled the row. A mark that comes first still joins that.
+    pub fn stay_in_row(&mut self) {
+        if self.filled == Filled::WrapNext {
+            self.filled = Filled::Stay;
+        }
     }
 
     /// Starts the next row, in which the line goes on. The row is marked for

@@ -51,7 +51,9 @@ pub enum Key {
     /// A literal character, sent as its UTF-8 bytes.
     Char(char),
     /// Enter / Return. Sends CR (`\r`), which the PTY line discipline
-    /// delivers as end-of-line in both raw and canonical modes.
+    /// delivers as end-of-line in both raw and canonical modes. While the
+    /// application has new line mode on (`CSI 20 h`), it sends `\r\n`, as in
+    /// xterm.
     Enter,
     /// The Escape key alone (byte `0x1B`).
     ///
@@ -113,7 +115,8 @@ impl Key {
     /// The exact bytes this key sends, per xterm defaults (normal cursor
     /// mode). [`Terminal::send`](crate::Terminal::send) prefers the
     /// mode-aware encoding, switching cursor keys to `ESC O _` while the
-    /// application has DECCKM set.
+    /// application has DECCKM set, and Enter to `\r\n` in new line mode
+    /// (`CSI 20 h`).
     ///
     /// ```
     /// # use termlens::Key;
@@ -186,6 +189,20 @@ fn ctrl_byte(c: char) -> u8 {
         '?' => 0x7f,
         _ => panic!("Key::Ctrl({c:?}): no control-code mapping for this character"),
     }
+}
+
+/// What a key sends in new line mode (LNM, `CSI 20 h`): a line feed after each
+/// carriage return, from Enter and from Ctrl-M alike, as in xterm
+/// (`unparseputc`, charproc.c 9446).
+pub(crate) fn in_new_line_mode(key: &[u8]) -> Vec<u8> {
+    let mut sent = Vec::with_capacity(key.len() + 1);
+    for &byte in key {
+        sent.push(byte);
+        if byte == b'\r' {
+            sent.push(b'\n');
+        }
+    }
+    sent
 }
 
 mod sealed {

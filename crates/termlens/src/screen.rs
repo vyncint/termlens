@@ -109,7 +109,9 @@ pub struct Style {
     pub dim: bool,
     /// Italic.
     pub italic: bool,
-    /// Underline.
+    /// Underlined, with any kind of line: one (`SGR 4`), two (`SGR 21`), or a
+    /// curly, dotted or dashed one (`SGR 4:3`, `4:4`, `4:5`). Which kind it
+    /// is, is not kept.
     pub underline: bool,
     /// Blinking (`SGR 5`/`6`; the two rates are not distinguished).
     pub blink: bool,
@@ -339,11 +341,11 @@ pub(crate) fn with_cursor_blink(style: Option<u8>, blinks: bool) -> Option<u8> {
     Some(if blinks { blinking } else { steady })
 }
 
-/// What the emulator did not implement while producing a [`Screen`] — the
-/// view [`Screen::unsupported`] returns.
+/// What a program asked for and termlens does not have, up to a [`Screen`] —
+/// the view [`Screen::unsupported`] returns.
 ///
 /// Distinct sequence shapes, first seen first, in the form the timeout
-/// messages use (`^[[20h` for `CSI 20 h`), at most 32 retained;
+/// messages use (`^[[?5h` for `CSI ? 5 h`), at most 32 retained;
 /// [`overflow`](Self::overflow) counts the distinct shapes beyond those (each
 /// once, however often it is sent, exact up to 256 of them), so
 /// a stream that invents thousands cannot grow a snapshot and "nothing was
@@ -353,9 +355,8 @@ pub(crate) fn with_cursor_blink(style: Option<u8>, blinks: bool) -> Option<u8> {
 /// clone, today — is not part of the public API. `Copy`, borrowing the
 /// screen; compares equal to an array or slice of `&str` when the retained
 /// shapes match in order and nothing overflowed, so a pin reads
-/// `assert_eq!(s.unsupported(), ["^[[59m"])` (a `ratatui` 0.30 application
-/// resets underline colour on every frame, so `unsupported()` is
-/// `["^[[59m"]` rather than empty).
+/// `assert_eq!(s.unsupported(), ["^[[53m"])` (for an application that draws
+/// a line above its text, which termlens does not).
 #[derive(Clone, Copy)]
 pub struct Unsupported<'a> {
     retained: &'a [Arc<str>],
@@ -382,7 +383,7 @@ impl<'a> Unsupported<'a> {
         self.retained.iter().map(|shape| &**shape)
     }
 
-    /// Whether `sequence` — in the same form, e.g. `"^[[5m"` — is among the
+    /// Whether `sequence` — in the same form, e.g. `"^[[53m"` — is among the
     /// retained shapes. A shape past the retention bound is counted in
     /// [`overflow`](Self::overflow) and cannot be found here.
     #[must_use]
@@ -424,7 +425,7 @@ impl<'a> Iterator for UnsupportedIter<'a> {
 impl ExactSizeIterator for UnsupportedIter<'_> {}
 
 impl fmt::Debug for Unsupported<'_> {
-    /// `["^[[59m"]`, or `["^[[20h", …] (+8 more)` when shapes overflowed.
+    /// `["^[[53m"]`, or `["^[[53m", …] (+8 more)` when shapes overflowed.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.iter()).finish()?;
         if self.overflow > 0 {
@@ -443,7 +444,7 @@ impl PartialEq for Unsupported<'_> {
 impl Eq for Unsupported<'_> {}
 
 /// Equal to a slice of shapes when the retained shapes match in order and
-/// nothing overflowed — so `assert_eq!(s.unsupported(), ["^[[59m"])` pins
+/// nothing overflowed — so `assert_eq!(s.unsupported(), ["^[[53m"])` pins
 /// the whole record, and an empty array pins "nothing unsupported".
 impl PartialEq<[&str]> for Unsupported<'_> {
     fn eq(&self, other: &[&str]) -> bool {
@@ -604,7 +605,8 @@ impl Link {
 /// bumps one refcount instead of copying every field, which matters because
 /// a clone happens on each wait evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+// `Serialize` is written out in `serde_impl.rs`.
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 pub(crate) struct TermState {
     pub(crate) title: Arc<str>,
     pub(crate) alternate_screen: bool,
@@ -667,6 +669,10 @@ pub(crate) struct TermState {
     pub(crate) wrapped: Arc<[bool]>,
     /// `IRM` is set: the application left the terminal in insert mode.
     pub(crate) insert_mode: bool,
+    /// `DECAWM` is set, as it is at the start. The JSON says so only where
+    /// it is not.
+    #[cfg_attr(feature = "serde", serde(default = "serde_impl::line_wrap"))]
+    pub(crate) line_wrap: bool,
     /// Escape sequences nobody honoured, distinct, first seen first (#266).
     #[cfg_attr(feature = "serde", serde(deserialize_with = "serde_impl::unsupported"))]
     pub(crate) unsupported: Arc<[Arc<str>]>,
@@ -696,6 +702,7 @@ impl Default for TermState {
             scrollback_cells: None,
             wrapped: Arc::from([] as [bool; 0]),
             insert_mode: false,
+            line_wrap: true,
             unsupported: Arc::from([] as [Arc<str>; 0]),
             unsupported_overflow: 0,
             visual_bells: 0,
@@ -1129,6 +1136,11 @@ impl Screen {
     /// the first 64 KiB of one, and [`unsupported`](Self::unsupported) lists a
     /// title that is longer.
     ///
+    /// Most full-screen programs put the title aside before they set their
+    /// own (`CSI 22 t`) and give it back at their end (`CSI 23 t`). Then it
+    /// is the one from before the program again. Ten titles can be put aside,
+    /// as in xterm.
+    ///
     /// Like all out-of-band state, the title is not part of the
     /// [`Display`](fmt::Display) rendering — assert on it directly:
     /// `wait_until(|s| s.title() == "editor — draft.txt")`.
@@ -1137,8 +1149,8 @@ impl Screen {
         &self.state.title
     }
 
-    /// True while the application has the alternate screen active (modes
-    /// 47/1049) — the buffer full-screen TUIs switch to on startup and
+    /// True while the application has the alternate screen active (modes 47,
+    /// 1047 and 1049) — the buffer full-screen TUIs switch to on startup and
     /// leave on exit, restoring the shell's scrollback.
     #[must_use]
     pub fn alternate_screen(&self) -> bool {
@@ -1330,26 +1342,29 @@ impl Screen {
         self.state.graphics.clone()
     }
 
-    /// Escape sequences the emulator did not implement, so the grid below
-    /// them is not what a terminal would show — as an [`Unsupported`] view:
-    /// distinct shapes, first seen first, in the form the timeout messages
-    /// use (`^[[20h` for `CSI 20 h`), at most 32 retained, with
-    /// [`overflow`](Unsupported::overflow) counting the rest. A sequence is
-    /// listed by the numbers in it: `CSI 021 m` is `^[[21m`, and one past
-    /// 65535 is 65535. An SGR that has a `:` in it, or a colour termlens
-    /// writes in another form for its backend, such as `58;5;3`, is listed
-    /// with its parameters as the application wrote them, empty
+    /// Escape sequences that asked for something termlens does not have, so
+    /// the grid may not be what a terminal would show — as an
+    /// [`Unsupported`] view: distinct shapes, first seen first, in the form
+    /// the timeout messages use (`^[[?5h` for `CSI ? 5 h`), at most 32
+    /// retained, with [`overflow`](Unsupported::overflow) counting the rest.
+    /// A sequence is listed by the numbers in it: `CSI 053 m` is `^[[53m`,
+    /// and one past 65535 is 65535. An SGR that has a `:` in it, or a colour
+    /// termlens writes in another form for its backend, such as `58;5;3`, is
+    /// listed with its parameters as the application wrote them, empty
     /// sub-parameters and all. Any other control with a `:` in it is not
     /// carried out, so it is always listed.
     ///
     /// Empty for an application that uses only what the emulator renders,
     /// which is what makes it worth asserting: the failure this catches is
     /// the one where a test passes against a plausible-looking wrong screen
-    /// because the sequence that would have made it right was dropped. Note
-    /// that a `ratatui` 0.30 application resets the underline colour
-    /// (`CSI 59 m`) on every frame, so `unsupported()` is `["^[[59m"]`
-    /// rather than empty — pin it with `assert_eq!(s.unsupported(),
-    /// ["^[[59m"])` instead of `is_empty()`.
+    /// because the sequence that would have made it right was dropped.
+    ///
+    /// A sequence that asks for what there is anyway is not listed. Many
+    /// applications switch off what was never on: one made with `ratatui`
+    /// takes the colour of underlines back in every frame (`CSI 59 m`), and
+    /// `tput reset` asks for 80 columns instead of 132 (`CSI ? 3 l`). termlens
+    /// has neither, so the screen is as in a terminal that has them. What
+    /// switches such a thing on is listed.
     ///
     /// Sequences termlens handles itself — the character sets, tab stops,
     /// insert mode, the queries it answers or names, the modes it tracks —
@@ -1376,11 +1391,12 @@ impl Screen {
     /// ```no_run
     /// # fn main() -> termlens::Result<()> {
     /// # let mut t = termlens::Terminal::builder()
-    /// #     .args(["-c", "printf '\\033[20htext'; read q"]).spawn("sh")?;
+    /// #     .args(["-c", "printf '\\033[?5htext'; read q"]).spawn("sh")?;
     /// # t.wait_until(|s| s.contains("text"))?;
+    /// // The program wanted the whole screen in swapped colours.
     /// let s = t.screen();
-    /// assert_eq!(s.unsupported(), ["^[[20h"]);
-    /// assert!(s.unsupported().contains("^[[20h"));
+    /// assert_eq!(s.unsupported(), ["^[[?5h"]);
+    /// assert!(s.unsupported().contains("^[[?5h"));
     /// assert_eq!(s.unsupported().overflow(), 0);
     /// # t.send(termlens::Key::Enter)?; t.wait_exit()?; Ok(())
     /// # }
@@ -1402,9 +1418,16 @@ impl Screen {
         }
     }
 
-    /// Visual bells (`ESC g`) the application requested — a flash rather
-    /// than a beep, and a different event from [`bells`](Self::bells), so an
-    /// application that flashes on an invalid key is assertable as such.
+    /// How often the application made the screen flash, which is a different
+    /// event from a beep ([`bells`](Self::bells)). An application that flashes
+    /// on an invalid key can be tested for it.
+    ///
+    /// Two ways to flash are counted, those of `flash()` in ncurses and of
+    /// `tput flash`. For xterm they swap the colours of the whole screen and,
+    /// after a short pause, swap them back (`CSI ? 5 h`, `CSI ? 5 l`). For tmux
+    /// they send `ESC g`. The first counts when the colours are back, however
+    /// long that took. No cell shows them swapped, so
+    /// [`unsupported`](Self::unsupported) lists the `CSI ? 5 h`.
     #[must_use]
     pub fn visual_bells(&self) -> u64 {
         self.state.visual_bells
@@ -1418,6 +1441,20 @@ impl Screen {
     #[must_use]
     pub fn insert_mode(&self) -> bool {
         self.state.insert_mode
+    }
+
+    /// Whether a line that is too long goes on in the next row (`DECAWM`).
+    /// It does so at first, and an application can switch that off with
+    /// `CSI ? 7 l`. What is too long then ends in the last column, where each
+    /// character takes the place of the one before.
+    ///
+    /// Some programs, such as `fzf`, switch it off while they draw. One that
+    /// ends without switching it on again leaves its user a shell that cuts
+    /// long lines off. `assert!(screen.line_wrap())` after the program's end
+    /// finds that. `RIS` and `DECSTR` switch it on.
+    #[must_use]
+    pub fn line_wrap(&self) -> bool {
+        self.state.line_wrap
     }
 
     /// Whether `row` ended in a **soft wrap** rather than in a line end: the

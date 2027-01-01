@@ -1,5 +1,6 @@
-//! `Screen::unsupported`: the sequences the emulator did not implement, so
-//! a test can tell a plausible-looking wrong grid from a right one (#266).
+//! `Screen::unsupported`: the sequences that asked for something termlens does
+//! not have, so a test can tell a plausible-looking wrong grid from a right one
+//! (#266).
 
 use std::time::Duration;
 
@@ -29,23 +30,23 @@ fn shapes(t: &Terminal) -> Vec<String> {
 )]
 fn an_unimplemented_sequence_is_listed_once() -> termlens::Result<()> {
     let mut t = emit(&[
-        "--csi", "20h", "--csi", "20h", "--esc", "6", "text", "--wait",
+        "--csi", "?5h", "--csi", "?5h", "--esc", "6", "text", "--wait",
     ])?;
     t.wait_until(|s| s.contains("text"))?;
-    assert_eq!(shapes(&t), ["^[[20h", "^[6"]);
+    assert_eq!(shapes(&t), ["^[[?5h", "^[6"]);
     // The view pins the whole record in one comparison (#330): the shapes
     // in order, and that nothing overflowed.
     let s = t.screen();
-    assert_eq!(s.unsupported(), ["^[[20h", "^[6"]);
+    assert_eq!(s.unsupported(), ["^[[?5h", "^[6"]);
     assert_eq!(s.unsupported().overflow(), 0);
     assert_eq!(s.unsupported().len(), 2);
     assert!(!s.unsupported().is_empty());
     assert!(s.unsupported().contains("^[6"));
-    assert!(!s.unsupported().contains("^[[20l"));
-    assert_eq!(format!("{:?}", s.unsupported()), r#"["^[[20h", "^[6"]"#);
+    assert!(!s.unsupported().contains("^[[?5l"));
+    assert_eq!(format!("{:?}", s.unsupported()), r#"["^[[?5h", "^[6"]"#);
     assert_eq!(
         s.unsupported().into_iter().collect::<Vec<_>>(),
-        ["^[[20h", "^[6"]
+        ["^[[?5h", "^[6"]
     );
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
@@ -77,8 +78,8 @@ fn an_application_using_only_what_is_implemented_reports_nothing() -> termlens::
 
 /// `unsupported()` is right in both directions for two common shapes
 /// (#625). A title with a `;` in it — a shell showing the command it runs —
-/// is honoured, so it is not listed; and `CSI 4;20 h` sets LNM, which
-/// nobody models, so it is listed as `CSI 20;4 h` always was.
+/// is honoured, so it is not listed; and `CSI 4;2 h` locks the keyboard too,
+/// which termlens does not do, so it is listed as `CSI 2;4 h` always was.
 #[test]
 #[cfg_attr(
     all(windows, not(newer_conpty)),
@@ -92,9 +93,9 @@ fn a_semicolon_title_is_honoured_and_a_mode_list_is_judged_whole() -> termlens::
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
 
-    let mut t = emit(&["x", "--csi", "4;20h", "--csi", "4l", " DONE", "--wait"])?;
+    let mut t = emit(&["x", "--csi", "4;2h", "--csi", "4l", " DONE", "--wait"])?;
     t.wait_until(|s| s.contains("DONE"))?;
-    assert_eq!(shapes(&t), ["^[[4;20h"], "{}", t.screen());
+    assert_eq!(shapes(&t), ["^[[4;2h"], "{}", t.screen());
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())
@@ -203,8 +204,8 @@ fn a_string_nothing_carried_out_is_listed() -> termlens::Result<()> {
     ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn the_overflow_counts_distinct_shapes() -> termlens::Result<()> {
-    let mut stream: String = (20..52u16).map(|mode| format!(r"\e[{mode}h")).collect();
-    stream.push_str(r"\e[99h\e[99h\e[99h\e[53;59m");
+    let mut stream: String = (40..72u16).map(|mode| format!(r"\e[{mode}h")).collect();
+    stream.push_str(r"\e[99h\e[99h\e[99h\e[51;53m");
     let mut t = emit(&["--raw", &stream, "DONE", "--wait"])?;
     t.wait_until(|s| s.contains("DONE"))?;
     let s = t.screen();
@@ -215,20 +216,23 @@ fn the_overflow_counts_distinct_shapes() -> termlens::Result<()> {
     Ok(())
 }
 
-/// A visual bell is a different event from an audible one, and a request to
-/// resize the window is recorded rather than honoured.
+/// A visual bell is a different event from an audible one, whether it is one
+/// sequence or, as from `tput flash` for xterm, colours that are swapped for a
+/// moment. A request to resize the window is recorded rather than honoured.
 #[test]
 #[cfg_attr(
     all(windows, not(newer_conpty)),
     ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn a_visual_bell_and_a_resize_request_are_observable() -> termlens::Result<()> {
-    let mut t = emit(&["--esc", "g", "--csi", "8;10;60t", "DONE", "--wait"])?;
+    let flashes = ["--esc", "g", "--csi", "?5h", "--csi", "?5l"];
+    let request = ["--csi", "8;10;60t", "DONE", "--wait"];
+    let mut t = emit(&[&flashes[..], &request].concat())?;
     t.wait_until(|s| s.contains("DONE"))?;
     let s = t.screen();
-    assert_eq!(s.visual_bells(), 1, "{s}");
+    assert_eq!(s.visual_bells(), 2, "{s}");
     assert_eq!(s.bells(), 0, "a flash is not a beep: {s}");
-    assert_eq!(shapes(&t), ["^[[8;10;60t"]);
+    assert_eq!(shapes(&t), ["^[[?5h", "^[[8;10;60t"]);
     assert_eq!(s.size(), (40, 4), "the grid is the test's to size: {s}");
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
@@ -244,7 +248,7 @@ fn a_visual_bell_and_a_resize_request_are_observable() -> termlens::Result<()> {
 )]
 fn the_record_is_bounded() -> termlens::Result<()> {
     let mut stream = String::new();
-    for mode in 20..60u16 {
+    for mode in 40..80u16 {
         stream.push_str(&format!(r"\e[{mode}h"));
     }
     let mut t = emit(&["--raw", &stream, "DONE", "--wait"])?;
@@ -253,7 +257,7 @@ fn the_record_is_bounded() -> termlens::Result<()> {
     let unsupported = s.unsupported();
     assert_eq!(unsupported.len(), 32, "{s}");
     assert_eq!(unsupported.overflow(), 8, "{s}");
-    assert_eq!(unsupported.iter().next(), Some("^[[20h"));
+    assert_eq!(unsupported.iter().next(), Some("^[[40h"));
     // Overflow is part of the record: a view that dropped shapes is not
     // empty and does not equal the list of what it kept.
     assert!(!unsupported.is_empty());
@@ -262,7 +266,7 @@ fn the_record_is_bounded() -> termlens::Result<()> {
     let debug = format!("{unsupported:?}");
     assert!(debug.ends_with("] (+8 more)"), "{debug}");
     assert!(
-        !unsupported.contains("^[[59h"),
+        !unsupported.contains("^[[79h"),
         "a shape past the bound is counted, not findable"
     );
     t.send(Key::Enter)?;
@@ -342,18 +346,23 @@ fn a_colour_set_is_named_but_its_query_is_not() -> termlens::Result<()> {
     Ok(())
 }
 
-/// The other half of #320: an SGR nobody models is still named. `59` resets
-/// the underline colour, and it appeared in the original report alongside the
-/// four false ones.
+/// The other half of #320: an SGR nobody models is still named, such as `53`,
+/// a line above the text. `59` appeared in the original report alongside the
+/// four false ones. It takes the colour of underlines back, which nothing has
+/// set, so it changes nothing, and is not named: a program made with ratatui
+/// sends it in every frame.
 #[test]
 #[cfg_attr(
     all(windows, not(newer_conpty)),
     ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn an_sgr_nobody_models_is_still_named() -> termlens::Result<()> {
-    let mut t = emit(&["--csi", "59m", "text", "--wait"])?;
+    let mut t = emit(&["--csi", "59m", "text", "--wait", "--csi", "53m", "--wait"])?;
     t.wait_until(|s| s.contains("text"))?;
-    assert_eq!(shapes(&t), ["^[[59m"]);
+    assert_eq!(shapes(&t), [] as [String; 0]);
+    t.send(Key::Enter)?;
+    t.wait_until(|s| !s.unsupported().is_empty())?;
+    assert_eq!(shapes(&t), ["^[[53m"]);
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())
@@ -362,8 +371,8 @@ fn an_sgr_nobody_models_is_still_named() -> termlens::Result<()> {
 /// A mixed SGR is reported whole, and this test says which parameter keeps
 /// it in the record.
 ///
-/// `^[[5;59m` holds one parameter that is carried out (`5`, blink) and one
-/// that is not (`59`). Dropping the sequence because *some* of it is
+/// `^[[5;53m` holds one parameter that is carried out (`5`, blink) and one
+/// that is not (`53`). Dropping the sequence because *some* of it is
 /// implemented would hide the gap, so the rule is all-or-nothing per
 /// sequence: one parameter nobody honours keeps the whole shape.
 ///
@@ -376,10 +385,10 @@ fn an_sgr_nobody_models_is_still_named() -> termlens::Result<()> {
     ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn a_mixed_sgr_is_named_by_the_parameter_nobody_models() -> termlens::Result<()> {
-    let mut t = emit(&["--csi", "5;59m", "text", "--wait"])?;
+    let mut t = emit(&["--csi", "5;53m", "text", "--wait"])?;
     t.wait_until(|s| s.contains("text"))?;
     let s = t.screen();
-    assert_eq!(shapes(&t), ["^[[5;59m"], "59 keeps it: {s}");
+    assert_eq!(shapes(&t), ["^[[5;53m"], "53 keeps it: {s}");
     assert!(
         s.cell(0, 0).expect("the cell").style().blink,
         "and 5 still reached the cell: {s}"
@@ -407,8 +416,8 @@ fn a_mixed_sgr_is_named_by_the_parameter_nobody_models() -> termlens::Result<()>
 /// listed. `CSI 2:3 H` moved the cursor to row 2 (#997).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn a_control_with_a_colon_is_left_out_and_listed() -> termlens::Result<()> {
     let mut t = emit(&[
@@ -428,10 +437,10 @@ fn a_control_with_a_colon_is_left_out_and_listed() -> termlens::Result<()> {
 #[test]
 fn an_empty_parameter_is_listed_as_written() -> termlens::Result<()> {
     let mut t = emit(&[
-        "--csi", "22;t", "--csi", ";5h", "--csi", "20;h", "--csi", "22;0t", "done", "--wait",
+        "--csi", "9;t", "--csi", ";5h", "--csi", "2;h", "--csi", "9;0t", "done", "--wait",
     ])?;
     t.wait_until(|s| s.contains("done"))?;
-    assert_eq!(shapes(&t), ["^[[22;t", "^[[;5h", "^[[20;h", "^[[22;0t"]);
+    assert_eq!(shapes(&t), ["^[[9;t", "^[[;5h", "^[[2;h", "^[[9;0t"]);
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())

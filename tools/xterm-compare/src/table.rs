@@ -17,7 +17,14 @@ const LETTERS: &str = "\x1b[1Habcdefghijk\x1b[2Hlmnopqrstuv\x1b[3HABCDEFGHIJK\x1
 const WIDE: &str = "\x1b[1Hab\x1b[2H漢字東京한x\x1b[3Hy漢字東京한\x1b[4Hcd\x1b[H";
 
 /// What each sequence is tried under.
-const STATES: [&str; 5] = ["", "\x1b[2;4r", "\x1b[2;4r\x1b[?6h", "\x1b[44m", "\x1b[4h"];
+const STATES: [&str; 6] = [
+    "",
+    "\x1b[2;4r",
+    "\x1b[2;4r\x1b[?6h",
+    "\x1b[44m",
+    "\x1b[4h",
+    "\x1b[?7l",
+];
 
 /// Where the cursor is when it comes: in the corners, above the margins,
 /// inside them, and after the last column with a wrap pending.
@@ -29,7 +36,7 @@ const FINALS: &str = "@ABCDEFGHIJKLMPSTXZ`abdefgr";
 const NUMBERS: [&str; 6] = ["", "0", "1", "2", "3", "99"];
 
 /// Those that take none, or two.
-const OTHERS: [&str; 30] = [
+const OTHERS: [&str; 44] = [
     "\x08",
     "\t",
     "\n",
@@ -60,10 +67,24 @@ const OTHERS: [&str; 30] = [
     "\x1b[?1049l",
     "\x1b[?47h",
     "\x1b[?47l",
+    "\x1b[?1047h",
+    "\x1b[?1047l",
+    "\x1b[?1048h",
+    "\x1b[?1048l",
+    "\x1b[s",
+    "\x1b[u",
+    "\x1b[?7h",
+    "\x1b[?7l",
+    "\x1b#8",
+    "\x1b[20h\n",
+    "\x1b[20h\x0b",
+    "\x1b[20h\x0c",
+    "\x1b[20h\x1bD",
+    "\x1b[20h\x1bE",
 ];
 
 /// What a program can change and something else must put back.
-const SETTINGS: [&str; 25] = [
+const SETTINGS: [&str; 28] = [
     "\x1b[1;3;4;5;7;8;9m",
     "\x1b[2m",
     "\x1b[31;42m",
@@ -89,10 +110,13 @@ const SETTINGS: [&str; 25] = [
     "\x1b[4G\x1bH\r",
     "\x1b[3;4H",
     "\x1b[3;11Hz",
+    "\x1b[21m",
+    "\x1b[?7l",
+    "\x1b[20h",
 ];
 
 /// What puts something back, or takes to another screen.
-const RESETS: [&str; 7] = [
+const RESETS: [&str; 11] = [
     "\x1b8",
     "\x1bc",
     "\x1b[!p",
@@ -100,6 +124,10 @@ const RESETS: [&str; 7] = [
     "\x1b[?1049l",
     "\x1b[?47h",
     "\x1b[?47l",
+    "\x1b[?1047h",
+    "\x1b[?1047l",
+    "\x1b[?1048l",
+    "\x1b[u",
 ];
 
 /// Shows a state that is not asked for by itself: text at the cursor, a tab

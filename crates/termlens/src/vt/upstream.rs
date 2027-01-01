@@ -278,6 +278,8 @@ impl Pair {
                 }
                 piece.extend(b"\x1b[H\x1b7");
             }
+            // They save the cursor and restore it here, and do nothing there.
+            Some(b's' | b'u') if plain_csi => return None,
             // The history is the terminal's here, and the main screen's there.
             Some(b'J') if screen.alternate_screen() && piece.contains(&b'3') => return None,
             // Both screens have one cursor, region and origin mode here, and
@@ -301,8 +303,24 @@ impl Pair {
             // the cursor goes to the left margin with both.
             Some(b'M') if plain_csi && row == 0 => return None,
             Some(b'L' | b'M') if plain_csi => piece.insert(0, b'\r'),
+            // The kinds of an underline, which the crate does not know.
+            Some(b'm') if plain_csi => {
+                let mut params = piece[2..].split(|&b| b == b';');
+                if params.any(|param| param.starts_with(b"4:")) {
+                    return None;
+                }
+            }
+            // Two ways to move that the crate does not have.
+            Some(b'a' | b'e') if plain_csi => return None,
             // Insert mode, which the crate does not have.
             Some(b'h') if plain_csi => piece.extend(b"\x1b[4l"),
+            // Swapped colours, whose end is a visual bell here.
+            Some(b'h') if piece.starts_with(b"\x1b[?") => {
+                let mut modes = piece[3..piece.len() - 1].split(|&b| b == b';');
+                if modes.any(|mode| mode == b"5") {
+                    return None;
+                }
+            }
             // A request for another size, which comes to a callback of its own
             // there, filled in with the size there is.
             Some(b't') if csi.is_some_and(|at| piece[at + 1..].starts_with(b"8")) => return None,
@@ -580,7 +598,7 @@ const RENDITIONS: &[&str] = &[
     "48;2;1",
     "48;5;300",
     "58;5;1",
-    "4:3",
+    "9:1",
 ];
 const PARAMETERS: &[&str] = &[
     "", "0", "1", "2", "3", "4", "5", "8", "9", "17", "25", "47", "1049", "65535",
@@ -686,6 +704,24 @@ fn the_copy_differs_where_it_means_to() {
         let seen = handed_over(format!("\x1b[{sgr}m").as_bytes());
         assert_eq!(seen, (0, 1), "SGR {sgr}");
     }
+    // Every kind of underline is one here.
+    for sgr in ["21", "4:0", "4:1", "4:2", "4:3", "4:4", "4:5"] {
+        let seen = handed_over(format!("\x1b[{sgr}m").as_bytes());
+        assert_eq!(seen, (0, 1), "SGR {sgr}");
+    }
+    // Line wrap can be switched off here, and a line feed can return.
+    for mode in ["?7h", "?7l", "20h", "20l"] {
+        let seen = handed_over(format!("\x1b[{mode}").as_bytes());
+        assert_eq!(seen, (0, 1), "mode {mode}");
+    }
+    // The end of swapped colours is a visual bell here.
+    assert_eq!(handed_over(b"\x1b[?5h\x1b[?5l"), (1, 2));
+    // The cursor goes down a row, or moves from where it is, and the screen is
+    // filled, here.
+    for sequence in ["D", "E", "[2a", "[2e", "#8"] {
+        let seen = handed_over(format!("\x1b{sequence}").as_bytes());
+        assert_eq!(seen, (0, 1), "ESC {sequence}");
+    }
     // A colour cut short or malformed is handed over here. The crate drops it,
     // and the rest of the sequence with it, and says nothing.
     for sgr in ["38", "48;5", "38;2;1;2", "48;5;300", "38;2;1:1;2;3"] {
@@ -700,8 +736,19 @@ fn the_copy_differs_where_it_means_to() {
     }
     // A request for another size of the window comes like any other.
     assert_eq!(handed_over(b"\x1b[8;5;20t"), (1, 0));
-    // IND, NEL and DECSTR are carried out here.
-    for sequence in ["\x1bD", "\x1bE", "\x1b[!p"] {
+    // IND, NEL and DECSTR are carried out here, and so are the other names of a
+    // save and of the switch of screens.
+    for sequence in [
+        "\x1bD",
+        "\x1bE",
+        "\x1b[!p",
+        "\x1b[s",
+        "\x1b[u",
+        "\x1b[?1047h",
+        "\x1b[?1047l",
+        "\x1b[?1048h",
+        "\x1b[?1048l",
+    ] {
         let seen = handed_over(sequence.as_bytes());
         assert_eq!(seen, (0, 1), "{sequence:?}");
     }

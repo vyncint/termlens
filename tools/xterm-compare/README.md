@@ -136,7 +136,9 @@ A green run says nothing about these:
   direction or join;
 - whether the last row goes on, since no row comes after it;
 - output that arrives in several reads. termlens's own tests cut their output
-  at every byte.
+  at every byte;
+- what the first request for UTF-8 (`ESC % G`) in the life of an xterm does: it
+  forgets the character sets. Every xterm here has had one before a stream.
 
 ## How it works
 

@@ -6,7 +6,7 @@
 //! does not implement got a plausible-looking wrong grid and nothing
 //! anywhere said why (#266). This is the collection half: distinct shapes,
 //! first seen first, bounded with an overflow count, rendered the way the
-//! unanswered-query record renders a sequence (`^[[20h`), and read back by
+//! unanswered-query record renders a sequence (`^[[?5h`), and read back by
 //! every snapshot through [`Screen::unsupported`](crate::Screen::unsupported).
 //!
 //! Not everything vt100 declines is unsupported. The sequence tracker
@@ -22,6 +22,12 @@
 //! intermediates of a CSI vt100 reports without them (#764) and which of
 //! its parameters were left empty, which vte reports as 0 (#827), and says
 //! which `OSC` set an icon name (#760).
+//!
+//! Nor is a sequence unsupported that asks for what there is anyway. It
+//! switches something off, or back to its default, that nothing in termlens
+//! switches on: `CSI ? 3 l` asks for 80 columns where nobody has asked for 132.
+//! The screen and the keys are the same then in a terminal that has it. What
+//! switches such a thing *on* is listed.
 //!
 //! And vt100 has no callback at all for a DCS, APC, PM or SOS string, so
 //! one that nothing carried out is listed on the tracker's word alone
@@ -212,7 +218,7 @@ impl Unhandled {
 
     /// Tell the record which parameters of the CSI vt100 reports next the
     /// application wrote nothing in, as bits by position. vte hands each
-    /// on as 0, and the entry listed `CSI 22 ; t` as `^[[22;0t`, with a 0
+    /// on as 0, and the entry listed `CSI 9 ; t` as `^[[9;0t`, with a 0
     /// nobody wrote (#827). The emulator says so just before it feeds the
     /// final byte, alone, as for [`expect_misread`](Self::expect_misread).
     pub(super) fn expect_omitted(&mut self, omitted: u32) {
@@ -453,17 +459,102 @@ const TRACKED_PRIVATE_MODES: &[u16] =
 /// hands the whole list to `unhandled_csi` for each mode in it that it
 /// declines, so a list that pairs one of these with a tracked mode reaches
 /// the record though every mode in it took effect (#829).
-const VT100_PRIVATE_MODES: &[u16] = &[1, 6, 9, 25, 47, 1000, 1002, 1003, 1005, 1006, 1049, 2004];
-
-/// DECAWM, autowrap. Setting it asks for the only behaviour the emulator
-/// has, so `CSI ? 7 h` — which ncurses sends at every start (`smam`) — is
-/// honoured; resetting it is not modelled, and stays on record (#581).
-const AUTOWRAP: u16 = 7;
+const VT100_PRIVATE_MODES: &[u16] = &[
+    1, 6, 7, 9, 25, 47, 1000, 1002, 1003, 1005, 1006, 1047, 1048, 1049, 2004,
+];
 
 /// Highlight tracking, a mouse mode termlens does not implement: setting it
 /// stays on record. Resetting it is carried out, since that ends mouse
 /// reporting whichever tracking mode is in force, as in xterm (#962).
 const HIGHLIGHT_TRACKING: u16 = 1001;
+
+/// DEC private modes that are off in termlens whatever a program sends, so
+/// the reset of one asks for what there is anyway. The names are those of
+/// xterm's `ctlseqs`; 2027, 2031 and 2048 are of other terminals.
+///
+/// Not here are the modes whose reset asks for something else than what
+/// there is: 2 is the VT52 mode, with 1036 or 1039 off Alt sends no ESC, with
+/// 1046 off there is no alternate screen, and with 1070 off a sixel picture
+/// starts with the colours that an earlier one has set.
+const OFF_ANYWAY: &[u16] = &[
+    // The window: 132 columns, smooth scrolling, swapped colours, a toolbar,
+    // a cursor that blinks by the menu, a scroll bar, keys that change the
+    // font, the Tektronix window.
+    3, 4, 5, 10, 13, 14, 30, 35, 38, 40, 95,
+    // Text: a repair for `more`, national character sets, a bell at the
+    // margin, a Backspace that goes back over a wrap, left and right margins.
+    41, 42, 44, 45, 69, 1045,
+    // On paper: a form feed behind a page, all of the screen or a part, and in
+    // which form. A log of the output. Where a picture goes, and the cursor
+    // after it.
+    18, 19, 43, 46, 80, 8452,
+    // Keys: a held key that repeats, the keypad's own codes, Backspace as
+    // BS, an eighth bit for Alt, NumLock, Delete as DEL, other keyboards.
+    8, 66, 67, 1034, 1035, 1037, 1050, 1051, 1052, 1053, 1060, 1061,
+    // The mouse: arrow keys for the wheel, places in pixels, and what it
+    // does in a line that readline edits.
+    1007, 1016, 2001, 2002, 2003, 2005, 2006,
+    // A view that scrolls, a selection, a window that a bell brings up.
+    1010, 1011, 1014, 1040, 1041, 1042, 1043, 1044,
+    // Widths by grapheme, and word of another theme or size.
+    2027, 2031, 2048,
+];
+
+/// DEC private modes that are on in termlens whatever a program sends, so
+/// the set of one asks for what there is anyway: Alt sends an ESC and the
+/// key, the alternate screen can be used, and each sixel picture has colours
+/// of its own, as in xterm (charproc.c 757). 8 is here and above, since no key
+/// is held down in a test.
+const ON_ANYWAY: &[u16] = &[8, 1036, 1039, 1046, 1070];
+
+/// Whether a CSI other than a mode asks for what there is anyway, as
+/// [`OFF_ANYWAY`] has it for the modes: `marks` are its private marker and
+/// its intermediate, and `omitted` the parameters nobody wrote, as bits by
+/// position. The attributes of text have their own place, `sgr` of the grid.
+///
+/// Most programs that try a new way to write keys send these at their end,
+/// whether the terminal has taken it or not: vim `CSI > 4 ; m`, Neovim
+/// `CSI > 4 ; 0 m`, and one written with crossterm `CSI < 1 u`.
+fn asks_for_what_is_there(
+    marks: (Option<u8>, Option<u8>),
+    params: &[&[u16]],
+    omitted: u32,
+    fin: char,
+) -> bool {
+    let value = |at: usize| params.get(at).and_then(|p| p.first()).copied().unwrap_or(0);
+    match (marks.0, marks.1, fin) {
+        // XTMODKEYS, which keys are written with their modifiers. An option
+        // without a value goes back to its first one: 2 for the arrows and
+        // the function keys (`CSI 1 ; 5 A`), and 0 for all others.
+        (Some(b'>'), None, 'm') => {
+            let first = params.len() < 2 || omitted & 0b10 != 0;
+            match value(0) {
+                1 | 2 => first || value(1) == 2,
+                0 | 3..=7 => first || value(1) == 0,
+                _ => false,
+            }
+        }
+        // XTFMTKEYS, in which form. All begin with 0.
+        (Some(b'>'), None, 'f') => value(0) <= 7 && value(1) == 0,
+        // And off: that is how the other keys are. The arrows and the
+        // function keys would change.
+        (Some(b'>'), None, 'n') => value(0) == 4,
+        // kitty's flags for the keyboard. None is ever set, so there is
+        // nothing to take back, and 3 takes flags away.
+        (Some(b'<'), None, 'u') => true,
+        (Some(b'>'), None, 'u') => value(0) == 0,
+        (Some(b'='), None, 'u') => value(0) == 0 || value(1) == 3,
+        // Cells that an erase spares (DECSCA), a status line (DECSASD and
+        // DECSSDT), the lights of the keyboard (DECLL), a printer that gets
+        // the output (MC), and the cursor of the Linux console.
+        (None, Some(b'"'), 'q') => matches!(value(0), 0 | 2),
+        (None, Some(b'$'), '}' | '~') => value(0) == 0,
+        (None, None, 'q') => params.iter().all(|p| **p == [0]),
+        (None | Some(b'?'), None, 'i') => value(0) == 4,
+        (Some(b'?'), None, 'c') => value(0) == 0,
+        _ => false,
+    }
+}
 
 impl Callbacks for Unhandled {
     fn visual_bell(&mut self, _: &mut crate::vt::Screen) {
@@ -516,7 +607,19 @@ impl Callbacks for Unhandled {
         // DECID (`ESC Z`) is a query the responder answers (#833). A
         // designation is the tracker's if it takes it (#824, #997).
         let designation = i1.is_some_and(|i1| super::seq::designated(i1, i2, b).is_some());
-        if designation || (i1.is_none() && matches!(b, b'H' | b'N' | b'O' | b'Z' | b'\\')) {
+        // What asks for what there is anyway: text in UTF-8 (`ESC % G`),
+        // answers without C1 controls (`ESC SP F`), a row of single width
+        // (`ESC # 5`), cells that an erase does not spare (`ESC W`), and no
+        // VT52 mode (`ESC <`).
+        let anyway = matches!(
+            (i1, i2, b),
+            (Some(b'%'), None, b'G')
+                | (Some(b' '), None, b'F')
+                | (Some(b'#'), None, b'5')
+                | (None, None, b'W' | b'<')
+        );
+        if designation || anyway || (i1.is_none() && matches!(b, b'H' | b'N' | b'O' | b'Z' | b'\\'))
+        {
             return;
         }
         let mut shape = String::from("^[");
@@ -547,11 +650,14 @@ impl Callbacks for Unhandled {
         // wrote.
         if let Some((intermediates, fin)) = misread {
             let collected = intermediates.map(|b| (b != 0).then_some(b));
-            self.record(csi_shape(
-                collected,
-                &params_text(params, omitted),
-                char::from(fin),
-            ));
+            // With neither of them it is a 0 that makes another sequence of it,
+            // as in `CSI 0 s`.
+            let params = if collected == [None; 2] {
+                "0".to_owned()
+            } else {
+                params_text(params, omitted)
+            };
+            self.record(csi_shape(collected, &params, char::from(fin)));
             return;
         }
         // vte hands the private marker (`<`, `=`, `>`, `?`) over as the
@@ -585,10 +691,14 @@ impl Callbacks for Unhandled {
             (None | Some(b'>'), None, 'c') => matches!(first, None | Some(0)),
             (None, None, 'g') => matches!(first, Some(0 | 3)),
             // The window reports the responder answers (14, 16, 18) and the
-            // ones it names in a timeout — `seq.rs`'s own predicate.
-            // Everything else in the family, the title stack included,
-            // nobody honoured.
-            (None, None, 't') => super::seq::is_window_report(first.map_or(0, u32::from)),
+            // ones it names in a timeout, and a title put aside or brought
+            // back — `seq.rs`'s own predicates. Everything else in the
+            // family nobody honoured.
+            (None, None, 't') => {
+                let second = params.get(1).and_then(|p| p.first());
+                let [first, second] = [first.as_ref(), second].map(|p| p.map_or(0, |&p| p.into()));
+                super::seq::is_window_report(first) || super::seq::is_title_stack(first, second)
+            }
             // DECSCUSR, DECRQM and the mode reports.
             (None, Some(b' '), 'q') => true,
             (_, Some(b'$'), 'p' | 'y') => true,
@@ -606,15 +716,23 @@ impl Callbacks for Unhandled {
                 matches!(first, None | Some(0))
             }
             // The private modes the tracker keeps, beside the ones vt100
-            // carries out itself; any other private mode vt100 declined is
-            // one nobody honoured.
+            // carries out itself, and those asked to be as they are; any
+            // other private mode vt100 declined is one nobody honoured.
             (Some(b'?'), None, 'h' | 'l') => params.iter().flat_map(|p| p.iter()).all(|m| {
+                let anyway = if c == 'l' { OFF_ANYWAY } else { ON_ANYWAY };
                 TRACKED_PRIVATE_MODES.contains(m)
                     || VT100_PRIVATE_MODES.contains(m)
-                    || (c == 'h' && *m == AUTOWRAP)
                     || (c == 'l' && *m == HIGHLIGHT_TRACKING)
+                    || anyway.contains(m)
             }),
-            _ => false,
+            // The ANSI modes: insert and new line mode, which the grid
+            // carries out, and those asked to be as they are. Of ECMA-48's
+            // others only SRM (12) is on, xterm's default: what is sent is
+            // not echoed. `CSI 34 h` is tmux's and screen's for a cursor as
+            // usual.
+            (None, None, 'h') => params.iter().all(|p| matches!(p, [4 | 12 | 20 | 34])),
+            (None, None, 'l') => params.iter().all(|p| matches!(p, [1..=11 | 13..=20])),
+            marks => asks_for_what_is_there((marks.0, marks.1), params, omitted, c),
         };
         if handled {
             return;
@@ -669,12 +787,26 @@ impl Callbacks for Unhandled {
             ),
             _ => false,
         };
+        // The colours back to the terminal's own, which nothing here has
+        // changed: those of the palette (104), the special ones (105), and
+        // each of 10 to 19 (110 to 119). And a string with nothing in it:
+        // kitty's reset begins with one, to end a string that is still open.
+        let colour_reset = matches!(
+            params.first(),
+            Some(&b"104" | &b"105" | &[b'1', b'1', b'0'..=b'9'])
+        );
+        let empty = params.iter().all(|p| p.is_empty());
         // The title is the tracker's too, in every form that names one:
         // vt100 takes only the exact two-operand `0;title` and `2;title`,
         // so a title with a `;` in it — a shell's `make; test` — reached
         // here while `title()` reported it whole (#625).
         let title = matches!(params.first(), Some(&b"0" | &b"2")) && params.len() > 1;
-        if matches!(params.first(), Some(&b"8" | &b"52")) || colour_query || title {
+        if matches!(params.first(), Some(&b"8" | &b"52"))
+            || colour_query
+            || colour_reset
+            || empty
+            || title
+        {
             return;
         }
         #[cfg(test)]
@@ -740,16 +872,18 @@ mod tests {
     }
 
     #[test]
-    fn autowrap_on_is_honoured_and_autowrap_off_is_on_record() {
-        // Every ncurses program sends `CSI ? 7 h` at startup, and it asks
-        // for the only behaviour there is: naming it made an empty
-        // `unsupported()` impossible for any of them (#581). Turning wrap
-        // off is not modelled, so that still is named.
-        assert_eq!(shapes(b"\x1b[?7hready"), [] as [String; 0]);
-        assert_eq!(shapes(b"\x1b[?7l"), ["^[[?7l"]);
-        // In a list, the set is honoured with the others it is set with.
-        assert_eq!(shapes(b"\x1b[?7;1000h"), [] as [String; 0]);
-        assert_eq!(shapes(b"\x1b[?7;69h"), ["^[[?7;69h"]);
+    fn line_wrap_is_honoured_on_and_off() {
+        // Every ncurses program sends `CSI ? 7 h` at startup (`smam`), and
+        // naming it made an empty `unsupported()` impossible for any of them
+        // (#581). Off was named until the grid could do without the wrap.
+        for both in ["?7", "?7;1000", "?1004;7;25"] {
+            let bytes = format!("\x1b[{both}h\x1b[{both}l");
+            assert_eq!(shapes(bytes.as_bytes()), [] as [String; 0], "{both}");
+        }
+        assert_eq!(
+            shapes(b"\x1b[?7;69h\x1b[?1046;7l"),
+            ["^[[?7;69h", "^[[?1046;7l"]
+        );
     }
 
     /// vt100 hands the whole list on for each mode it declines, so a list
@@ -760,7 +894,7 @@ mod tests {
         for list in [
             &b"\x1b[?2004;1004h"[..],
             b"\x1b[?25;2026h\x1b[?2026l",
-            b"\x1b[?7;25h",
+            b"\x1b[?7;25h\x1b[?7;25l",
             b"\x1b[?1;1015h",
             b"\x1b[?1049;1004h",
             b"\x1b[?6;9;47;1004l",
@@ -774,14 +908,14 @@ mod tests {
         }
         // A mode nobody honours still puts its list on record.
         assert_eq!(shapes(b"\x1b[?25;69h"), ["^[[?25;69h"]);
-        assert_eq!(shapes(b"\x1b[?7;25l"), ["^[[?7;25l"]);
+        assert_eq!(shapes(b"\x1b[?1046;7l"), ["^[[?1046;7l"]);
     }
 
     #[test]
     fn a_sequence_nobody_honours_is_recorded_once_in_its_written_form() {
         assert_eq!(
-            shapes(b"\x1b[20h\x1b[20h\x1b6\x1b]9;hi\x07\x05\x1b[?69h"),
-            ["^[[20h", "^[6", "^[]9;hi", "^E", "^[[?69h"]
+            shapes(b"\x1b[2h\x1b[2h\x1b6\x1b]9;hi\x07\x05\x1b[?69h"),
+            ["^[[2h", "^[6", "^[]9;hi", "^E", "^[[?69h"]
         );
     }
 
@@ -791,14 +925,30 @@ mod tests {
         assert_eq!(shapes(b"\x1bZ\x1b#Z"), ["^[#Z"]);
     }
 
-    /// The `CSI … t` family splits three ways, and only one of them belongs
+    /// The `CSI … t` family splits four ways, and only one of them belongs
     /// in this record: the reports the responder answers and the ones it
     /// names in a timeout are already accounted for elsewhere, so listing
-    /// them here would report the same sequence twice. The title stack is
+    /// them here would report the same sequence twice, and the tracker puts
+    /// titles aside and brings them back. Moving the window, say, is
     /// honoured by nobody, which is what `Screen::unsupported()` is for.
     #[test]
-    fn title_stack_operations_are_reported_but_window_reports_are_not() {
-        assert_eq!(shapes(b"\x1b[22;0t\x1b[23;0t"), ["^[[22;0t", "^[[23;0t"]);
+    fn a_window_operation_is_reported_but_the_reports_and_the_titles_are_not() {
+        assert_eq!(shapes(b"\x1b[3;0;0t\x1b[9;1t"), ["^[[3;0;0t", "^[[9;1t"]);
+        for titles in [
+            "\x1b[22t\x1b[23t",
+            "\x1b[22;t\x1b[23;t",
+            "\x1b[22;0;0t\x1b[23;0;0t",
+            "\x1b[22;1t\x1b[23;1t",
+            "\x1b[22;2;3t\x1b[23;2;3t",
+        ] {
+            assert!(shapes(titles.as_bytes()).is_empty(), "{titles:?}");
+        }
+        // A name that no terminal knows, and a form that is not the
+        // tracker's.
+        for other in ["22;3t", "23;3t", "22:0t", "22;0:1t", "?22;0t"] {
+            let listed = shapes(format!("\x1b[{other}").as_bytes());
+            assert_eq!(listed.len(), 1, "{other:?}: {listed:?}");
+        }
         assert!(shapes(b"\x1b[14t\x1b[16t\x1b[18t").is_empty());
         // Named in the timeout note by `seq.rs`, so not unsupported here.
         assert!(shapes(b"\x1b[11t\x1b[13t\x1b[19t\x1b[20t\x1b[21t").is_empty());
@@ -809,24 +959,25 @@ mod tests {
         assert!(shapes(b"\x1b[15t\x1b[14;2t\x1b[13;2t").is_empty());
     }
 
-    /// The kitty keyboard protocol's push is `CSI > flags u` and its pop is
-    /// `CSI < n u`. Both are private markers, written before the parameters,
-    /// and the pop (crossterm's `PopKeyboardEnhancementFlags`) was listed
-    /// as `^[[1<u`, a sequence that does not exist (#759).
+    /// A private marker is written before the parameters: kitty's push of
+    /// keyboard flags is `CSI > flags u`. `<` was written behind them, as in
+    /// `^[[1<u`, a sequence that does not exist (#759). A report of the mouse
+    /// that a program prints begins with it.
     #[test]
-    fn a_kitty_keyboard_pop_is_listed_with_its_marker_before_the_parameters() {
+    fn an_entry_has_its_private_marker_before_the_parameters() {
         assert_eq!(shapes(b"\x1b[>1u"), ["^[[>1u"]);
-        assert_eq!(shapes(b"\x1b[<1u"), ["^[[<1u"]);
-        assert_eq!(shapes(b"\x1b[<u"), ["^[[<u"]);
+        assert_eq!(shapes(b"\x1b[=1u"), ["^[[=1u"]);
+        assert_eq!(shapes(b"\x1b[<0;3;4M"), ["^[[<0;3;4M"]);
         // The query form is answered by the responder, so it stays out.
         assert!(shapes(b"\x1b[?u").is_empty());
     }
 
     /// XTMODKEYS's "disable" (`CSI > Ps n`) is a setting nobody honours,
-    /// not a question, so it belongs here (#692).
+    /// not a question, so it belongs here (#692), all but the one that is
+    /// off anyway (4).
     #[test]
     fn xtmodkeys_disable_is_unsupported() {
-        assert_eq!(shapes(b"\x1b[>4n\x1b[>n"), ["^[[>4n", "^[[>n"]);
+        assert_eq!(shapes(b"\x1b[>1n\x1b[>4n\x1b[>n"), ["^[[>1n", "^[[>n"]);
     }
 
     /// The title is the tracker's in every form it reads one from, `;` in
@@ -866,7 +1017,7 @@ mod tests {
         osc(&mut parser, b"2;tab", false);
         // An `OSC 0`'s icon half, with no word, is not listed.
         osc(&mut parser, b"0;both", false);
-        parser.process(b"\x1b[20h");
+        parser.process(b"\x1b[2h");
         // An `OSC 1` with another operand is listed by `unhandled_osc`,
         // which takes the word: the `OSC 0` after it is not listed.
         osc(&mut parser, b"1;a;b", true);
@@ -878,16 +1029,17 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(listed, ["^[]1;tab", "^[[20h", "^[]1;a;b", "^[]1;"]);
+        assert_eq!(listed, ["^[]1;tab", "^[[2h", "^[]1;a;b", "^[]1;"]);
     }
 
     /// A mode list is handled only when every mode in it is: insert mode
-    /// with LNM is LNM dropped, in either order (#625).
+    /// with a locked keyboard (KAM) is KAM dropped, in either order (#625).
     #[test]
     fn an_ansi_mode_list_is_handled_only_when_every_mode_is() {
-        assert_eq!(shapes(b"x\x1b[4;20h"), ["^[[4;20h"]);
-        assert_eq!(shapes(b"x\x1b[20;4h"), ["^[[20;4h"]);
-        assert_eq!(shapes(b"x\x1b[4;20l"), ["^[[4;20l"]);
+        assert_eq!(shapes(b"x\x1b[4;2h"), ["^[[4;2h"]);
+        assert_eq!(shapes(b"x\x1b[2;4h"), ["^[[2;4h"]);
+        assert!(shapes(b"x\x1b[4;20h\x1b[20;12;4h").is_empty());
+        assert_eq!(shapes(b"x\x1b[4;12l"), ["^[[4;12l"]);
         assert!(shapes(b"x\x1b[4h\x1b[4;4l").is_empty());
     }
 
@@ -898,14 +1050,15 @@ mod tests {
         assert!(shapes(b"\x1b[?1;1;0S\x1b[?2;1;0S").is_empty());
     }
 
-    /// An SGR parameter with a sub-parameter is read by nobody, so the
-    /// sequence is on record even when every value in it is one that the
-    /// emulator carries out as a plain parameter (#688).
+    /// An SGR parameter with a sub-parameter is read by nobody, but for a
+    /// colour and the kinds of an underline. So the sequence is on record
+    /// even when every value in it is one that the emulator carries out as a
+    /// plain parameter (#688).
     #[test]
     fn an_sgr_sub_parameter_is_recorded_whatever_its_values() {
         assert_eq!(
-            shapes(b"\x1b[5:6m\x1b[9:9:9m\x1b[5;8:8m"),
-            ["^[[5:6m", "^[[9:9:9m", "^[[5;8:8m"]
+            shapes(b"\x1b[5:6m\x1b[9:9:9m\x1b[5;8:8m\x1b[4:6m\x1b[4:3:1m"),
+            ["^[[5:6m", "^[[9:9:9m", "^[[5;8:8m", "^[[4:6m", "^[[4:3:1m"]
         );
         // The plain forms are carried out (#320).
         assert!(shapes(b"\x1b[5m\x1b[5;6;8;9;25;28;29m").is_empty());
@@ -934,11 +1087,11 @@ mod tests {
         }
         assert!(listed.is_empty(), "{listed:?}");
         // One parameter that nobody honours keeps the sequence on record:
-        // the underline colour reset, overline, and the extended colours
-        // vt100 cannot read — no colour form, an index past 255, a missing
-        // argument, a missing form.
+        // another font, overline, and the extended colours vt100 cannot
+        // read — no colour form, an index past 255, a missing argument, a
+        // missing form.
         for sgr in [
-            "5;59",
+            "5;11",
             "0;5;53",
             "38;3;5",
             "5;38;5;300",
@@ -957,12 +1110,12 @@ mod tests {
 
     #[test]
     fn parameterless_sequences_are_recorded_without_a_synthetic_zero() {
-        // The `>`-prefixed shape is XTMODKEYS's reset (`CSI > m`): this
-        // used `CSI > q`, which is XTVERSION, a question the responder
-        // names and so not unsupported (#691).
+        // The `>`-prefixed shape is XTMODKEYS's for function keys without
+        // modifiers (`CSI > n`): this used `CSI > q`, which is XTVERSION, a
+        // question the responder names and so not unsupported (#691).
         assert_eq!(
-            shapes(b"\x1b[s\x1b[>m\x1b[?h\x1b[20h\x1b[?69h\x1b[58;5;1m"),
-            ["^[[s", "^[[>m", "^[[?h", "^[[20h", "^[[?69h", "^[[58;5;1m",]
+            shapes(b"\x1b[x\x1b[>n\x1b[?h\x1b[2h\x1b[?69h\x1b[58;5;1m"),
+            ["^[[x", "^[[>n", "^[[?h", "^[[2h", "^[[?69h", "^[[58;5;1m",]
         );
     }
 
@@ -1161,7 +1314,7 @@ mod tests {
     #[test]
     fn the_record_is_bounded_and_counts_the_rest() {
         let mut stream = Vec::new();
-        for mode in 20..(20 + MAX_UNSUPPORTED as u16 + 5) {
+        for mode in 40..(40 + MAX_UNSUPPORTED as u16 + 5) {
             stream.extend_from_slice(format!("\x1b[{mode}h").as_bytes());
         }
         let parser = fed(&stream);
@@ -1175,10 +1328,10 @@ mod tests {
     #[test]
     fn the_overflow_counts_each_shape_once() {
         let mut stream = Vec::new();
-        for mode in 20..(20 + MAX_UNSUPPORTED as u16) {
+        for mode in 40..(40 + MAX_UNSUPPORTED as u16) {
             stream.extend_from_slice(format!("\x1b[{mode}h").as_bytes());
         }
-        stream.extend_from_slice(b"\x1b[99h\x1b[99h\x1b[99h\x1b[53;59m");
+        stream.extend_from_slice(b"\x1b[99h\x1b[99h\x1b[99h\x1b[51;53m");
         let parser = fed(&stream);
         assert_eq!(parser.callbacks().shapes().len(), MAX_UNSUPPORTED);
         assert_eq!(parser.callbacks().overflow(), 2);

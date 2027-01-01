@@ -18,17 +18,16 @@ const FIRST_ANSWER: &[u8] = b"\x1b[?31337;0$y";
 
 /// The private modes a terminal is asked about. One that it does not know it
 /// says so, and then that mode is not compared.
-const PRIVATE_MODES: [u16; 20] = [
-    1, 5, 6, 7, 9, 12, 25, 45, 47, 66, 69, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1047, 1049,
+const PRIVATE_MODES: [u16; 22] = [
+    1, 5, 6, 7, 9, 12, 25, 45, 47, 66, 69, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 1047, 1048,
+    1049, 2004,
 ];
-/// Bracketed paste on its own, so that the list above fits a line.
-const PASTE: u16 = 2004;
 const ANSI_MODES: [u16; 2] = [4, 20];
 
 /// The cursor and the modes, in the questions both terminals answer.
 pub(crate) fn common_questions() -> Vec<u8> {
     let mut out = b"\x1b[6n".to_vec();
-    for mode in PRIVATE_MODES.into_iter().chain([PASTE]) {
+    for mode in PRIVATE_MODES {
         out.extend_from_slice(format!("\x1b[?{mode}$p").as_bytes());
     }
     for mode in ANSI_MODES {
@@ -130,12 +129,13 @@ fn look(parameters: &str) -> Option<Look> {
             1 => "bold",
             2 => "dim",
             3 => "italic",
-            4 => "underline",
+            // termlens keeps that a cell is underlined, and not by how many
+            // lines.
+            4 | 21 => "underline",
             5 => "blink",
             7 => "reverse",
             8 => "conceal",
             9 => "strikethrough",
-            21 => "double-underline",
             38 | 48 => {
                 let colour = match numbers.get(1).copied() {
                     Some("5") => Colour::Indexed(numbers.get(2)?.parse().ok()?),

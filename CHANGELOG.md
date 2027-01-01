@@ -27,7 +27,8 @@ Microsoft's newer console and one line in GitHub Actions.
 title that the program never set is gone from them.
 
 **Look at your tests if they** match on `Error`, end a helper function with a
-wait, or look for a letter without the mark on it.
+wait, look for a letter without the mark on it, or pin what `unsupported()`
+lists.
 [docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md)
 shows what to write instead.
 
@@ -110,6 +111,56 @@ error of `spawn`. Before, a test could pass with it.
   | --- | --- |
   | `t.send(key)?; t.wait_stable(q)?;` could return at once, with the screen from before the key | takes `q` at least, and returns the screen with the answer if that begins within `q`. A snapshot that was recorded too early fails: look at the difference, and accept the new one |
   | `t.wait_idle(q)?;` as a pause before the first input to a program that draws nothing, such as `cat` | times out. Send at once: the terminal keeps the input until the program reads it |
+
+- **Breaking:** `Screen::title()` is the title from before a program again,
+  once the program has given it back. Every curses program puts the title aside
+  before it sets its own (`CSI 22 ; 0 ; 0 t`) and brings it back at its end
+  (`CSI 23 ; 0 ; 0 t`). vim does the same in its own way. termlens carries
+  both out now, with ten places for titles, as xterm has them. So
+  `Screen::unsupported()` no longer lists the two.
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `assert_eq!(s.unsupported(), ["^[[22;0;0t", "^[[23;0;0t"]);` after a curses program | `assert!(s.unsupported().is_empty());` |
+  | `s.title()` after such a program is the title that it had set | the title from before it |
+
+- **Breaking:** a program can switch line wrap off (`CSI ? 7 l`), as `fzf` and
+  many programs written in Go do. What is too long for its row then ends in the
+  last column, where each character takes the place of the one before, as in
+  xterm. In termlens it went on in the next row, over what stood there, and
+  `Screen::unsupported()` listed the sequence. A program that asks for the mode
+  (`CSI ? 7 $ p`) is told whether it is on, and no longer that it always is.
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `assert_eq!(s.unsupported(), ["^[[?7l"]);` after such a program | `assert!(s.unsupported().is_empty());` |
+  | a line that such a program writes past the edge goes on in the next row | it is cut off. A snapshot can change: look at the difference, then accept the new one |
+
+- **Breaking:** a program can save the cursor with `CSI s` and go back to it with
+  `CSI u`, as programs made with `termion` or with `ansi-escapes` for Node.js do.
+  In termlens the cursor stayed, so what came next was drawn in the wrong place,
+  and `Screen::unsupported()` listed both. Carried out as in xterm are now also
+  `CSI ? 1048 h` and `l`, which do the same, and `CSI ? 1047 h` and `l`, which go
+  to the alternate screen and back. A program that asks for the mode 1048 gets
+  xterm's answer. (#997)
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `assert_eq!(s.unsupported(), ["^[[s", "^[[u"]);` after such a program | `assert!(s.unsupported().is_empty());` |
+  | what it writes after `CSI u` begins where the cursor was | it begins where the program saved the cursor. A snapshot can change: look at the difference, then accept the new one |
+
+- **Breaking:** `Screen::unsupported()` no longer lists a sequence that only
+  switches off what was never on. A program made with `ratatui` takes the
+  colour of underlines back in every frame (`CSI 59 m`), and `tput reset` asks
+  for 80 columns instead of 132 (`CSI ? 3 l`). termlens has neither, so its
+  screen is right, and a test had to name such a sequence for nothing. What
+  switches the thing on is listed as before.
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `assert_eq!(s.unsupported(), ["^[[59m"]);` after a program made with `ratatui` | `assert!(s.unsupported().is_empty());` |
+  | `^[[?3;4l`, `^[[>4;0m`, `^[[<1u` or `^[]104` in such a list | leave it out |
+  | a screen saved as JSON has one of them under `unsupported` | the new one has not: accept it |
 
 - A saved screen in JSON is refused over a key that termlens does not know in
   a cell or a style. The message names the key and says that a newer termlens
@@ -214,6 +265,11 @@ error of `spawn`. Before, a test could pass with it.
 
 ### Added
 
+- `Screen::line_wrap()` says whether a line that is too long goes on in the next
+  row. A program that switches this off and ends without switching it on again
+  leaves its user a shell that cuts long lines off. A test finds that with
+  `assert!(s.line_wrap())`. A saved screen in JSON has the key `line_wrap` only
+  where it is off.
 - **Windows with Microsoft's newer console.** The console that ships with
   Windows draws a program's output again before a test sees it. Frames,
   pictures and the program's questions get lost there. Microsoft publishes a
@@ -401,6 +457,24 @@ error of `spawn`. Before, a test could pass with it.
   one, the other half is a blank in the colours in force, where it kept bold,
   reverse and the other attributes too. A snapshot with a `styles:` block can
   change: look at the difference, then accept the new one. (#818, #822, #997)
+- Text with two lines below it (`CSI 21 m`), or with a curly, dotted or dashed
+  one (`CSI 4:3 m` to `4:5`), has `underline` in its `Style`, and `CSI 4:0 m`
+  ends it. Neovim writes the curly one, and so does crossterm's `Undercurled`.
+  `Screen::unsupported()` listed these, and nothing else was left of them. Which
+  kind of line it is, is not kept. A snapshot with styles can change: look at the
+  difference, then accept the new one. (#997)
+- `Screen::visual_bells()` counts a flash that `flash()` of ncurses or
+  `tput flash` makes. With `TERM=xterm-256color`, which termlens sets, they swap
+  the colours of the whole screen and, after a short pause, swap them back
+  (`CSI ? 5 h`, `CSI ? 5 l`). Only `ESC g` was counted, which they send for tmux.
+- New line mode (`CSI 20 h`) is carried out as in xterm. A line feed goes to the
+  start of the next row, where each line began in the column that the one before
+  had ended in. `Key::Enter` sends `\r\n` while it is on, and a program that asks
+  for the mode (`CSI 20 $ p`) is told how it stands. `Screen::unsupported()`
+  listed it.
+- Three sequences that `Screen::unsupported()` listed are carried out as in
+  xterm: `CSI a` and `CSI e` move the cursor to the right and down from where it
+  is, and `ESC # 8` fills the screen with an `E` in every cell.
 - Insert mode pushes the row to the right in two more cases, where the row was
   drawn over: for the characters that REP (`CSI n b`) repeats, and for one that
   wraps in the last row, below the scroll region. (#997)

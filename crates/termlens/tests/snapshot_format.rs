@@ -535,13 +535,13 @@ mod json {
         // More sequences that nobody carries out than are kept, and a line
         // that goes on in the next row.
         "--raw",
-        r"\e[20h\e[21h\e[22h\e[23h\e[24h\e[25h\e[26h\e[27h\e[28h\e[29h\e[30h\e[31h\e[32h",
+        r"\e[21h\e[22h\e[23h\e[24h\e[25h\e[26h\e[27h\e[28h\e[29h\e[30h\e[31h\e[32h",
         "--raw",
         r"\e[33h\e[34h\e[35h\e[36h\e[37h\e[38h\e[39h\e[40h\e[41h\e[42h\e[43h\e[44h\e[45h",
         "--raw",
-        r"\e[46h\e[47h\e[48h\e[49h\e[50h\e[51h\e[52h\e[53h\e[54h\e[55h",
+        r"\e[46h\e[47h\e[48h\e[49h\e[50h\e[51h\e[52h\e[53h\e[54h\e[55h\e[56h",
         "--raw",
-        r"\e[3;1Ha line of more than twenty columns\e[4hREADY",
+        r"\e[3;1Ha line of more than twenty columns\e[4h\e[?7lREADY",
         "--wait",
     ];
 
@@ -574,17 +574,23 @@ mod json {
         let mut first = state(&new).into_iter();
         let mut after = state(&s).into_iter();
         let mut page = Table::nth_under(PAGE, "### The state", 0);
+        const NOT_THERE: &str = "not there";
         // What the page says of a key, what the key has on each of the two
         // screens, and what the method says of the second.
         let mut row = |key: &str, at_first: &str, what: &str, methods: &[&str], now: Value| {
             let methods: Vec<String> = methods.iter().map(|m| format!("`{m}`")).collect();
-            let cells = [&format!("`{key}`"), &format!("`{at_first}`"), what];
-            page.row(&[cells[0], cells[1], cells[2], &methods.join(", ")]);
-            // Four rows, and the page shows the first of them.
-            let at_first = at_first.replace('…', "false, false, false");
-            let at_first: Value = serde_json::from_str(&at_first).expect("JSON");
-            assert_eq!(first.next(), Some((key.to_owned(), at_first.clone())));
-            assert_ne!(now, at_first, "the program left no trace in {key}");
+            let value = match at_first {
+                NOT_THERE => NOT_THERE.to_owned(),
+                value => format!("`{value}`"),
+            };
+            page.row(&[&format!("`{key}`"), &value, what, &methods.join(", ")]);
+            if at_first != NOT_THERE {
+                // Four rows, and the page shows the first of them.
+                let at_first = at_first.replace('…', "false, false, false");
+                let at_first: Value = serde_json::from_str(&at_first).expect("JSON");
+                assert_eq!(first.next(), Some((key.to_owned(), at_first.clone())));
+                assert_ne!(now, at_first, "the program left no trace in {key}");
+            }
             assert_eq!(after.next(), Some((key.to_owned(), now)));
         };
 
@@ -715,11 +721,19 @@ mod json {
             &["insert_mode"],
             json!(s.insert_mode()),
         );
+        assert!(!s.line_wrap());
+        row(
+            "line_wrap",
+            NOT_THERE,
+            "only if it is `false`: what is too long for its row is cut off, and does not go on in the next row",
+            &["line_wrap"],
+            json!(s.line_wrap()),
+        );
         assert_eq!(s.unsupported().len(), 32);
         row(
             "unsupported",
             "[]",
-            "the sequences that termlens did not carry out, 32 at most",
+            "the sequences that asked for something termlens does not have, 32 at most",
             &["unsupported"],
             json!(s.unsupported().iter().collect::<Vec<_>>()),
         );
@@ -909,7 +923,7 @@ mod json {
 
         page.row(&["more than 64 links or 32 unsupported sequences", REFUSED]);
         let link = json!({"uri": "u", "id": null, "label": "l", "closed": true});
-        for (key, one, most) in [("links", link, 64), ("unsupported", json!("^[[20h"), 32)] {
+        for (key, one, most) in [("links", link, 64), ("unsupported", json!("^[[2h"), 32)] {
             with(|d| d["state"][key] = vec![one.clone(); most].into()).unwrap();
             with(|d| d["state"][key] = vec![one.clone(); most + 1].into()).unwrap_err();
         }

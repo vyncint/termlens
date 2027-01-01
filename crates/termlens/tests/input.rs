@@ -172,6 +172,38 @@ fn a_pasted_line_break_arrives_as_carriage_return() -> termlens::Result<()> {
     Ok(())
 }
 
+/// An application that switched new line mode on (LNM, `CSI 20 h`) receives a
+/// line feed after the carriage return of Enter and of Ctrl-M, as from xterm.
+/// What a test sends as text, or pastes, comes as it is.
+#[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console keeps new line mode to itself (#149)"
+)]
+fn enter_sends_a_line_feed_too_in_new_line_mode() -> termlens::Result<()> {
+    let mut steps = vec!["--no-icrnl", "--csi", "20h", "ON:"];
+    steps.extend(["--read-hex", "5", " ", "--read-hex", "5", " text"]);
+    steps.extend(["--csi", "20l", " OFF:", "--read-hex", "2", " END"]);
+    let mut t = util::spawn_emit(Terminal::builder().timeout(Duration::from_secs(10)), &steps)?;
+    t.wait_until(|s| s.contains("ON:"))?;
+    t.send(Key::Enter)?;
+    t.send(Key::Ctrl('m'))?;
+    t.send(Key::Char('x'))?;
+    t.send_str("\r\n")?;
+    t.paste("a\nb")?;
+    t.wait_until(|s| s.contains("OFF:"))?;
+    t.send(Key::Enter)?;
+    t.send(Key::Char('y'))?;
+    let s = t.wait_until(|s| s.contains("END"))?;
+    assert_eq!(
+        s.row_text(0).trim_end(),
+        "ON:0d0a0d0a78 0d0a610d62 text OFF:0d79 END"
+    );
+    assert!(s.unsupported().is_empty(), "{s}");
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 /// An application that selected the UTF-8 mouse encoding (mode 1005)
 /// must receive coordinates it can decode. The legacy form writes a bare
 /// byte above 127, which is not valid UTF-8 on its own — and because the

@@ -22,12 +22,25 @@ section 4 says why termlens carries a copy.
   escape sequences.
 - Blink, conceal and strikethrough are attributes of a cell, where the crate
   hands them to `unhandled_csi`.
+- Every kind of underline is one: `CSI 21 m`, and `CSI 4:1 m` to `4:5`, which
+  `CSI 4:0 m` ends. The crate knows `CSI 4 m` alone.
+- Line wrap can be switched off (`CSI ? 7 l`). A character that comes when the
+  row is full then takes the place of the last one there. The crate has no such
+  mode and hands the sequence to `unhandled_csi`.
+- The end of swapped colours (`CSI ? 5 l` after `CSI ? 5 h`) is a visual bell. For
+  the crate that is `ESC g` alone.
+- `IND` (`ESC D`), `NEL` (`ESC E`), `HPR` (`CSI a`), `VPR` (`CSI e`) and `DECALN`
+  (`ESC # 8`) are carried out. The crate has none of them.
+- In new line mode (`CSI 20 h`) a line feed goes to the start of the next row. The
+  crate has no such mode.
 - A colour that is cut short or malformed (`CSI 48 m`) is handed to
-  `unhandled_csi`, where the crate drops it without a word.
-- So is every control but SGR that has a number with a sub-parameter
-  (`CSI 2:3 H`). The crate carries it out by the number before the colon.
-- And so is a request for another size of the window (`CSI 8 ; 24 t`). The crate
-  has a callback for it, and fills in the size there is where it names none.
+  `unhandled_csi`, where the crate drops it without a word. The end of an
+  attribute that no cell has here, such as `CSI 59 m`, is not.
+- Every control but SGR that has a number with a sub-parameter (`CSI 2:3 H`) is
+  handed to `unhandled_csi` too. The crate carries it out by the number before
+  the colon.
+- So is a request for another size of the window (`CSI 8 ; 24 t`). The crate has a
+  callback for it, and fills in the size there is where it names none.
 - `attrs` and `set_attrs` read and set the colours and attributes of the text
   drawn next.
 - Bold and dim are two attributes. In the crate each puts the other out.
@@ -54,6 +67,11 @@ section 4 says why termlens carries a copy.
   counts rows from the top margin under origin mode.
 - `IND`, `NEL` and the soft reset (`CSI ! p`) are carried out. The crate hands
   them over.
+- `CSI s` and `CSI ? 1048 h` save the cursor as `ESC 7` does, and `CSI u` and
+  `CSI ? 1048 l` restore it as `ESC 8` does. The crate hands them over. With a
+  number `CSI s` and `CSI u` are other sequences, and handed over here as well.
+- `CSI ? 1047 h` goes to the alternate screen as `CSI ? 47 h` does, and
+  `CSI ? 1047 l` clears that screen and goes back. The crate hands both over.
 - A resize ends origin mode, keeps a wrap that is to come, and leaves a saved
   cursor that is off the screen until it is restored. A taller screen takes back
   the rows that its history holds, and the crate a blank one for each row that

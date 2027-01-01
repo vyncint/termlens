@@ -80,13 +80,12 @@ on a real non-kitty terminal.
 is what lets an application that *probes* before using synchronized
 output turn it on against termlens — so `wait_frame` can work against a
 program nobody modified for us. Every reply is truthful or absent:
-modes whose state the emulator holds exactly report set/reset, autowrap,
-which the backend cannot turn off, reports "permanently set" (#959), and
+modes whose state the emulator holds exactly report set/reset, and
 anything else reports "not recognized" rather than a guess. The ANSI
 form (`CSI Ps $ p`) is answered as xterm's `do_ansi_rqm` answers it,
-where termlens does what xterm does: insert mode, which termlens carries
-out, reports set/reset (#830); the modes xterm knows and never sets
-report "permanently reset", and CRM reset; KAM, SRM and LNM, which
+where termlens does what xterm does: insert mode and new line mode, which
+termlens carries out, report set/reset (#830); the modes xterm knows and
+never sets report "permanently reset", and CRM reset; KAM and SRM, which
 termlens does not model, report the state it carries out whatever the
 application sets, xterm's default, since that is no guess; and every
 other ANSI mode "not recognized".
@@ -1640,7 +1639,8 @@ In the copy they are three more bits of `Attrs`, set and ended in `sgr` like
 the others. Before, a second parser read the same bytes with every SGR
 rewritten, and its bold, italic and underline stood for the three. A parameter
 written with a sub-parameter (`9:1`) sets nothing: xterm reads sub-parameters
-only on `38` and `48` (#688).
+only on `38` and `48` (#688). An underline is the exception: `4:3` is a curly
+one in most other terminals, and programs write it (#997).
 
 `sgr` hands a sequence to `unhandled_csi` when something in it was not carried
 out, a colour cut short included. So `Screen::unsupported` needs no list of
@@ -1777,14 +1777,14 @@ exists that can enter it.
 `Key::encode` documents the xterm *default-mode* sequences (CSI arrows,
 SS3 F1–F4, CSI-tilde function keys, DEL for Backspace). `send` is
 mode-aware: cursor keys switch to their `ESC O _` application forms while
-DECCKM is set, bracketed paste wraps only when mode 2004 is on, and mouse
-reports match the tracking mode/encoding the application enabled — the
-emulator knows every one of these modes, and the input path consults it,
-so the bytes always match what the application configured its "terminal"
-to send. The one thing no encoding can fix is the wire itself: `Esc`
-immediately followed by another key is byte-identical to an Alt chord.
-Where the `Esc` has a visible effect, waiting for it resolves the
-ambiguity. Where it has none — leaving a text field's insert mode often
+DECCKM is set, Enter sends `\r\n` in new line mode, bracketed paste wraps
+only when mode 2004 is on, and mouse reports match the tracking
+mode/encoding the application enabled — the emulator knows every one of
+these modes, and the input path consults it, so the bytes always match
+what the application configured its "terminal" to send. The one thing no
+encoding can fix is the wire itself: `Esc` immediately followed by another
+key is byte-identical to an Alt chord. Where the `Esc` has a visible
+effect, waiting for it resolves the ambiguity. Where it has none — leaving a text field's insert mode often
 changes nothing — `send_after(delay, key)` puts the two writes in separate
 reads instead. The delay is a named argument rather than a hidden constant,
 and `send(Key::Esc)` carries no default separation: most suites send `Esc`

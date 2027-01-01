@@ -448,11 +448,11 @@ included.
 | What does the user see? | `text()`, `row_text(row)`, `cell(row, col)`, `contains`, `find`, `find_all`; with `regex`: `matches`, `find_match`, `wait_until_matches` |
 | Is it styled as claimed? | `cell(row, col).unwrap().style()` — colours, bold/dim, italic, underline, reverse, **blink**, **conceal**, **strikethrough**; `find_all_styled("beta", \|c\| c.style().reverse)` finds a text in one style (which `beta` is the selected one), `runs_where(\|c\| c.style().bold)` the stretches a style covers, with their text |
 | Where is the cursor, and what shape? | `cursor()`, `cursor_visible()`, `cursor_shape()`, `cursor_blink()` |
-| Which modes did the application turn on? | `alternate_screen()`, `bracketed_paste()`, `mouse_mode()`, `focus_events()`, `application_cursor()`, `insert_mode()` |
+| Which modes did the application turn on? | `alternate_screen()`, `bracketed_paste()`, `mouse_mode()`, `focus_events()`, `application_cursor()`, `insert_mode()`, `line_wrap()` |
 | What did it tell the terminal besides the text? | `title()`, `clipboard()` (what it copied, with `OSC 52`), `links()` (`OSC 8`) |
 | Did something happen that changed no cell? | `repaints()`, `bells()`, `visual_bells()`, `graphics()`, `frame_timings()` |
 | What scrolled off? | `scrollback_text()`, `full_text()`, `locate(needle)`, `logical_text()`, `row_wrapped(row)` |
-| Did the emulator understand everything it was sent? | `unsupported()` — every sequence it did not implement, so a plausible grid can be told from a right one (a `ratatui` 0.30 app resets underline colour on every frame, so `s.unsupported()` is `["^[[59m"]`, not empty — pin it with `assert_eq!(s.unsupported(), ["^[[59m"])`) |
+| Did the emulator understand everything it was sent? | `unsupported()` — every sequence that asked for something termlens does not have, so a plausible grid can be told from a right one. It is empty for most programs |
 
 **Input is sent as the application asked for it.** A terminal sends the same key
 or click in different ways, depending on the modes that the application has
@@ -645,7 +645,7 @@ The short list; the full one, with the reason behind each entry, is
 - Graphics are captured and decodable, never composited onto the grid;
   PNG payloads are reported as unsupported rather than decoded.
 - Hyperlinks are recorded as spans, not attributed to cells.
-- Overline and double underline are not modelled.
+- Overline is not modelled, and the kind of an underline is not kept.
 - A child that writes and exits within its first milliseconds can lose
   output to PTY teardown (macOS especially); end such scripts with a `read`.
 

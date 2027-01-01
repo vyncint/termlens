@@ -9,6 +9,8 @@
 mod colors;
 mod lookahead;
 mod picture;
+#[cfg(test)]
+mod programs;
 mod seq;
 #[cfg(test)]
 mod shared_rows;
@@ -65,6 +67,8 @@ pub(crate) struct InputModes {
     pub(crate) mouse_encoding: MouseEncoding,
     pub(crate) bracketed_paste: bool,
     pub(crate) application_cursor: bool,
+    /// New line mode (LNM, `CSI 20 h`), in which Enter sends `\r\n`.
+    pub(crate) new_line: bool,
     /// Focus reporting (mode 1004). Lives here rather than behind a new
     /// trait method: it is an input-affecting mode like the others, and the
     /// `Emulator` surface is deliberately the narrowest the terminal loop
@@ -103,9 +107,6 @@ pub(crate) enum ModeState {
     /// answers for most of the ANSI modes it does not implement
     /// (`do_ansi_rqm`, misc.c 5408-5454).
     PermanentlyReset,
-    /// The mode is one the terminal has set and cannot reset: autowrap,
-    /// which the backend carries out whatever `CSI ? 7 l` says (#959).
-    PermanentlySet,
     /// Not implemented, or implemented but not tracked precisely enough
     /// to answer honestly. Reported as "not recognized", never guessed:
     /// an application told a mode is reset when it may be set is worse
@@ -119,7 +120,6 @@ impl ModeState {
         match self {
             ModeState::Set => 1,
             ModeState::Reset => 2,
-            ModeState::PermanentlySet => 3,
             ModeState::PermanentlyReset => 4,
             ModeState::NotRecognized => 0,
         }

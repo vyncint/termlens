@@ -344,7 +344,8 @@ impl Vt100Emulator {
         let walk = screen.scroll_region().1.saturating_sub(row);
         let down = (rows.saturating_sub(1) + u32::from(wrap))
             .min(u32::from(walk) + u32::from(screen_rows));
-        let mut bytes = vec![b'\n'; down as usize];
+        // `IND` is a line feed that new line mode does not turn into a return.
+        let mut bytes = b"\x1bD".repeat(down as usize);
         if wrap {
             bytes.push(b'\r');
         } else if across > u32::from(col) {
@@ -670,10 +671,11 @@ impl Vt100Emulator {
 }
 
 /// The final byte a CSI vt100 would carry out by misreading it reaches it
-/// with: one it has no `SP` and no `?` form of, so that it hands the
+/// with: one it has no plain and no `?` form of, so that it hands the
 /// sequence to its callback, and the record, told the real final, lists
 /// it. That is a private mode or erase with an intermediate, which it takes
-/// for the form without (#958).
+/// for the form without (#958), and `CSI 0 s` or `CSI 0 u`, which it takes
+/// for the ones without a number.
 const MISREAD_STAND_IN: &[u8] = b"p";
 
 /// What ends a CSI that is not for the parser to carry out in place of its
@@ -837,17 +839,18 @@ impl Emulator for Vt100Emulator {
             // the bytes before the final byte and that byte (#764). A query
             // of that shape is the tracker's, below, and never listed. The
             // ones vt100 would carry out, a private mode or erase with an
-            // intermediate (#958), get a final it reports instead.
+            // intermediate (#958) and a save with a 0, get a final it reports
+            // instead.
             if let (Some(intermediates), None) = (misread, &stop) {
                 if fed <= i {
                     self.feed_staged(&bytes[fed..i]);
                     self.parser
                         .callbacks_mut()
                         .expect_misread(intermediates, byte);
-                    let fin = if intermediates[0] == b'?' {
-                        MISREAD_STAND_IN
-                    } else {
+                    let fin = if intermediates[0] == b' ' {
                         &bytes[i..=i]
+                    } else {
+                        MISREAD_STAND_IN
                     };
                     self.feed_staged(fin);
                     fed = i + 1;
@@ -910,6 +913,7 @@ impl Emulator for Vt100Emulator {
             // The backend's own record of a soft wrap, per row (#265).
             wrapped: screen.rows().map(crate::vt::Row::wrapped).collect(),
             insert_mode: screen.insert_mode(),
+            line_wrap: screen.line_wrap(),
             unsupported,
             unsupported_overflow,
             visual_bells,
@@ -1033,6 +1037,7 @@ impl Emulator for Vt100Emulator {
             mouse_encoding: self.tracker.mouse_encoding(),
             bracketed_paste: screen.bracketed_paste(),
             application_cursor: screen.application_cursor(),
+            new_line: screen.new_line_mode(),
             focus_events: self.tracker.focus_events(),
         }
     }
@@ -1056,11 +1061,13 @@ impl Emulator for Vt100Emulator {
             1 => on(screen.application_cursor()),
             25 => on(!screen.hide_cursor()),
             47 | 1047 | 1049 => on(screen.alternate_screen()),
+            // Whether the screen in use has a saved cursor, and in xterm each
+            // has one from the start and after every reset (`VTRealize` and
+            // `ReallyReset`, charproc.c).
+            1048 => ModeState::Set,
             2004 => on(screen.bracketed_paste()),
             6 => on(screen.origin_mode()),
-            // Autowrap, which is always on: vt100 has no way to turn it off,
-            // and a `CSI ? 7 l` is listed as unsupported.
-            7 => ModeState::PermanentlySet,
+            7 => on(screen.line_wrap()),
             // The blink half of the cursor's style; a cursor nobody spoke
             // of does not blink, xterm's default (#933).
             12 => on(cursor_blinks(self.tracker.cursor_style()) == Some(true)),
@@ -1095,27 +1102,28 @@ impl Emulator for Vt100Emulator {
     /// does what xterm does. Only insert mode was answered, and every
     /// other mode "not recognized", where xterm answers twenty of them.
     fn ansi_mode_state(&self, mode: u32) -> ModeState {
-        match mode {
-            4 => {
-                if self.parser.screen().insert_mode() {
-                    ModeState::Set
-                } else {
-                    ModeState::Reset
-                }
+        let on = |set: bool| {
+            if set {
+                ModeState::Set
+            } else {
+                ModeState::Reset
             }
+        };
+        match mode {
+            4 => on(self.parser.screen().insert_mode()),
+            20 => on(self.parser.screen().new_line_mode()),
             // GATM, SRTM, VEM, HEM, PUM and FEAM to EBM, which xterm knows
             // and never sets, and CRM, which it answers reset however it
             // was asked.
             1 | 5 | 7 | 10 | 11 | 13..=19 => ModeState::PermanentlyReset,
             3 => ModeState::Reset,
-            // KAM, SRM and LNM, which xterm keeps and termlens does not
-            // model: it carries out xterm's defaults whatever the
-            // application sets, which `unsupported()` lists, so that is
-            // what it reports. The keyboard is never locked (KAM reset),
+            // KAM and SRM, which xterm keeps and termlens does not model:
+            // it carries out xterm's defaults whatever the application
+            // sets, which `unsupported()` lists, so that is what it
+            // reports. The keyboard is never locked (KAM reset), and
             // nothing sent is echoed to the grid (SRM set, xterm's default
-            // and what its `RIS` restores, charproc.c 11738 and 14450),
-            // and a line feed is no new line (LNM reset).
-            2 | 20 => ModeState::Reset,
+            // and what its `RIS` restores, charproc.c 11738 and 14450).
+            2 => ModeState::Reset,
             12 => ModeState::Set,
             _ => ModeState::NotRecognized,
         }
@@ -2188,6 +2196,10 @@ mod tests {
         "\x1b[?1049l",
         "\x1b[?47h",
         "\x1b[?47l",
+        "\x1b[?1047h",
+        "\x1b[?1047l",
+        "\x1b[s",
+        "\x1b[u",
         "\x1b[!p",
         "\x1bc",
         "\x1b[?1049;6h",
@@ -3969,6 +3981,8 @@ mod tests {
             "\x1b[?1049l",
             "\x1b[?47h",
             "\x1b[?47l",
+            "\x1b[?1047h",
+            "\x1b[?1047l",
             // The rest only in the second half of the sweep, so the first
             // half holds the copy to all of the history throughout.
             "\x1bc",
@@ -4468,7 +4482,7 @@ mod tests {
             "\x1b[;58;5;1mG\x1b[38;3:1;4mH\x1b[58;5\x07;7mI",
             "\x1b[053:01mJ\x1b[058;05;3mK\x1b[38;7;053mL",
             // By their numbers.
-            "\x1b[021mM\x1b[65536mN\x1b[38;05;01;053mO\x1b[;053mP\x1b[020hQ",
+            "\x1b[060mM\x1b[65536mN\x1b[38;05;01;053mO\x1b[;053mP\x1b[02hQ",
         );
         let (whole, bytewise) = whole_and_bytewise(2, 20, 0, stream.as_bytes());
         for emu in [whole, bytewise] {
@@ -4487,11 +4501,11 @@ mod tests {
                     "^[[053:01m",
                     "^[[058;05;3m",
                     "^[[38;7;053m",
-                    "^[[21m",
+                    "^[[60m",
                     "^[[65535m",
                     "^[[38;5;1;53m",
                     "^[[;53m",
-                    "^[[20h",
+                    "^[[2h",
                 ]
             );
         }
@@ -4499,8 +4513,8 @@ mod tests {
 
     /// What ncurses's `sgr` writes for blinking and for invisible text, and
     /// other mixes of attributes and colours: the cell shows every
-    /// attribute, so none is listed (#754). An underline colour reset beside
-    /// a blink still is: the blink shows, the reset is nobody's.
+    /// attribute, so none is listed (#754). A line above the text beside a
+    /// blink still is: the blink shows, the line is nobody's.
     #[test]
     fn an_sgr_whose_every_parameter_shows_is_not_listed() {
         for (sgr, attribute) in [
@@ -4520,9 +4534,9 @@ mod tests {
             assert!(shown, "{sgr:?}: {style:?}");
             assert!(s.unsupported().is_empty(), "{sgr:?}: {:?}", s.unsupported());
         }
-        let s = emu_with(b"\x1b[5;59mX").snapshot();
+        let s = emu_with(b"\x1b[5;53mX").snapshot();
         assert!(s.cell(0, 0).unwrap().style().blink);
-        assert_eq!(s.unsupported(), ["^[[5;59m"]);
+        assert_eq!(s.unsupported(), ["^[[5;53m"]);
     }
 
     /// A number with a colon behind it is for SGR alone. Any other control
@@ -4581,7 +4595,7 @@ mod tests {
                 "Query(OscColor { code: 10, st_terminated: false })",
             ),
         ] {
-            let stream = format!("\x1b[20h{query}\x1b[21h");
+            let stream = format!("\x1b[2h{query}\x1b[21h");
             for cut in 0..stream.len() {
                 let mut emu = Vt100Emulator::new(4, 10, 0, crate::graphics::DEFAULT_CAPTURE, false);
                 let mut stops = Vec::new();
@@ -4596,7 +4610,7 @@ mod tests {
                 assert_eq!(stops, [stop], "{query:?} cut at {cut}");
                 assert_eq!(
                     emu.snapshot().unsupported(),
-                    ["^[[20h", "^[[21h"],
+                    ["^[[2h", "^[[21h"],
                     "{query:?} cut at {cut}"
                 );
             }
@@ -4607,19 +4621,19 @@ mod tests {
     }
 
     /// vte hands an omitted parameter on as 0, and an entry listed it as a
-    /// written `0` whenever it was not the only one: `CSI 22 ; t` was
-    /// `^[[22;0t` (#827). An entry shows what the application wrote. Whole
+    /// written `0` whenever it was not the only one: `CSI 9 ; t` was
+    /// `^[[9;0t` (#827). An entry shows what the application wrote. Whole
     /// and split at every byte, behind a sequence vt100 carries out with an
     /// omitted parameter of its own, which must lend the next entry
     /// nothing.
     #[test]
     fn an_omitted_parameter_is_listed_as_written() {
         for (sequence, shape) in [
-            ("\x1b[22;t", "^[[22;t"),
+            ("\x1b[9;t", "^[[9;t"),
             ("\x1b[;5h", "^[[;5h"),
             ("\x1b[20;h", "^[[20;h"),
             ("\x1b[?;12h", "^[[?;12h"),
-            ("\x1b[1;;2;59m", "^[[1;;2;59m"),
+            ("\x1b[1;;2;53m", "^[[1;;2;53m"),
             ("\x1b[;2 @", "^[[;2 @"),
             // A request for another size of the window had the grid's own
             // size where it named none (#997).
@@ -4629,7 +4643,7 @@ mod tests {
             ("\x1b[8;30;40;1t", "^[[8;30;40;1t"),
             // Written out, a 0 is listed.
             ("\x1b[8;0;0t", "^[[8;0;0t"),
-            ("\x1b[22;0t", "^[[22;0t"),
+            ("\x1b[9;0t", "^[[9;0t"),
             ("\x1b[0;5h", "^[[0;5h"),
         ] {
             let stream = format!("\x1b[;3H{sequence}\x1b[1;h");
@@ -4696,8 +4710,8 @@ mod tests {
         assert_eq!(s.cursor_shape(), crate::CursorShape::Underline);
         // A digit after the `SP` makes vte ignore the sequence, which no
         // callback then reports; the next one keeps its own shape.
-        let s = emu_with(b"\x1b[ 1@\x1b[20h").snapshot();
-        assert_eq!(s.unsupported(), ["^[[20h"]);
+        let s = emu_with(b"\x1b[ 1@\x1b[2h").snapshot();
+        assert_eq!(s.unsupported(), ["^[[2h"]);
     }
 
     /// An intermediate makes another sequence of a private one: xterm's
@@ -4934,6 +4948,12 @@ mod tests {
         let emu = graphics_emu(Graphics::Kitty, 6, 10, placed);
         assert_eq!(x_at(&emu), Some((1, 3)));
         assert_eq!(emu.snapshot().graphics().payloads()[0].at(), (0, 0));
+        // New line mode is about line feeds, and a picture is none.
+        for start in ["ab", "\x1b[20hab"] {
+            let bytes = [start.as_bytes(), placed].concat();
+            let emu = graphics_emu(Graphics::Kitty, 6, 10, &bytes);
+            assert_eq!(x_at(&emu), Some((1, 5)), "{start:?}");
+        }
         // A terminal without the protocol ignores the escape: nothing moves.
         for support in [Graphics::None, Graphics::Sixel] {
             assert_eq!(
@@ -6552,6 +6572,11 @@ mod tests {
             "\x1b[?1049l",
             "\x1b[?47h",
             "\x1b[?47l",
+            "\x1b[?1047h",
+            "\x1b[?1047l",
+            "\x1b[s",
+            "\x1b[u",
+            "\x1b[?1048;1047h",
             "\x1b[?6h",
             "\x1b[2b",
             "\x1b]2;title\x07",
@@ -6609,6 +6634,8 @@ mod tests {
             "\x1b[58;5;1;7m",
             "\x1b[4h",
             "\x1b[4l",
+            "\x1b[?7l",
+            "\x1b[?7h",
             "\x1b(0lqqk",
             "\x1b(B",
             "\x1b]8;;http://x/\x1b\\a link",
@@ -6850,6 +6877,11 @@ mod tests {
             "\x1b[?1049l",
             "\x1b[?47h",
             "\x1b[?47l",
+            "\x1b[?1047h",
+            "\x1b[?1047l",
+            "\x1b[s",
+            "\x1b[u",
+            "\x1b[?1048;1047h",
             "\x1bc",
             "\x1b[!p",
             "\x1b7",
@@ -6940,31 +6972,58 @@ mod tests {
                 "\u{2500}",
                 (1, 2),
             ),
+            (
+                "\x1b(0\x1b[2;3H\x1b[?1047;1048h\x1b(B\x1b[H\x1b8q",
+                "\u{2500}",
+                (1, 2),
+            ),
+            (
+                "\x1b(0\x1b[2;3H\x1b[?1048;1047h\x1b(B\x1b[H\x1b8q",
+                "q",
+                (0, 0),
+            ),
+            (
+                "\x1b(0\x1b[2;3H\x1b[?1048;1047h\x1b(B\x1b[H\x1b[?1047;1048lq",
+                "\u{2500}",
+                (1, 2),
+            ),
+            (
+                "\x1b(0\x1b[2;3H\x1b[?1048;1047h\x1b[H\x1b[?1048;1047lq",
+                "q",
+                (0, 0),
+            ),
+            (
+                "\x1b(0\x1b[2;3H\x1b[?6;1048h\x1b(B\x1b[3H\x1b8q",
+                "\u{2500}",
+                (0, 0),
+            ),
+            // However many there are.
+            (
+                "\x1b(0\x1b[2;3H\x1b[?1047;47;1047;47;1048h\x1b(B\x1b[H\x1b8q",
+                "\u{2500}",
+                (1, 2),
+            ),
+            (
+                "\x1b(0\x1b[2;3H\x1b[?1048;1048;1048;1048;1047h\x1b(B\x1b[H\x1b8q",
+                "q",
+                (0, 0),
+            ),
         ] {
             let s = cut_anywhere(4, 10, 0, stream).snapshot();
             assert_eq!(s.find(text), Some(at), "{stream:?}: {s}");
+            assert!(s.unsupported().is_empty(), "{stream:?}");
         }
-    }
-
-    /// `CSI s` / `CSI u` without parameters and `?1048h` / `?1048l` are
-    /// xterm's other cursor saves, and save the character sets as `DECSC`
-    /// does (#685). vt100 moves no cursor for any of them, which
-    /// `unsupported()` goes on naming; the sets are termlens's own.
-    #[test]
-    fn scosc_and_1048_save_and_restore_the_character_sets() {
-        for (save, restore) in [("\x1b[s", "\x1b[u"), ("\x1b[?1048h", "\x1b[?1048l")] {
-            let stream = format!("\x1b(0{save}\x1b(B{restore}qqq");
-            let s = emu_with(stream.as_bytes()).snapshot();
-            assert_eq!(
-                s.row_text(0).trim_end(),
-                "\u{2500}".repeat(3),
-                "{save:?}: {s}"
-            );
+        // vte reads 32 numbers of a list. What is behind them is for nobody.
+        for (before, text, at) in [
+            (30, "\u{2500}", (1, 2)),
+            (31, "\u{2500}", (1, 2)),
+            (32, "q", (0, 0)),
+        ] {
+            let before = "25;".repeat(before);
+            let stream = format!("\x1b(0\x1b[2;3H\x1b[?{before}1048h\x1b(B\x1b[H\x1b8q");
+            let s = cut_anywhere(4, 10, 0, &stream).snapshot();
+            assert_eq!(s.find(text), Some(at), "{stream:?}: {s}");
         }
-        // With a parameter `CSI u` is not a restore (kitty's keyboard
-        // protocol owns the shapes around it), and neither is `CSI s`.
-        let s = emu_with(b"\x1b(0\x1b[1s\x1b(B\x1b[1uq").snapshot();
-        assert_eq!(s.row_text(0).trim_end(), "q", "{s}");
     }
 
     /// `DECSTR` keeps what xterm's soft reset keeps: mouse tracking, the
@@ -7006,20 +7065,74 @@ mod tests {
         assert_eq!(emu.mode_state(6), ModeState::Reset, "back from `47`");
     }
 
-    /// Autowrap is always on here and `CSI ? 7 l` cannot turn it off, so
-    /// DECRQM reports it permanently set, 3, before and after one. It was
-    /// "not recognized", though termlens knows the mode (#959).
+    /// DECRQM reports line wrap as it stands, on every screen. It was
+    /// "permanently set" while nothing could switch it off (#959).
     #[test]
-    fn decrqm_reports_autowrap_permanently_set() {
+    fn decrqm_reports_line_wrap_as_it_stands() {
         let mut emu = emu_with(b"");
-        assert_eq!(emu.mode_state(7), ModeState::PermanentlySet);
-        for set in [&b"\x1b[?7l"[..], b"\x1b[?7h", b"\x1b[?7l\x1b[!p"] {
-            feed_all(&mut emu, set);
-            assert_eq!(emu.mode_state(7).report_value(), 3, "{set:?}");
+        assert_eq!(emu.mode_state(7), ModeState::Set);
+        for (sent, state) in [
+            (&b"\x1b[?7l"[..], ModeState::Reset),
+            (b"\x1b[?1049h", ModeState::Reset),
+            (b"\x1b[?7h", ModeState::Set),
+            (b"\x1b[?25;7l\x1b[?1049l", ModeState::Reset),
+            (b"\x1b[?7:1h", ModeState::Reset),
+            (b"\x1b[!p", ModeState::Set),
+            (b"\x1b[?7l\x1bc", ModeState::Set),
+        ] {
+            feed_all(&mut emu, sent);
+            assert_eq!(emu.mode_state(7), state, "{}", sent.escape_ascii());
+            let on = state == ModeState::Set;
+            assert_eq!(emu.snapshot().line_wrap(), on, "{}", sent.escape_ascii());
         }
-        // The reset did nothing, which is what the 3 says.
-        feed_all(&mut emu, b"0123456789ab");
-        assert_eq!(emu.snapshot().text(), "0123456789\nab\n\n");
+    }
+
+    /// By each of the three modes that switch screens a program learns which one
+    /// is up, whichever mode switched. Asked for 1048, xterm says whether the
+    /// cursor of that screen was saved, and it saves both as it starts, and again
+    /// after a reset. So the answer is yes at any time (misc.c 5605 and 5711).
+    #[test]
+    fn decrqm_reports_the_screen_in_use_and_a_saved_cursor() {
+        let mut emu = emu_with(b"");
+        for (sent, alternate) in [
+            (&b""[..], false),
+            (b"\x1b[?1047h", true),
+            (b"\x1b[?1047l", false),
+            (b"\x1b[?47h", true),
+            (b"\x1b[?1047l", false),
+            (b"\x1b[?1049h", true),
+            (b"\x1b[?1047h", true),
+            (b"\x1b[?47l", false),
+            (b"\x1b[?1048h", false),
+            (b"\x1b[?1048l", false),
+            (b"\x1b[?1048;1047h", true),
+            (b"\x1b[!p", true),
+            (b"\x1b[?1047;1048l", false),
+            (b"\x1b[?1047:1h", false),
+            (b"\x1b[?1047h\x1bc", false),
+        ] {
+            feed_all(&mut emu, sent);
+            let up = emu.snapshot().alternate_screen();
+            assert_eq!(up, alternate, "{}", sent.escape_ascii());
+            let state = if alternate {
+                ModeState::Set
+            } else {
+                ModeState::Reset
+            };
+            for (mode, state) in [
+                (47, state),
+                (1047, state),
+                (1049, state),
+                (1048, ModeState::Set),
+            ] {
+                assert_eq!(
+                    emu.mode_state(mode),
+                    state,
+                    "?{mode}, {}",
+                    sent.escape_ascii()
+                );
+            }
+        }
     }
 
     /// Mode 12 is the blink half of the cursor `DECSCUSR` asks for: xterm
@@ -7085,25 +7198,35 @@ mod tests {
 
     /// ANSI-mode DECRQM answers as xterm's `do_ansi_rqm` (misc.c
     /// 5408-5454): "permanently reset" for the modes xterm knows and never
-    /// sets, reset for CRM, and for KAM, SRM and LNM the state termlens
-    /// carries out, xterm's default, which no set or reset of theirs
-    /// changes. Every mode but insert mode was "not recognized".
+    /// sets, reset for CRM, insert and new line mode as they stand, and for
+    /// KAM and SRM the state termlens carries out, xterm's default, which no
+    /// set or reset of theirs changes. Every mode but insert mode was "not
+    /// recognized".
     #[test]
     fn ansi_decrqm_answers_the_modes_xterm_answers() {
         use ModeState::{NotRecognized, PermanentlyReset, Reset, Set};
-        let expected = |mode| match mode {
+        let expected = |mode, new_line| match mode {
             1 | 5 | 7 | 10 | 11 | 13..=19 => PermanentlyReset,
-            2 | 3 | 4 | 20 => Reset,
+            2..=4 => Reset,
             12 => Set,
+            20 => new_line,
             _ => NotRecognized,
         };
-        for stream in [&b""[..], b"\x1b[2;20h\x1b[12l", b"\x1b[2;20h\x1b[12l\x1bc"] {
+        for (stream, new_line) in [
+            (&b""[..], Reset),
+            (b"\x1b[2;20h\x1b[12l", Set),
+            (b"\x1b[2;20h\x1b[12;20l", Reset),
+            // A soft reset leaves it, and a full one does not.
+            (b"\x1b[2;20h\x1b[12l\x1b[!p", Set),
+            (b"\x1b[2;20h\x1b[12l\x1bc", Reset),
+        ] {
             let emu = emu_with(stream);
             for mode in 0..=25 {
                 assert_eq!(
                     emu.ansi_mode_state(mode),
-                    expected(mode),
-                    "{stream:?}: {mode}"
+                    expected(mode, new_line),
+                    "{}: {mode}",
+                    stream.escape_ascii()
                 );
             }
         }
@@ -7448,6 +7571,7 @@ mod tests {
             "\x1b[?47h",
             "\x1b[?47l",
             "\x1b[?1047h",
+            "\x1b[?1047l",
             "\x1b[!p",
             "\x1bc",
             "ab\r\n",
@@ -8561,6 +8685,10 @@ mod tests {
             "\x1b[?1049l",
             "\x1b[?47h",
             "\x1b[?47l",
+            "\x1b[?1047h",
+            "\x1b[?1047l",
+            "\x1b[s",
+            "\x1b[u",
             "\x1b7",
             "\x1b8",
             "abcdef",

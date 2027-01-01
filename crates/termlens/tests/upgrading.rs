@@ -171,6 +171,87 @@ fn what_a_run_shows() -> termlens::Result<()> {
     ]);
     let error = Screen::parse("size: 8x2  cursor: 0,0\na\n\nstyles:\n0: 0-3 pink\n").unwrap_err();
     assert_eq!(told(&error), "line Some(5)", "{error}");
+
+    page.row(&[
+        "`s.unsupported()` lists `^[[22;0;0t` and `^[[23;0;0t` after a curses program, such as \
+         `less`",
+        "They are not on the list, and `s.title()` is the title from before the program.",
+    ]);
+    let title = r"\e]0;shell\x07\e[22;0;0t\e]0;less\x07\e[23;0;0t";
+    let mut t = emit(&["--raw", title, "done", "--wait"])?;
+    let s = t.wait_until(|s| s.contains("done"))?;
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+    // ConPTY keeps a title of its own and passes on only its text.
+    if !cfg!(windows) {
+        assert_eq!(s.title(), "shell");
+    }
+
+    page.row(&[
+        "`s.unsupported()` lists `^[[?7l` after a program such as `fzf`",
+        "It is not on the list. What such a program writes past the edge is cut off there, and \
+         does not go on in the next row.",
+    ]);
+    let long = format!(r"\e[?7l{:<40}!\e[?7h\r\ndone", "long");
+    let mut t = emit(&["--raw", &long, "--wait"])?;
+    let s = t.wait_until(|s| s.contains("done"))?;
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+    // On Windows the console draws the row, and termlens what it makes of it.
+    if !cfg!(windows) {
+        assert_eq!(s.row_text(0), format!("{:<39}!", "long"));
+        assert_eq!(s.find("done"), Some((1, 0)), "{s}");
+    }
+
+    page.row(&[
+        "`s.unsupported()` lists `^[[s` and `^[[u`, `^[[?1048h` and `^[[?1048l`, or `^[[?1047h` \
+         and `^[[?1047l`",
+        "They are not on the list. The cursor goes back to where the program saved it, and the \
+         last two go to the alternate screen and back.",
+    ]);
+    for (save, back) in [(r"\e[s", r"\e[u"), (r"\e[?1048h", r"\e[?1048l")] {
+        let drawn = format!(r"one {save}\r\n\r\nthree{back}two\r\n\r\n\r\ndone");
+        let mut t = emit(&["--raw", &drawn, "--wait"])?;
+        let s = t.wait_until(|s| s.contains("done"))?;
+        assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+        // On Windows the console puts the cursor back, or knows no such mode.
+        if !cfg!(windows) {
+            assert_eq!(s.row_text(0).trim_end(), "one two", "{s}");
+            assert_eq!(s.row_text(2).trim_end(), "three", "{s}");
+        }
+    }
+    let up = r"shell\e[?1047h\e[H\e[2Jfull";
+    let mut t = emit(&[
+        "--raw",
+        up,
+        "--wait",
+        "--raw",
+        r"\e[?1047l\r\ndone",
+        "--wait",
+    ])?;
+    let full = t.wait_until(|s| s.contains("full"))?;
+    t.send(Key::Enter)?;
+    let s = t.wait_until(|s| s.contains("done"))?;
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+    if !cfg!(windows) {
+        assert!(full.alternate_screen() && !full.contains("shell"), "{full}");
+        assert!(!s.alternate_screen() && s.contains("shell"), "{s}");
+    }
+
+    page.row(&[
+        "`assert_eq!(s.unsupported(), [\"^[[59m\"]);` after a program made with `ratatui`",
+        "`assert!(s.unsupported().is_empty());`",
+    ]);
+    let frame = r"\e[4munderlined\e[39m\e[49m\e[59m\e[0mdone";
+    let mut t = emit(&["--raw", frame, "--wait"])?;
+    let s = t.wait_until(|s| s.contains("done"))?;
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+    page.row(&[
+        "`s.unsupported()` lists `^[[?3;4l`, `^[[>4;0m`, `^[[<1u`, `^[]104` or another sequence \
+         that only switches off what was never on",
+        "They are not on the list.",
+    ]);
+    let mut t = emit(&["--raw", r"\e[?3;4l\e[>4;0m\e[<1u\e]104\adone", "--wait"])?;
+    let s = t.wait_until(|s| s.contains("done"))?;
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
     page.end();
     Ok(())
 }

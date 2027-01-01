@@ -373,7 +373,11 @@ const PRINTER_OFF: &[u8] = b"\x1b[4i";
 /// Makes a used xterm like a new one. A full reset (`ESC c`) leaves three
 /// things: the cursor that was saved on the alternate screen, what is drawn
 /// there, and the title.
-const CLEAN: &[u8] = b"\x18\x1bc\x1b[?47h\x1b[2J\x1b7\x1b[?47l\x1b]2;\x1b\\\x1bc";
+///
+/// First it asks for UTF-8 (`ESC % G`). This xterm reads that already, and
+/// takes the first request in its life for a change all the same: it forgets
+/// the character sets. So a stream with one would differ once and never again.
+const CLEAN: &[u8] = b"\x18\x1b%G\x1bc\x1b[?47h\x1b[2J\x1b7\x1b[?47l\x1b]2;\x1b\\\x1bc";
 
 /// The connection of a program that `xterm` starts.
 fn accept(from: &UnixListener, xterm: &mut Running, who: &str) -> io::Result<UnixStream> {

@@ -5,6 +5,12 @@ const MODE_APPLICATION_CURSOR: u8 = 0b0000_0010;
 const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
 const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
+/// Line wrap is switched off. A terminal begins with it on.
+const MODE_NO_LINE_WRAP: u8 = 0b0010_0000;
+/// The whole screen is asked for in swapped colours. No cell shows it.
+const MODE_SWAPPED_COLORS: u8 = 0b0100_0000;
+/// A line feed goes to the start of the next row.
+const MODE_NEW_LINE: u8 = 0b1000_0000;
 
 /// Represents the overall terminal state.
 #[derive(Clone, Debug)]
@@ -166,6 +172,19 @@ impl Screen {
         self.mode(MODE_BRACKETED_PASTE)
     }
 
+    /// Returns whether a line that is too long goes on in the next row.
+    #[must_use]
+    pub fn line_wrap(&self) -> bool {
+        !self.mode(MODE_NO_LINE_WRAP)
+    }
+
+    /// Returns whether a line feed goes to the start of the next row, and not
+    /// straight down.
+    #[must_use]
+    pub fn new_line_mode(&self) -> bool {
+        self.mode(MODE_NEW_LINE)
+    }
+
     pub(crate) fn grid(&self) -> &super::grid::Grid {
         if self.mode(MODE_ALTERNATE_SCREEN) {
             &self.alternate_grid
@@ -196,6 +215,16 @@ impl Screen {
         if self.mode(MODE_ALTERNATE_SCREEN) {
             self.clear_mode(MODE_ALTERNATE_SCREEN);
             self.grid.take_cursor(&self.alternate_grid);
+        }
+    }
+
+    // Clears the alternate screen and then leaves it. On the main screen this
+    // does nothing at all (`srm_OPT_ALTBUF`, charproc.c 7741).
+    fn clear_and_exit_alternate_grid(&mut self) {
+        if self.mode(MODE_ALTERNATE_SCREEN) {
+            let blank = self.blank();
+            self.alternate_grid.erase_all(blank);
+            self.exit_alternate_grid();
         }
     }
 
@@ -251,6 +280,20 @@ impl Screen {
         }
 
         Some(width)
+    }
+
+    /// Without line wrap, makes ready for a character of this width in the
+    /// cursor's row, and returns whether it has room there.
+    ///
+    /// If the row is full, the character takes the place of the last one. One
+    /// of two columns is not drawn where there is only one. xterm does so too
+    /// (`dotext`, charproc.c 7047-7151), and then no wrap is to come any more.
+    /// But xterm also drops what follows such a character in the same read.
+    /// That depends on where a read ends, so it is left out here.
+    fn stay_in_row(&mut self, width: u16) -> bool {
+        let grid = self.grid_mut();
+        grid.stay_in_row();
+        width <= grid.room()
     }
 
     // draws as many of these characters, each one column wide, as the row has
@@ -346,6 +389,13 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
         };
         let run = std::mem::take(&mut self.run);
         let mut left = &run[..];
+        if !self.screen.line_wrap() {
+            // Those that come when the row is full take the place of its last
+            // one, each in its turn. So it is the last of them that stays.
+            self.screen.stay_in_row(1);
+            let drawn = self.screen.draw_narrow(left);
+            left = &left[drawn.max(left.len() - 1)..];
+        }
         while let Some(&first) = left.first() {
             let drawn = self.screen.draw_narrow(left);
             left = &left[drawn..];
@@ -371,6 +421,9 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             return;
         }
         screen.last_char = Some(c);
+        if !screen.line_wrap() && !screen.stay_in_row(width) {
+            return;
+        }
         let mut cell = super::Cell::new();
         cell.set(c, screen.attrs);
         self.draw(cell);
@@ -400,14 +453,18 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
     /// U+FE0F asks for the emoji of a character, which takes two columns
     /// where the character took one. In the last column there is no second
     /// one, so the emoji moves to the next row, as a wide character does that
-    /// has too little room.
+    /// has too little room. Without line wrap it cannot, and the character
+    /// stays as it was.
     fn combine(&mut self, c: char) {
         let (attrs, blank) = (self.screen.attrs, self.screen.blank());
-        let insert = self.screen.insert_mode();
+        let (insert, line_wrap) = (self.screen.insert_mode(), self.screen.line_wrap());
         let grid = self.screen.grid_mut();
         let (end, cols) = (grid.end(), grid.size().cols());
         let row = grid.current_row_mut();
         // There is a column before that one: see `calculate_width`.
+        let Some(&before) = row.get(end - 1) else {
+            return;
+        };
         let Some(col) = row.add(end - 1, c) else {
             return;
         };
@@ -417,6 +474,10 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             }
             row.widen(col, blank);
             grid.col_end(end + 1);
+            return;
+        }
+        if !line_wrap {
+            row.put(col, before, blank);
             return;
         }
         let Some(mut emoji) = row.get(col).copied() else {
@@ -437,10 +498,13 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
         self.screen.grid_mut().col_tab();
     }
 
+    // `vt` and `ff` are line feeds too, and `ind` is none: new line mode
+    // leaves it alone (`CASE_VMOT` and `CASE_IND`, charproc.c 3738 and 5430).
     pub fn lf(&mut self) {
-        let blank = self.screen.blank();
-        let on_row = Self::on_row(&self.screen, &mut self.callbacks);
-        self.screen.grid_mut().row_inc_scroll(blank, on_row);
+        self.ind();
+        if self.screen.new_line_mode() {
+            self.cr();
+        }
     }
 
     pub fn vt(&mut self) {
@@ -457,24 +521,26 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
 
     // escape codes
 
-    // ESC 7
+    // ESC 7, CSI s
     pub fn decsc(&mut self) {
         self.screen.save_cursor();
     }
 
-    // ESC 8
+    // ESC 8, CSI u
     pub fn decrc(&mut self) {
         self.screen.restore_cursor();
     }
 
     // ESC D
     pub fn ind(&mut self) {
-        self.lf();
+        let blank = self.screen.blank();
+        let on_row = Self::on_row(&self.screen, &mut self.callbacks);
+        self.screen.grid_mut().row_inc_scroll(blank, on_row);
     }
 
     // ESC E
     pub fn nel(&mut self) {
-        self.lf();
+        self.ind();
         self.cr();
     }
 
@@ -570,7 +636,12 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
         };
         let size = self.screen.grid().size();
         let (rows, in_row) = (usize::from(size.rows()), usize::from(size.cols() / width));
-        let count = usize::from(count);
+        let mut count = usize::from(count);
+        if !self.screen.line_wrap() {
+            // None goes to the next row. When this one is full, each takes the
+            // place of the one before.
+            count = count.min(in_row + 1);
+        }
         // The cursor's row, the rows down to the bottom margin, and as many as
         // it takes to scroll by the whole region and one row more. The last
         // row that has left the region then has come in with nothing but `c`.
@@ -680,11 +751,34 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
         self.screen.grid_mut().row_set(row - 1);
     }
 
+    // CSI e
+    pub fn vpr(&mut self, offset: u16) {
+        self.screen.grid_mut().row_add(offset);
+    }
+
+    // ESC # 8
+    //
+    // The picture that shows whether a monitor is set up well. As in xterm
+    // (`CASE_DECALN`, charproc.c 4833), it has neither colors nor attributes,
+    // and the text after it has the colors in force, but no attribute. A line
+    // that goes on in the next row still does (`ScrnFillRectangle`, screen.c
+    // 2653).
+    pub fn decaln(&mut self) {
+        let mut letter = super::Cell::new();
+        letter.set_narrow('E', super::attrs::Attrs::default());
+        self.screen.attrs = self.screen.attrs.colors_only();
+        let grid = self.screen.grid_mut();
+        grid.set_scroll_region(0, u16::MAX);
+        grid.set_origin_mode(false);
+        grid.fill(letter);
+    }
+
     // CSI h
     pub fn sm(&mut self, params: &vte::Params, mut unhandled: impl FnMut(&mut Self)) {
         for param in params {
             match param {
                 [4] => self.screen.set_mode(MODE_INSERT),
+                [20] => self.screen.set_mode(MODE_NEW_LINE),
                 _ => unhandled(self),
             }
         }
@@ -696,11 +790,23 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             let screen = &mut self.screen;
             match param {
                 [1] => screen.set_mode(MODE_APPLICATION_CURSOR),
+                // Kept for its end alone, in `decrst`.
+                [5] => {
+                    screen.set_mode(MODE_SWAPPED_COLORS);
+                    unhandled(self);
+                }
                 [6] => screen.grid_mut().set_origin_mode(true),
+                // A wrap that is still to come stays so, here and in
+                // `decrst`: xterm switches its flag alone (charproc.c 7598).
+                [7] => screen.clear_mode(MODE_NO_LINE_WRAP),
                 [25] => screen.clear_mode(MODE_HIDE_CURSOR),
-                [47] => screen.enter_alternate_grid(),
+                // Of these two neither clears the screen it goes to, and
+                // `?1047l` clears the one it leaves.
+                [47 | 1047] => screen.enter_alternate_grid(),
                 // The mouse modes are the tracker's.
                 [9 | 1000 | 1002 | 1003 | 1005 | 1006] => {}
+                // On the screen that the list has come to by then.
+                [1048] => screen.save_cursor(),
                 [1049] => {
                     self.decsc();
                     let blank = self.screen.blank();
@@ -718,6 +824,7 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
         for param in params {
             match param {
                 [4] => self.screen.clear_mode(MODE_INSERT),
+                [20] => self.screen.clear_mode(MODE_NEW_LINE),
                 _ => unhandled(self),
             }
         }
@@ -729,13 +836,23 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             let screen = &mut self.screen;
             match param {
                 [1] => screen.clear_mode(MODE_APPLICATION_CURSOR),
+                // Colours that were swapped and are so no longer are a flash.
+                // The terminal description of xterm has both for `flash`, and
+                // ncurses and `tput` send them with a short pause between.
+                [5] if screen.mode(MODE_SWAPPED_COLORS) => {
+                    screen.clear_mode(MODE_SWAPPED_COLORS);
+                    self.callbacks.visual_bell(&mut self.screen);
+                }
                 [6] => screen.grid_mut().set_origin_mode(false),
+                [7] => screen.set_mode(MODE_NO_LINE_WRAP),
                 [25] => screen.set_mode(MODE_HIDE_CURSOR),
                 [47] => {
                     screen.exit_alternate_grid();
                 }
                 // The mouse modes are the tracker's.
                 [9 | 1000 | 1002 | 1003 | 1005 | 1006] => {}
+                [1047] => screen.clear_and_exit_alternate_grid(),
+                [1048] => screen.restore_cursor(),
                 [1049] => {
                     screen.exit_alternate_grid();
                     self.decrc();
@@ -798,14 +915,17 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
                 [1] => screen.attrs.set_bold(),
                 [2] => screen.attrs.set_dim(),
                 [3] => screen.attrs.set_italic(true),
-                [4] => screen.attrs.set_underline(true),
+                // One line, or two (21, and 4:2), a curly, dotted or dashed one
+                // (4:3 to 4:5). Which of them it is, is not kept. xterm has 4
+                // and 21 alone, and most other terminals have all.
+                [4 | 21] | [4, 1..=5] => screen.attrs.set_underline(true),
                 [5 | 6] => screen.attrs.set_blink(true),
                 [7] => screen.attrs.set_inverse(true),
                 [8] => screen.attrs.set_conceal(true),
                 [9] => screen.attrs.set_strikethrough(true),
                 [22] => screen.attrs.set_normal_intensity(),
                 [23] => screen.attrs.set_italic(false),
-                [24] => screen.attrs.set_underline(false),
+                [24] | [4, 0] => screen.attrs.set_underline(false),
                 [25] => screen.attrs.set_blink(false),
                 [27] => screen.attrs.set_inverse(false),
                 [28] => screen.attrs.set_conceal(false),
@@ -870,6 +990,11 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
                 [n] if (100..=107).contains(n) => {
                     screen.attrs.bgcolor = super::Color::Idx(to_u8!(*n) - 92);
                 }
+                // These end what nothing here begins: another font (11 to 19),
+                // letters as wide as they are (26), a frame (51, 52), a line
+                // above (53), a colour of the underline (58), lines beside an
+                // ideogram (60 to 64), raised or lowered text (73, 74).
+                [10 | 50 | 54 | 55 | 59 | 65 | 75] => {}
                 _ => unhandled(self),
             }
         }
@@ -878,7 +1003,12 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
     // CSI ! p
     pub fn decstr(&mut self) {
         let screen = &mut self.screen;
-        for mode in [MODE_INSERT, MODE_APPLICATION_CURSOR, MODE_HIDE_CURSOR] {
+        for mode in [
+            MODE_INSERT,
+            MODE_APPLICATION_CURSOR,
+            MODE_HIDE_CURSOR,
+            MODE_NO_LINE_WRAP,
+        ] {
             screen.clear_mode(mode);
         }
         screen.attrs = super::attrs::Attrs::default();

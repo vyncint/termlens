@@ -51,14 +51,15 @@ impl Like {
 
 /// What the comparison says, with `*` for anything and with the number of a
 /// column where that follows from the screen and the stream. `<last>` is the
-/// last column and `<last-1>` the one before it. `<last-n>` is as many before
-/// it as the sequence says that the first of `needs` finds: 2 for `CSI 2 P`.
+/// last column, `<last-1>` the one before it and `<last-2>` the next. `<last-n>`
+/// is as many before it as the sequence says that the first of `needs` finds: 2
+/// for `CSI 2 P`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Sentence(String);
 
 impl Sentence {
     fn read(text: &str) -> Result<Self, String> {
-        let places = ["<last>", "<last-1>", "<last-n>"];
+        let places = ["<last>", "<last-1>", "<last-2>", "<last-n>"];
         let rest = places
             .iter()
             .fold(text.to_owned(), |rest, place| rest.replace(place, ""));
@@ -72,6 +73,7 @@ impl Sentence {
         let column = |before: u16| cols.saturating_sub(before).to_string();
         let text = self.0.replace("<last>", &column(0));
         let text = text.replace("<last-1>", &column(1));
+        let text = text.replace("<last-2>", &column(2));
         let like = |text: &str| {
             let parts = text.split('*').map(|part| part.as_bytes().to_vec());
             Like(parts.collect()).matches(says.as_bytes())
@@ -161,14 +163,15 @@ fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
 }
 
 /// See [`Pattern::Move`]. Besides the motions these are the saved cursor, the
-/// tab stops, the margins and origin mode.
+/// tab stops, the margins and origin mode. Line wrap is not one of them: it
+/// changes what becomes of a character, and not where the cursor goes.
 fn moves(piece: &[u8]) -> bool {
     match piece {
         [0x08..=0x0d] | [0x1b, b'7' | b'8' | b'D' | b'E' | b'H' | b'M'] => true,
         [0x1b, b'[', numbers @ .., last] => {
-            b"ABCDEFGHIZ`dfgr".contains(last)
+            b"ABCDEFGHIZ`adefgrsu".contains(last)
                 && numbers.iter().all(|b| matches!(b, b'0'..=b'9' | b';'))
-                || sets_one_of(piece, &[b"6"])
+                || sets_one_of(piece, &[b"6", b"1048"])
         }
         _ => false,
     }
@@ -184,6 +187,7 @@ fn sets_one_of(piece: &[u8], modes: &[&[u8]]) -> bool {
 /// what is protected.
 fn edits(piece: &[u8]) -> bool {
     let (last_ones, numbers) = match piece {
+        b"\x1b#8" => return true,
         [0x1b, b'[', b'?', numbers @ .., last] => (b"JK".contains(last), numbers),
         [0x1b, b'[', numbers @ .., last] => (b"@JKLMPSTX".contains(last), numbers),
         _ => return false,
@@ -562,6 +566,13 @@ mod tests {
             ("<move>", r"\033[3g", true),
             ("<move>", r"\033[?6h", true),
             ("<move>", r"\033[?7h", false),
+            ("<move>", r"\033[?1048;25l", true),
+            ("<move>", r"\033[2e", true),
+            ("<move>", r"\033[u", true),
+            ("<move>", r"\033[4h", false),
+            ("<move>", r"\033[?25h", false),
+            ("<edit>", r"\033#8", true),
+            ("<edit>", r"\033#3", false),
             ("<move>", r"\033[3:4C", false),
             ("<move>", r"\033[2J", false),
             ("<move>", "A", false),
@@ -596,8 +607,8 @@ mod tests {
                 "no such pattern as `<big>`",
             ),
             (
-                &ENTRY.replace("why: ", "shows: column <last-2>\nwhy: "),
-                "no such place in `column <last-2>`",
+                &ENTRY.replace("why: ", "shows: column <last-3>\nwhy: "),
+                "no such place in `column <last-3>`",
             ),
             (&format!("{ENTRY}{ENTRY}"), "there twice"),
         ] {

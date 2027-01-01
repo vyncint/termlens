@@ -16,6 +16,7 @@
 //! It also tracks screen state the vt100 backend does not expose: the
 //! **window title** (`OSC 0`/`OSC 2`), kept whole in its own buffer — the
 //! diagnostic capture below truncates at 24 bytes, real titles don't fit —
+//! and the titles a program has put aside (`CSI 22 t`, see [`TitleStack`]),
 //! focus reporting (mode 1004), the cursor shape (`DECSCUSR`), and the
 //! mouse tracking modes twice over: the **set** the application asked for,
 //! which vt100 collapses into one value, and the **one protocol** reports
@@ -927,6 +928,75 @@ pub(super) fn is_window_report(first: u32) -> bool {
     matches!(first, 11 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 21)
 }
 
+/// Whether `CSI first ; second ; … t` puts a title aside (22) or brings one
+/// back (23): with 0 or nothing both names of the window, with 1 the icon's
+/// alone, with 2 the title alone. Another `second` has no meaning in any
+/// terminal, so it does nothing here and is listed. xterm moves on by one
+/// place of its stack even then, with no name in it (charproc.c 9252-9268).
+///
+/// `unhandled.rs` reads this too, as it does [`is_window_report`].
+pub(super) fn is_title_stack(first: u32, second: u32) -> bool {
+    matches!(first, 22 | 23) && second <= 2
+}
+
+/// How many titles a program can put aside: xterm's `MAX_SAVED_TITLES`
+/// (ptyx.h 2357). One is as long as [`OSC_CAPTURE_MAX`] lets a title be.
+const SAVED_TITLES: usize = 10;
+
+/// The titles that the program has put aside, kept as xterm keeps them
+/// (`xtermPushTitle` and `xtermPopTitle`, misc.c 7970-8026). A program that
+/// sets a title of its own gives the old one back at its end this way, as
+/// every curses program does.
+#[derive(Debug, Default)]
+struct TitleStack {
+    /// The places go round: the eleventh title takes the place of the first.
+    /// `None` is a place with no title in it, and that is also one where the
+    /// program has put the icon's name alone.
+    places: [Option<Arc<str>>; SAVED_TITLES],
+    /// How many were put on top and not taken off again.
+    used: usize,
+}
+
+impl TitleStack {
+    /// The place that the program names, counted from 1.
+    fn named(place: u32) -> usize {
+        // Parameters end at 65535 in xterm (`MAX_I_PARAM`, ptyx.h 406).
+        (place.min(u16::MAX.into()) as usize - 1) % SAVED_TITLES
+    }
+
+    /// Put `title` aside: on top, or for a `place` other than 0 there,
+    /// whatever it held.
+    fn push(&mut self, place: u32, title: Option<Arc<str>>) {
+        let at = if place == 0 {
+            self.used += 1;
+            (self.used - 1) % SAVED_TITLES
+        } else {
+            Self::named(place)
+        };
+        self.places[at] = title;
+    }
+
+    /// The title that the program brings back: the one on top, which leaves
+    /// the stack, or for a `place` other than 0 the one there, which stays.
+    /// If there is none in that place, it is the next one below that has
+    /// one. So vim gets its title back although it takes the two names off
+    /// in the order in which it has put them there, the title first.
+    fn pop(&mut self, place: u32) -> Option<Arc<str>> {
+        let at = if place == 0 {
+            self.used = self.used.checked_sub(1)?;
+            self.used % SAVED_TITLES
+        } else {
+            Self::named(place)
+        };
+        let title = (0..SAVED_TITLES)
+            .find_map(|below| self.places[(at + SAVED_TITLES - below) % SAVED_TITLES].clone());
+        if place == 0 {
+            self.places[at] = None;
+        }
+        title
+    }
+}
+
 /// Render a captured escape sequence printably (`ESC` becomes `^[`).
 fn printable(bytes: &[u8]) -> String {
     let mut out = String::new();
@@ -1024,13 +1094,16 @@ pub(crate) struct SeqTracker {
     /// The second parameter, which tells the size of the text area from the
     /// whole window's in `CSI 14 ; Ps t`.
     csi_second_param: u32,
+    /// The third, for the place of a title ([`TitleStack`]).
+    csi_third_param: u32,
     csi_param_count: u8,
     /// The modes of the current CSI that save or restore the cursor or switch
-    /// screens — `47`, `1048` and `1049` — in the order named. Unlike for the
-    /// flags below, order matters here, since each screen has its own save:
-    /// `CSI ? 47 ; 1049 h` saves on the alternate screen. Four is more than
-    /// any application names in one sequence; a fifth is dropped.
-    csi_save_modes: [u16; 4],
+    /// screens — `47`, `1047`, `1048` and `1049` — in the order named. Unlike
+    /// for the flags below, order matters here, since each screen has its own
+    /// save: `CSI ? 47 ; 1049 h` saves on the alternate screen. There is room
+    /// for every one that the grid reads, or the character sets would be saved
+    /// for another screen than the cursor.
+    csi_save_modes: [u16; VTE_MAX_PARAMS],
     csi_save_mode_count: u8,
     csi_saw_2026: bool,
     /// Set when the current CSI's parameter list contains 1004 (focus
@@ -1071,6 +1144,8 @@ pub(crate) struct SeqTracker {
     /// The window title as most recently set via `OSC 0`/`OSC 2`; empty
     /// until the application sets one. Shared so snapshots clone for free.
     title: Arc<str>,
+    /// The titles put aside with `CSI 22 t`.
+    titles: TitleStack,
     /// The most recent `OSC 52` clipboard write, decoded.
     clipboard: Option<Arc<Clipboard>>,
     /// `OSC 8` spans seen, oldest first. A span is pushed when it *opens* —
@@ -1205,10 +1280,8 @@ pub(crate) struct SeqTracker {
     /// defaults, as xterm does; so it is `None` after RIS and `DECSTR`, or
     /// one after a reset would resurrect a designation from before it.
     saved_charsets: [Option<SavedCharsets>; 2],
-    /// Whether the alternate screen is up, by the grid's rule: `47` and
-    /// `1049` switch, and `1047`, which it does not implement, does not.
-    /// Following xterm there would put the charset slot on one screen and
-    /// the cursor the grid saves on the other.
+    /// Whether the alternate screen is up, as the grid has it: `47`, `1047`
+    /// and `1049` switch.
     alternate: bool,
     /// Which introducer opened the current DCS-class string: `P` (DCS),
     /// `X` (SOS), `^` (PM) or `_` (APC). Sixel and kitty graphics differ
@@ -1296,8 +1369,9 @@ impl SeqTracker {
             csi_omitted: 0,
             csi_value_count: 0,
             csi_second_param: 0,
+            csi_third_param: 0,
             csi_param_count: 0,
-            csi_save_modes: [0; 4],
+            csi_save_modes: [0; VTE_MAX_PARAMS],
             csi_save_mode_count: 0,
             csi_saw_2026: false,
             csi_saw_1004: false,
@@ -1312,6 +1386,7 @@ impl SeqTracker {
             osc_buf: Vec::new(),
             osc_truncated: false,
             title: Arc::from(""),
+            titles: TitleStack::default(),
             clipboard: None,
             links: Arc::new(Vec::new()),
             link_label: Vec::new(),
@@ -1408,9 +1483,7 @@ impl SeqTracker {
     /// switch screens.
     fn set_save_mode(&mut self, mode: u16, set: bool) {
         match (mode, set) {
-            (47, _) => self.alternate = set,
-            // xterm's other cursor save. The grid does not implement it, so
-            // only the charset half is honoured.
+            (47 | 1047, _) => self.alternate = set,
             (1048, true) => self.save_charsets(),
             (1048, false) => self.restore_charsets(),
             // Saved on the screen it leaves, and restored on the main one.
@@ -1744,14 +1817,19 @@ impl SeqTracker {
     /// every other one to its callback as if it had none — SL
     /// (`CSI 2 SP @`) as ICH (#764). And a private mode or erase with an
     /// intermediate, which is another sequence, one xterm ignores: vt100
-    /// looks at the `?` alone and carried `CSI ? 1049 $ h` out (#958). The
-    /// second is 0 when there is none.
+    /// looks at the `?` alone and carried `CSI ? 1049 $ h` out (#958). Each
+    /// of the two is 0 when there is none.
+    ///
+    /// And `CSI 0 s` and `CSI 0 u`, which have neither. They do nothing in
+    /// xterm (`only_default`, charproc.c 2218). Without a number they save and
+    /// restore the cursor, and for that vte hands on a 0 as well.
     ///
     /// Consulted **before** the byte is stepped.
     pub(crate) fn misread_csi(&self, b: u8) -> Option<[u8; 2]> {
         let misread = match self.csi_collected {
             [b' ', _] => b != b'q',
             [b'?', second] => second != 0 && matches!(b, b'J' | b'K' | b'h' | b'l'),
+            [0, _] => matches!(b, b's' | b'u') && self.sole_zero(),
             _ => false,
         };
         (misread && self.state == State::Csi && (0x40..=0x7e).contains(&b))
@@ -1761,8 +1839,8 @@ impl SeqTracker {
     /// The parameters of the CSI `b` ends that the application wrote
     /// nothing in, as bits by position (the first 32), when there are any
     /// and the sequence has more than one parameter. vte hands an omitted
-    /// parameter on as 0, so the record would list `CSI 22 ; t` as
-    /// `^[[22;0t`, with a 0 the application never wrote (#827). A sole
+    /// parameter on as 0, so the record would list `CSI 9 ; t` as
+    /// `^[[9;0t`, with a 0 the application never wrote (#827). A sole
     /// omitted parameter the record already reads as none (`CSI t`).
     /// A sub-parameter counts like one that stands alone.
     ///
@@ -1776,6 +1854,11 @@ impl SeqTracker {
         // or not, as it keeps one that a separator has ended.
         let omitted = self.csi_omitted | self.omitted_value();
         (omitted != 0).then_some(omitted)
+    }
+
+    /// Whether all that the CSI has so far is one number, a 0 that was written.
+    fn sole_zero(&self) -> bool {
+        self.csi_has_digits && self.csi_param == 0 && self.csi_value_count == 0
     }
 
     /// The bit of the value being written, if nothing is in it so far.
@@ -1900,6 +1983,7 @@ impl SeqTracker {
         self.csi_omitted = 0;
         self.csi_value_count = 0;
         self.csi_second_param = 0;
+        self.csi_third_param = 0;
         self.csi_param_count = 0;
         self.csi_save_mode_count = 0;
         self.csi_saw_2026 = false;
@@ -1954,10 +2038,10 @@ impl SeqTracker {
             self.csi_saw_encodings |= encoding_bit(encoding);
             self.csi_last_encoding = Some(encoding);
         }
-        if let Ok(mode @ (47 | 1048 | 1049)) = u16::try_from(self.csi_param) {
+        if let Ok(mode @ (47 | 1047 | 1048 | 1049)) = u16::try_from(self.csi_param) {
             let at = usize::from(self.csi_save_mode_count);
-            if at < self.csi_save_modes.len() {
-                self.csi_save_modes[at] = mode;
+            if let Some(slot) = self.csi_save_modes.get_mut(at) {
+                *slot = mode;
                 self.csi_save_mode_count += 1;
             }
         }
@@ -1965,6 +2049,7 @@ impl SeqTracker {
         match self.csi_param_count {
             0 => self.csi_first_param = self.csi_param,
             1 => self.csi_second_param = self.csi_param,
+            2 => self.csi_third_param = self.csi_param,
             _ => {}
         }
         self.csi_param_count = self.csi_param_count.saturating_add(1);
@@ -2144,8 +2229,8 @@ impl SeqTracker {
         // for the character sets that go with a save. Ahead of 2026, whose
         // edge returns from a list that names one of these too.
         match (self.csi_prefix, b) {
-            // SCOSC / SCORC. With a parameter `CSI s` is DECSLRM in xterm
-            // and `CSI u` belongs to kitty's keyboard protocol.
+            // SCOSC / SCORC. With a parameter `CSI s` is DECSLRM in xterm,
+            // and `CSI u` is nothing.
             (0, b's') if params_empty => self.save_charsets(),
             (0, b'u') if params_empty => self.restore_charsets(),
             (b'?', b'h' | b'l') => {
@@ -2277,6 +2362,19 @@ impl SeqTracker {
                 // ED 3, erase the saved lines. vt100 reads the first
                 // parameter alone, and so does this.
                 b'J' if ps == 3 => return SeqEvent::ScrollbackErased,
+                // The title, put aside and brought back. Nobody keeps an
+                // icon's name here, so a place for that alone is an empty
+                // one, and bringing it back changes nothing.
+                b't' if is_title_stack(ps, self.csi_second_param) => {
+                    let (which, place) = (self.csi_second_param, self.csi_third_param);
+                    if ps == 22 {
+                        let title = (which != 1).then(|| self.title());
+                        self.titles.push(place, title);
+                    } else if let Some(title) = self.titles.pop(place).filter(|_| which != 1) {
+                        self.title = title;
+                    }
+                    return SeqEvent::None;
+                }
                 // `CSI T` is `SD` to xterm only with one parameter, and not
                 // 0: `CASE_TRACK_MOUSE` takes the rest for mouse highlight
                 // tracking (charproc.c 4030-4053), which acts only on the
@@ -3169,10 +3267,11 @@ impl SeqTracker {
                 // The window title is deliberately *not* cleared here. In
                 // xterm it is a window property rather than terminal state
                 // and RIS does not restore it; guessing either way would be
-                // the same error in the other direction. Same for the
-                // clipboard, the bell count and the link *log*, which are
-                // records of what the application emitted rather than state
-                // the terminal still holds.
+                // the same error in the other direction. Nor are the titles
+                // put aside, which xterm's `ReallyReset` leaves alone. Same
+                // for the clipboard, the bell count and the link *log*,
+                // which are records of what the application emitted rather
+                // than state the terminal still holds.
                 b'c' => {
                     self.cursor_style = None;
                     self.reset_charsets();
@@ -5496,6 +5595,8 @@ mod tests {
             (b"\x1b[?2026;1049l", SeqEvent::SyncEnd, false),
             (b"\x1b[?2026;47h", SeqEvent::SyncBegin, true),
             (b"\x1b[?47;2026l", SeqEvent::SyncEnd, false),
+            (b"\x1b[?2026;1047h", SeqEvent::SyncBegin, true),
+            (b"\x1b[?1047;2026l", SeqEvent::SyncEnd, false),
             // An End that closes no update is no edge.
             (
                 b"\x1b[?47;2026h\x1b[?2026l\x1b[?47;2026l",
@@ -6282,7 +6383,7 @@ mod tests {
                 printable(wire)
             );
         }
-        // Not reports: a resize and the title stack.
+        // Not reports: a resize, and a title put aside.
         for wire in [&b"\x1b[8;24;80t"[..], b"\x1b[22;0t"] {
             assert_eq!(queries_of(wire), Vec::<Query>::new(), "{}", printable(wire));
         }
@@ -6455,6 +6556,162 @@ mod tests {
         assert_eq!(&*t.title(), "kept");
         t.feed(b"\x1b]2;\x07"); // explicitly set empty: cleared
         assert_eq!(&*t.title(), "");
+    }
+
+    /// The title after `stream`, which is fed whole and in two reads, cut
+    /// at every place.
+    fn title_after(stream: &[u8]) -> String {
+        let whole = fed(stream).title();
+        for cut in 1..stream.len() {
+            let mut t = fed(&stream[..cut]);
+            t.feed(&stream[cut..]);
+            let shown = String::from_utf8_lossy(stream);
+            assert_eq!(t.title(), whole, "{shown:?} cut at {cut}");
+        }
+        whole.to_string()
+    }
+
+    /// The title a program gives back at its end is the one that was there
+    /// before it: what every curses program sends (`CSI 22 ; 0 ; 0 t`), what
+    /// vim does, and the short forms. Nothing was given back before, so the
+    /// title stayed the program's own.
+    #[test]
+    fn a_title_put_aside_comes_back() {
+        for (aside, back) in [
+            ("\x1b[22;0;0t", "\x1b[23;0;0t"),
+            ("\x1b[22;2t", "\x1b[23;2t"),
+            ("\x1b[22t", "\x1b[23t"),
+            ("\x1b[22;t", "\x1b[23;;t"),
+            ("\x1b[022;00t", "\x1b[23;0;0;7t"),
+            // vim puts the title aside, then the icon's name, and takes
+            // them off in that order, so the title is not on top.
+            ("\x1b[22;2t\x1b[22;1t", "\x1b[23;2t\x1b[23;1t"),
+        ] {
+            let program = format!("{aside}\x1b]0;its own\x07");
+            let stream = format!("\x1b]0;shell\x07{program}");
+            assert_eq!(title_after(stream.as_bytes()), "its own", "{aside:?}");
+            let stream = format!("{stream}{back}");
+            assert_eq!(title_after(stream.as_bytes()), "shell", "{back:?}");
+            // A terminal nobody gave a title has none, and gets that back.
+            let stream = format!("{program}{back}");
+            assert_eq!(title_after(stream.as_bytes()), "", "{back:?}");
+        }
+        // One program in another: each gives back what it found.
+        assert_eq!(
+            title_after(
+                b"\x1b]2;a\x07\x1b[22;0;0t\x1b]2;b\x07\x1b[22;0;0t\x1b]2;c\x07\
+                  \x1b[23;0;0t\x1b[22;0;0t\x1b]2;d\x07\x1b[23;0;0t"
+            ),
+            "b"
+        );
+    }
+
+    /// Bringing back what nobody put aside changes nothing, and neither do
+    /// the forms that are no such sequence: xterm takes none of them, or
+    /// keeps no title with it.
+    #[test]
+    fn a_title_stays_when_there_is_none_to_bring_back() {
+        for stream in [
+            "\x1b[23;0;0t",
+            "\x1b[22;0;0t\x1b]2;x\x07\x1b[23;1t\x1b[23;0;0t",
+            "\x1b[22;1t\x1b]2;x\x07\x1b[23;0;0t",
+            // What vim sends, the other way round: taking the icon's name
+            // off takes the title off with it.
+            "\x1b[22;1t\x1b[22;2t\x1b]2;x\x07\x1b[23;1t\x1b[23;2t",
+            "\x1b[22;3t\x1b]2;x\x07\x1b[23;0t",
+            "\x1b[22;0t\x1b]2;x\x07\x1b[23;3t",
+            "\x1b[22:0t\x1b]2;x\x07\x1b[23;0t",
+            "\x1b[22;0t\x1b]2;x\x07\x1b[23;0:0t",
+            "\x1b[?22;0t\x1b]2;x\x07\x1b[23;0t",
+            "\x1b[22;0 t\x1b]2;x\x07\x1b[23;0t",
+            "\x1b[22;0;0u\x1b]2;x\x07\x1b[23;0t",
+            // Cut short by a CAN, and by another sequence.
+            "\x1b[22;0;0\x18t\x1b]2;x\x07\x1b[23;0;0t",
+            "\x1b[22;0;0\x1b[mt\x1b]2;x\x07\x1b[23;0;0t",
+        ] {
+            let stream = format!("\x1b]2;kept\x07{stream}");
+            let expected = if stream.contains("]2;x") { "x" } else { "kept" };
+            assert_eq!(title_after(stream.as_bytes()), expected, "{stream:?}");
+        }
+    }
+
+    /// Ten places that go round, and a place that the program names, as in
+    /// xterm (misc.c 7970-8026).
+    #[test]
+    fn the_places_for_titles_are_xterms() {
+        // Eleven titles: the last has taken the place of the first, and the
+        // ten that are left come back from the top down.
+        let mut t = fed(b"");
+        for n in 1..=11 {
+            t.feed(format!("\x1b]2;{n}\x07\x1b[22;2t").as_bytes());
+        }
+        t.feed(b"\x1b]2;own\x07");
+        for n in (2..=11).rev() {
+            t.feed(b"\x1b[23;2t");
+            assert_eq!(&*t.title(), n.to_string());
+        }
+        for _ in 0..3 {
+            t.feed(b"\x1b[23;2t");
+            assert_eq!(&*t.title(), "2", "there is none left");
+        }
+        assert_eq!(t.titles.used, 0);
+
+        // A place by its number: the title stays there, and the places taken
+        // in turn are not moved on, so there is none on top. 13 is the third
+        // place again.
+        for (put, get) in [(3, 3), (3, 13), (13, 3), (10, 20)] {
+            let stream = format!("\x1b]2;named\x07\x1b[22;0;{put}t\x1b]2;own\x07\x1b[23;0t");
+            assert_eq!(title_after(stream.as_bytes()), "own", "{put}");
+            let stream = format!("{stream}\x1b[23;0;{get}t");
+            assert_eq!(title_after(stream.as_bytes()), "named", "{put} {get}");
+            let stream = format!("{stream}\x1b]2;again\x07\x1b[23;2;{get}t");
+            assert_eq!(title_after(stream.as_bytes()), "named", "{put} {get}");
+        }
+        // The places taken in turn have the same numbers, from 1, and 65535
+        // is the fifth. A larger number is 65535.
+        let five = (1..=5).map(|n| format!("\x1b]2;{n}\x07\x1b[22;2t"));
+        let five = five.collect::<String>() + "\x1b]2;own\x07";
+        for (get, title) in [(1, "1"), (2, "2"), (5, "5"), (65535, "5"), (99993, "5")] {
+            let stream = format!("{five}\x1b[23;2;{get}t");
+            assert_eq!(title_after(stream.as_bytes()), title, "{get}");
+        }
+        // Without a number of its own a sequence does not take the one from
+        // before: this title is on top, and gone once it is taken off.
+        let stream = b"\x1b]2;top\x07\x1b[1;2;3m\x1b[22;0t\x1b[1;2;3m\x1b[23;0t\
+                       \x1b]2;own\x07\x1b[1;2;3m\x1b[23;0t";
+        assert_eq!(title_after(stream), "own");
+        // A place without a title: the next one below that has one is meant,
+        // and below the first comes the tenth.
+        for (put, get) in [(1, 2), (2, 9), (9, 2), (10, 1), (3, 2)] {
+            let stream = format!("\x1b]2;named\x07\x1b[22;2;{put}t\x1b]2;own\x07\x1b[23;2;{get}t");
+            assert_eq!(title_after(stream.as_bytes()), "named", "{put} {get}");
+        }
+        let two = "\x1b]2;low\x07\x1b[22;2;2t\x1b]2;high\x07\x1b[22;2;5t\x1b]2;own\x07";
+        for (get, title) in [
+            (1, "high"),
+            (2, "low"),
+            (4, "low"),
+            (5, "high"),
+            (9, "high"),
+        ] {
+            let stream = format!("{two}\x1b[23;2;{get}t");
+            assert_eq!(title_after(stream.as_bytes()), title, "{get}");
+        }
+    }
+
+    /// The titles put aside outlive both resets, as the title does: xterm's
+    /// `ReallyReset` (charproc.c 14314-14519) touches neither. And each is as
+    /// long as a title can be.
+    #[test]
+    fn a_reset_keeps_the_titles_put_aside() {
+        for reset in ["\x1bc", "\x1b[!p"] {
+            let stream = format!("\x1b]2;shell\x07\x1b[22;0;0t\x1b]2;own\x07{reset}\x1b[23;0;0t");
+            assert_eq!(title_after(stream.as_bytes()), "shell", "{reset:?}");
+        }
+        let long = "x".repeat(OSC_CAPTURE_MAX + 100);
+        let mut t = fed(format!("\x1b]2;{long}\x07\x1b[22;0t\x1b]2;own\x07").as_bytes());
+        t.feed(b"\x1b[23;0t");
+        assert_eq!(t.title().len(), OSC_CAPTURE_MAX - 2);
     }
 
     #[test]

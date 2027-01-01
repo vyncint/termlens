@@ -4948,8 +4948,12 @@ impl Terminal {
     pub fn send(&mut self, key: impl Input + fmt::Debug) -> Result<()> {
         let what = format!("{key:?}");
         self.ensure_deliverable(&what)?;
-        let application_cursor = self.input_modes().application_cursor;
-        self.write_input(&key.encode_modal(application_cursor), &what)
+        let modes = self.input_modes();
+        let mut bytes = key.encode_modal(modes.application_cursor);
+        if modes.new_line {
+            bytes = crate::keys::in_new_line_mode(&bytes);
+        }
+        self.write_input(&bytes, &what)
     }
 
     /// Wait `delay`, then send one key — so this write and the previous one
@@ -9214,6 +9218,7 @@ mod tests {
                 mouse_encoding: MouseEncoding::Legacy,
                 bracketed_paste: false,
                 application_cursor: false,
+                new_line: false,
                 focus_events: false,
             }
         }

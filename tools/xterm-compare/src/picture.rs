@@ -20,12 +20,11 @@ pub(crate) enum Colour {
 }
 
 /// The attributes, each with the word a message uses for it.
-pub(crate) const ATTRIBUTES: [&str; 9] = [
+pub(crate) const ATTRIBUTES: [&str; 8] = [
     "bold",
     "dim",
     "italic",
     "underline",
-    "double-underline",
     "blink",
     "reverse",
     "conceal",

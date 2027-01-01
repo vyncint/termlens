@@ -47,6 +47,11 @@ shows, then those that only a run shows.
 | `s.contains("⚠ Low")` is false where the screen shows `⚠️ Low` | It is true. |
 | on Windows, `s.title()` is the path of the program until that sets a title | It is empty until then. A screen saved as SVG or JSON held the path: look at the difference, then accept the new one. |
 | the line number is cut out of the text of `Error::Parse` | `Error::Parse { line, .. }` has it, as an `Option<usize>`. |
+| `s.unsupported()` lists `^[[22;0;0t` and `^[[23;0;0t` after a curses program, such as `less` | They are not on the list, and `s.title()` is the title from before the program. |
+| `s.unsupported()` lists `^[[?7l` after a program such as `fzf` | It is not on the list. What such a program writes past the edge is cut off there, and does not go on in the next row. |
+| `s.unsupported()` lists `^[[s` and `^[[u`, `^[[?1048h` and `^[[?1048l`, or `^[[?1047h` and `^[[?1047l` | They are not on the list. The cursor goes back to where the program saved it, and the last two go to the alternate screen and back. |
+| `assert_eq!(s.unsupported(), ["^[[59m"]);` after a program made with `ratatui` | `assert!(s.unsupported().is_empty());` |
+| `s.unsupported()` lists `^[[?3;4l`, `^[[>4;0m`, `^[[<1u`, `^[]104` or another sequence that only switches off what was never on | They are not on the list. |
 
 ### Better, and not needed
 
