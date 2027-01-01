@@ -2847,10 +2847,8 @@ impl History {
     /// Each row is read whole, as wide as it was on the screen, and never
     /// again: a row a narrower screen later shows is not cut to fit it.
     fn extend<'a>(&mut self, rows: impl Iterator<Item = &'a crate::vt::Row>) {
-        let mut text = String::new();
         for row in rows {
-            text.clear();
-            row.write_contents(&mut text);
+            let text = row.contents();
             self.text
                 .push_back(restore_replacement(text.trim_end()).into());
             if let Some(cells) = &mut self.cells {

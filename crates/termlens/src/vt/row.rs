@@ -62,6 +62,29 @@ impl Row {
         self.cells.get_mut(usize::from(col))
     }
 
+    /// Draws characters one column wide each from `col` on, as far as which
+    /// the row has to reach.
+    pub fn draw_narrow(&mut self, col: u16, run: &[char], attrs: super::attrs::Attrs) {
+        let from = usize::from(col);
+        let to = from + run.len();
+        let cells = &mut *self.cells;
+        // The other halves of the wide characters that begin or end in the
+        // columns drawn over.
+        if let Some(before) = from.checked_sub(1).map(|at| &mut cells[at]) {
+            if before.is_wide() {
+                before.clear(*before.attrs());
+            }
+        }
+        if cells[to - 1].is_wide() {
+            if let Some(after) = cells.get_mut(to) {
+                after.set(' ', attrs);
+            }
+        }
+        for (cell, c) in cells[from..to].iter_mut().zip(run) {
+            cell.set_narrow(*c, attrs);
+        }
+    }
+
     /// Inserts empty cells without changing the size of the row.
     ///
     /// Cells at the end are dropped.
@@ -162,16 +185,13 @@ impl Row {
 
     /// Trims trailing blank cells from the row.
     pub fn trim(&mut self) {
-        let excess = self
-            .cells
-            .iter()
-            .rev()
-            .take_while(|c| **c == super::cell::Cell::DEFAULT)
-            .count();
-        let kept = self.cells.len() - excess;
+        let mut kept = self.cells.len();
+        while kept > 0 && self.cells[kept - 1].is_blank() {
+            kept -= 1;
+        }
+        self.trimmed = self.cells.len() - kept;
         self.cells.truncate(kept);
         self.cells.shrink_to_fit();
-        self.trimmed = excess;
     }
 
     /// How many cells the row had before it was trimmed.
@@ -210,22 +230,21 @@ impl Row {
         other.clear(*other.attrs());
     }
 
-    /// Appends the text of the row, up to its last drawn cell.
-    pub fn write_contents(&self, contents: &mut String) {
-        let mut blanks = 0;
-        let mut cells = self.cells.iter();
-        while let Some(cell) = cells.next() {
-            if cell.has_contents() {
-                contents.extend(std::iter::repeat_n(' ', blanks));
-                contents.push_str(cell.contents());
-                blanks = 0;
-            } else {
-                blanks += 1;
+    /// The text of the row, with a space for each blank cell.
+    pub fn contents(&self) -> String {
+        let cells = self.cells();
+        let mut text = Vec::with_capacity(cells.len());
+        let mut col = 0;
+        while col < cells.len() {
+            match cells[col].bytes() {
+                [] => text.push(b' '),
+                [byte] => text.push(*byte),
+                bytes => text.extend_from_slice(bytes),
             }
-            if cell.is_wide() {
-                cells.next();
-            }
+            col += if cells[col].is_wide() { 2 } else { 1 };
         }
+        // Each cell holds whole characters.
+        String::from_utf8(text).unwrap()
     }
 }
 

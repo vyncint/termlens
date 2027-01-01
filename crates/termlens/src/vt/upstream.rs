@@ -342,6 +342,7 @@ const CHARACTERS: &[&str] = &[
     "\u{fffd}",
     "\u{85}",
     "\u{2500}",
+    "\u{2500}\u{2500}\u{2500}\u{2510}x\u{2502}", // several of one column
     "\u{e01}\u{e47}",
     "\u{a0}",
     "\u{6f22}\u{5b57}\u{304b}\u{306a}",

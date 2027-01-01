@@ -44,6 +44,18 @@ impl Attrs {
         }
     }
 
+    /// Whether there is neither a color nor an attribute.
+    pub fn is_plain(&self) -> bool {
+        matches!(
+            self,
+            Self {
+                fgcolor: Color::Default,
+                bgcolor: Color::Default,
+                mode: 0,
+            }
+        )
+    }
+
     pub fn bold(&self) -> bool {
         self.mode & TEXT_MODE_BOLD != 0
     }
