@@ -10326,15 +10326,19 @@ mod tests {
     /// Windows' own console on Windows Server 2022 ends a row that it drew
     /// to the edge with an erase, and goes on with the next row. termlens
     /// took the erase as xterm does, which has the cursor on the last column
-    /// still: the row lost its last cell, and the next one began there
-    /// (#978). What a program writes itself is for a terminal like xterm,
-    /// and means what it does there.
+    /// still: the row lost its last cell, and the next one began there. And
+    /// that console erases in reverse where the program wrote spaces in
+    /// reverse. xterm erases in colours only, so the highlight ended with its
+    /// text (#978). What a program writes itself is for a terminal like
+    /// xterm, and means what it does there.
     #[test]
     fn an_erase_from_a_console_that_draws_is_not_xterm_s() {
         // As the console sends it, on a screen of 20 columns: the first row
         // is highlighted to the edge, and then the second one is.
         let drawn = "\x1b[7m> one               \x1b[K\x1b[27m  two               \x1b[K";
         let moved = "\x1b[1;1H  one               \x1b[K\x1b[7m> two               \x1b[K\x1b[27m";
+        // All but the last column of the first row, as the program wrote it.
+        let back = "\x1b[1;1H\x1b[7m> one\x1b[14X\x1b[27m";
         let title = "\x1b[m\x1b]0;C:\\Windows\\system32\\cmd.exe\x07\x1b[?25h";
         let styles = |screen: &Screen| {
             let styled = screen.with_styles().to_string();
@@ -10349,6 +10353,12 @@ mod tests {
         let (screen, ..) = through_a_console(true, &[own[0], own[1], moved.as_bytes()]);
         assert_eq!(screen.text(), "  one\n> two\n\n");
         assert_eq!(styles(&screen), "1: 0-19 reverse");
+        let (screen, ..) = through_a_console(true, &[own[0], own[1], back.as_bytes()]);
+        assert_eq!(screen.text(), "> one\n  two\n\n");
+        assert_eq!(styles(&screen), "0: 0-19 reverse");
+        let only_back = format!("{title}{back}");
+        let (screen, ..) = through_a_console(true, &[own[0], only_back.as_bytes()]);
+        assert_eq!(styles(&screen), "0: 0-18 reverse");
 
         // The same from a program, behind the console that passes it on and
         // with none in between.
@@ -10359,6 +10369,8 @@ mod tests {
             assert_eq!(screen.text(), "> one\n two\n\n");
             assert_eq!(styles(&screen), "0: 0-18 reverse");
         }
+        let (screen, ..) = through_a_console(true, &[b"\x1b[6n\x1b[c", back.as_bytes()]);
+        assert_eq!(styles(&screen), "0: 0-4 reverse");
     }
 
     /// A wait that runs out says so if the console never sent a byte, which

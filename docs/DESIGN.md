@@ -555,6 +555,11 @@ newer one all twenty-one on both. Windows 11 (build 26200) does what Server
 - **Rewritten but equivalent:** SGR split and reordered, OSC 2 as OSC 0, DEC
   Special Graphics already translated to UTF-8, a tab as `CUF`, an OSC 8
   link with an id of the console's own.
+- **Erased where the child wrote spaces**, with `CSI n X` and `CSI K`, and the
+  cells are to have the attributes in force. On Server 2022 that goes for
+  reverse and underline too, and a `CSI K` comes behind a row that is full.
+  xterm erases in colours only, and from the last column. So the emulator
+  leaves its two corrections for xterm out where a console draws.
 
 **What a console says for itself is kept apart from what the child says**
 (`console.rs`, #978). Both put questions to the terminal and do **not start
@@ -589,7 +594,6 @@ the child until they are answered**, so what comes first is the console's:
 - **Windows' own keeps the child's `?1004h` back on Server 2025** and asks for
   itself. So there `focus_events()` is true from the first byte whatever the
   child did, and it stays so: `focus_in` would refuse a child that did ask.
-
 - **The mouse of a program with crossterm is the console's word.** crossterm
   writes no mode on Windows. It sets `ENABLE_MOUSE_INPUT`, and the console
   turns that into `?1003;1006h`, except Windows' own on Server 2022. There

@@ -2361,8 +2361,10 @@ impl Emulator for Vt100Emulator {
                     // Windows' own console does not draw for xterm. On
                     // Windows Server 2022 it ends a row that it drew to the
                     // edge with `CSI K`, and the next character starts the
-                    // next row: nothing is left to erase, and the wrap stays
-                    // (#978). vt100 does just that.
+                    // next row: nothing is left to erase, and the wrap stays.
+                    // And it sends the spaces at the end of a highlight as
+                    // `CSI 43 X` in reverse, which are cells in reverse
+                    // (#978). vt100 does both by itself.
                     self.feed_staged(&bytes[fed..i]);
                     let erase = self.tracker.erase_written(byte);
                     let screen = self.parser.screen();
