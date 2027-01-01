@@ -8,7 +8,7 @@ it. Its licence, MIT, is in
 [`LICENSE`](https://github.com/vyncint/termlens/blob/main/crates/termlens/src/vt/LICENSE).
 The folder's first commit holds the files as crates.io serves them, not one
 byte changed.
-[DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md)
+[DESIGN.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/DESIGN.md)
 section 4 says why termlens carries a copy.
 
 ## What was changed

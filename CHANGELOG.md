@@ -160,6 +160,12 @@ shows what to write instead.
   rustdoc now says the predicate should depend on the frame alone, and that
   it can be asked about up to eight frames after the deadline, so it should
   be quick. (#990)
+- The skill for coding agents is a folder. An agent reads its `SKILL.md` for
+  every task, and that is a fifth of its former size. Seven pages in
+  `references/` are read when a task needs them: the cookbook, all messages,
+  all methods, faults to look for in a review, and more. Install it again with
+  the command in the README, because the one file alone is no longer enough.
+  (#1029)
 - The help of the `termlens` command is shorter, shows examples and fits a
   window of 80x24, where the main help had lines of 89 columns and `inspect
   --help` had 34 lines. The command's page is in a new order, with real
@@ -193,11 +199,21 @@ shows what to write instead.
 - A wait that runs out on Windows says so if the console itself never sent a
   byte. The program has then not started, and the empty screen is not your
   test's fault. (#978)
+- The README begins with a table of what one may want to do and where it is
+  described, and `docs/README.md` is an index of all documents. Every long
+  page begins with links to its sections. The pages on crates.io and docs.rs,
+  `termlens --help` and the agent skill link the documents of their own
+  release, where they linked the ones on `main`, which can describe something
+  that is not released yet. (#1031)
 - `docs/WHEN-A-TEST-FAILS.md` says for each message what happened and what to
   do. It also explains a saved screen part by part, helps with a test that
   fails only now and then, and lists which failures leave a file for the
   report. Tests provoke the failures and compare the messages with the page.
   (#1021)
+- `docs/SNAPSHOT-FORMAT.md` says what each line of a saved screen means, as text
+  and as JSON, what the two readers accept, and how the files of older versions
+  are read. A test holds each of its rules to what termlens does. The reasons
+  behind them stay in `docs/DESIGN.md`. (#1033)
 - The README and the start page on docs.rs begin with a picture of a program
   and five lines of a test. The README also explains its first saved screen
   part by part, and shows a failed test as two pictures. termlens draws them

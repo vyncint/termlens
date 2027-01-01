@@ -108,7 +108,7 @@ jobs:
       # So is every other markdown file: the command's README is a crates.io
       # page too, and was not given to the gate (#947). The link selftest
       # fails when a file is missing here.
-      - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md
+      - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md skills/*/references/*.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md
       # What the README tells a new user to do, on this system too (#1017);
       # `skill` has the Linux run and the gate's selftest.
       - run: .github/scripts/check-quick-start.sh
@@ -304,10 +304,14 @@ jobs:
       # misspelled org repository and a deleted in-repo target are both
       # asserted to go red, so today's green run means something.
       - run: tools/link-gate-selftest/run.sh
-      # …and the same for the report-action pin gate (#386): a stale ref, a
-      # listed file that lost its ref, and one stale ref among two are all
-      # asserted to go red.
-      - run: tools/report-pin-gate-selftest/run.sh
+      # …and the same for the copies of the version (#386, #1031): an old copy,
+      # a listed file that lost its copy, one old copy among two, and the
+      # address of a page on `main` are all asserted to go red.
+      - run: tools/version-selftest/run.sh
+      # …and for the contents of the documents (#1031): a page that the index
+      # leaves out, and a link to a heading that is gone.
+      - run: tools/contents-gate-selftest/run.sh
+      - run: tools/candidate-gate-selftest/run.sh
       # …and the AI-attribution gate (#470): proves each pattern and failure
       # mode goes red before trusting it in commit-policy.yml.
       - run: tools/attribution-gate-selftest/run.sh
@@ -490,12 +494,19 @@ jobs:
       # header and docs/STABILITY.md, in the same words (#328, #334). Three
       # copies of one promise drift; this is the check that stops it.
       - run: .github/scripts/check-candidate-statement.sh
-      # The `report` action's tag is pinned in three hand-maintained files
-      # and the workspace version is a fourth copy of the same number; two
-      # releases bumped two of the three and missed the action's own README
-      # (#386). This is the check that keeps the four in step, and the version
-      # of the command that the action installs (#1010).
-      - run: .github/scripts/check-report-pin.sh
+      # The version is repeated wherever somebody copies a line, and two
+      # releases in a row missed a copy (#386). It also stands in the addresses
+      # of the published texts, which name the documents of their own release
+      # (#1031). Whether that release has a page is asked of its tag, so the
+      # tag is fetched; a release that is being prepared has none yet.
+      - name: Fetch the tag of this version
+        run: |
+          tag="refs/tags/v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          git fetch --quiet --depth=1 origin "$tag:$tag" || echo "$tag: not released yet"
+      - run: tools/version.sh --check
+      # Every page is in the index, a long one begins with its contents, and a
+      # link to a heading leads to one (#1031).
+      - run: .github/scripts/check-contents.sh
       # A published crate that ships its tests ships tests that cannot pass
       # outside the workspace: the library's build fixture binaries, and the
       # CLI's corpus test reads a sibling crate's directory (#385, #519).
@@ -560,8 +571,8 @@ jobs:
             audit
           }
 
-  # The skill for coding agents (skills/termlens/SKILL.md) is what an agent
-  # copies from, so a recipe that no longer compiles teaches the wrong API to
+  # The skill for coding agents (skills/termlens) is what an agent copies
+  # from, so a recipe that no longer compiles teaches the wrong API to
   # everyone who installed it. Every Rust block in it is compiled against the
   # crate in this checkout, inside a consumer that owns a `myapp` binary.
   # README.md's blocks are compiled too, fragments inside a function, since
@@ -577,6 +588,10 @@ jobs:
         with:
           toolchain: stable
       - run: .github/scripts/check-skill-snippets.sh
+      # Four of its pages are copies of pages for people, and the one that is
+      # read for every task has to stay short (#1029).
+      - run: tools/skill-selftest/run.sh
+      - run: tools/skill.sh --check
       # The Quick start is the first thing anybody does with termlens, and it
       # named no file for its test and did not say that the first run is red
       # (#1017). So it is followed as written, from an empty folder; on macOS

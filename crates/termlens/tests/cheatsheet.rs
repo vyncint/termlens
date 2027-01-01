@@ -35,11 +35,16 @@ fn refused(key: impl FnOnce() -> Vec<u8> + UnwindSafe) {
 fn cheatsheet_doc_and_links_exist() {
     let readme = read("README.md");
     let skill = read("skills/termlens/SKILL.md");
-    // The address in full: crates.io shows the README, and the skill is
-    // installed as a single file, so a path would lead nowhere from either.
-    let address = "(https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md)";
+    // The address in full: crates.io shows the README, where a path would lead
+    // nowhere. Which release it names is for `tools/version.sh` to say. The
+    // skill has a copy, which `tools/skill.sh` makes.
     assert!(
-        readme.contains(address),
+        readme
+            .split("(https://github.com/vyncint/termlens/blob/")
+            .any(|address| address
+                .split(')')
+                .next()
+                .is_some_and(|rest| rest.ends_with("/docs/CHEATSHEET.md"))),
         "README.md should link docs/CHEATSHEET.md"
     );
     assert!(
@@ -47,8 +52,8 @@ fn cheatsheet_doc_and_links_exist() {
         "README.md should state that 1,000 scrollback rows is a default"
     );
     assert!(
-        skill.contains(address),
-        "skills/termlens/SKILL.md should link docs/CHEATSHEET.md"
+        skill.contains("(references/cheatsheet.md)"),
+        "skills/termlens/SKILL.md should link its copy of docs/CHEATSHEET.md"
     );
 }
 

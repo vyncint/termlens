@@ -786,7 +786,8 @@ mod json {
         );
     }
 
-    /// DESIGN §3 fixes the eight style booleans to SGR order (#381), and
+    /// `docs/SNAPSHOT-FORMAT.md` fixes the eight style booleans to SGR order
+    /// (#381), and
     /// serde emits a struct's fields in declaration order — so the two
     /// agree only as long as `Style` declares them that way. Blink is
     /// SGR 5, reverse SGR 7; they were one declaration apart the wrong way,

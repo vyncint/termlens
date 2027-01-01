@@ -70,6 +70,27 @@ fn no_recipe_is_left_out() {
     assert_eq!(files, shown);
 }
 
+/// The tests on the skill's own pages are files that run here as well.
+#[test]
+fn the_tests_of_the_skill_run_here_too() {
+    for (path, heading, file) in [
+        ("SKILL.md", "## The usual shape of a test", "usual"),
+        (
+            "references/api.md",
+            "## A complete test with many of them",
+            "screen",
+        ),
+    ] {
+        let path = format!("skills/termlens/{path}");
+        let file = format!("fixtures/cookbook/tests/skill/{file}.rs");
+        assert_eq!(
+            page::blocks(&path, heading, "rust"),
+            [page::read(&file)],
+            "{path}, {heading}: not what is in {file}"
+        );
+    }
+}
+
 /// The one screen that the page shows under `heading`, without what is
 /// blank at its end.
 #[track_caller]
@@ -211,10 +232,22 @@ fn the_failure_on_the_page_about_failures() -> termlens::Result<()> {
 #[test]
 fn the_saved_screen_on_the_page_about_failures() {
     let explained = &page::blocks(FAILURES, "## How to read a saved screen", "text")[0];
-    let without_notes: Vec<&str> = explained
-        .lines()
-        .map(|line| line.split('\u{2190}').next().unwrap_or_default().trim_end())
-        .collect();
-    assert_ne!(without_notes.join("\n"), explained.trim_end(), "no notes");
-    assert_eq!(without_notes.join("\n"), shown(RECIPES[4].0));
+    assert_eq!(page::without_notes(explained), shown(RECIPES[4].0));
+}
+
+/// The screen that the page about the format explains. Whether that page is
+/// right about it is for `crates/termlens/tests/snapshot_format.rs` to say.
+#[test]
+fn the_saved_screen_on_the_page_about_the_format() -> termlens::Result<()> {
+    let mut t = termlens::bin!("myapp", size(30, 6))?;
+    t.wait_until(|s| s.contains("> Buy milk") && s.contains("q quit"))?;
+    t.send(Key::Char('a'))?;
+    t.send_str("Bread")?;
+    let typed = t.wait_until(|s| s.contains("New task: Bread"))?;
+    let explained = &page::blocks("docs/SNAPSHOT-FORMAT.md", "## The text format", "text")[0];
+    assert_eq!(
+        page::without_notes(explained),
+        typed.with_styles().to_string().trim_end()
+    );
+    Ok(())
 }

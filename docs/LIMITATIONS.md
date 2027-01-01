@@ -7,6 +7,16 @@ the decisions behind two of these; `docs/DESIGN.md` has the mechanics. An
 entry here is a documented boundary, not a bug; a change to one is a
 CHANGELOG entry.
 
+On this page:
+[What a failed test can disclose](#what-a-failed-test-can-disclose) ·
+[Grid and geometry](#grid-and-geometry) · [Scrollback](#scrollback) ·
+[Character sets, modes and tab stops](#character-sets-modes-and-tab-stops) ·
+[Waits, frames and queries](#waits-frames-and-queries) ·
+[Graphics and hyperlinks](#graphics-and-hyperlinks) ·
+[Out-of-band state and styles](#out-of-band-state-and-styles) ·
+[The terminal input queue](#the-terminal-input-queue) · [Windows](#windows) ·
+[Process lifetime and Unicode](#process-lifetime-and-unicode)
+
 ## What a failed test can disclose
 
 SGR 8 sets `cell.style().conceal` and leaves the characters in the grid.

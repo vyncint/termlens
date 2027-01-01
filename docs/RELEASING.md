@@ -2,6 +2,13 @@
 
 One page, copy-pasteable. Maintainers only.
 
+On this page:
+[Prerequisites (already satisfied)](#prerequisites-already-satisfied) ·
+[The stability candidate, and what may break](#the-stability-candidate-and-what-may-break) ·
+[Before a 1.0 tag](#before-a-10-tag) · [Cutting vX.Y.Z](#cutting-vxyz) ·
+[Bootstrapping a brand-new crate](#bootstrapping-a-brand-new-crate) ·
+[If something fails mid-release](#if-something-fails-mid-release)
+
 ## Prerequisites (already satisfied)
 
 - Publishing auth is **crates.io Trusted Publishing**, configured **per
@@ -92,23 +99,15 @@ gh run watch                                  # ubuntu, macos, windows with each
 #     CHANGELOG (#1006).
 tools/speed/run.sh PREV . && tools/speed/run.sh --release PREV .
 
-# 1. Bump the version (workspace.package.version in root Cargo.toml), and
-#    the same number in crates/termlens-cli/Cargo.toml's `termlens = { version
-#    = … }` — a path dependency publishes by its version. The `report@vX.Y.Z`
-#    action pin lives in three hand-maintained files, and releases bumped two
-#    of the three twice before the gate that catches it existed (#386);
-#    `check-report-pin.sh` fails whenever one disagrees with this number,
-#    and so it does for the version of the command that the action installs,
-#    the default of `cli-version` in its action.yml. The same gate holds
-#    `conpty@vX.Y.Z`, pinned in the README, the skill and that action's page.
-#    Two more copies of the version have no gate: SKILL.md's "Written
-#    against **termlens X.Y.Z**" line, and the bug report form's version
-#    placeholder, which still said 0.5.0 through eleven later releases,
-#    0.6.0 to 0.11.1, until #432 caught it.
-$EDITOR Cargo.toml crates/termlens-cli/Cargo.toml
-$EDITOR README.md .github/actions/{report,conpty}/README.md skills/termlens/SKILL.md
-$EDITOR .github/actions/report/action.yml     # default: "X.Y.Z" under cli-version
-$EDITOR .github/ISSUE_TEMPLATE/bug_report.yml # placeholder: "X.Y.Z (or git SHA)"
+# 1. Set the version. The tool puts the number everywhere a reader copies it:
+#    the manifests, the `report` action and the command it installs, the
+#    agent skill, the README, the form for a bug report. It also turns the
+#    addresses in the published texts to this release, the ones of new pages
+#    on `main` included. CI runs its check, `tools/version.sh --check`, on
+#    every pull request. At the end it lists the lines that still say the old
+#    number: read them. The argument of check-semver.sh has to stay, because
+#    it names the last release, and that is still the old one.
+tools/version.sh X.Y.Z
 cargo check --workspace                       # refreshes Cargo.lock
 
 # 2. Move the CHANGELOG section. A `- **Breaking:**` bullet moves with it,

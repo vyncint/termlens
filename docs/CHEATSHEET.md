@@ -39,8 +39,8 @@ for the names in ratatui and crossterm).
 
 ## Colours in a saved screen
 
-A saved screen writes a colour as its number: `fg=6` is cyan text, `bg=1` a
-red background.
+A [saved screen](SNAPSHOT-FORMAT.md) writes a colour as its number: `fg=6` is
+cyan text, `bg=1` a red background.
 
 | Number | Colour | in ratatui | in crossterm | | Number | Colour | in ratatui | in crossterm |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |

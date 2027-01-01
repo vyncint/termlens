@@ -26,7 +26,7 @@ wrote it. This action puts it on PATH, and termlens uses it from then on.
 Put it before the step that runs the tests:
 
 ```yaml
-- uses: vyncint/termlens/.github/actions/conpty@v0.12.0
+- uses: vyncint/termlens/.github/actions/conpty@main
 ```
 
 On Linux and macOS the step does nothing and says so. It can stay in a matrix
@@ -53,7 +53,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: vyncint/termlens/.github/actions/conpty@v0.12.0
+      - uses: vyncint/termlens/.github/actions/conpty@main
       - run: cargo test
 ```
 
@@ -90,10 +90,10 @@ On a PC with an ARM processor, take `win-arm64` and `arm64` in place of
 | Which Windows does it run on? | Windows 10 version 1809 or later and Windows Server 2019 or later, on x64 and arm64 |
 | Who makes it, and under which licence? | Microsoft, from the source of Windows Terminal, under the MIT licence |
 | What about a PC without it? | Tests that need it fail there. Follow the section above once on that PC |
-| What does "the Windows console has sent nothing at all" mean? | The console never started, and so neither did the program. That is a [known fault](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md#windows) on a very busy machine. Run the test again |
+| What does "the Windows console has sent nothing at all" mean? | The console never started, and so neither did the program. That is a [known fault](../../../docs/LIMITATIONS.md#windows) on a very busy machine. Run the test again |
 | Does termlens download anything by itself? | No. Neither the crate nor the command contains the files or fetches them |
 | How do I know it is the right file? | The action holds the package's SHA-256 and stops if the download differs |
-| Will my snapshots differ? | A screen's text and colours should not. What can differ is what Windows' own console changes or swallows, such as modes and the title |
+| Will my snapshots differ? | A screen's text and colours should not. What can differ is what Windows' own console swallows, such as the mouse modes in a screen saved as JSON |
 
 ## Details
 

@@ -1,8 +1,8 @@
 # Saved-screen compatibility corpus
 
 Files written by **published** releases of termlens, in the two formats a
-saved screen takes — the snapshot text format of `docs/DESIGN.md` §3 and
-the JSON the `serde` feature writes — and the test that holds every later
+saved screen takes — the text of `docs/SNAPSHOT-FORMAT.md` and the JSON
+that the `serde` feature writes — and the test that holds every later
 release to reading them (`tests/compat.rs`).
 
 **The rule: a file in here is never edited. A new version adds a
@@ -61,7 +61,7 @@ resolving vt100 0.16), and `tests/compat.rs` names them in `EXTRA_SHAPES`:
 | file | what it pins |
 | --- | --- |
 | `0.11.1/pending-wrap-visible` | `printf '\r\nabcdef'` on 6x2: the visible cursor at `1,6`, one past the last column, in the text header. It reads clamped onto `1,5`, as the JSON reader clamps it |
-| `0.11.6/stranded-wide` | `printf 'abcd東xy\r\nABC東'` on 8x3, then `resize(5, 3)`: `東` left wide in the last column with no continuation cell (DESIGN §3's truncation case). It reads as that cell and renders back byte for byte |
+| `0.11.6/stranded-wide` | `printf 'abcd東xy\r\nABC東'` on 8x3, then `resize(5, 3)`: `東` left wide in the last column with no continuation cell (a row that a resize cut). It reads as that cell and renders back byte for byte |
 | `0.11.6/stranded-wide-redrawn` | `printf 'abcd東xyz'` on 8x2, `resize(5, 2)`, `resize(8, 2)`, then `printf '\033[1;6HZyw'`: the stranded `東` left before `Zyw`, which fills the row to the edge (#683). It reads with `東` as the one-column cell its JSON twin has, and renders back byte for byte |
 | `0.11.6/notleftmost-styled` | `printf '東\033[31mabc\033[0m東x'` on 8x2, `resize(6, 2)`, `resize(8, 2)`, then `printf '\033[1;7HZy\033[1;5H'`: the row's *second* `東` stranded before `Zy`, a red span on `abc` and the cursor on the `c`. Until #782 the reader stranded the first `東`, in column 0, and read the cells, the span and the cursor a column left of the twin; it reads as its JSON twin, and renders back byte for byte |
 
@@ -71,7 +71,7 @@ picture, and the extra shapes are held to showing one:
 as the two above. It is `printf '⚠️\033[31mERR\033[0m ok'` on 10x2:
 0.11.6 drew the emoji one column wide, which its JSON twin records; the
 text is the same bytes in either layout, and the reader takes it two
-columns wide because the row has room (DESIGN §3, rule 4; #723). Its own
+columns wide because the row has room (#723). Its own
 two tests in `tests/compat.rs` (`VS16_BEFORE_0_11_7`) pin that reading: the text
 renders back byte for byte, every cell after the emoji sits a column
 right, the `styles:` span and the cursor keep their columns, and the
