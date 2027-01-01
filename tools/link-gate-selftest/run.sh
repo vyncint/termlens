@@ -23,6 +23,9 @@
 #   contributing-reference-missing/  a reference definition to a missing file
 #   contributing-tree-missing/  a `…/tree/main/<path>` URL to a missing
 #                            directory, whose path the gate did not check
+#   contributing-tag-missing/, contributing-picture-missing/  the address of a
+#                            missing page in a release, and of a missing picture
+#                            as the raw file (#1031)
 #   contributing-html-missing/  an HTML `src` to a missing file
 #   contributing-html-single-href/, contributing-html-single-src/  the same in
 #                            single quotes, which the gate never read (#859)
@@ -31,6 +34,7 @@
 #   action-readme-good/, action-readme-missing/  the report action's README,
 #                            which is read on GitHub alone: a relative link
 #                            from its own directory, and a missing one
+#   docs-index-good/         the index of docs/, which is read there too
 #
 # The first and the last assertions are the ones that keep the gate honest: a
 # fixture that must pass, and the repository's own files, which must still
@@ -78,6 +82,8 @@ expect "PULL_REQUEST_TEMPLATE.md: a relative target fails (#369)" nonzero pr-tem
 expect "README.md: a relative reference definition fails (#657)" nonzero readme-reference-relative/README.md
 expect "CONTRIBUTING.md: a reference to a missing target fails" nonzero contributing-reference-missing/CONTRIBUTING.md
 expect "CONTRIBUTING.md: a tree/main/ URL to a missing path fails" nonzero contributing-tree-missing/CONTRIBUTING.md
+expect "CONTRIBUTING.md: a missing page in a release fails (#1031)" nonzero contributing-tag-missing/CONTRIBUTING.md
+expect "CONTRIBUTING.md: a missing picture, as the raw file, fails" nonzero contributing-picture-missing/CONTRIBUTING.md
 expect "CONTRIBUTING.md: an HTML src to a missing target fails" nonzero contributing-html-missing/CONTRIBUTING.md
 expect "CONTRIBUTING.md: a single-quoted href to a missing target fails" nonzero contributing-html-single-href/CONTRIBUTING.md
 expect "CONTRIBUTING.md: a single-quoted src to a missing target fails" nonzero contributing-html-single-src/CONTRIBUTING.md
@@ -85,6 +91,7 @@ expect "README.md: the message names the library's directory" "crates/termlens/,
 expect "crates/termlens-cli/README.md: a relative target fails (#947)" "crates/termlens-cli/," cli-readme-relative/crates/termlens-cli/README.md
 expect "the action's README: relative links resolve from the file" zero action-readme-good/.github/actions/report/README.md
 expect "the action's README: a missing target fails" "../gone.md" action-readme-missing/.github/actions/report/README.md
+expect "docs/README.md: relative links resolve from the file" zero docs-index-good/docs/README.md
 
 # The files CI gives the gate, as its shell expands them at the root.
 args="$(sed -n 's/^ *- run: \.github\/scripts\/check-readme-links\.sh //p' "$root/.github/workflows/ci.yml")"
@@ -104,6 +111,6 @@ expect "this repository's own files pass" zero "${own[@]}"
 
 rm -f out.log
 if [ "$status" -eq 0 ]; then
-  echo "link gate selftest: 19 expectation(s), the gate fails when it should"
+  echo "link gate selftest: 22 expectation(s), the gate fails when it should"
 fi
 exit "$status"

@@ -25,8 +25,8 @@
 #   `../CONTRIBUTING.md` from `/vyncint/termlens/pull/351` is a 404 in every
 #   pull request that uses the template (#369). So it gets the absolute-only
 #   rule too, for a different URL than the README's.
-# * The report action's README is read on GitHub alone, in its own directory,
-#   and may use relative links like any other file.
+# * The READMEs of the actions and of `docs/` are read on GitHub alone, in
+#   their own directory, and may use relative links like any other file.
 #
 # So each file gets the rule that generalises -- an in-repo target names a path
 # that is really here -- and only the packaged ones and the template get the
@@ -49,11 +49,17 @@
 # Reading only the inline form let both through, and a `…/tree/main/<path>`
 # URL had only its repository checked, never the path (#657).
 #
+# The published pages link the documents of their own release, so an address
+# can name a tag in the place of `main` (#1031). Its path is checked like any
+# other. Which release an address has to name is for `tools/version.sh` to say,
+# and whether a `#heading` is there for `check-contents.sh`.
+#
 # Usage: check-readme-links.sh [file ...]   (default: README.md)
 set -euo pipefail
 
 base="https://github.com/vyncint/termlens/blob/main/"
-tree="https://github.com/vyncint/termlens/tree/main/"
+# An address of a file here, whatever it names: `main`, or a release.
+ours='^https://(github\.com/vyncint/termlens/(blob|tree)|raw\.githubusercontent\.com/vyncint/termlens)/[^/]+/'
 
 # The repositories a document here has any business linking: the four projects
 # CONTRIBUTING.md names as sharing one contributor pattern, oxidelake and
@@ -111,7 +117,7 @@ for file in "${files[@]}"; do
   absolute_only=no
   crate=
   case "${dir#"$root"}/${file##*/}" in
-    */.github/actions/*/README.md) ;;
+    */.github/actions/*/README.md | */docs/README.md) ;;
     */crates/*/README.md)
       absolute_only=yes
       crate="crates/${dir##*/crates/}/" ;;
@@ -130,17 +136,17 @@ for file in "${files[@]}"; do
       '' | '#'* | mailto:* | '…')
         ;;
       http://* | https://*)
+        if [[ "$link" =~ $ours ]]; then
+          path=${link#"${BASH_REMATCH[0]}"}
+          path=${path%%#*}
+          path=${path%%\?*}
+          if [ ! -e "$root/$path" ]; then
+            echo "$file LINK: \"$path\" is linked but not in the repository" >&2
+            status=1
+          fi
+          continue
+        fi
         case "$link" in
-          "$base"* | "$tree"*)
-            path=${link#"$base"}
-            path=${path#"$tree"}
-            path=${path%%#*}
-            path=${path%%\?*}
-            if [ ! -e "$root/$path" ]; then
-              echo "$file LINK: \"$path\" is linked but not in the repository" >&2
-              status=1
-            fi
-            ;;
           */github.com/vyncint/*)
             rest=${link#*github.com/vyncint/}
             repo=${rest%%[/?#]*}

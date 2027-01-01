@@ -3,7 +3,7 @@
 //! screens cell by cell, `render` turns one into SVG, HTML, ANSI, the text
 //! format or JSON.
 //!
-//! A saved screen is the snapshot text format of `docs/DESIGN.md` §3 — an
+//! A saved screen is the text format of `docs/SNAPSHOT-FORMAT.md` — an
 //! insta `.snap` with or without its header, the block a wait error prints,
 //! a `TERMLENS_ARTIFACT_DIR` file — or the JSON the crate's `serde` feature
 //! writes. `Screen::parse` reads the first back; this binary only decides
@@ -54,7 +54,7 @@ Exit code: 0 done, 2 termlens could not do it, 1 `diff` found a difference, or
 a text that `inspect` waited for never came.
 
 All options: termlens inspect --help (or diff, or render)
-Guide: https://github.com/vyncint/termlens/tree/main/crates/termlens-cli";
+Guide: https://github.com/vyncint/termlens/tree/v0.11.16/crates/termlens-cli";
 
 const INSPECT_USAGE: &str = "\
 Runs a program, waits until it has drawn its screen, and prints that screen.
@@ -268,7 +268,8 @@ fn main() -> ExitCode {
 ///
 /// The two decorations this skips are the two termlens itself writes
 /// around a screen, and `Screen::parse` accepts neither — the library
-/// reads the format, the tool knows its own wrappers (`docs/DESIGN.md` §3).
+/// reads the format, the tool knows its own wrappers
+/// (`docs/SNAPSHOT-FORMAT.md`, "What can stand around it").
 ///
 /// `-` is standard input, the universal convention (#317): a saved screen
 /// most often arrives on a pipe, out of a CI log or from the tool that made
