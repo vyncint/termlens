@@ -464,6 +464,8 @@ child's files, and only a session's leader gets a controlling terminal by
 opening one. The child would have no controlling terminal: no Ctrl-C, and no
 hang-up when the terminal closes. (From the source of its kernel,
 `exec_handle_file_actions` and `setsid_internal` in `kern_exec.c`.)
+`tests/posix_spawn.rs` shows what a program gets from it on either system, and
+fails on macOS the day that changes.
 
 The slave is opened by name (`tty_name`, `O_NOCTTY`), because portable-pty
 does not expose its own handle. Three cases still go to portable-pty
