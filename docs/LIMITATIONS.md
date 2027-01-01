@@ -594,6 +594,14 @@ fresh random token for each run.
   machine, and DEC 2026 updates do not help, as ConPTY ends each before
   what was drawn in it. Two pictures in turn faster than conhost draws can
   settle: it shows either, by chance the same for a while.
+- **On a busy Windows machine a console may never start.** This is a known
+  fault of Microsoft's newer one
+  ([reported](https://redirect.github.com/microsoft/terminal/issues/20970),
+  still open): when hundreds start under heavy load, a few never send a
+  byte. The program does not start then, and a wait runs out on an empty
+  screen. termlens cannot prevent it, but the error says "the Windows console
+  has sent nothing at all". Run the test again, and fewer at a time if it
+  comes back.
 - **`termlens inspect` on Windows learns of an exit from the reap, not the
   terminal.** ConPTY never reports the terminal closing, so a program that
   has just exited ends inspect's wait by the silence window rather than an

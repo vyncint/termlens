@@ -2587,6 +2587,20 @@ impl EmuState {
         }
     }
 
+    /// Said where not one byte has come from a Windows console. Each asks the
+    /// terminal something before it starts the program, so the empty screen
+    /// is no doing of the program or the test (#978).
+    fn silent_console_note(&self) -> &'static str {
+        let heard = self.bytes_taken.load(Ordering::SeqCst) > 0;
+        if heard || self.console.kind() == Kind::Nothing {
+            return "";
+        }
+        " — note: the Windows console has sent nothing at all, not even the \
+         question it asks before it starts a program, so the program has most \
+         likely not started. This is a fault of the console that shows when \
+         many start at once: run the test again"
+    }
+
     /// One-line diagnosis when a query went unanswered, appended to every
     /// wait's error — a probing app blocked on a reply is otherwise
     /// indistinguishable from a hung one.
@@ -2607,7 +2621,7 @@ impl EmuState {
     fn query_note(&self) -> String {
         let backlog = self.backlog_note();
         if self.unanswered.is_empty() {
-            return backlog;
+            return format!("{}{backlog}", self.silent_console_note());
         }
         let mut blocking: Vec<&str> = Vec::new();
         let mut moved_past: Vec<&str> = Vec::new();
@@ -9385,6 +9399,22 @@ mod tests {
             assert_eq!(note, "", "respond: {respond}");
             assert_eq!(screen.title(), "");
         }
+    }
+
+    /// A wait that runs out says so if the console never sent a byte, which
+    /// nothing else tells from a program that draws nothing. Not once it has
+    /// said anything, and not on Unix, where such a program is silent (#978).
+    #[test]
+    fn a_console_that_never_sent_a_byte_is_named() {
+        let (_, _, note) = through_a_console(true, &[]);
+        assert!(
+            note.contains("the Windows console has sent nothing"),
+            "{note}"
+        );
+        let (_, _, note) = through_a_console(true, &[b"\x1b[6n"]);
+        assert_eq!(note, "");
+        #[cfg(not(windows))]
+        assert_eq!(kitty_responder().query_note(), "");
     }
 
     /// The program's own question is answered or not as the test chose, and

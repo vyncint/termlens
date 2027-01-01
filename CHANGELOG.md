@@ -69,6 +69,9 @@ reads that marker.
   `uses: vyncint/termlens/.github/actions/conpty@v0.12.0`. [The action's
   page](https://github.com/vyncint/termlens/blob/main/.github/actions/conpty/README.md)
   has a whole workflow and the same for your own PC. (#978)
+- A wait that runs out on Windows says so if the console itself never sent a
+  byte. The program has then not started, and the empty screen is not your
+  test's fault. (#978)
 - `termlens inspect` reaches a screen behind a key: `--wait TEXT`, `--press KEY`
   and `--type TEXT` are done in the order in which they are written, and then
   the screen is printed. If the text does not come or a key cannot be sent, the
