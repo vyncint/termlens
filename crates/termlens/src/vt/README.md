@@ -5,10 +5,10 @@ terminal program writes and keeps the screen it draws. Jesse Luehrs wrote it.
 
 This folder holds the source of its version 0.18.1, and termlens is built with
 it. Its licence, MIT, is in
-[`LICENSE`](https://github.com/vyncint/termlens/blob/main/crates/termlens/src/vt/LICENSE).
+[`LICENSE`](https://github.com/vyncint/termlens/blob/v0.12.0/crates/termlens/src/vt/LICENSE).
 The folder's first commit holds the files as crates.io serves them, not one
 byte changed.
-[DESIGN.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/DESIGN.md)
+[DESIGN.md](https://github.com/vyncint/termlens/blob/v0.12.0/docs/DESIGN.md)
 says why termlens carries a copy, under "The emulator".
 
 ## What was changed

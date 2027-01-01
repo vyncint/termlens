@@ -17,6 +17,8 @@ reads that marker.
 
 ## [Unreleased]
 
+## [0.12.0] - 2027-01-01
+
 ### In short
 
 **New:** on Windows, tests have complete frames and pictures, with Microsoft's
@@ -5428,7 +5430,8 @@ in the worst of them — hung itself.
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 [`Unsupported`]: https://docs.rs/termlens/0.11.0/termlens/struct.Unsupported.html
 
-[Unreleased]: https://github.com/vyncint/termlens/compare/v0.11.16...HEAD
+[Unreleased]: https://github.com/vyncint/termlens/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/vyncint/termlens/compare/v0.11.16...v0.12.0
 [0.11.16]: https://github.com/vyncint/termlens/compare/v0.11.15...v0.11.16
 [0.11.15]: https://github.com/vyncint/termlens/compare/v0.11.12...v0.11.15
 [0.11.12]: https://github.com/vyncint/termlens/compare/v0.11.11...v0.11.12

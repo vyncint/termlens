@@ -1,7 +1,7 @@
 //! Tests for programs that run in a terminal: full-screen apps, prompts, command line
 //! tools.
 //!
-//! <img src="https://raw.githubusercontent.com/vyncint/termlens/main/docs/images/myapp.svg" width="478" alt="A terminal with a list of three tasks. The first one, Buy milk, is highlighted. The line below the list names the keys.">
+//! <img src="https://raw.githubusercontent.com/vyncint/termlens/v0.12.0/docs/images/myapp.svg" width="478" alt="A terminal with a list of three tasks. The first one, Buy milk, is highlighted. The line below the list names the keys.">
 //!
 //! termlens starts your program in a real terminal that nobody sees. The test presses
 //! keys, waits for what should come, and looks at the screen as a user would.
@@ -68,13 +68,13 @@
 //!
 //! # Documents
 //!
-//! - [Cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md): eleven complete
+//! - [Cookbook](https://github.com/vyncint/termlens/blob/v0.12.0/docs/COOKBOOK.md): eleven complete
 //!   tests to copy.
-//! - [When a test fails](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md):
+//! - [When a test fails](https://github.com/vyncint/termlens/blob/v0.12.0/docs/WHEN-A-TEST-FAILS.md):
 //!   every message, what it means and what to do.
-//! - [Cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md): keys,
+//! - [Cheat sheet](https://github.com/vyncint/termlens/blob/v0.12.0/docs/CHEATSHEET.md): keys,
 //!   colours, orders and defaults on one page.
-//! - [Limitations](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md): what
+//! - [Limitations](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md): what
 //!   cannot be tested, above all on Windows.
 //!
 //! # Features

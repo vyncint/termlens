@@ -46,7 +46,7 @@ A saved screen is any text that termlens prints: the output of `inspect`, a
   env:
     TERMLENS_ARTIFACT_DIR: ${{ runner.temp }}/termlens
     INSTA_UPDATE: new
-- uses: vyncint/termlens/.github/actions/report@v0.11.16
+- uses: vyncint/termlens/.github/actions/report@v0.12.0
   if: failure()
   with:
     artifact-dir: ${{ runner.temp }}/termlens
@@ -75,7 +75,7 @@ Windows Server 2022 the mouse. Microsoft's newer one passes everything on. This
 line brings it. Put it before the step that runs the tests:
 
 ```yaml
-- uses: vyncint/termlens/.github/actions/conpty@main
+- uses: vyncint/termlens/.github/actions/conpty@v0.12.0
 ```
 
 - On Linux and macOS it does nothing.

@@ -36,16 +36,16 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Has the screen colours or a highlighted row? They are listed below its text, as
 /// [`with_styles`](Screen::with_styles) writes them.
 ///
-/// ["When a test fails"](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md)
+/// ["When a test fails"](https://github.com/vyncint/termlens/blob/v0.12.0/docs/WHEN-A-TEST-FAILS.md)
 /// has every message, what it means and what to do. The lines from `size:` on are a
-/// [saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md).
+/// [saved screen](https://github.com/vyncint/termlens/blob/v0.12.0/docs/SNAPSHOT-FORMAT.md).
 ///
 /// # `TERMLENS_ARTIFACT_DIR`
 ///
 /// Set this environment variable to a folder, and each error that shows a screen also writes
 /// it there, as a file `<test>-<n>.screen.txt`. With the `serde` feature it is a
 /// `<test>-<n>.screen.json`. The
-/// [`report` action](https://github.com/vyncint/termlens/blob/v0.11.16/.github/actions/report/README.md)
+/// [`report` action](https://github.com/vyncint/termlens/blob/v0.12.0/.github/actions/report/README.md)
 /// draws them on the page of a run on GitHub.
 ///
 /// - Give the whole path. A relative one starts in the folder of each package, because that
@@ -162,7 +162,7 @@ pub enum Error {
     },
 
     /// A text is not a [saved
-    /// screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md), so
+    /// screen](https://github.com/vyncint/termlens/blob/v0.12.0/docs/SNAPSHOT-FORMAT.md), so
     /// [`Screen::parse`] cannot read it.
     #[error("could not parse a saved screen: {}", in_line(.line, .message))]
     #[non_exhaustive]

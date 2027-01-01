@@ -4,8 +4,8 @@
 
 Keys, coordinates, colours, environment variables and defaults on one page.
 Every line in the tables below is exercised by the repository's test suite
-([`crates/termlens/tests/cheatsheet.rs`](https://github.com/vyncint/termlens/blob/main/crates/termlens/tests/cheatsheet.rs),
-and [`fixtures/ratatui-app/tests/colour_names.rs`](https://github.com/vyncint/termlens/blob/main/fixtures/ratatui-app/tests/colour_names.rs)
+([`crates/termlens/tests/cheatsheet.rs`](https://github.com/vyncint/termlens/blob/v0.12.0/crates/termlens/tests/cheatsheet.rs),
+and [`fixtures/ratatui-app/tests/colour_names.rs`](https://github.com/vyncint/termlens/blob/v0.12.0/fixtures/ratatui-app/tests/colour_names.rs)
 for the names in ratatui and crossterm).
 
 ## Keys
@@ -41,7 +41,7 @@ for the names in ratatui and crossterm).
 
 ## Colours in a saved screen
 
-A [saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md) writes a colour as its number: `fg=6` is
+A [saved screen](https://github.com/vyncint/termlens/blob/v0.12.0/docs/SNAPSHOT-FORMAT.md) writes a colour as its number: `fg=6` is
 cyan text, `bg=1` a red background.
 
 | Number | Colour | in ratatui | in crossterm | | Number | Colour | in ratatui | in crossterm |

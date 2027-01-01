@@ -19,7 +19,7 @@ Up/Down move   a add   d done   q quit
 Put the name and the texts of your own program in their place. Each test is a
 file of its own in the folder `tests/` of your package, such as
 `tests/keys.rs`. This repository runs all of them on Linux, macOS and Windows,
-against [this program](https://github.com/vyncint/termlens/blob/main/fixtures/cookbook/src/main.rs), and checks that the
+against [this program](https://github.com/vyncint/termlens/blob/v0.12.0/fixtures/cookbook/src/main.rs), and checks that the
 screens below are the ones it draws.
 
 | | To test | The test notices |
@@ -322,7 +322,7 @@ gives the row first, and `click` takes the column first. Swapped, this test
 would click on `Call Ada`.
 
 **On Windows Server 2022** this test needs
-[Microsoft's newer console](https://github.com/vyncint/termlens/blob/main/.github/actions/conpty/README.md). The one that
+[Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/.github/actions/conpty/README.md). The one that
 Windows has there does not say that the program asks for the mouse, and the
 first wait runs out. On Windows Server 2025 and a current Windows 11 the test
 runs as it is.

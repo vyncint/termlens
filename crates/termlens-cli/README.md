@@ -139,7 +139,7 @@ styles:                     everything that is not plain text
 3: 0-7 reverse              row 3, columns 0 to 7: swapped colours, usually the selected entry
 ```
 
-[The format of a saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md)
+[The format of a saved screen](https://github.com/vyncint/termlens/blob/v0.12.0/docs/SNAPSHOT-FORMAT.md)
 has all the rules. In a terminal, `inspect` prints the plain text without the
 `styles:` list. Use `--ansi` to see the colours there.
 
@@ -168,7 +168,7 @@ with `1` on a difference, so the step fails and shows what changed:
 ```
 
 For tests written with the library, the
-[report action](https://github.com/vyncint/termlens/blob/v0.11.16/.github/actions/report/README.md)
+[report action](https://github.com/vyncint/termlens/blob/v0.12.0/.github/actions/report/README.md)
 in this repository uses this command to put the screens of failed tests on the
 run's summary page.
 
@@ -200,7 +200,7 @@ its own `--timeout`.
 - `--type` sends the text as it is. Enter is a key of its own.
 
 There are no conditions, loops or other checks. Whatever needs more is a test,
-in [any language](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md)
+in [any language](https://github.com/vyncint/termlens/blob/v0.12.0/docs/ANY-LANGUAGE.md)
 or with the library.
 
 **What the program sees.** A window of 80x24 (or `--size`). Your variables are
