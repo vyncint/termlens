@@ -263,7 +263,7 @@ why: An insert pushes the end of a row out and does not end the line, so a row
 size: 20x6
 stream: \033[1;20Ha\0337\033[2J\0338b\033[S
 parts: history
-needs: \033[*S|\033[*T|\0338|\033[u|<switch> <letter>|<wide>
+needs: \033[*S|\033[*T|\0338|\033[u|\033[?*1048*l|<switch> <letter>|<wide>
   <letter>|<wide>|\033[*b
 with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
 shows: the history has other row ends: *
@@ -315,9 +315,11 @@ why: A reset forgets the saved cursor, and xterm forgets only the one of the
 size: 20x6
 stream: \033[?47ha\033[?47l\033c\033[?47h
 parts: text look
-needs: \033c <switch> <switch> <letter>|<wide>|<edit>
+needs: \033c <switch> <switch>
+  <letter>|<wide>|<edit>|\033[?*1047*l|\033[?*1049*h
 with: <letter> <wide> <move> <edit> <switch> \033[*m
-why: A reset clears both screens, and xterm only the one it shows.
+why: A reset clears both screens, and xterm only the one it shows. What is left
+  of the other can be its colours alone, from the sequence that cleared it.
 
 [a-restored-cursor-above-the-margins]
 size: 20x6
