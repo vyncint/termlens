@@ -58,6 +58,11 @@
 # makes a pre-release and no other tag does (#967). Without the flag GitHub
 # could show the candidate as the latest release.
 #
+# And the step before it, which publishes the two crates, with a `cargo` that
+# prints what it is given and a `curl` that shows an index: a crate that
+# crates.io has at this version is left out, so a run that stopped between the
+# two can be run again.
+#
 # Usage: tools/release-notes-selftest/run.sh
 set -euo pipefail
 
@@ -497,12 +502,16 @@ else
   status=1
 fi
 
-step="$(awk '
-  /^      - name: Create the release$/ { step = 1; next }
-  step && /^        run: [|]$/ { run = 1; next }
-  run && /^          / { print substr($0, 11); next }
-  run { exit }
-' "$root/.github/workflows/release.yml")"
+# `step_of <name>`: the `run:` block of that step of release.yml.
+step_of() {
+  awk -v name="$1" '
+    $0 == "      - name: " name { step = 1; next }
+    step && /^        run: [|]$/ { run = 1; next }
+    run && /^          / { print substr($0, 11); next }
+    run { exit }
+  ' "$root/.github/workflows/release.yml"
+}
+step="$(step_of "Create the release")"
 mkdir -p "$scratch/bin"
 printf '%s\n' '#!/bin/sh' 'echo "$*"' > "$scratch/bin/gh"
 chmod +x "$scratch/bin/gh"
@@ -526,7 +535,68 @@ releases v0.11.15 ""
 # What follows a `+` is build metadata, a `-` in it included.
 releases v1.0.0+build-5 ""
 
+publish="$(step_of "Publish both crates")"
+# The index has a line of JSON for each version, as `index/<crate>` here. What
+# cargo is given is in `published`, and it fails for the crate in `refused`.
+cat > "$scratch/bin/curl" <<'STUB'
+#!/bin/sh
+for url; do :; done
+cat "$INDEX/${url##*/}"
+STUB
+cat > "$scratch/bin/cargo" <<'STUB'
+#!/bin/sh
+echo "cargo $*"
+[ "$3" != "$(cat "$INDEX/refused" 2> /dev/null)" ]
+STUB
+chmod +x "$scratch/bin/curl" "$scratch/bin/cargo"
+# `publishes <label> <exit> <crates it must give to cargo> [<crate> <versions on
+# crates.io>]... [refused <crate>]`, for the tag v1.2.3. A crate without
+# versions here has an index that does not answer.
+publishes() {
+  label=$1
+  want=$2
+  crates=$3
+  shift 3
+  rm -rf "$scratch/index"
+  mkdir "$scratch/index"
+  while [ $# -gt 0 ]; do
+    if [ "$1" = refused ]; then
+      echo "$2" > "$scratch/index/refused"
+    else
+      for version in $2; do
+        printf '{"name":"%s","vers":"%s","deps":[]}\n' "$1" "$version"
+      done > "$scratch/index/$1"
+    fi
+    shift 2
+  done
+  code=0
+  PATH="$scratch/bin:$PATH" INDEX="$scratch/index" GITHUB_REF_NAME=v1.2.3 \
+    bash -e -c "$publish" > "$scratch/out.log" 2>&1 || code=$?
+  got="$(sed -n 's/^cargo publish -p \([a-z-]*\) --locked --no-verify$/\1/p' "$scratch/out.log" | tr '\n' ' ')"
+  if [ -n "$publish" ] && [ "$code" -eq "$want" ] && [ "${got% }" = "$crates" ]; then
+    printf '  ok    %-58s %s\n' "$label" "${crates:-nothing}"
+  else
+    printf '  FAIL  %-58s exit %s, and %s\n' "$label" "$code" "${got:-nothing}" >&2
+    printf '        expected exit %s, and %s\n' "$want" "${crates:-nothing}" >&2
+    sed 's/^/        /' "$scratch/out.log" >&2
+    status=1
+  fi
+}
+publishes "a new version: both crates, the library first" 0 "termlens termlens-cli" \
+  termlens "1.2.1 1.2.2" termlens-cli "1.2.1 1.2.2"
+publishes "run again after the library went out" 0 "termlens-cli" \
+  termlens "1.2.2 1.2.3" termlens-cli "1.2.2"
+publishes "run again after both went out" 0 "" \
+  termlens "1.2.2 1.2.3" termlens-cli "1.2.2 1.2.3"
+publishes "a version that only begins the same is another one" 0 "termlens termlens-cli" \
+  termlens "1.2.3-rc.1 1.2.30" termlens-cli "1.2.3-rc.1"
+publishes "an index that does not answer" 0 "termlens termlens-cli"
+publishes "a library that is refused, and no command without it" 1 "termlens" \
+  termlens "1.2.2" termlens-cli "1.2.2" refused termlens
+publishes "a command that is refused" 1 "termlens termlens-cli" \
+  termlens "1.2.2" termlens-cli "1.2.2" refused termlens-cli
+
 if [ "$status" -eq 0 ]; then
-  echo "release notes selftest: every section carries the links it uses, and a candidate is a pre-release"
+  echo "release notes selftest: every section carries the links it uses, a candidate is a pre-release, and a publish that stopped goes on"
 fi
 exit "$status"

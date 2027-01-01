@@ -221,6 +221,11 @@ the wrong order.
 
 - **Before publish**: fix, delete the tag (`git push --delete origin
   vX.Y.Z`), re-tag. Nothing was published; the world never saw it.
+- **Between the two crates** (crates.io has `termlens`, and not
+  `termlens-cli`): remove the cause, then run the failed jobs again with
+  `gh run rerun RUN --failed`. What crates.io has already is left out, and the
+  GitHub release and the install check follow. Do it soon: until then the
+  `report` action of the new version finds no command to install.
 - **After publish**: crates.io is immutable — ship `X.Y.Z+1`. Never yank
   unless the release is actively harmful (yanked crates still break
   downstream lockfiles).
