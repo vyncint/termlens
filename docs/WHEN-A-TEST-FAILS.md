@@ -198,6 +198,9 @@ that and does not remove it. Look for one of these:
    one is typed, if it arrives just as the program begins to read text.
    Microsoft's newer console does not do that, and
    [the limits](LIMITATIONS.md#windows) say how to get it.
+7. **A program that prints something and ends at once.** macOS can throw away
+   what it printed, though it rarely does. Let a shell hold it until you have
+   looked, as with `sh -c 'myapp list; read line'`, and press Enter then.
 
 To make it happen more often, run it again and again beside others:
 
