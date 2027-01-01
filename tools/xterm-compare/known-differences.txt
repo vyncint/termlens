@@ -173,6 +173,44 @@ shows: the title is "*?*" in xterm, *
 why: termlens gives a title as the program wrote it, and xterm puts a question
   mark for a control character.
 
+# ---- What this tool cannot compare -------------------------------------------
+
+# xterm gives its history as it prints it, where a row that goes on in the next
+# one has no line end. termlens gives the text of the rows, and not which of
+# them go on. Such a row is full, as a rule. In these three it is not, and then
+# it could as well be a row too many.
+
+[a-row-that-goes-on-before-its-end]
+size: 20x6
+stream: \033[20G漢\033[6H\n
+parts: history
+needs: <wide> \n|\013|\014|\033D|\033E|\033[*S|\033[*b|<letter>|<wide>
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
+shows: the history has other row ends: *
+why: A wide character that does not fit into the last column goes to the next
+  row, whatever the program has left of this one.
+
+[an-erased-row-that-goes-on]
+size: 20x6
+stream: abcdefghijklmnopqrstu\033[H\033[2K\033[S
+parts: history
+needs: \033[1K|\033[2K|\033[?1K|\033[?2K|\033[1J|\033[?1J <letter>|<wide>
+  <letter>|<wide>
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
+shows: the history has other row ends: *
+why: An erase of the whole row, or of its beginning, does not end the line, so a
+  blank row can go on in the next one.
+
+[a-blank-row-that-a-wrap-leaves]
+size: 20x6
+stream: \033[1;20Ha\033[Sb\033[S
+parts: history
+needs: \033[*S|\033[*T|\0338|\033[u|<switch> <letter>|<wide> <letter>|<wide>
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
+shows: the history has other row ends: *
+why: A scroll, a switch of screens or a saved cursor can take the text away from
+  under a wrap that is still to come. It then goes on from a row without it.
+
 # ---- Faults of xterm --------------------------------------------------------
 
 [a-control-between-numbers-with-a-colon]
