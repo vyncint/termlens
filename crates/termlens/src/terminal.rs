@@ -764,6 +764,14 @@ const PTY_OPEN_BACKOFF: Duration = Duration::from_millis(25);
 /// On Linux and macOS the PTY is set to edit a line by characters, as UTF-8
 /// terminals set theirs (`edit_lines_as_utf8`).
 pub(crate) fn open_pty(size: PtySize) -> Result<(PtyPair, LifecycleGuard)> {
+    // The PTY layer declares the console's functions with the calling
+    // convention of C, and Windows has another one for 32 bits. So such a
+    // process ended in its first start, with an access violation.
+    if cfg!(all(windows, target_arch = "x86")) {
+        return Err(Error::pty(
+            "a 32-bit program cannot open a terminal on Windows; build the tests for 64 bits",
+        ));
+    }
     let pty = native_pty_system();
     let mut last = String::new();
     for attempt in 0..PTY_OPEN_ATTEMPTS {
