@@ -67,7 +67,7 @@ size: 11x5
 stream: abcdefghijkl\033[4h\033[Hm
 parts: wrap history
 needs: \033[4h|\033[*@ <letter>|<wide>
-with: <letter> <wide> <move> <edit> <switch>
+with: <letter> <wide> <move> <edit> <switch> \033[*b
 shows: row * goes on in the next row in xterm, and ends there in termlens |
   the history has other row ends: *
 why: termlens forgets that a row wrapped when a character or a blank is put
@@ -116,7 +116,7 @@ size: 20x6
 stream: a\033[4h\033[Hb\033[b
 parts: text look wrap history
 needs: \033[*b \033[4h <letter>|<wide>
-with: <letter> <wide> <move> <edit> <switch> \033[*m
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[!p
 why: The characters that REP repeats overwrite the row even in insert mode,
   where xterm inserts them.
 
@@ -143,7 +143,7 @@ size: 11x5
 stream: abcdefghijk\033[\010m
 parts: text look cursor wrap history
 needs: \033*\010*|\033*\n*|\033*\013*|\033*\014* <letter>|<wide>
-with: <letter> <wide> <move> <edit> <switch> \033[*m
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
 why: termlens counts from the column past the last one for a backspace or a
   line feed inside a sequence, and xterm from the last one.
 
@@ -190,11 +190,20 @@ why: The half left over when a character is drawn on a wide one keeps all the
 [a-latin-character-inside-a-sequence]
 size: 20x6
 stream: \033[é1m
-parts: text look cursor
-needs: \033[*é*|\033
-with: é <letter> <wide> \033[*m
+parts: text look cursor wrap history
+needs: \033[*\302*|\033[*\303*|\033
+with: é \302\240 <letter> <wide> \033[*m
 why: xterm reads a character from U+00A0 to U+00FF inside a sequence as the
   ASCII character 128 below it, and termlens waits for the end of the sequence.
+
+[a-mark-inside-a-sequence]
+size: 20x6
+stream: a\033[\314\210m
+parts: text history
+needs: \033*\314*|\033*\342\200*|\033*\357\270*
+with: <letter> <wide> <mark> <move> <edit> <switch> \033[*m
+why: xterm puts a mark inside a sequence on the character before it, in
+  passing, as it carries out a control character there. termlens leaves it out.
 
 [a-soft-hyphen-has-no-column]
 size: 20x6
@@ -445,7 +454,7 @@ why: xterm answers that the cursor is in row 0 or 65535, which is no row, when
 size: 20x6
 stream: \033[40m\0338\033[27ma
 parts: look
-needs: \0338|\033[u|\033[?*1049l \033[*m \033[*m
+needs: \0338|\033[u|\033[?*1049*l \033[*m \033[*m
 with: <letter> <wide> <move> <edit>
 shows: * is *bg=* in xterm, * in termlens
 why: ESC 8 without a save ends the colours, and the next SGR brings the
@@ -474,12 +483,12 @@ why: For the same reason the first half keeps its old colour there when the
 [a-deletion-clears-one-cell-more]
 size: 8x3
 stream: 漢漢漢漢\033[H\033[P
-parts: text look
+parts: text look history
 needs: \033[*P <wide>
-with: <letter> <wide> <move> <switch> \033[*m \033[4h
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[4h
 shows: * holds a blank in xterm, the second half of a wide character in termlens
   | row * reads "*" in xterm, "*" in termlens
-  | row *, column * is * in xterm, * in termlens
+  | row *, column * is * in xterm, * in termlens | the history prints as *
 why: xterm moves the rest of the row and then clears the end of it, and one
   cell more when the first of these still holds half of a wide character.
 
