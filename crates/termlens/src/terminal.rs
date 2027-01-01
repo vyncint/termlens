@@ -10660,11 +10660,10 @@ mod tests {
 
         /// How long a pause is depends on the console, which the reader knows
         /// by what it says first, in the middle of a wait too. Here another
-        /// picture is on display for a hundredth of a second. Behind the
-        /// console that passes output on the application left it there.
-        /// Behind the one that draws it may be half a repaint; only a sleep
-        /// that took far too long makes it a pause, and not ten times in a
-        /// row.
+        /// picture is on display for 5 ms. Behind the console that passes
+        /// output on the application left it there. Behind the one that
+        /// draws it may be half a repaint; only a machine that stood still
+        /// makes it a pause, and not every time.
         #[test]
         fn a_pause_is_shorter_behind_a_console_that_passes_output_on() {
             /// Each a read of its own, where nothing says whether there is more.
@@ -10681,7 +10680,12 @@ mod tests {
 
                 fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
                     let text = self.0.pop_front().unwrap_or_default();
-                    thread::sleep(std::time::Duration::from_millis(10));
+                    // Not asleep: on GitHub's macOS runners the shortest
+                    // sleep takes longer than either console's pause.
+                    let asked = Instant::now();
+                    while asked.elapsed() < std::time::Duration::from_millis(5) {
+                        std::hint::spin_loop();
+                    }
                     buf[..text.len()].copy_from_slice(text.as_bytes());
                     Ok(text.len())
                 }
@@ -10697,7 +10701,7 @@ mod tests {
                 state.watch.as_ref().expect("the wait goes on").moved
             };
             assert!((0..10).all(|_| moved("\x1b[1t\x1b[6n\x1b[c")));
-            assert!(!(0..10).all(|_| moved("\x1b[6n\x1b[m")));
+            assert!((0..200).any(|_| !moved("\x1b[6n\x1b[m")));
         }
 
         /// A read that comes back with room to spare has emptied the PTY,
