@@ -58,7 +58,8 @@ are in [DESIGN.md](DESIGN.md) §1.
   `wait_exit` and `bin!`. Not for `wait_frame`, `frame_timings`, `record`,
   graphics, the responder's outbound claims (`Graphics`, `background_rgb`,
   `foreground_rgb`, `cell_size`), `mouse_mode(s)`, `focus_events` and link
-  ids.
+  ids. CI holds this on Server 2025. The console of Server 2022 does not tell
+  the alternate screen either.
 - **With the newer one**, for all of that. termlens knows it by its first
   words and not by its files, so a later Windows that comes with it is
   supported in the same way (#978).

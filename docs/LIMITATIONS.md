@@ -588,6 +588,10 @@ get it. This is decision 1 of [STABILITY.md](STABILITY.md), and
     first.
   - The name of an escape sequence that a quiet application stopped inside.
     The console keeps the unfinished sequence, so a wait sees silence.
+  - On Windows Server 2022 also `alternate_screen`, insert mode (`CSI 4 h`)
+    and colours written with colons (`38:2::10:20:30`). That console shows
+    what is on the alternate screen and does not say that it is one, so the
+    method is false all the time. The console of Server 2025 has all three.
 - **With Microsoft's newer console: what Linux and macOS have, without what
   Windows has not.** It sends the output as the application wrote it, with
   frames, pictures, modes and questions. The next point is what remains.
