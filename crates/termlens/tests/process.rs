@@ -74,6 +74,8 @@ fn a_relative_current_dir_is_the_test_process_s_and_a_relative_program_resolves_
     );
 
     let mut t = Terminal::builder()
+        // A path that wraps is not found, and a checkout can be anywhere.
+        .size(400, 5)
         .timeout(Duration::from_secs(10))
         .current_dir(&relative)
         .args(["--cwd", "--wait"])
