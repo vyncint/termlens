@@ -171,6 +171,13 @@ reads that marker.
   and builder defaults in `STABILITY.md`, `unsupported()` with `ratatui`
   0.30, trailing spaces in `contains`, `HPR`/`VPR`/`DECALN` in
   `LIMITATIONS.md`, and the `ratatui` 0.29 workaround). (#998)
+- `wait_frame` after a `resize`, and `resize_and_wait`, no longer return a
+  picture that the application had finished before the resize. What it had
+  written, and termlens had not read yet, counted as drawn after it: at 80x24
+  that went wrong in 12 to 20 of 20 runs, and on larger screens in nearly all.
+  A resize now takes that output in first. Mostly there is none, and it costs
+  nothing; it waits for a second at most. On Windows, where the console draws
+  the old screen again after a resize, nothing changes. (#989)
 - `resize_and_wait` takes an image for the answer to a resize. It timed out
   on a program that draws its new layout as one sixel or kitty image, without
   a character. (#988)

@@ -45,6 +45,13 @@ use crate::wait::{
 /// for output written by then alone: see [`Terminal::drain`].
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
+/// How long a resize waits, at most, until what the application had written
+/// before it is on the grid (#989). In a debug build that took up to 46 ms for
+/// two frames on a 300x100 grid, and up to 360 ms on a busy machine. Beside an
+/// application that draws frame after frame without a pause it would take 1.7
+/// seconds there, and a fifth of one at 80x24.
+const CATCH_UP: Duration = Duration::from_secs(1);
+
 /// More output than can be on its way to the reader at any one time: in the
 /// PTY, and in a read that is just returning. On Windows the console keeps a
 /// picture of the screen, and may still have to draw all of it.
@@ -7164,6 +7171,24 @@ impl Terminal {
     /// and the frame the application last drew is the current truth.
     /// `docs/DESIGN.md` §2 shows the trap in full.
     ///
+    /// # What the application had written before
+    ///
+    /// It is put on the grid first, so that a picture finished before the
+    /// resize does not count as drawn after it, for
+    /// [`wait_frame`](Self::wait_frame) and for
+    /// [`resize_and_wait`](Self::resize_and_wait). Mostly all of it is there
+    /// already, and this takes no time. A picture of the old layout can still
+    /// come after the resize from two kinds of application:
+    ///
+    /// - one that draws on its own, such as an animation or a clock, and draws
+    ///   once more before it learns of the new size;
+    /// - one that writes more than termlens can take in: the resize waits for
+    ///   its output for a second at most, and goes ahead then.
+    ///
+    /// With these, wait for something that only the new layout shows. On
+    /// Windows that is always the way: ConPTY draws the old screen again after
+    /// a resize, so there is nothing to wait for before it.
+    ///
     /// # Wait before typing
     ///
     /// Let the application acknowledge the resize before sending it anything.
@@ -7231,14 +7256,60 @@ impl Terminal {
     /// released the terminal, carrying the final screen; [`Error::Pty`] if
     /// the ioctl fails.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        self.resize_counted(cols, rows, false).map(drop)
+        self.resize_counted(cols, rows, false, self.default_timeout)
+            .map(drop)
+    }
+
+    /// Wait until what the application has written so far is on the grid, for
+    /// [`CATCH_UP`] at most, and `timeout`. What is applied after a resize
+    /// counts as drawn after it, and a frame that was finished before it and
+    /// not read yet was taken for the answer to it (#989).
+    ///
+    /// The end is that of the wait for the output of a child that has exited
+    /// ([`ExitWatch::output_is_in`]): nothing is left in the PTY and nothing
+    /// is held, or as much is applied as can have been written by now, which
+    /// an application that goes on writing reaches as well. Nothing is done
+    /// where nothing says what is left: on Windows, where ConPTY draws the old
+    /// screen again after a resize anyway.
+    fn catch_up(&self, timeout: Duration) {
+        let Some(master) = &self.master else { return };
+        if left_to_read(master.as_ref()).is_none() {
+            return;
+        }
+        let mut written = None;
+        // At the deadline the resize goes on all the same.
+        let _ = self
+            .shared
+            .wait_until(deadline_after(CATCH_UP.min(timeout)), |state| {
+                let written = *written.get_or_insert_with(|| {
+                    state.bytes_taken.load(Ordering::SeqCst) + on_its_way(state.size())
+                });
+                let over = state.eof || state.emu_panic.is_some();
+                // In this order, as output is held before it has left the PTY.
+                let caught_up =
+                    left_to_read(master.as_ref()) != Some(true) && !self.shared.input_held();
+                (over || caught_up || state.bytes_read >= written).then_some(())
+            });
     }
 
     /// [`resize`](Self::resize), and what a wait after it needs to know:
     /// `None` for a resize to the size the grid already has, which nothing
     /// answers. With `keep_left`, the grid as the resize left it as well.
-    fn resize_counted(&mut self, cols: u16, rows: u16, keep_left: bool) -> Result<Option<Resized>> {
+    /// `timeout` is that of the call.
+    fn resize_counted(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        keep_left: bool,
+        timeout: Duration,
+    ) -> Result<Option<Resized>> {
         check_size(cols, rows)?;
+        // First of all, as it can bring the end of the output with it. A
+        // resize to the size the grid has is none, and has nothing to tell
+        // apart.
+        if self.shared.lock().size() != (cols, rows) {
+            self.catch_up(timeout);
+        }
         // Ahead of the refusal after an exit, as in the waits: a reader that
         // drained to EOF behind a panicked emulator is not why this failed.
         if let Some(failure) = self.shared.lock().emulator_failure() {
@@ -7401,7 +7472,9 @@ impl Terminal {
     ///
     /// What is drawn after the resize is not always drawn for it: an
     /// application that paints on its own, a clock or a spinner, can paint
-    /// the old layout before it handles the resize. Where that can happen,
+    /// the old layout before it handles the resize, and the output of one that
+    /// never pauses can be too much to take in first
+    /// ([`resize`](Self::resize) says more). Where that can happen,
     /// name what only the new layout shows — the size as the application
     /// reports it, or text that needs the new width; `s.size()` is new at
     /// once, so it tells nothing apart — as the stale-frame trap advises for

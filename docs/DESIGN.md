@@ -941,6 +941,27 @@ times in 100, and with the text of the last row in the predicate too, or with
 resize is not always drawn for it: an application that paints on its own can
 paint the old layout before it handles `SIGWINCH`.
 
+**What was written before the resize is applied before it (#989).** When the
+resize comes, the end of the application's output can still be in the PTY, or
+with the reader. It was applied afterwards, and so a frame that was complete
+before the resize passed for the answer to it, for `wait_frame` and for
+`resize_and_wait`: at 80x24 in 12 to 20 of 20 runs, and on larger screens in
+nearly all. A resize now waits until that output is on the grid. It knows by
+the rule that `wait_exit` has for the output of a program that has ended:
+nothing is left in the PTY and the reader holds nothing, or as many bytes are
+applied as can have been written by then. Where nothing is outstanding that is
+one look, and no wait.
+
+It waits for a second at most. A debug build took up to 46 ms for two frames
+at 300x100, and up to 360 ms on a busy machine. Beside an application that
+draws frame after frame without a pause it would take 1.7 seconds there, and a
+fifth of one at 80x24. Then the resize goes ahead, and an old frame can follow
+it.
+On Windows a resize does not wait at all: nothing says there whether output is
+left, and ConPTY draws the old screen again in any case. (To ask the PTY how
+many bytes it holds, with `FIONREAD`, is no help: Linux leaves out those that
+are still in its own buffers.)
+
 On Windows the stale frame comes back as output that draws. ConPTY repaints
 the screen itself after a resize, with the text from before it, so output
 arrives even when the application draws nothing, and a predicate the content

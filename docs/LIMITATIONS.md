@@ -247,6 +247,12 @@ fresh random token for each run.
   *begin* its answer to a key gives the screen from before it. Name what the
   key changes, in the predicate of `snapshot_after` or in the macro's
   `after =`.
+- **A picture in the old layout can come after a resize**, from two kinds of
+  application: one that draws on its own, and does so once more before it
+  learns of the new size, and one that writes more than termlens can take in.
+  A resize first puts on the grid what the application has written, and waits
+  a second for that at most (#989). With these, wait for something that only
+  the new layout shows.
 - **`wait_stable` judges by what the application leaves on display**, and
   so do `snapshot_after` and `assert_screen_snapshot!`. While one waits, the
   reader compares the picture with the one the wait last looked at whenever
