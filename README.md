@@ -57,40 +57,9 @@ cargo install cargo-insta
 
 The last line is needed once: `cargo insta` shows snapshots and accepts them.
 
-> **Using `ratatui = "0.29"`?** `ratatui 0.29.0` pins `unicode-width = "=0.2.0"`,
-> while `termlens` (via `vt100`) needs `^0.2.2`, so `cargo add --dev termlens`
-> fails with:
->
-> ```text
-> error: failed to select a version for `unicode-width`.
->     ... required by package `termlens`
-> versions that meet the requirements `^0.2.2` are: 0.2.3, 0.2.2
-> all possible versions conflict with previously selected packages
->   previously selected package `unicode-width v0.2.0`
->     ... which satisfies dependency `unicode-width = "=0.2.0"` of package `ratatui v0.29.0`
-> ```
->
-> The line stays in `Cargo.toml`, so take it out again. `ratatui` 0.28 and 0.30
-> are unaffected. On 0.29, keep the tests in a separate package beside the
-> application with an empty `[workspace]` so it gets its own lockfile
-> ([#987](https://github.com/vyncint/termlens/issues/987)):
->
-> ```toml
-> # e2e/Cargo.toml
-> [package]
-> name = "e2e"
-> version = "0.0.0"
-> edition = "2021"
->
-> [dev-dependencies]
-> termlens = "0.11"
->
-> [workspace]
-> ```
->
-> Build the app first and run `cargo test --manifest-path e2e/Cargo.toml`,
-> spawning the built binary with `Terminal::builder().size(80, 24).env_clear().spawn(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug/myapp"))?`
-> (`bin!` only works in the package that owns the binary).
+> **Using `ratatui = "0.29"`?** You need termlens 0.12 or newer. With an older
+> one, Cargo fails to select a version for `unicode-width`
+> ([#987](https://github.com/vyncint/termlens/issues/987)).
 
 `src/main.rs`, the program:
 
@@ -239,9 +208,10 @@ capability-probing applications run instead of hanging; anything left
 unanswered is named inside the next timeout. Every **`Screen`** is an
 immutable snapshot taken under the same lock the reader writes through, so
 an assertion sees one consistent instant. The emulator sits behind a small
-internal trait; `vt100` is the backend, with a second parser recovering the
-three style attributes it drops (blink, conceal, strikethrough). The
-mechanics, and the reasoning behind each decision, are in
+internal trait. It is the source of the crate
+[`vt100`](https://crates.io/crates/vt100) by Jesse Luehrs, carried inside
+termlens, where blink, conceal and strikethrough were added. The mechanics, and
+the reasoning behind each decision, are in
 [docs/DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md).
 
 ## Waiting without flakes
@@ -327,13 +297,11 @@ build that a release build does not — a repaint that keeps the reader
 busy may not settle, and a picture shown briefly between longer showings
 of another may be missed ([docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md)
 has the figures). A project need not run its tests with `--release` to
-lift them: Cargo can optimize single dependencies, in the `Cargo.toml`
+lift them: Cargo can optimize a single dependency, in the `Cargo.toml`
 of the workspace root —
 
 ```toml
 [profile.dev.package.termlens]
-opt-level = 3
-[profile.dev.package.vt100]
 opt-level = 3
 ```
 
@@ -559,9 +527,9 @@ checks each part, what follows a dependency's versioning instead, and what
 is deliberately not promised; and the three decisions, with their
 measurements, that 1.0 rests on.
 
-**MSRV is Rust 1.85**. The `vt100` backend needs it, and so do the
-dependencies of the default `insta` feature. CI checks it against the
-committed lockfile, and a bump is a minor release. The `ratatui-app`
+**MSRV is Rust 1.85**. The dependencies of the default `insta` feature
+need it. CI checks it against the committed lockfile, and a bump is a
+minor release. The `ratatui-app`
 fixture alone needs 1.88 and is not part of the published crate.
 
 ## Limitations
@@ -632,6 +600,11 @@ Licensed under either of [Apache License, Version 2.0](https://github.com/vyncin
 otherwise, any contribution intentionally submitted for inclusion in the
 work by you, as defined in the Apache-2.0 license, shall be dual licensed as
 above, without any additional terms or conditions.
+
+The library also contains the source of the crate `vt100`, copyright Jesse
+Luehrs, under the
+[MIT license](https://github.com/vyncint/termlens/blob/main/crates/termlens/src/vt/LICENSE)
+alone.
 
 [rexpect]: https://crates.io/crates/rexpect
 [expectrl]: https://crates.io/crates/expectrl

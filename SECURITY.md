@@ -54,6 +54,12 @@ What the project does continuously, enforced by required CI on every change:
 - **Dependency policy** (`cargo-deny` job): RUSTSEC advisories, yanked
   crates, license allowlist, and crates.io-only sources — on every PR, with
   weekly grouped Dependabot updates and Dependabot alerts enabled.
+- **The emulator is a copy, and termlens watches the original.** The library
+  carries the source of the crate `vt100` 0.18.1 in `crates/termlens/src/vt`,
+  so `cargo audit` in your project does not report an advisory about that
+  crate. termlens keeps the crate as a dependency of its tests for this
+  reason: an advisory turns the `cargo-deny` job red, and Dependabot proposes
+  each new version, which a test then compares with the copy.
 - **Workflow security** (`zizmor` job at `--persona=pedantic`): every
   GitHub Action is pinned to a full commit SHA, checkouts don't persist
   credentials, the workflow token is read-only by default with write scopes
@@ -76,8 +82,8 @@ cells kept too when `scrollback_styles(true)` is set. At most 8 completed
 frames and 512 frame timings are retained. A captured `OSC 52` payload is
 dropped past 64 KiB; an OSC string is kept to its first 64 KiB, and the
 rest of its body never reaches the emulator, which
-otherwise holds an unterminated one whole; the attribute rewriters hold at
-most 256 bytes of a CSI while they wait for its final byte; **undelivered
+otherwise holds an unterminated one whole; the rewriter of colours holds at
+most 256 bytes of a CSI while it waits for the final byte; **undelivered
 query replies are capped at 1 MiB** and discarded past it, counted and named
 in the next wait's error; the capture of a DCS-class header is fixed at 128
 bytes, and a kitty control block is kept to its first 256 KiB, the length at

@@ -63,9 +63,9 @@ pub(crate) struct Intake<'a, S> {
     /// Whether a stillness wait watches.
     watching: Arc<AtomicBool>,
     buf: [u8; READ_AT_ONCE],
-    /// Invalid UTF-8 becomes U+FFFD here, once, so both parsers see the same
-    /// valid stream and a stray byte holds its column instead of vanishing
-    /// (#217). A character split across two reads is carried, not replaced.
+    /// Invalid UTF-8 becomes U+FFFD here, so a stray byte holds its column
+    /// instead of vanishing (#217). A character split across two reads is
+    /// carried, not replaced.
     sanitizer: Utf8Sanitizer,
     pieces: VecDeque<Piece<'a, S>>,
     /// The bytes in `pieces`.

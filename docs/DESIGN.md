@@ -11,7 +11,7 @@ flowchart TB
   test["test code"]
   l4["4 · assertions<br/>wait_until / wait_frame / wait_idle / wait_exit · Screen queries · insta snapshots"]
   l3["3 · Screen<br/>immutable Arc-backed grid snapshots · Cell · Style · cursor · title & modes — termlens's own types"]
-  l2["2 · emulator<br/>internal trait: bytes in · snapshots out · open sequence or update · modes · resize<br/>backend: vt100"]
+  l2["2 · emulator<br/>internal trait: bytes in · snapshots out · open sequence or update · modes · resize<br/>the source of vt100"]
   l1["1 · PTY<br/>portable-pty · reader thread · resize TIOCSWINSZ → SIGWINCH · lifecycle lock"]
   app["child app<br/>spawned in the PTY, unmodified"]
 
@@ -1045,14 +1045,11 @@ only what `SU` and a line feed move, so the emulator hands vt100 the `SU`
 that leaves the same screen (#952).
 
 Two design constraints shaped this. First, **a snapshot is a fixed
-observation**, and vt100 models scrollback as a *stateful view* —
-`set_scrollback(n)` moves an offset so the same accessors read history. So
-the view is moved only inside `process`, under `&mut`, while bytes are
-being consumed, and always restored before anyone can observe the grid; no
-`Screen` ever depends on parser state read later. Second, **snapshots are
-taken on every wait evaluation**, so history is materialized once per
-chunk that scrolled rather than per snapshot, and is kept as shared text
-rather than cells — a thousand rows of styled cells per snapshot would
+observation**: history is copied inside `process`, while bytes are being
+consumed, and no `Screen` ever depends on parser state read later. Second,
+**snapshots are taken on every wait evaluation**, so history is materialized
+once per chunk that scrolled rather than per snapshot, and is kept as shared
+text rather than cells — a thousand rows of styled cells per snapshot would
 dominate the cost of every wait, and history is asserted on for its
 content.
 
@@ -1069,9 +1066,9 @@ byte, so the main screen is read back before anything scrolls it: a taller
 resize while it was hidden pulled rows back out of its history, and new
 rows scrolling off in the same feed would cancel that in the length (#682).
 A resize while the alternate screen is up reaches the main grid too, out of
-sight, so the emulator puts the main grid on display for it (`CSI ? 47 l`
-to both parsers, which in vt100 switches grids and nothing else, and
-`CSI ? 47 h` after) and copies and captures as if the main screen were up:
+sight, so the emulator puts the main grid on display for it (`CSI ? 47 l`,
+which in vt100 switches grids and nothing else, and `CSI ? 47 h` after) and
+copies and captures as if the main screen were up:
 a row the resize pushes is read at its own width, and a row it pulls back
 and pushes again is read again (#678). Bytes cannot be fed inside a
 sequence, so a resize that arrives while a read has left one open is still
@@ -1085,9 +1082,10 @@ emulator counts them (`emu/unhandled.rs`) and copies only the rows past
 the ones it already holds, at the bound as below it. It used to read the
 whole window again at the bound, on every chunk. That read was at the
 screen's width of the moment, so after a narrower resize it cut every
-retained row to the new width, and reading a row through vt100's view
-widens it to the screen, which cleared the wrap flag of a row a wider
-resize had left narrow (#671). Now each row is read once, whole. Measured
+retained row to the new width (#671). Now each row is read once, whole.
+Reading changes no row, either. The crate vt100 shows its history through a
+view that has to be moved there, which widens the rows in it and clears
+their wrap flags (#620); the copy gives the rows themselves. Measured
 on 50,000 lines through an 80x24 screen, release build, end to end: 40 ms
 with retention off and 84 ms with the default 1,000-row history, which
 re-reading the window had taken to 90 ms.
@@ -1112,9 +1110,7 @@ left never comes back, and so the rows let go of since the last frame are
 those that no later frame can have.
 
 History is text unless the builder asks for styles (`scrollback_styles`),
-in which case the scrolled rows are captured as cells too and the shadow
-parser keeps the same history, read at the same offset, so the
-correspondence invariant extends from the grid to history; the knob's
+in which case the scrolled rows are captured as cells too; the knob's
 rustdoc carries the measured cost. `Screen::locate` searches grid then
 history and names the region.
 
@@ -1647,8 +1643,11 @@ the grid cannot.
 
 ## 4. Emulator abstraction — why
 
-`vt100` is the first backend: small, pure, battle-tested by its own suite.
-But it is an implementation detail:
+The emulator is `vt100`, by Jesse Luehrs: small, pure, battle-tested by its
+own suite. Until 0.11 it was a dependency. Since 0.12 its source is part of
+termlens, as the private module `src/vt`, and **`vt100` in these documents
+means that copy** unless they say "the crate". It is an implementation
+detail:
 
 - Public types (`Screen`, `Cell`, `Style`, `Color`, `MouseMode`) are
   termlens's own. vt100 types never appear in the API, so swapping the
@@ -1670,19 +1669,17 @@ But it is an implementation detail:
   designations, the `SI`/`SO` locking shift, and a pending SS2/SS3, and the
   emulator asks it, byte by byte and *before* stepping, whether the byte
   draws as a glyph; if so the glyph is staged in place of the byte and the
-  staged stream is what both parsers receive. The single shift is consumed
+  staged stream is what the parser receives. The single shift is consumed
   when that character is processed, not when it is looked up, so a second
-  reader (an open hyperlink label) still sees the same set. Rewriting
-  before either parser is what keeps the primary and the attribute shadow
-  the same shape, exactly as the SGR rewrite does. Scope is deliberately
-  narrow and listed in `docs/LIMITATIONS.md`: G0–G3 designation, locking
-  shifts on G0/G1, SS2/SS3 for one character, two sets translated — DEC
-  Special Graphics and the UK set — and everything else read as ASCII.
-  `DECSC`/`DECRC` save and restore the charset state with the cursor, in
-  one slot per screen as xterm keeps it (#685); `LS2`/`LS3` are not
-  modelled. vt100 keeps the rendition half of a save in one slot for both
-  grids, so the emulator keeps it per screen too, and hands each parser
-  the slot's rendition after vt100 restores (#819).
+  reader (an open hyperlink label) still sees the same set. Scope is
+  deliberately narrow and listed in `docs/LIMITATIONS.md`: G0–G3
+  designation, locking shifts on G0/G1, SS2/SS3 for one character, two sets
+  translated — DEC Special Graphics and the UK set — and everything else
+  read as ASCII. `DECSC`/`DECRC` save and restore the charset state with the
+  cursor, in one slot per screen as xterm keeps it (#685); `LS2`/`LS3` are
+  not modelled. vt100 keeps the rendition half of a save in one slot for
+  both grids, so the emulator keeps it per screen too, and sets the slot's
+  rendition after vt100 restores (#819).
 - vt100's tab stops are a hardcoded eight with no way to be told otherwise,
   so **the stop set is termlens's too**, and for the same reason: `HTS`,
   `TBC`, `CHT` and `CBT` reached `unhandled_escape`/`unhandled_csi` and were
@@ -1700,91 +1697,89 @@ But it is an implementation detail:
   too — vt100 *does* act on it, and its eight and a custom stop would
   disagree the moment an application set one; the `CHA` lands after it and
   wins, which is sound because `HT` draws nothing and only moves the cursor.
-  Both parsers are fed the rewrite, so the attribute shadow keeps the same
-  shape as the primary grid and the invariant `snapshot` debug-asserts still
-  holds. Scope is in `docs/LIMITATIONS.md`: `TBC 0` and `TBC 3` only,
-  back-tab to the nearest stop strictly left of the cursor, and a resize
-  that extends into new columns with the default pattern while leaving
-  existing stops alone.
+  Scope is in `docs/LIMITATIONS.md`: `TBC 0` and `TBC 3` only, back-tab to
+  the nearest stop strictly left of the cursor, and a resize that extends
+  into new columns with the default pattern while leaving existing stops
+  alone.
 
-### The attribute shadow
+### Why the source is copied
 
-vt100's `Attrs` (0.16 through 0.18) is `{ fgcolor, bgcolor, mode: u8 }` and its SGR
-dispatch handles only `0 1 2 3 4 7 22 23 24 27` plus the colour params.
-`5`/`6` (blink), `8` (conceal), `9` (strikethrough) and their resets never
-reach a cell. That is not a missing nicety: **a test asserting that a
-password field is masked passes against an application that prints the
-secret in clear**, because the two renderings are identical in the grid and
-`with_styles()` cannot break the tie either. It is the one place in this
-crate where a green test certifies the bug it was written to catch.
+A patched copy was considered for the three attributes below, and rejected:
+3,950 lines of someone else's code carried permanently, in a crate whose value
+is being reviewable, to hold an 80-line patch. What changed is that a
+dependency began to cost users something:
 
-Upstream is the right home for the fix — three spare bits are sitting in
-`mode: u8` — but 0.18.1 still drops all three, `Attrs` has no
-public setter reachable from `Callbacks::unhandled_csi`, and a published
-crate cannot carry a `[patch.crates.io]`. So the three attributes are
-recovered from **a second `vt100::Parser` fed the same byte stream with
-only SGR sequences rewritten**, so that three attributes vt100 does keep
-act as carriers for the three it drops (`5`/`6`→`1`, `8`→`3`, `9`→`4`, with
-`25`/`28`/`29` mapped to the matching resets and every other parameter
-dropped from the shadow stream). A parameter written with a sub-parameter
-(`9:1`) is one of the dropped: xterm reads sub-parameters only on `38` and
-`48`, vt100 matches no such group, and carrying its first value put an
-attribute on the cell that no terminal shows (#688).
+- **It kept termlens out of projects** (#987). The crate asks for
+  `unicode-width` 0.2.2. `ratatui` 0.29 allows 0.2.0 only, and a lock file
+  holds one 0.2.x, so `cargo add --dev termlens` failed in every project on
+  that version of `ratatui`. termlens could not change what the crate asks
+  for. CI now adds termlens to a project with `ratatui` 0.28, 0.29 and 0.30,
+  and runs a test in each (`.github/scripts/check-beside-ratatui.sh`).
+- **Every byte was read twice.** The crate drops the three attributes, and a
+  published crate cannot patch one it depends on. So termlens had a second
+  parser for them, which kept a second copy of every row as well.
 
-This is sound for a reason that can be checked rather than hoped for: **in
-vt100, attributes never influence geometry.** `Attrs` is read in exactly
-two places — as the fill value for `clear`/`erase`, and by the escape-code
-*output* functions. Cursor movement, wrapping, scrolling, tabs and cell
-placement are attribute-independent, and SGR sequences never move the
-cursor. So a stream differing only by the replacement of complete plain-SGR
-sequences produces an identically-shaped grid, and shadow cell `(r, c)` is
-primary cell `(r, c)`. A debug assertion compares the two grids on every
-snapshot, so the whole test suite checks the invariant instead of taking it
-on trust. Where vt100's fill is not xterm's, both parsers are handed the
-same fix with bytes: an erase stores the whole rendition in what it
-clears, where xterm's `ClearCells` keeps the colours alone, so the
-emulator carries the erase out again in each parser in the colours alone
-and hands each its own attributes back (#817); an erase, an insert, a
-delete or a character drawn that splits a wide character leaves the half
-it does not reach in that character's attributes, where xterm clears it
-in the colours in force, so the emulator reads which character the edit
-splits and erases it whole (#822, #891, #930); and what a scroll, `IL`,
-`DL`, `ICH`, `DCH`, `SU` or `SD` brings in is default in vt100, where
-xterm fills it with the colours in force (`bce`), so the emulator clears
-it again in those colours (#818). A line feed is the one of these that
-is not a sequence, so the feed splits at one only after an escape or
-while a colour is in force, which costs a stream of plain text nothing.
+What it costs: about 2,500 lines are termlens's to keep now, and a repair
+upstream no longer arrives by itself. Three things keep that small:
 
-Note what this deliberately is *not*: nothing here attributes styles to
-cells by hand. vt100 does the attribution, twice — so there is no second
-cursor, no duplicated wrap, scroll-region or alternate-screen logic, and
-nothing to diverge quietly. The alternative considered and rejected was
-vendoring a patched vt100: 3,950 lines of someone else's code carried
-permanently, in a crate whose value is being reviewable, to hold an
-80-line patch. The rewriter's one real trap is that the `5` in `38;5;196`
-selects palette mode rather than blink, so extended-colour parameters are
-stepped over in the semicolon and colon forms and in the mixed one, where
-the form and its values are the next parameter (`38;5:196`), and a form
-that is no colour goes with its `38` or `48`, as xterm drops it
-(`48;9;4` is an underline, #956); anything
-that is not a plain SGR (private prefix, intermediate byte, aborted
-sequence) passes through byte-for-byte, which is what makes "cannot diverge" true rather
-than merely likely. The one byte that moves is a control inside a
-sequence: vte carries out a C0 control where it stands and goes on with
-the sequence, so the rewriter sends it on at once, right behind the
-sequence's introducer, and goes on holding the rest, which it still
-rewrites; a DEL or a byte from 0x80, which vte ignores there, is left
-out. Passing the held bytes through at the control instead let the shadow
-read the primary's own attributes as its carriers (#755). A sequence left
-with no parameter is rewritten to `ESC[39m` rather than deleted (#390):
-the ESC introducing it may also be terminating an unterminated OSC or
-aborting a half-written CSI, and dropping it would remove that ESC from
-the shadow stream, leaving its parser to swallow the next printable byte.
-`39` resets only the foreground colour, and foreground is not one of the
-three attributes read from the shadow.
+- The folder's first commit is the crate's source, byte for byte, and
+  `src/vt/README.md` lists what was changed since and how to see it.
+- The crate stays a dev-dependency. Dependabot proposes each new version, and
+  a test (`src/vt/upstream.rs`) feeds both the same bytes and compares all
+  that they show, so a new version says by itself what it changed.
+- What termlens never called was left out, so there is nothing to keep that
+  nothing uses.
 
-When upstream gains the attributes, `emu/shadow.rs` deletes and
-`convert_cell` reads the three flags directly.
+The licence is upstream's, MIT. Its notice is in the folder and in the
+published crate, whose licence field names it.
+
+### Blink, conceal and strikethrough
+
+The crate keeps the colours of a cell and five attributes. Blink (`5`, `6`),
+conceal (`8`), strikethrough (`9`) and what ends them reach no cell there.
+That is not a missing nicety: **a test asserting that a password field is
+masked passes against an application that prints the secret in clear**, because
+the two renderings are identical in the grid and `with_styles()` cannot break
+the tie either.
+
+In the copy they are three more bits of `Attrs`, set and ended in `sgr` like
+the others. Before, a second parser read the same bytes with every SGR
+rewritten, and its bold, italic and underline stood for the three. A parameter
+written with a sub-parameter (`9:1`) sets nothing: xterm reads sub-parameters
+only on `38` and `48` (#688).
+
+`sgr` hands a sequence to `unhandled_csi` when something in it was not carried
+out, a colour cut short included. So `Screen::unsupported` needs no list of
+what vt100 reads.
+
+### Colours vt100 misreads
+
+xterm reads an extended colour in several spellings, and vt100 in two of them.
+`emu/colors.rs` therefore rewrites a plain SGR before the parser sees it, and
+passes everything else on byte for byte: a sequence with a private prefix or an
+intermediate byte, and one that is aborted. A form that is no colour goes with
+its `38` or `48`, as xterm drops it (`48;9;4` is an underline, #956). The one
+byte that moves is a control inside a sequence. vte carries out a C0 control
+where it stands and goes on with the sequence, so the rewriter sends it on at
+once, right behind the sequence's introducer, and goes on holding the rest,
+which it still rewrites. A DEL or a byte from 0x80, which vte ignores there, is
+left out (#755).
+
+### What an edit leaves behind
+
+Where vt100's fill is not xterm's, the emulator puts it right. An erase stores
+the whole rendition in what it clears, where xterm's `ClearCells` keeps the
+colours alone, so the emulator carries the erase out again in the colours
+alone and sets the attributes in force back (#817). An erase, an insert, a
+delete or a character drawn that splits a wide character leaves the half it
+does not reach in that character's attributes, where xterm clears it in the
+colours in force, so the emulator reads which character the edit splits and
+erases it whole (#822, #891, #930). And what a scroll, `IL`, `DL`, `ICH`,
+`DCH`, `SU` or `SD` brings in is default in vt100, where xterm fills it with
+the colours in force (`bce`), so the emulator clears it again in those colours
+(#818). A line feed is the one of these that is not a sequence, so the feed
+splits at one only after an escape or while a colour is in force, which costs
+a stream of plain text nothing.
 
 ## 5. Environment policy
 

@@ -196,13 +196,11 @@ step), `decode` (the pixels of inline images).
 
 On a large screen, `wait_stable`, `snapshot_after` and
 `assert_screen_snapshot!` have limits in a debug build that a release
-build does not. Do not reach for `--release` to lift them: optimize the
-two dependencies instead, in the `Cargo.toml` of the workspace root —
+build does not. Do not reach for `--release` to lift them: optimize
+termlens alone instead, in the `Cargo.toml` of the workspace root —
 
 ```toml
 [profile.dev.package.termlens]
-opt-level = 3
-[profile.dev.package.vt100]
 opt-level = 3
 ```
 

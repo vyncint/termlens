@@ -47,6 +47,7 @@ cargo clippy -p termlens --all-targets --no-default-features --features decode -
 cargo clippy --workspace --all-targets -- -D warnings    # default features: what `cargo add termlens --dev` gives you
 .github/scripts/check-feature-isolation.sh              # the minimal library tree really is minimal
 .github/scripts/check-minimal-versions.sh               # the library builds with each direct dependency at the lowest version its manifest allows
+.github/scripts/check-beside-ratatui.sh                 # the library can be added to a project with ratatui 0.28, 0.29 or 0.30, and a test there passes
 .github/scripts/check-ci-gates-listed.sh                  # every single-line CI gate is documented here
 cargo test -p termlens --no-default-features
 cargo test -p termlens --no-default-features --features decode
@@ -55,14 +56,14 @@ cargo test -p termlens --no-default-features --features serde
 cargo test --workspace                                   # default features
 cargo build -p termlens-cli                              # then the CLI's documented exit codes:
 .github/scripts/check-cli-contract.sh target/debug/termlens
-.github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md   # every in-repo link target exists, resolved against the linking file's directory; the packaged READMEs and the pull-request template may not use relative ones
+.github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md   # every in-repo link target exists, resolved against the linking file's directory; the packaged READMEs and the pull-request template may not use relative ones
 .github/scripts/check-emit-steps.sh                      # the emit fixture documents exactly the steps it implements
 .github/scripts/check-grep-pipes.sh                      # no script pipes into `grep -q` under pipefail, which can read a match as no match
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 .github/scripts/check-candidate-statement.sh              # README, CHANGELOG and STABILITY state the candidate in the same words
 .github/scripts/check-report-pin.sh                       # the three report@v refs and the version the action installs agree with the workspace version
-.github/scripts/check-package-contents.sh                 # neither published crate ships its tests/, which cannot pass outside the workspace, and both ship LICENSE-MIT and LICENSE-APACHE
+.github/scripts/check-package-contents.sh                 # neither published crate ships its tests/, which cannot pass outside the workspace, and both ship LICENSE-MIT and LICENSE-APACHE, the library the licence of `vt100` too
 cargo package -p termlens -p termlens-cli --locked --allow-dirty   # both crates build from what crates.io gets, the command against the library beside it
 .github/scripts/check-unsafe-blocks.sh                    # SECURITY.md's audited unsafe block count matches the codebase, and there is no other unsafe code
 .github/scripts/check-skill-snippets.sh                   # every Rust block in SKILL.md and README.md still compiles
@@ -88,6 +89,7 @@ tools/quick-start-gate-selftest/run.sh                  # …and the quick-start
 tools/release-notes-selftest/run.sh                     # …and the release notes carry the link definitions their section uses, and a candidate becomes a pre-release
 tools/unsafe-gate-selftest/run.sh                       # …and the unsafe gate counts two blocks on one line, and fails an `unsafe impl`
 tools/minimal-versions-selftest/run.sh                  # …and the minimal-versions gate fails a requirement that is too low
+tools/beside-ratatui-selftest/run.sh                    # …and the beside-ratatui gate fails a library that ratatui 0.29 does not fit beside
 tools/grep-pipes-gate-selftest/run.sh                   # …and the grep-pipes gate finds such a pipe, broken over two lines too
 .github/scripts/check-semver.sh 0.11.16                 # …and the public API is compatible with the last published release
 ```
@@ -146,7 +148,9 @@ cargo insta review            # inspect and accept/reject each diff
 - `tools/` — contributor tooling. `preflight.sh` runs §1's gate list in
   order, one line per gate (`--fast` for fmt, clippy and the tests), and
   each `*-selftest/run.sh` proves that a gate — or the runner itself — goes
-  red when it should, before a green run of it is trusted.
+  red when it should, before a green run of it is trusted. `speed/run.sh`
+  measures what a test waits for in termlens, for several versions side by
+  side.
 - `.github/` — CI, commit policy enforcement, release automation.
 
 ## 3. Testing policy
@@ -163,6 +167,12 @@ cargo insta review            # inspect and accept/reject each diff
   spawns: three of the tests added on one day in September 2026 passed
   locally and went red only under stress, and stress on `main` is what told
   one author's flake apart from an inherited one.
+- **A change to the emulator, the reader or a snapshot is measured.**
+  `tools/speed/run.sh 0.11.16 .` takes the time of one step of a test, one
+  look at the screen, one large paint and output taken in, for that release
+  and for your checkout, and prints them side by side. No gate does that: a
+  shared runner's clock says too little. Put the table into the pull request
+  if a figure moved.
 - **No `sleep` as a wait.** A sleep is either too short and flaky under
   load, or too long and slow on every run, and it names nothing: when it
   fails, the log says only that time passed. Wait on what you mean —

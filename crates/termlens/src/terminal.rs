@@ -2826,13 +2826,11 @@ impl TerminalBuilder {
     /// either; a deliberately huge grid is a known trade-off rather than a
     /// surprise, and past 1000 per axis it stops being a trade-off — hence
     /// the limit. A suite need not run with `--release` to leave the debug
-    /// column behind, though: Cargo can optimize single dependencies, in
+    /// column behind, though: Cargo can optimize a single dependency, in
     /// the `Cargo.toml` of the workspace root —
     ///
     /// ```toml
     /// [profile.dev.package.termlens]
-    /// opt-level = 3
-    /// [profile.dev.package.vt100]
     /// opt-level = 3
     /// ```
     ///
@@ -3022,10 +3020,8 @@ impl TerminalBuilder {
     /// history. It used to pay one refcount per retained row, about 10 µs
     /// for every 1,000 rows.
     ///
-    /// The attributes only the shadow parser sees — blink, conceal and
-    /// strikethrough — are retained too: the shadow keeps the same history
-    /// and is read in lockstep, so a concealed field is still concealed in
-    /// row 700 of history.
+    /// Every attribute is retained, so a concealed field is still concealed
+    /// in row 700 of history.
     #[must_use]
     pub fn scrollback_styles(mut self, retain: bool) -> Self {
         self.scrollback_styles = retain;

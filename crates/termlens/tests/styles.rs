@@ -173,10 +173,8 @@ fn strikethrough_and_blink_appear_in_the_styled_rendering() -> termlens::Result<
 
 #[test]
 fn blink_lands_on_the_cell_the_application_set_it_on() -> termlens::Result<()> {
-    // #390: the SGR rewrite emitted nothing when it kept no parameter, so
-    // the ESC that was also terminating this unterminated OSC vanished from
-    // the shadow stream; its parser swallowed `A`, and blink landed one cell
-    // left (a debug assertion caught the divergence).
+    // #390: blink landed one cell left, on the A, because the ESC of the
+    // first SGR, which also ends this unterminated OSC, was lost on the way.
     let mut t = emit(&["--raw", r"\e]0;title\e[31mA\e[5mB\e[0mC", "--wait"])?;
     t.wait_until(|s| s.contains("ABC"))?;
     let s = t.screen();
@@ -223,7 +221,7 @@ fn colon_form_rgb_colours_match_semicolon_form() -> termlens::Result<()> {
 }
 
 #[test]
-fn dim_and_italic_appear_without_shadow_collisions() -> termlens::Result<()> {
+fn dim_and_italic_are_no_other_attribute() -> termlens::Result<()> {
     let mut t = emit(&["--raw", r"\e[2mfaint\e[0m \e[3mslanted\e[0m\n", "--wait"])?;
     t.wait_until(|s| s.contains("slanted") && s.cursor() == (1, 0, true))?;
     let s = t.screen();
