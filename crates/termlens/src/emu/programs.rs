@@ -212,9 +212,9 @@ fn what_a_program_switches_on_is_listed_and_off_is_not() {
 
 /// Of all private modes that xterm's `ctlseqs` has a set for, these resets are
 /// on the list: each asks for something that termlens has not got. They are the
-/// VT52 mode, Alt without an ESC, no alternate screen, colours that all sixel
-/// pictures share, and two that are the whole of a switch and of a saved
-/// cursor. Left out are 1020 to 1023, which a program can ask for and not set.
+/// VT52 mode, Alt without an ESC, no alternate screen, and colours that all
+/// sixel pictures share. Left out are 1020 to 1023, which a program can ask for
+/// and not set.
 #[test]
 fn few_resets_of_xterms_private_modes_are_listed() {
     let modes = (1..=10)
@@ -233,7 +233,7 @@ fn few_resets_of_xterms_private_modes_are_listed() {
         !after(20, 2, &[reset.as_bytes()]).unsupported().is_empty()
     };
     let left: Vec<u16> = modes.filter(listed).collect();
-    assert_eq!(left, [2, 1036, 1039, 1046, 1047, 1048, 1070]);
+    assert_eq!(left, [2, 1036, 1039, 1046, 1070]);
 }
 
 /// Text is underlined with one line, with two, or with a curly, dotted or
@@ -628,5 +628,222 @@ fn line_wrap_on_and_off_draws_as_xterm_does() {
         assert_eq!(whole.line_wrap(), xterm.wraparound, "{sent:?}");
         let bytewise: Vec<&[u8]> = bytes.chunks(1).collect();
         assert_eq!(after(cols, rows, &bytewise), whole, "{sent:?}");
+    }
+}
+
+/// A program saves the cursor by three names, `ESC 7`, `CSI s` and
+/// `CSI ? 1048 h`, and has it back by three. Each does all that the others do:
+/// the place, the look of the text and its character set (#685).
+#[test]
+fn the_cursor_is_saved_by_any_of_its_names() {
+    for save in ["\x1b7", "\x1b[s", "\x1b[?1048h", "\x1b[?2026;1048h"] {
+        for restore in ["\x1b8", "\x1b[u", "\x1b[?1048l", "\x1b[?1048;2026l"] {
+            let stream =
+                format!("\x1b[2;3H\x1b[1;31m\x1b(0{save}\x1b[m\x1b(B\x1b[H\x1b[2Jq{restore}q");
+            let s = screen(10, 3, &stream);
+            assert_eq!(s.text(), "q\n  \u{2500}\n", "{stream:?}");
+            assert_eq!(s.cursor(), (1, 3, true), "{stream:?}");
+            let bold = |row, col| s.cell(row, col).unwrap().style().bold;
+            assert_eq!((bold(0, 0), bold(1, 2)), (false, true), "{stream:?}");
+            assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+        }
+    }
+}
+
+/// With a number, a 0 as well, `CSI s` and `CSI u` are other sequences, which
+/// termlens has not got, and so they are behind a private marker. The cursor
+/// stays, and what was saved stays too.
+#[test]
+fn a_save_with_a_number_does_nothing() {
+    for (other, listed) in [
+        ("0s", "^[[0s"),
+        ("000s", "^[[0s"),
+        ("5s", "^[[5s"),
+        ("1;5s", "^[[1;5s"),
+        (";s", "^[[;s"),
+        ("0;s", "^[[0;s"),
+        ("0:0s", "^[[0:0s"),
+        ("0u", "^[[0u"),
+        ("1u", "^[[1u"),
+        (";u", "^[[;u"),
+        ("97;5u", "^[[97;5u"),
+        // With an intermediate, in front of which the 0 is left out.
+        ("0 s", "^[[ s"),
+        ("0$s", "^[[$s"),
+        // Modes that are saved, and the keys of kitty.
+        ("?s", "^[[?s"),
+        ("?0s", "^[[?s"),
+        ("?1048s", "^[[?1048s"),
+        (">1u", "^[[>1u"),
+        ("=1u", "^[[=1u"),
+        // Taken back, nothing is asked for.
+        (">u", ""),
+        ("=0u", ""),
+        ("<u", ""),
+        ("<0u", ""),
+    ] {
+        let stream = format!(
+            "\x1b[2;3H\x1b[1m\x1b(0\x1b7\x1b[m\x1b(B\x1b[1;5H\x1b[{other}q\x1b[{other}\x1b8q"
+        );
+        let s = screen(10, 2, &stream);
+        assert_eq!(s.text(), "    q\n  \u{2500}", "{other:?}");
+        let bold = |row, col| s.cell(row, col).unwrap().style().bold;
+        assert_eq!((bold(0, 4), bold(1, 2)), (false, true), "{other:?}");
+        let listed = Some(listed).filter(|listed| !listed.is_empty());
+        assert!(s.unsupported().iter().eq(listed), "{other:?}");
+    }
+}
+
+/// A program can go to the alternate screen by `CSI ? 1047 h` as well, and save
+/// the cursor before it by any name. Back on the main screen all is as it was.
+#[test]
+fn a_program_may_switch_screens_by_1047() {
+    for (start, end) in [
+        ("\x1b7\x1b[?1047h", "\x1b[2J\x1b[?1047l\x1b8"),
+        ("\x1b[?1048h\x1b[?1047h", "\x1b[?1047l\x1b[?1048l"),
+        ("\x1b[?1048;1047h", "\x1b[?1047;1048l"),
+        ("\x1b[s\x1b[?1047h", "\x1b[?1047l\x1b[u"),
+        // Beside the reports of the focus, which are not the grid's.
+        ("\x1b7\x1b[?1004;1047h", "\x1b[?1047;1004l\x1b8"),
+    ] {
+        let up = format!("one\r\ntwo\r\nthree\r\n$ {start}\x1b[Ha program");
+        let s = screen(10, 3, &up);
+        assert!(s.alternate_screen(), "{start:?}");
+        assert_eq!(s.text(), "a program\n\n", "{start:?}");
+        assert_eq!(s.scrollback_text(), "one", "{start:?}");
+        let s = screen(10, 3, &format!("{up}{end}ls"));
+        assert!(!s.alternate_screen(), "{end:?}");
+        assert_eq!(s.text(), "two\nthree\n$ ls", "{end:?}");
+        assert_eq!(s.scrollback_text(), "one", "{end:?}");
+        assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+        // And the next one that looks at the screen finds it empty.
+        let s = screen(10, 3, &format!("{up}{end}\x1b[?47h"));
+        assert_eq!(s.text(), "\n\n", "{end:?}");
+    }
+}
+
+/// What to send for `LEAVE`, which the older names say in two sequences: on the
+/// alternate screen `?1047l` clears it, and on the main screen it is nothing.
+/// The cursor is never hidden here, so to show it is nothing as well.
+const LEAVE: &str = "leave";
+
+/// What a save, a return and a switch of screens do by their newer names, they
+/// do by the older ones, whatever else is written, and at any size.
+#[test]
+fn a_save_and_a_switch_do_the_same_by_every_name() {
+    const NAMES: &[(&str, &[&str])] = &[
+        ("\x1b[s", &["\x1b7"]),
+        ("\x1b[u", &["\x1b8"]),
+        ("\x1b[?1048h", &["\x1b7"]),
+        ("\x1b[?1048l", &["\x1b8"]),
+        ("\x1b[?1047h", &["\x1b[?47h"]),
+        ("\x1b[?1047l", &[LEAVE]),
+        ("\x1b[?1047;1048h", &["\x1b[?47h", "\x1b7"]),
+        ("\x1b[?1048;1047h", &["\x1b7", "\x1b[?47h"]),
+        ("\x1b[?1047;1048l", &[LEAVE, "\x1b8"]),
+        ("\x1b[?1048;1047l", &["\x1b8", LEAVE]),
+        ("\x1b[?6;1048h", &["\x1b[?6h", "\x1b7"]),
+        ("\x1b[?1048;6l", &["\x1b8", "\x1b[?6l"]),
+        ("\x1b[?1049;1047;1048l", &["\x1b[?1049l", LEAVE, "\x1b8"]),
+        ("\x1b[?1047;1049h", &["\x1b[?47h", "\x1b[?1049h"]),
+        ("\x1b[?1048;7;1047l", &["\x1b8", "\x1b[?7l", LEAVE]),
+    ];
+    const OTHERS: &[&str] = &[
+        "a",
+        "qx",
+        "abcdefgh",
+        "\u{6771}",
+        "e\u{301}",
+        "\r\n",
+        "\n",
+        "\t",
+        "\x08",
+        "\x1b[2b",
+        "\x1b[H",
+        "\x1b[2;3H",
+        "\x1b[9;99H",
+        "\x1b[C",
+        "\x1b[K",
+        "\x1b[2J",
+        "\x1b[L",
+        "\x1b[M",
+        "\x1b[S",
+        "\x1bM",
+        "\x1b[@",
+        "\x1b[P",
+        "\x1b[1m",
+        "\x1b[44m",
+        "\x1b[m",
+        "\x1b(0",
+        "\x1b(B",
+        "\x0e",
+        "\x0f",
+        "\x1b)0",
+        "\x1b[2;4r",
+        "\x1b[r",
+        "\x1b[?6h",
+        "\x1b[?6l",
+        "\x1b[?7l",
+        "\x1b[?7h",
+        "\x1b[4h",
+        "\x1b[4l",
+        "\x1b7",
+        "\x1b8",
+        "\x1b[?47h",
+        "\x1b[?47l",
+        "\x1b[?1049h",
+        "\x1b[?1049l",
+        "\x1b[!p",
+        "\x1bc",
+        "\x1b[3J",
+    ];
+    // What no screen shows so far: both saved cursors with their sets.
+    const LAST: &[&str] = &["q", "\x1b8q", "\x1b[?47h", "q", "\x1b8q", "\x1b[?47l", "q"];
+    let send = |emu: &mut Vt100Emulator, bytes: &[u8]| {
+        let mut at = 0;
+        while at < bytes.len() {
+            at += emu.process(&bytes[at..]).consumed;
+        }
+    };
+    for stream in 0..400 {
+        let mut numbers = Numbers(stream);
+        let (rows, cols) = numbers.size();
+        let [mut newer, mut bytewise, mut older] = [(); 3].map(|()| fed(cols, rows, &[]));
+        let mut sent = format!("{cols}x{rows}:");
+        for step in 0..40 + LAST.len() {
+            let (name, names) = if let Some(at) = step.checked_sub(40) {
+                (LAST[at], &LAST[at..=at])
+            } else if numbers.below(12) == 0 {
+                let (rows, cols) = numbers.size();
+                sent.push_str(&format!(" {cols}x{rows}"));
+                for emu in [&mut newer, &mut bytewise, &mut older] {
+                    emu.set_size(rows, cols);
+                }
+                continue;
+            } else if numbers.below(3) == 0 {
+                NAMES[numbers.below(NAMES.len())]
+            } else {
+                let at = numbers.below(OTHERS.len());
+                (OTHERS[at], &OTHERS[at..=at])
+            };
+            sent.push_str(&format!(" {name:?}"));
+            send(&mut newer, name.as_bytes());
+            name.bytes().for_each(|byte| send(&mut bytewise, &[byte]));
+            for &name in names {
+                let name = match name {
+                    LEAVE if older.snapshot().alternate_screen() => "\x1b[2J\x1b[?47l",
+                    LEAVE => "\x1b[?25h",
+                    name => name,
+                };
+                send(&mut older, name.as_bytes());
+            }
+            let seen = |emu: &Vt100Emulator| {
+                let modes = [6, 7, 47, 1047, 1048, 1049].map(|mode| emu.mode_state(mode));
+                (emu.snapshot(), emu.reported_position(), modes)
+            };
+            let want = seen(&older);
+            assert_eq!(seen(&newer), want, "{sent}");
+            assert_eq!(seen(&bytewise), want, "{sent}, a byte at a time");
+        }
     }
 }

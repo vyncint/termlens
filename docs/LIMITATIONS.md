@@ -98,9 +98,9 @@ fresh random token for each run.
   slot per screen as xterm keeps it, and `?1049h`/`l` save and restore it
   around the alternate screen. So do the attributes and colours a save
   keeps, and the alternate screen's saved position survives `?1049h`
-  (#819). xterm's other cursor saves, `CSI s`/`CSI u` without parameters
-  and `?1048h`/`l`, save and restore the sets too, but the backend moves
-  no cursor for them, and `unsupported()` names them. Locking shifts
+  (#819). `CSI s`/`CSI u` and `?1048h`/`l` are other names for the same save
+  and restore. With numbers `CSI s` sets a left and a right margin in xterm,
+  which termlens does not have, and `unsupported()` names it. Locking shifts
   remain G0/G1 only (`LS2`/`LS3` are not modelled).
 - **Insert mode (`IRM`, `CSI 4 h`) pushes the rest of the row right**, as
   ncurses's `insch` expects on a terminal advertising `smir`; `RIS` and
@@ -142,8 +142,8 @@ fresh random token for each run.
   a scroll, a resize and a switch of screens keep it (#809, #814, #997).
 - **A switch of screens keeps the cursor, the scroll region and origin
   mode**, as xterm's does: `?1049h`, `?47h` and `?47l` leave the cursor
-  where it was, and `?1049l` restores the one `?1049h` saved. `?1047` is
-  not carried out at all, and `unsupported()` names it.
+  where it was, and `?1049l` restores the one `?1049h` saved. `?1047` does
+  what `?47` does, and its reset clears the alternate screen first.
 - **A character up to U+00FF inside an escape sequence is ignored.** One
   above it, such as an ellipsis, ends the sequence with no effect, as in
   xterm (#931). But xterm reads one from U+00A0 to U+00FF as the ASCII

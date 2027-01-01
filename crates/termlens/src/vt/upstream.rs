@@ -278,6 +278,8 @@ impl Pair {
                 }
                 piece.extend(b"\x1b[H\x1b7");
             }
+            // They save the cursor and restore it here, and do nothing there.
+            Some(b's' | b'u') if plain_csi => return None,
             // The history is the terminal's here, and the main screen's there.
             Some(b'J') if screen.alternate_screen() && piece.contains(&b'3') => return None,
             // Both screens have one cursor, region and origin mode here, and
@@ -734,8 +736,19 @@ fn the_copy_differs_where_it_means_to() {
     }
     // A request for another size of the window comes like any other.
     assert_eq!(handed_over(b"\x1b[8;5;20t"), (1, 0));
-    // IND, NEL and DECSTR are carried out here.
-    for sequence in ["\x1bD", "\x1bE", "\x1b[!p"] {
+    // IND, NEL and DECSTR are carried out here, and so are the other names of a
+    // save and of the switch of screens.
+    for sequence in [
+        "\x1bD",
+        "\x1bE",
+        "\x1b[!p",
+        "\x1b[s",
+        "\x1b[u",
+        "\x1b[?1047h",
+        "\x1b[?1047l",
+        "\x1b[?1048h",
+        "\x1b[?1048l",
+    ] {
         let seen = handed_over(sequence.as_bytes());
         assert_eq!(seen, (0, 1), "{sequence:?}");
     }

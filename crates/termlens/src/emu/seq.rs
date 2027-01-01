@@ -1056,11 +1056,12 @@ pub(crate) struct SeqTracker {
     csi_third_param: u32,
     csi_param_count: u8,
     /// The modes of the current CSI that save or restore the cursor or switch
-    /// screens — `47`, `1048` and `1049` — in the order named. Unlike for the
-    /// flags below, order matters here, since each screen has its own save:
-    /// `CSI ? 47 ; 1049 h` saves on the alternate screen. Four is more than
-    /// any application names in one sequence; a fifth is dropped.
-    csi_save_modes: [u16; 4],
+    /// screens — `47`, `1047`, `1048` and `1049` — in the order named. Unlike
+    /// for the flags below, order matters here, since each screen has its own
+    /// save: `CSI ? 47 ; 1049 h` saves on the alternate screen. There is room
+    /// for every one that the grid reads, or the character sets would be saved
+    /// for another screen than the cursor.
+    csi_save_modes: [u16; VTE_MAX_PARAMS],
     csi_save_mode_count: u8,
     csi_saw_2026: bool,
     /// Set when the current CSI's parameter list contains 1004 (focus
@@ -1232,10 +1233,8 @@ pub(crate) struct SeqTracker {
     /// defaults, as xterm does; so it is `None` after RIS and `DECSTR`, or
     /// one after a reset would resurrect a designation from before it.
     saved_charsets: [Option<SavedCharsets>; 2],
-    /// Whether the alternate screen is up, by the grid's rule: `47` and
-    /// `1049` switch, and `1047`, which it does not implement, does not.
-    /// Following xterm there would put the charset slot on one screen and
-    /// the cursor the grid saves on the other.
+    /// Whether the alternate screen is up, as the grid has it: `47`, `1047`
+    /// and `1049` switch.
     alternate: bool,
     /// Which introducer opened the current DCS-class string: `P` (DCS),
     /// `X` (SOS), `^` (PM) or `_` (APC). Sixel and kitty graphics differ
@@ -1325,7 +1324,7 @@ impl SeqTracker {
             csi_second_param: 0,
             csi_third_param: 0,
             csi_param_count: 0,
-            csi_save_modes: [0; 4],
+            csi_save_modes: [0; VTE_MAX_PARAMS],
             csi_save_mode_count: 0,
             csi_saw_2026: false,
             csi_saw_1004: false,
@@ -1436,9 +1435,7 @@ impl SeqTracker {
     /// switch screens.
     fn set_save_mode(&mut self, mode: u16, set: bool) {
         match (mode, set) {
-            (47, _) => self.alternate = set,
-            // xterm's other cursor save. The grid does not implement it, so
-            // only the charset half is honoured.
+            (47 | 1047, _) => self.alternate = set,
             (1048, true) => self.save_charsets(),
             (1048, false) => self.restore_charsets(),
             // Saved on the screen it leaves, and restored on the main one.
@@ -1755,14 +1752,19 @@ impl SeqTracker {
     /// every other one to its callback as if it had none — SL
     /// (`CSI 2 SP @`) as ICH (#764). And a private mode or erase with an
     /// intermediate, which is another sequence, one xterm ignores: vt100
-    /// looks at the `?` alone and carried `CSI ? 1049 $ h` out (#958). The
-    /// second is 0 when there is none.
+    /// looks at the `?` alone and carried `CSI ? 1049 $ h` out (#958). Each
+    /// of the two is 0 when there is none.
+    ///
+    /// And `CSI 0 s` and `CSI 0 u`, which have neither. They do nothing in
+    /// xterm (`only_default`, charproc.c 2218). Without a number they save and
+    /// restore the cursor, and for that vte hands on a 0 as well.
     ///
     /// Consulted **before** the byte is stepped.
     pub(crate) fn misread_csi(&self, b: u8) -> Option<[u8; 2]> {
         let misread = match self.csi_collected {
             [b' ', _] => b != b'q',
             [b'?', second] => second != 0 && matches!(b, b'J' | b'K' | b'h' | b'l'),
+            [0, _] => matches!(b, b's' | b'u') && self.sole_zero(),
             _ => false,
         };
         (misread && self.state == State::Csi && (0x40..=0x7e).contains(&b))
@@ -1787,6 +1789,11 @@ impl SeqTracker {
         // or not, as it keeps one that a separator has ended.
         let omitted = self.csi_omitted | self.omitted_value();
         (omitted != 0).then_some(omitted)
+    }
+
+    /// Whether all that the CSI has so far is one number, a 0 that was written.
+    fn sole_zero(&self) -> bool {
+        self.csi_has_digits && self.csi_param == 0 && self.csi_value_count == 0
     }
 
     /// The bit of the value being written, if nothing is in it so far.
@@ -1993,10 +2000,10 @@ impl SeqTracker {
             self.csi_saw_encodings |= encoding_bit(encoding);
             self.csi_last_encoding = Some(encoding);
         }
-        if let Ok(mode @ (47 | 1048 | 1049)) = u16::try_from(self.csi_param) {
+        if let Ok(mode @ (47 | 1047 | 1048 | 1049)) = u16::try_from(self.csi_param) {
             let at = usize::from(self.csi_save_mode_count);
-            if at < self.csi_save_modes.len() {
-                self.csi_save_modes[at] = mode;
+            if let Some(slot) = self.csi_save_modes.get_mut(at) {
+                *slot = mode;
                 self.csi_save_mode_count += 1;
             }
         }
@@ -2184,8 +2191,8 @@ impl SeqTracker {
         // for the character sets that go with a save. Ahead of 2026, whose
         // edge returns from a list that names one of these too.
         match (self.csi_prefix, b) {
-            // SCOSC / SCORC. With a parameter `CSI s` is DECSLRM in xterm
-            // and `CSI u` belongs to kitty's keyboard protocol.
+            // SCOSC / SCORC. With a parameter `CSI s` is DECSLRM in xterm,
+            // and `CSI u` is nothing.
             (0, b's') if params_empty => self.save_charsets(),
             (0, b'u') if params_empty => self.restore_charsets(),
             (b'?', b'h' | b'l') => {
@@ -5478,6 +5485,8 @@ mod tests {
             (b"\x1b[?2026;1049l", SeqEvent::SyncEnd, false),
             (b"\x1b[?2026;47h", SeqEvent::SyncBegin, true),
             (b"\x1b[?47;2026l", SeqEvent::SyncEnd, false),
+            (b"\x1b[?2026;1047h", SeqEvent::SyncBegin, true),
+            (b"\x1b[?1047;2026l", SeqEvent::SyncEnd, false),
             // An End that closes no update is no edge.
             (
                 b"\x1b[?47;2026h\x1b[?2026l\x1b[?47;2026l",

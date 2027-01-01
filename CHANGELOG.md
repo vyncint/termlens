@@ -132,6 +132,19 @@ error of `spawn`. Before, a test could pass with it.
   | `assert_eq!(s.unsupported(), ["^[[?7l"]);` after such a program | `assert!(s.unsupported().is_empty());` |
   | a line that such a program writes past the edge goes on in the next row | it is cut off. A snapshot can change: look at the difference, then accept the new one |
 
+- **Breaking:** a program can save the cursor with `CSI s` and go back to it with
+  `CSI u`, as programs made with `termion` or with `ansi-escapes` for Node.js do.
+  In termlens the cursor stayed, so what came next was drawn in the wrong place,
+  and `Screen::unsupported()` listed both. Carried out as in xterm are now also
+  `CSI ? 1048 h` and `l`, which do the same, and `CSI ? 1047 h` and `l`, which go
+  to the alternate screen and back. A program that asks for the mode 1048 gets
+  xterm's answer. (#997)
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `assert_eq!(s.unsupported(), ["^[[s", "^[[u"]);` after such a program | `assert!(s.unsupported().is_empty());` |
+  | what it writes after `CSI u` begins where the cursor was | it begins where the program saved the cursor. A snapshot can change: look at the difference, then accept the new one |
+
 - **Breaking:** `Screen::unsupported()` no longer lists a sequence that only
   switches off what was never on. A program made with `ratatui` takes the
   colour of underlines back in every frame (`CSI 59 m`), and `tput reset` asks

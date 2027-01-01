@@ -206,6 +206,16 @@ impl Screen {
         }
     }
 
+    // Clears the alternate screen and then leaves it. On the main screen this
+    // does nothing at all (`srm_OPT_ALTBUF`, charproc.c 7741).
+    fn clear_and_exit_alternate_grid(&mut self) {
+        if self.mode(MODE_ALTERNATE_SCREEN) {
+            let blank = self.blank();
+            self.alternate_grid.erase_all(blank);
+            self.exit_alternate_grid();
+        }
+    }
+
     fn save_cursor(&mut self) {
         let attrs = self.attrs;
         self.grid_mut().save_cursor(attrs);
@@ -485,12 +495,12 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
 
     // escape codes
 
-    // ESC 7
+    // ESC 7, CSI s
     pub fn decsc(&mut self) {
         self.screen.save_cursor();
     }
 
-    // ESC 8
+    // ESC 8, CSI u
     pub fn decrc(&mut self) {
         self.screen.restore_cursor();
     }
@@ -759,9 +769,13 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
                 // `decrst`: xterm switches its flag alone (charproc.c 7598).
                 [7] => screen.clear_mode(MODE_NO_LINE_WRAP),
                 [25] => screen.clear_mode(MODE_HIDE_CURSOR),
-                [47] => screen.enter_alternate_grid(),
+                // Of these two neither clears the screen it goes to, and
+                // `?1047l` clears the one it leaves.
+                [47 | 1047] => screen.enter_alternate_grid(),
                 // The mouse modes are the tracker's.
                 [9 | 1000 | 1002 | 1003 | 1005 | 1006] => {}
+                // On the screen that the list has come to by then.
+                [1048] => screen.save_cursor(),
                 [1049] => {
                     self.decsc();
                     let blank = self.screen.blank();
@@ -806,6 +820,8 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
                 }
                 // The mouse modes are the tracker's.
                 [9 | 1000 | 1002 | 1003 | 1005 | 1006] => {}
+                [1047] => screen.clear_and_exit_alternate_grid(),
+                [1048] => screen.restore_cursor(),
                 [1049] => {
                     screen.exit_alternate_grid();
                     self.decrc();

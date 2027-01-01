@@ -196,6 +196,41 @@ fn what_a_run_shows() -> termlens::Result<()> {
     }
 
     page.row(&[
+        "`s.unsupported()` lists `^[[s` and `^[[u`, `^[[?1048h` and `^[[?1048l`, or `^[[?1047h` \
+         and `^[[?1047l`",
+        "They are not on the list. The cursor goes back to where the program saved it, and the \
+         last two go to the alternate screen and back.",
+    ]);
+    for (save, back) in [(r"\e[s", r"\e[u"), (r"\e[?1048h", r"\e[?1048l")] {
+        let drawn = format!(r"one {save}\r\n\r\nthree{back}two\r\n\r\n\r\ndone");
+        let mut t = emit(&["--raw", &drawn, "--wait"])?;
+        let s = t.wait_until(|s| s.contains("done"))?;
+        assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+        // On Windows the console puts the cursor back, or knows no such mode.
+        if !cfg!(windows) {
+            assert_eq!(s.row_text(0).trim_end(), "one two", "{s}");
+            assert_eq!(s.row_text(2).trim_end(), "three", "{s}");
+        }
+    }
+    let up = r"shell\e[?1047h\e[H\e[2Jfull";
+    let mut t = emit(&[
+        "--raw",
+        up,
+        "--wait",
+        "--raw",
+        r"\e[?1047l\r\ndone",
+        "--wait",
+    ])?;
+    let full = t.wait_until(|s| s.contains("full"))?;
+    t.send(Key::Enter)?;
+    let s = t.wait_until(|s| s.contains("done"))?;
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+    if !cfg!(windows) {
+        assert!(full.alternate_screen() && !full.contains("shell"), "{full}");
+        assert!(!s.alternate_screen() && s.contains("shell"), "{s}");
+    }
+
+    page.row(&[
         "`assert_eq!(s.unsupported(), [\"^[[59m\"]);` after a program made with `ratatui`",
         "`assert!(s.unsupported().is_empty());`",
     ]);

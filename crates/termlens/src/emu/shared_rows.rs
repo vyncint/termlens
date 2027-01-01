@@ -53,6 +53,8 @@ fn only_the_rows_that_were_written_to_are_read_again() {
         ("\x1b[2J", all),
         ("\x1b[?1049h", all),
         ("\x1b[?1049hvim\x1b[?1049l", &[]),
+        ("\x1b[?1047hvim\x1b[?1047l", &[]),
+        ("\x1b[s\x1b[2;5H\x1b[u", &[]),
         ("\x1bc", all),
     ];
     for &(bytes, expected) in cases {

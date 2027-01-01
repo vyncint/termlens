@@ -671,10 +671,11 @@ impl Vt100Emulator {
 }
 
 /// The final byte a CSI vt100 would carry out by misreading it reaches it
-/// with: one it has no `SP` and no `?` form of, so that it hands the
+/// with: one it has no plain and no `?` form of, so that it hands the
 /// sequence to its callback, and the record, told the real final, lists
 /// it. That is a private mode or erase with an intermediate, which it takes
-/// for the form without (#958).
+/// for the form without (#958), and `CSI 0 s` or `CSI 0 u`, which it takes
+/// for the ones without a number.
 const MISREAD_STAND_IN: &[u8] = b"p";
 
 /// What ends a CSI that is not for the parser to carry out in place of its
@@ -827,17 +828,18 @@ impl Emulator for Vt100Emulator {
             // the bytes before the final byte and that byte (#764). A query
             // of that shape is the tracker's, below, and never listed. The
             // ones vt100 would carry out, a private mode or erase with an
-            // intermediate (#958), get a final it reports instead.
+            // intermediate (#958) and a save with a 0, get a final it reports
+            // instead.
             if let (Some(intermediates), None) = (misread, &stop) {
                 if fed <= i {
                     self.feed_staged(&bytes[fed..i]);
                     self.parser
                         .callbacks_mut()
                         .expect_misread(intermediates, byte);
-                    let fin = if intermediates[0] == b'?' {
-                        MISREAD_STAND_IN
-                    } else {
+                    let fin = if intermediates[0] == b' ' {
                         &bytes[i..=i]
+                    } else {
+                        MISREAD_STAND_IN
                     };
                     self.feed_staged(fin);
                     fed = i + 1;
@@ -1048,6 +1050,10 @@ impl Emulator for Vt100Emulator {
             1 => on(screen.application_cursor()),
             25 => on(!screen.hide_cursor()),
             47 | 1047 | 1049 => on(screen.alternate_screen()),
+            // Whether the screen in use has a saved cursor, and in xterm each
+            // has one from the start and after every reset (`VTRealize` and
+            // `ReallyReset`, charproc.c).
+            1048 => ModeState::Set,
             2004 => on(screen.bracketed_paste()),
             6 => on(screen.origin_mode()),
             7 => on(screen.line_wrap()),
@@ -2171,6 +2177,10 @@ mod tests {
         "\x1b[?1049l",
         "\x1b[?47h",
         "\x1b[?47l",
+        "\x1b[?1047h",
+        "\x1b[?1047l",
+        "\x1b[s",
+        "\x1b[u",
         "\x1b[!p",
         "\x1bc",
         "\x1b[?1049;6h",
@@ -3909,6 +3919,8 @@ mod tests {
             "\x1b[?1049l",
             "\x1b[?47h",
             "\x1b[?47l",
+            "\x1b[?1047h",
+            "\x1b[?1047l",
             // The rest only in the second half of the sweep, so the first
             // half holds the copy to all of the history throughout.
             "\x1bc",
@@ -6492,6 +6504,11 @@ mod tests {
             "\x1b[?1049l",
             "\x1b[?47h",
             "\x1b[?47l",
+            "\x1b[?1047h",
+            "\x1b[?1047l",
+            "\x1b[s",
+            "\x1b[u",
+            "\x1b[?1048;1047h",
             "\x1b[?6h",
             "\x1b[2b",
             "\x1b]2;title\x07",
@@ -6792,6 +6809,11 @@ mod tests {
             "\x1b[?1049l",
             "\x1b[?47h",
             "\x1b[?47l",
+            "\x1b[?1047h",
+            "\x1b[?1047l",
+            "\x1b[s",
+            "\x1b[u",
+            "\x1b[?1048;1047h",
             "\x1bc",
             "\x1b[!p",
             "\x1b7",
@@ -6882,31 +6904,58 @@ mod tests {
                 "\u{2500}",
                 (1, 2),
             ),
+            (
+                "\x1b(0\x1b[2;3H\x1b[?1047;1048h\x1b(B\x1b[H\x1b8q",
+                "\u{2500}",
+                (1, 2),
+            ),
+            (
+                "\x1b(0\x1b[2;3H\x1b[?1048;1047h\x1b(B\x1b[H\x1b8q",
+                "q",
+                (0, 0),
+            ),
+            (
+                "\x1b(0\x1b[2;3H\x1b[?1048;1047h\x1b(B\x1b[H\x1b[?1047;1048lq",
+                "\u{2500}",
+                (1, 2),
+            ),
+            (
+                "\x1b(0\x1b[2;3H\x1b[?1048;1047h\x1b[H\x1b[?1048;1047lq",
+                "q",
+                (0, 0),
+            ),
+            (
+                "\x1b(0\x1b[2;3H\x1b[?6;1048h\x1b(B\x1b[3H\x1b8q",
+                "\u{2500}",
+                (0, 0),
+            ),
+            // However many there are.
+            (
+                "\x1b(0\x1b[2;3H\x1b[?1047;47;1047;47;1048h\x1b(B\x1b[H\x1b8q",
+                "\u{2500}",
+                (1, 2),
+            ),
+            (
+                "\x1b(0\x1b[2;3H\x1b[?1048;1048;1048;1048;1047h\x1b(B\x1b[H\x1b8q",
+                "q",
+                (0, 0),
+            ),
         ] {
             let s = cut_anywhere(4, 10, 0, stream).snapshot();
             assert_eq!(s.find(text), Some(at), "{stream:?}: {s}");
+            assert!(s.unsupported().is_empty(), "{stream:?}");
         }
-    }
-
-    /// `CSI s` / `CSI u` without parameters and `?1048h` / `?1048l` are
-    /// xterm's other cursor saves, and save the character sets as `DECSC`
-    /// does (#685). vt100 moves no cursor for any of them, which
-    /// `unsupported()` goes on naming; the sets are termlens's own.
-    #[test]
-    fn scosc_and_1048_save_and_restore_the_character_sets() {
-        for (save, restore) in [("\x1b[s", "\x1b[u"), ("\x1b[?1048h", "\x1b[?1048l")] {
-            let stream = format!("\x1b(0{save}\x1b(B{restore}qqq");
-            let s = emu_with(stream.as_bytes()).snapshot();
-            assert_eq!(
-                s.row_text(0).trim_end(),
-                "\u{2500}".repeat(3),
-                "{save:?}: {s}"
-            );
+        // vte reads 32 numbers of a list. What is behind them is for nobody.
+        for (before, text, at) in [
+            (30, "\u{2500}", (1, 2)),
+            (31, "\u{2500}", (1, 2)),
+            (32, "q", (0, 0)),
+        ] {
+            let before = "25;".repeat(before);
+            let stream = format!("\x1b(0\x1b[2;3H\x1b[?{before}1048h\x1b(B\x1b[H\x1b8q");
+            let s = cut_anywhere(4, 10, 0, &stream).snapshot();
+            assert_eq!(s.find(text), Some(at), "{stream:?}: {s}");
         }
-        // With a parameter `CSI u` is not a restore (kitty's keyboard
-        // protocol owns the shapes around it), and neither is `CSI s`.
-        let s = emu_with(b"\x1b(0\x1b[1s\x1b(B\x1b[1uq").snapshot();
-        assert_eq!(s.row_text(0).trim_end(), "q", "{s}");
     }
 
     /// `DECSTR` keeps what xterm's soft reset keeps: mouse tracking, the
@@ -6967,6 +7016,54 @@ mod tests {
             assert_eq!(emu.mode_state(7), state, "{}", sent.escape_ascii());
             let on = state == ModeState::Set;
             assert_eq!(emu.snapshot().line_wrap(), on, "{}", sent.escape_ascii());
+        }
+    }
+
+    /// By each of the three modes that switch screens a program learns which one
+    /// is up, whichever mode switched. Asked for 1048, xterm says whether the
+    /// cursor of that screen was saved, and it saves both as it starts, and again
+    /// after a reset. So the answer is yes at any time (misc.c 5605 and 5711).
+    #[test]
+    fn decrqm_reports_the_screen_in_use_and_a_saved_cursor() {
+        let mut emu = emu_with(b"");
+        for (sent, alternate) in [
+            (&b""[..], false),
+            (b"\x1b[?1047h", true),
+            (b"\x1b[?1047l", false),
+            (b"\x1b[?47h", true),
+            (b"\x1b[?1047l", false),
+            (b"\x1b[?1049h", true),
+            (b"\x1b[?1047h", true),
+            (b"\x1b[?47l", false),
+            (b"\x1b[?1048h", false),
+            (b"\x1b[?1048l", false),
+            (b"\x1b[?1048;1047h", true),
+            (b"\x1b[!p", true),
+            (b"\x1b[?1047;1048l", false),
+            (b"\x1b[?1047:1h", false),
+            (b"\x1b[?1047h\x1bc", false),
+        ] {
+            feed_all(&mut emu, sent);
+            let up = emu.snapshot().alternate_screen();
+            assert_eq!(up, alternate, "{}", sent.escape_ascii());
+            let state = if alternate {
+                ModeState::Set
+            } else {
+                ModeState::Reset
+            };
+            for (mode, state) in [
+                (47, state),
+                (1047, state),
+                (1049, state),
+                (1048, ModeState::Set),
+            ] {
+                assert_eq!(
+                    emu.mode_state(mode),
+                    state,
+                    "?{mode}, {}",
+                    sent.escape_ascii()
+                );
+            }
         }
     }
 
@@ -7406,6 +7503,7 @@ mod tests {
             "\x1b[?47h",
             "\x1b[?47l",
             "\x1b[?1047h",
+            "\x1b[?1047l",
             "\x1b[!p",
             "\x1bc",
             "ab\r\n",
@@ -8519,6 +8617,10 @@ mod tests {
             "\x1b[?1049l",
             "\x1b[?47h",
             "\x1b[?47l",
+            "\x1b[?1047h",
+            "\x1b[?1047l",
+            "\x1b[s",
+            "\x1b[u",
             "\x1b7",
             "\x1b8",
             "abcdef",

@@ -113,6 +113,10 @@ fn what_moves_or_erases_ends_a_wrap_to_come_from_the_last_column() {
         ("\x1b[M", (1, 0)),
         // Nothing was saved, and that has no wrap to come.
         ("\x1b8", (0, 0)),
+        ("\x1b[u", (0, 0)),
+        ("\x1b[?1048l", (0, 0)),
+        // The alternate screen is cleared before it is left.
+        ("\x1b[?47h\x1b[?1047l", (1, 4)),
         ("\x1bc", (0, 0)),
     ] {
         let parser = after(4, 5, &[Feed("\x1b[2Habcde"), Feed(sequence)]);
@@ -162,9 +166,15 @@ fn what_leaves_the_cursor_leaves_a_wrap_to_come() {
         &[Feed("\x1b[2Habcde\x1b[4h\x1b[?1h\x1b[?25l\x1b[?2004h")],
         &[Feed("\x1b[2Habcde\x1b7")],
         &[Feed("\x1b[2Habcde\x1b7\x1b[H\x1b[2J\x1b8")],
+        &[Feed("\x1b[2Habcde\x1b[s\x1b[H\x1b[2J\x1b[u")],
+        &[Feed("\x1b[2Habcde\x1b[?1048h\x1b[H\x1b[2J\x1b[?1048l")],
         &[Feed("\x1b[2Habcde\x1b[!p")],
         &[Feed("\x1b[2Habcde\x1b[?47h")],
         &[Feed("\x1b[2Habcde\x1b[?47h\x1b[?47l")],
+        &[Feed("\x1b[2Habcde\x1b[?1047h")],
+        &[Feed("\x1b[2Habcde\x1b[?1047h\x1b[?47l")],
+        // On the main screen this clears nothing, and ends nothing.
+        &[Feed("\x1b[2Habcde\x1b[?1047l")],
         &[Feed("\x1b[2Habcde\x1b[?1049hx\x1b[?1049l")],
         &[Feed("\x1b[3;4r\x1b[2Habcde\x1b[L\x1b[M")],
         &[Feed("\x1b[2Habcde"), Resize(5, 5)],
@@ -575,6 +585,18 @@ fn both_screens_have_one_cursor_and_one_region() {
             false,
         ),
         ("\x1b[2;4r\x1b[?6h\x1b[2;2H\x1b[?47h", (2, 1), (1, 3), true),
+        (
+            "\x1b[2;4r\x1b[?6h\x1b[2;2H\x1b[?1047h",
+            (2, 1),
+            (1, 3),
+            true,
+        ),
+        (
+            "\x1b[?1047h\x1b[2;4r\x1b[3;3H\x1b[?1047l",
+            (2, 2),
+            (1, 3),
+            false,
+        ),
         // `?1049l` restores the cursor and the origin mode, and not a region.
         (
             "\x1b[3;3H\x1b[?1049h\x1b[2;4r\x1b[?1049l",
@@ -606,9 +628,49 @@ fn both_screens_have_one_cursor_and_one_region() {
             false,
         ),
         ("\x1b[3;3H\x1b[?47;1049h\x1b[H\x1b8", (2, 2), (0, 5), false),
+        // The screen that a list has come to is the one whose cursor is saved.
+        (
+            "\x1b[3;3H\x1b[?1047;1048h\x1b[H\x1b8",
+            (2, 2),
+            (0, 5),
+            false,
+        ),
+        (
+            "\x1b[3;3H\x1b[?1048;1047h\x1b[H\x1b8",
+            (0, 0),
+            (0, 5),
+            false,
+        ),
+        (
+            "\x1b[3;3H\x1b[?1048;1047h\x1b[H\x1b[?1047;1048l",
+            (2, 2),
+            (0, 5),
+            false,
+        ),
+        (
+            "\x1b[3;3H\x1b[?1048;1047h\x1b[2;2H\x1b[?1048;1047l",
+            (0, 0),
+            (0, 5),
+            false,
+        ),
+        // Origin mode goes to the top margin first, and is saved as well.
+        (
+            "\x1b[2;4r\x1b[3;3H\x1b[?6;1048h\x1b[?6l\x1b8",
+            (1, 0),
+            (1, 3),
+            true,
+        ),
+        (
+            "\x1b[2;4r\x1b[3;3H\x1b[?1048;6h\x1b8",
+            (2, 2),
+            (1, 3),
+            false,
+        ),
         // To go where one is already does nothing.
         ("\x1b[3;3H\x1b[?47l", (2, 2), (0, 5), false),
+        ("\x1b[3;3H\x1b[?1047l", (2, 2), (0, 5), false),
         ("\x1b[?47h\x1b[3;3H\x1b[?47h", (2, 2), (0, 5), false),
+        ("\x1b[?47h\x1b[3;3H\x1b[?1047h", (2, 2), (0, 5), false),
     ] {
         let parser = after(6, 4, &[Feed(sequence)]);
         let screen = parser.screen();
@@ -616,6 +678,121 @@ fn both_screens_have_one_cursor_and_one_region() {
         assert_eq!(now, (cursor, region), "{sequence:?}");
         assert_eq!(screen.origin_mode(), origin, "{sequence:?}");
     }
+}
+
+/// `CSI s` and `?1048h` save the cursor as `ESC 7` does, and `CSI u` and
+/// `?1048l` restore it as `ESC 8` does (`CASE_ANSI_SC`, `CASE_ANSI_RC` and
+/// `srm_SAVE_CURSOR`, charproc.c).
+#[test]
+fn a_cursor_is_saved_and_restored_under_three_names() {
+    let nz = |n| NonZeroU16::new(n).expect("a size above 0");
+    let run = |stream: &str| {
+        let mut parser = Parser::new_with_callbacks(nz(4), nz(5), 4, HandedOver::default());
+        parser.process(stream.as_bytes());
+        assert!(parser.callbacks().0.is_empty(), "{stream:?}");
+        format!("{:?}", parser.screen())
+    };
+    for stream in [
+        // Nothing is saved yet.
+        "\x1b[1m\x1b[3;3H\x1b8x",
+        "\x1b[1;31m\x1b[3;3H\x1b7\x1b[m\x1b[H\x1b8x",
+        // With a wrap to come, and with origin mode.
+        "abcde\x1b7\x1b[3H\x1b8x",
+        "\x1b[2;4r\x1b[?6h\x1b[2H\x1b7\x1b[?6l\x1b8x",
+        // On both screens, and after a soft reset.
+        "\x1b[2;2H\x1b7\x1b[?47h\x1b[3;3H\x1b8a\x1b7\x1b[H\x1b[?47l\x1b8b\x1b[?47h\x1b8c",
+        "\x1b[2;2H\x1b[?1049h\x1b[3;3H\x1b7\x1b[H\x1b8a\x1b[?1049l\x1b[H\x1b8b",
+        "\x1b[2;2H\x1b7\x1b[!p\x1b8x",
+    ] {
+        let want = run(stream);
+        for save in ["\x1b7", "\x1b[s", "\x1b[?1048h"] {
+            for restore in ["\x1b8", "\x1b[u", "\x1b[?1048l"] {
+                let named = stream.replace("\x1b7", save).replace("\x1b8", restore);
+                assert_eq!(run(&named), want, "{named:?}");
+            }
+        }
+    }
+}
+
+/// With a number `CSI s` sets a left and a right margin where `?69` allows it,
+/// which nobody can switch on here, and else does nothing. `CSI u` with one
+/// does nothing either. Behind a private marker each is another control: modes
+/// that are saved, and the keyboard protocol of kitty.
+#[test]
+fn a_number_or_a_marker_makes_another_control_of_a_save() {
+    let nz = |n| NonZeroU16::new(n).expect("a size above 0");
+    let new = || {
+        let mut parser = Parser::new_with_callbacks(nz(4), nz(6), 4, HandedOver::default());
+        parser.process(b"\x1b[1m\x1b[3;3H\x1b7\x1b[m\x1b[2;2H");
+        parser
+    };
+    let untouched = format!("{:?}", new().screen());
+    for begin in [
+        "5", "1;5", "0;0", ";", "97;5", "?", ">", "<", "=", ">1", "?1048",
+    ] {
+        for fin in ['s', 'u'] {
+            let mut parser = new();
+            let sequence = format!("\x1b[{begin}{fin}");
+            parser.process(sequence.as_bytes());
+            assert_eq!(format!("{:?}", parser.screen()), untouched, "{sequence:?}");
+            assert_eq!(parser.callbacks().0.len(), 1, "{sequence:?}");
+        }
+    }
+}
+
+/// `?47` and `?1047` go to the alternate screen alike, and find there what was
+/// left. `?1047l` clears it in the colours in force before it goes back, and
+/// `?47l` does not (`srm_ALTBUF` and `srm_OPT_ALTBUF`, charproc.c 7741).
+#[test]
+fn the_alternate_screen_is_cleared_when_1047_leaves_it() {
+    const LEFT: (&str, &str) = ("abcde|fg|", "+--");
+    const CLEARED: (&str, &str) = ("||", "---");
+    for (sequence, (rows, marked)) in [
+        ("main\x1b[?1047h", CLEARED),
+        ("main\x1b[?1047h\x1b[Habcdefg", LEFT),
+        ("main\x1b[?1047h\x1b[Habcdefg\x1b[?1047l", ("main||", "---")),
+        ("main\x1b[?1047h\x1b[Habcdefg\x1b[?47l", ("main||", "---")),
+        // To look at it again, with each of the two.
+        ("\x1b[?1047habcdefg\x1b[?1047l\x1b[?47h", CLEARED),
+        ("\x1b[?1047habcdefg\x1b[?1047l\x1b[?1047h", CLEARED),
+        ("\x1b[?47habcdefg\x1b[?1047l\x1b[?47h", CLEARED),
+        ("\x1b[?1049habcdefg\x1b[?1047l\x1b[?47h", CLEARED),
+        ("\x1b[?1047habcdefg\x1b[?47l\x1b[?1047h", LEFT),
+        ("\x1b[?1047habcdefg\x1b[?1049l\x1b[?1047h", LEFT),
+        // Where it is up already, and where it is not.
+        ("\x1b[?1047habcdefg\x1b[?1047h", LEFT),
+        ("abcdefg\x1b[?1047l", LEFT),
+        ("\x1b[?47habcdefg\x1b[?47l\x1b[?1047l\x1b[?47h", LEFT),
+        ("\x1b[?47habcdefg\x1b[?47;1047l\x1b[?47h", LEFT),
+        ("\x1b[?47habcdefg\x1b[?1047;47l\x1b[?47h", CLEARED),
+    ] {
+        let parser = after(3, 5, &[Feed(sequence)]);
+        let screen = parser.screen();
+        let now = (text(screen), marks(screen.rows()));
+        assert_eq!(now, (rows.to_owned(), marked.to_owned()), "{sequence:?}");
+    }
+    // In the background in force and in no other attribute, and the main
+    // screen stays as it is.
+    let coloured = "ab\x1b[?1047h\x1b[1;7;44m\x1b[?1047l\x1b[m";
+    for (steps, color) in [
+        (&[Feed(coloured)][..], super::Color::Default),
+        (&[Feed(coloured), Feed("\x1b[?47h")], super::Color::Idx(4)),
+    ] {
+        let parser = after(3, 5, steps);
+        let cells: Vec<_> = parser.screen().rows().flat_map(super::Row::cells).collect();
+        assert!(
+            cells.iter().all(|cell| cell.bgcolor() == color),
+            "{steps:?}"
+        );
+        assert!(!cells.iter().any(|cell| cell.bold() || cell.inverse()));
+    }
+    // What it held goes nowhere: the history is the main screen's.
+    let parser = after(
+        3,
+        5,
+        &[Feed("1\r\n2\r\n3\r\n4\x1b[?1047habcdefg\x1b[?1047l")],
+    );
+    assert_eq!(history(parser.screen()), "1");
 }
 
 /// A character that has to go to the next row marks the one it leaves, whatever

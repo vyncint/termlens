@@ -67,6 +67,11 @@ section 4 says why termlens carries a copy.
   counts rows from the top margin under origin mode.
 - `IND`, `NEL` and the soft reset (`CSI ! p`) are carried out. The crate hands
   them over.
+- `CSI s` and `CSI ? 1048 h` save the cursor as `ESC 7` does, and `CSI u` and
+  `CSI ? 1048 l` restore it as `ESC 8` does. The crate hands them over. With a
+  number `CSI s` and `CSI u` are other sequences, and handed over here as well.
+- `CSI ? 1047 h` goes to the alternate screen as `CSI ? 47 h` does, and
+  `CSI ? 1047 l` clears that screen and goes back. The crate hands both over.
 - A resize ends origin mode, keeps a wrap that is to come, and leaves a saved
   cursor that is off the screen until it is restored. A taller screen takes back
   the rows that its history holds, and the crate a blank one for each row that

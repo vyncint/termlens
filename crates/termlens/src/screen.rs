@@ -1144,8 +1144,8 @@ impl Screen {
         &self.state.title
     }
 
-    /// True while the application has the alternate screen active (modes
-    /// 47/1049) — the buffer full-screen TUIs switch to on startup and
+    /// True while the application has the alternate screen active (modes 47,
+    /// 1047 and 1049) — the buffer full-screen TUIs switch to on startup and
     /// leave on exit, restoring the shell's scrollback.
     #[must_use]
     pub fn alternate_screen(&self) -> bool {

@@ -793,6 +793,37 @@ fn ansi_decrqm_and_origin_mode_are_answered() -> termlens::Result<()> {
     Ok(())
 }
 
+/// A program that asks for the modes of the alternate screen learns which
+/// screen is up, by each of their names. Asked for 1048, xterm says whether a
+/// cursor is saved, and there is one at all times.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn decrqm_for_the_alternate_screen_is_answered() -> termlens::Result<()> {
+    let mut t = probe(&[
+        "--raw-mode",
+        "--raw",
+        r"\e[?1047$p\e[?1048$p\e[?1047h\e[?1047$p\e[?1049$p\e[?1048$p\e[?1047l\e[?1047$p",
+        // Six answers of 11 bytes each, such as ESC[?1047;2$y.
+        "got:",
+        "--read",
+        "66",
+        " DONE",
+        "--wait",
+    ])?;
+    let s = t.wait_until(|s| s.contains("DONE"))?;
+    assert_eq!(
+        s.row_text(0).trim_end(),
+        "got:E[?1047;2$yE[?1048;1$yE[?1047;1$yE[?1049;1$yE[?1048;1$yE[?1047;2$y DONE"
+    );
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 /// The families we recognize but cannot answer are now named in the
 /// timeout instead of hanging silently. XTGETXRES, which asks for the value
 /// of an X resource, was named nowhere (#934).

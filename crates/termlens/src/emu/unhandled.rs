@@ -459,7 +459,9 @@ const TRACKED_PRIVATE_MODES: &[u16] =
 /// hands the whole list to `unhandled_csi` for each mode in it that it
 /// declines, so a list that pairs one of these with a tracked mode reaches
 /// the record though every mode in it took effect (#829).
-const VT100_PRIVATE_MODES: &[u16] = &[1, 6, 7, 9, 25, 47, 1000, 1002, 1003, 1005, 1006, 1049, 2004];
+const VT100_PRIVATE_MODES: &[u16] = &[
+    1, 6, 7, 9, 25, 47, 1000, 1002, 1003, 1005, 1006, 1047, 1048, 1049, 2004,
+];
 
 /// Highlight tracking, a mouse mode termlens does not implement: setting it
 /// stays on record. Resetting it is carried out, since that ends mouse
@@ -656,11 +658,14 @@ impl Callbacks for Unhandled {
         // wrote.
         if let Some((intermediates, fin)) = misread {
             let collected = intermediates.map(|b| (b != 0).then_some(b));
-            self.record(csi_shape(
-                collected,
-                &params_text(params, omitted),
-                char::from(fin),
-            ));
+            // With neither of them it is a 0 that makes another sequence of it,
+            // as in `CSI 0 s`.
+            let params = if collected == [None; 2] {
+                "0".to_owned()
+            } else {
+                params_text(params, omitted)
+            };
+            self.record(csi_shape(collected, &params, char::from(fin)));
             return;
         }
         // vte hands the private marker (`<`, `=`, `>`, `?`) over as the
@@ -1117,8 +1122,8 @@ mod tests {
         // modifiers (`CSI > n`): this used `CSI > q`, which is XTVERSION, a
         // question the responder names and so not unsupported (#691).
         assert_eq!(
-            shapes(b"\x1b[s\x1b[>n\x1b[?h\x1b[2h\x1b[?69h\x1b[58;5;1m"),
-            ["^[[s", "^[[>n", "^[[?h", "^[[2h", "^[[?69h", "^[[58;5;1m",]
+            shapes(b"\x1b[x\x1b[>n\x1b[?h\x1b[2h\x1b[?69h\x1b[58;5;1m"),
+            ["^[[x", "^[[>n", "^[[?h", "^[[2h", "^[[?69h", "^[[58;5;1m",]
         );
     }
 
