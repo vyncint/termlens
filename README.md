@@ -626,8 +626,7 @@ The short list; the full one, with the reason behind each entry, is
 - Graphics are captured and decodable, never composited onto the grid;
   PNG payloads are reported as unsupported rather than decoded.
 - Hyperlinks are recorded as spans, not attributed to cells.
-- Overline and double underline are not modelled; bold and dim are one
-  intensity state.
+- Overline and double underline are not modelled.
 - A child that writes and exits within its first milliseconds can lose
   output to PTY teardown (macOS especially); end such scripts with a `read`.
 

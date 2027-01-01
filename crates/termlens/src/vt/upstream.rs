@@ -14,7 +14,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 /// the second half of a wide character, its attributes and its colours. The
 /// attributes the crate does not have are left out (see
 /// [`the_copy_differs_where_it_means_to`]).
-pub(crate) type Shown<'a> = (&'a str, [bool; 7], super::Color, super::Color);
+pub(crate) type Shown<'a> = (&'a str, [bool; 6], super::Color, super::Color);
 
 macro_rules! shown {
     ($cell:expr, $color:expr) => {
@@ -23,8 +23,8 @@ macro_rules! shown {
             [
                 $cell.is_wide(),
                 $cell.is_wide_continuation(),
-                $cell.bold(),
-                $cell.dim(),
+                // Both can be on here. There the last one puts the other out.
+                $cell.bold() || $cell.dim(),
                 $cell.italic(),
                 $cell.underline(),
                 $cell.inverse(),
@@ -46,7 +46,7 @@ pub(crate) fn theirs(cell: &::vt100::Cell) -> Shown<'_> {
 }
 
 /// A cell with nothing on it.
-const BLANK: Shown<'_> = ("", [false; 7], super::Color::Default, super::Color::Default);
+const BLANK: Shown<'_> = ("", [false; 6], super::Color::Default, super::Color::Default);
 
 /// What is compared of a cell. Of one that is blank, or has nothing but a mark
 /// on it, the look is not: the copy clears a cell to the colours in force, as
@@ -57,7 +57,7 @@ fn compared((text, flags, fg, bg): Shown<'_>) -> Shown<'_> {
     if !text.is_empty() && drawn.len() == text.len() {
         return (text, flags, fg, bg);
     }
-    let halves = [flags[0], flags[1], false, false, false, false, false];
+    let halves = [flags[0], flags[1], false, false, false, false];
     (drawn, halves, BLANK.2, BLANK.3)
 }
 
@@ -134,7 +134,7 @@ struct State<'a> {
     /// cursor.
     modes: [bool; 4],
     /// The attributes and colours that text drawn now would have.
-    pen: ([bool; 5], super::Color, super::Color),
+    pen: ([bool; 4], super::Color, super::Color),
     history: usize,
     rows: Vec<Line<'a>>,
 }
@@ -147,8 +147,7 @@ macro_rules! pen {
     ($pen:expr, $fg:expr, $bg:expr) => {
         (
             [
-                $pen.bold(),
-                $pen.dim(),
+                $pen.bold() || $pen.dim(),
                 $pen.italic(),
                 $pen.underline(),
                 $pen.inverse(),

@@ -1478,20 +1478,23 @@ mod tests {
         assert_eq!(screen.cell(0, 1).unwrap().style(), &Style::default());
     }
 
+    /// A cell was dim only after `CSI 1;2 m`, where xterm shows both. What is
+    /// written out as `ANSI` has to come back as it was, too.
     #[test]
-    fn bold_and_dim_are_one_intensity_state_and_the_last_write_wins() {
-        // Documented on `Style::bold` and `Style::dim` (#225): the backend
-        // keeps one intensity, so a cell never reports both, and SGR 22
-        // clears whichever is set.
-        let screen = emu_with(b"\x1b[1;2mA\x1b[0m\x1b[2;1mB\x1b[0m\x1b[1m\x1b[22mC").snapshot();
-        let style = |col| *screen.cell(0, col).unwrap().style();
-        assert!(!style(0).bold && style(0).dim, "ESC[1;2m: {:?}", style(0));
-        assert!(style(1).bold && !style(1).dim, "ESC[2;1m: {:?}", style(1));
-        assert!(
-            !style(2).bold && !style(2).dim,
-            "ESC[1m ESC[22m: {:?}",
-            style(2)
+    fn a_cell_can_be_bold_and_dim_at_once() {
+        let stream = "\x1b[1;2mA\x1b[22mB\x1b[2mC\x1b[1mD\x1b[0mE\x1b[1mF";
+        let screen = cut_anywhere(2, 8, 0, stream).snapshot();
+        assert_eq!(
+            screen.with_styles().to_string(),
+            "size: 8x2  cursor: 0,6\nABCDEF\n\n\nstyles:\n0: 0 bold dim; 2 dim; 3 bold dim; 5 bold",
         );
+        // A terminal driver sends a line feed on as both.
+        let ansi = screen.to_ansi().replace('\n', "\r\n");
+        let again = emu_with_size(3, 8, ansi.as_bytes()).snapshot();
+        for (col, bold, dim) in [(0, true, true), (1, false, false), (2, false, true)] {
+            let style = *again.cell(0, col).unwrap().style();
+            assert_eq!((style.bold, style.dim), (bold, dim), "column {col}");
+        }
     }
 
     #[test]

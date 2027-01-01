@@ -26,6 +26,7 @@ section 4 says why termlens carries a copy.
   `unhandled_csi`, where the crate drops it without a word.
 - `attrs` and `set_attrs` read and set the colours and attributes of the text
   drawn next.
+- Bold and dim are two attributes. In the crate each puts the other out.
 - The grid clears as xterm does. An erase keeps the colours in force alone, and
   what a scroll, an insert or a delete brings in has them too. Of a wide
   character that is cut in two no half is left. The crate keeps all attributes

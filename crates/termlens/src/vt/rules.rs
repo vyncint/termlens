@@ -290,6 +290,31 @@ fn origin_mode_counts_rows_from_the_top_margin() {
     }
 }
 
+/// Bold and dim are two attributes. Each has a number that sets it, and one
+/// number ends both (`CASE_SGR`, charproc.c 4356 to 4418).
+#[test]
+fn bold_and_dim_are_two_attributes() {
+    for (sequence, bold, dim) in [
+        ("\x1b[1m", true, false),
+        ("\x1b[2m", false, true),
+        ("\x1b[1;2m", true, true),
+        ("\x1b[2;1m", true, true),
+        ("\x1b[2m\x1b[1m", true, true),
+        ("\x1b[1m\x1b[2m\x1b[22m", false, false),
+        ("\x1b[2;22;1m", true, false),
+        ("\x1b[1;22;2m", false, true),
+        ("\x1b[1;2;0m", false, false),
+        ("\x1b[1;2m\x1b7\x1b[22m\x1b8", true, true),
+    ] {
+        let parser = after(1, 4, &[Feed(sequence), Feed("a")]);
+        let screen = parser.screen();
+        let cell = &screen.rows().next().unwrap().cells()[0];
+        assert_eq!((cell.bold(), cell.dim()), (bold, dim), "{sequence:?}");
+        let attrs = screen.attrs();
+        assert_eq!((attrs.bold(), attrs.dim()), (bold, dim), "{sequence:?}");
+    }
+}
+
 /// `ESC 7` saves the position, a wrap to come, origin mode and the attributes,
 /// for the screen on display alone. `ESC 8` brings them back onto the screen as
 /// it is then (`CursorSave2` and `CursorRestoreFlags`, cursor.c).

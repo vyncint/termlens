@@ -431,9 +431,6 @@ fresh random token for each run.
   is not reachable from CSS — take the HTML rendering if the motion has to
   stop.
 
-  And bold and dim are **one intensity state**, not two: the last of
-  `SGR 1`/`SGR 2` written wins, so a cell never reports both.
-
 ## The terminal input queue
 
 - **A reply the terminal's own input queue cannot hold may not arrive.**

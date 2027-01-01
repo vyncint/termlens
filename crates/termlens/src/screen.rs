@@ -101,13 +101,11 @@ pub struct Style {
     // before `reverse` is the pair that drifted (#381).
     /// Bold / increased intensity (`SGR 1`).
     ///
-    /// `bold` and `dim` are two fields over **one** intensity state: the
-    /// last of `SGR 1` and `SGR 2` written wins, so a cell never reports
-    /// both, and `ESC[1;2m` reads as dim only. `SGR 22` clears whichever
-    /// is set.
+    /// A cell can be bold and dim at once. `SGR 1` and `SGR 2` each switch on
+    /// one of the two, and `SGR 22` switches both off.
     pub bold: bool,
-    /// Dim / decreased intensity (`SGR 2`). Shares one intensity state with
-    /// [`bold`](Self::bold): last write wins, never both.
+    /// Dim / decreased intensity (`SGR 2`). The cell can be bold as well: see
+    /// [`bold`](Self::bold).
     pub dim: bool,
     /// Italic.
     pub italic: bool,

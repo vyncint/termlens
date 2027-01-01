@@ -360,6 +360,10 @@ error of `spawn`. Before, a test could pass with it.
   has become wider, `logical_text` has no gap between the two rows. Both can
   give another answer now, and the `wrapped` of a screen saved as JSON with
   them: look at the difference, then accept the new one. (#994)
+- A cell can be bold and dim at once, as in xterm. After `CSI 1 ; 2 m` it was
+  dim only, and after `CSI 2 ; 1 m` bold only. `CSI 22 m` ends both, as before.
+  A snapshot with a `styles:` block can change: look at the difference, then
+  accept the new one.
 - `Screen::unsupported()` names a colour that is cut short or malformed, such
   as `CSI 48 m`. Such a colour changes nothing, and the list said so only when
   blink, conceal or strikethrough stood in the same sequence. These three are
