@@ -195,6 +195,7 @@ impl Xterm {
             CLEAN,
             &settled(stream),
             END,
+            PRINTER_OFF,
             SETTLE,
             FIRST_QUESTION,
             &self.questions(),
@@ -363,6 +364,11 @@ impl<'a> Printed<'a> {
             .ok_or("the pages do not end with the screen's rows")
     }
 }
+
+/// Ends the mode in which xterm hands everything to its printer, and so the
+/// questions too. A stream can have switched it on, since xterm reads
+/// `CSI 5 é` as `CSI 5 i`.
+const PRINTER_OFF: &[u8] = b"\x1b[4i";
 
 /// Makes a used xterm like a new one. A full reset (`ESC c`) leaves three
 /// things: the cursor that was saved on the alternate screen, what is drawn

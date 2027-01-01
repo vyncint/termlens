@@ -187,6 +187,10 @@ pub(crate) fn tables() -> Vec<Collected> {
             }
         }
     }
+
+    // To xterm the `é` is an `i`, and `CSI 5 i` hands what follows to its
+    // printer. The questions must arrive even so.
+    add("the printer", SIZE, "\x1b[5éHx".to_owned());
     out
 }
 
