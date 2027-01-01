@@ -497,7 +497,8 @@ jobs:
   # against the library beside it, before either is published. release.yml's
   # publish job needs this workflow, so it can leave the building to this job,
   # which holds no token (#1010). It also tells of a tool whose package does
-  # not build before its library is out.
+  # not build before its library is out. The selftest shows that the archives
+  # of this run are what is built.
   package:
     name: package
     runs-on: ubuntu-latest
@@ -508,7 +509,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - run: cargo package -p termlens -p termlens-cli --locked --allow-dirty
+      - run: tools/packages-build-selftest/run.sh
+      - run: .github/scripts/check-packages-build.sh
 
   deny:
     name: deny
