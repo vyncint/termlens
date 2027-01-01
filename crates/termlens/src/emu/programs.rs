@@ -382,7 +382,8 @@ fn the_test_picture_fills_the_screen() {
     for row in 0..4 {
         let style = |col| *s.cell(row, col).unwrap().style();
         assert!((0..10).all(|col| style(col) == Style::default()), "{row}");
-        assert!(!s.row_wrapped(row), "{row}");
+        // The line that goes on in the third row still does.
+        assert_eq!(s.row_wrapped(row), row == 1, "{row}");
     }
     assert_eq!((s.cursor().0, s.cursor().1), (0, 0));
     assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
@@ -411,6 +412,8 @@ fn the_test_picture_fills_the_screen() {
         assert_eq!(s.text(), "main\n\n\n", "{there}");
     }
     assert_eq!(screen(3, 1, "ab\x1b#8").text(), "EEE");
+    // A wrap that was to come does not come any more.
+    assert_eq!(screen(3, 2, "abc\x1b#8x").text(), "xEE\nEEE");
     // With another character in between it is another escape.
     let s = screen(10, 4, "a\x1b##8b");
     assert_eq!(s.text(), "ab\n\n\n");

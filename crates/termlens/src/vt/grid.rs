@@ -224,6 +224,16 @@ impl Grid {
         }
     }
 
+    /// Puts `cell` in every place of the screen. A line that goes on in the
+    /// next row still does.
+    pub fn fill(&mut self, cell: super::Cell) {
+        for row in &mut self.rows {
+            let wrapped = row.wrapped();
+            row.clear(cell);
+            row.wrap(wrapped);
+        }
+    }
+
     pub fn erase_all_forward(&mut self, blank: super::Cell) {
         for row in self.rows.iter_mut().skip(usize::from(self.pos.row) + 1) {
             row.clear(blank);

@@ -701,8 +701,9 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
     //
     // The picture that shows whether a monitor is set up well. As in xterm
     // (`CASE_DECALN`, charproc.c 4833), it has neither colors nor attributes,
-    // and the text after it has the colors in force, but no attribute. A row
-    // that went on in the next one does not any more, which xterm leaves.
+    // and the text after it has the colors in force, but no attribute. A line
+    // that goes on in the next row still does (`ScrnFillRectangle`, screen.c
+    // 2653).
     pub fn decaln(&mut self) {
         let mut letter = super::Cell::new();
         letter.set_narrow('E', super::attrs::Attrs::default());
@@ -710,7 +711,7 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
         let grid = self.screen.grid_mut();
         grid.set_scroll_region(0, u16::MAX);
         grid.set_origin_mode(false);
-        grid.erase_all(letter);
+        grid.fill(letter);
     }
 
     // CSI h
