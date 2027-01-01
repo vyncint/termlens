@@ -527,12 +527,15 @@ shows what to write instead.
   anything: the console asks the terminal a question of its own before it
   starts the program, and that went unanswered too. termlens now answers the
   console's own questions always, and no timeout names them. (#978)
-- An Esc sent while termlens answers a question of the program arrives as the
-  Escape key and nothing else. The answer begins with the same byte and went
-  out right behind it, so a program could read both at once. One with crossterm
-  then got the rest of the answer as typed text. With Microsoft's newer console
-  on Windows, which asks such a question after a resize, the key was lost. The
-  answer now waits until the Esc has been read, 50 ms at the most. (#978)
+- **An Esc arrives as the Escape key, whatever follows it.** A program could
+  read `t.send(Key::Esc)?` and the next key in one go. Then it saw Alt and that
+  key, or an Esc and the text `[B` in the place of a down arrow, and the test
+  timed out. With crossterm, which `ratatui` uses, that happened to 4 to 18 of
+  100 pairs of keys. An answer of termlens to a question of the program did the
+  same. And with Microsoft's newer console on Windows, which asks one after a
+  resize, the Esc was lost. What follows now waits until the program has read
+  the Esc, 50 ms at the most. On Linux, which says when that is, the two calls
+  together take less than 0.1 ms. (#978)
 - The documentation said that with Windows' own console no test learns that a
   program has the mouse on, and that the focus does not reach one. Since Windows
   Server 2025 both work. `docs/LIMITATIONS.md` says now what each method gives

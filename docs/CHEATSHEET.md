@@ -17,7 +17,7 @@ for the names in ratatui and crossterm).
 | Ctrl+C, Alt+x | `Key::Ctrl('c')`, `Key::Alt('x')` |
 | Ctrl, Alt or Shift with an arrow, Home, End, Page, Insert, Delete or F key | `Key::Right.ctrl()`, `Key::Up.shift()`, `Key::F(5).ctrl().shift()` |
 | Alt+Enter | `t.send_str("\x1b\r")?` (`Key::Enter.alt()` compiles and panics) |
-| a key right after Esc | wait for what Esc does first. Without a gap, the two arrive as Alt+key. If Esc changes nothing you can see: `t.send_after(Duration::from_millis(50), Key::Char('j'))?` |
+| a key right after Esc | `t.send(Key::Esc)?`, then the key. termlens lets the program read the Esc first, so the two are not Alt+key. A program made with Node.js waits half a second for more: `t.send_after(Duration::from_millis(600), Key::Char('j'))?` |
 | pasted text | `t.paste("…")?` |
 | Ctrl+1, Ctrl+Enter, Shift+Enter | not possible: a classic terminal has no code for them |
 

@@ -68,7 +68,7 @@ For a program that marks its frames: `record()` begins a recording and
 | `send(Key::Enter)` | presses a key. All keys are in the [cheat sheet](cheatsheet.md#keys) |
 | `send_str("text")` | types a text, without Enter |
 | `paste("text")` | pastes, marked as a paste if the program asked for that |
-| `send_after(delay, key)` | a pause, then the key: for a key right after `Esc` |
+| `send_after(delay, key)` | a pause, then the key: for a program that itself waits for more after `Esc`, as Node.js does for half a second |
 | `click(col, row)` | the left button |
 | `click_with(MouseButton::Right, col, row)` | another button, or `MouseButton::Left.ctrl()` |
 | `drag(MouseButton::Left, from_col, from_row, to_col, to_row)` | press, move, release |

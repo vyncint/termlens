@@ -1647,14 +1647,14 @@ fn send_after_delays_then_delivers() -> termlens::Result<()> {
     Ok(())
 }
 
-/// The remedy, on the case it was written for. With nothing following in the
-/// same read, the `Esc` stands alone and is decoded as an `Esc` rather than
-/// half an `Alt` chord — form-echo quits on it, which makes that
-/// unmistakable. The follow-up key then has nowhere to go, and saying so is
-/// exactly what a separated write means for a fixture that exits on `Esc`.
+/// With nothing following in the same read, the `Esc` stands alone and is
+/// decoded as an `Esc` rather than half an `Alt` chord — form-echo quits on
+/// it, which makes that unmistakable. The follow-up key then has nowhere to
+/// go, and saying so is exactly what a separated write means for a fixture
+/// that exits on `Esc`.
 ///
-/// The byte-level identity behind the hazard is pinned deterministically in
-/// `keys.rs`; the merge itself is a race, so nothing here asserts on it.
+/// The byte-level identity behind the hazard is pinned in `keys.rs`. That a
+/// key right behind an `Esc` keeps its distance by itself is the next test.
 #[test]
 #[cfg_attr(
     all(windows, not(newer_conpty)),
@@ -1679,6 +1679,61 @@ fn a_separated_esc_is_decoded_as_an_esc() -> termlens::Result<()> {
         ),
         "the follow-up key must not vanish silently"
     );
+    Ok(())
+}
+
+/// What is typed behind an Esc leaves it alone. Read in one go, an Esc and
+/// End are an Esc and the text `[F` to crossterm, an Esc and a letter are one
+/// Alt chord, and two Esc are one. That happened to 4 to 18 of 100 pairs.
+///
+/// `--recent` shows the last two events, so a pair that was read as anything
+/// else never comes up.
+#[test]
+fn an_esc_and_the_key_behind_it_are_two_keys() -> termlens::Result<()> {
+    follows_an_esc(&[
+        ("end", |t| t.send(Key::End)),
+        ("char:j", |t| t.send(Key::Char('j'))),
+        ("esc", |t| t.send(Key::Esc)),
+        ("char:z", |t| t.send_str("z")),
+    ])
+}
+
+/// The same for what is not a key. All three begin with an ESC of their own.
+#[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "the console that ships with Windows Server 2022 passes on neither the mouse nor the focus"
+)]
+fn a_paste_the_mouse_or_the_focus_behind_an_esc_leaves_it_alone() -> termlens::Result<()> {
+    follows_an_esc(&[
+        // Crossterm reports no paste as one event on Windows (#978).
+        #[cfg(not(windows))]
+        ("paste:4", |t| t.paste("four")),
+        ("focus:lost", |t| t.focus_out()),
+        ("mouse:moved:3,2", |t| t.mouse_move(3, 2)),
+    ])
+}
+
+type Typed = fn(&mut Terminal) -> termlens::Result<()>;
+
+/// Types an Esc and each of these behind it, and waits until the program has
+/// heard the two.
+fn follows_an_esc(inputs: &[(&str, Typed)]) -> termlens::Result<()> {
+    let mut t = Terminal::builder()
+        .timeout(Duration::from_secs(10))
+        .arg("--recent")
+        .spawn(util::fixture_bin("form-echo"))?;
+    t.wait_until(|s| s.contains("form-echo ready"))?;
+    // Only Linux says when the Esc has been read. Elsewhere a pair takes the
+    // 50 ms that termlens leaves at the most.
+    let rounds = if cfg!(target_os = "linux") { 50 } else { 5 };
+    for _ in 0..rounds {
+        for (name, input) in inputs {
+            t.send(Key::Esc)?;
+            input(&mut t)?;
+            t.wait_until(|s| s.contains(&format!("recent: esc {name}")))?;
+        }
+    }
     Ok(())
 }
 
