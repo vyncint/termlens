@@ -77,6 +77,9 @@ fn an_unknown_command_is_refused() -> termlens::Result<()> {
 saved screen yet. Look at the new one with `cargo insta review`, and accept it
 if it is right. From then on the test compares.
 
+On macOS a program that ends at once can, rarely, lose what it printed.
+[This is what helps then](when-a-test-fails.md#a-test-that-fails-now-and-then).
+
 ## 2. What a key changes
 
 After the Down key and `d`, the second task is selected and done:
