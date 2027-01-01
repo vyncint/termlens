@@ -505,7 +505,7 @@ fn replies_nobody_reads_say_the_application_is_not_reading() -> termlens::Result
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "a Windows console takes typed input whether or not the program reads it, so no send waits for it (#978)"
+    ignore = "a Windows console goes on taking typed input once the program has ended, so the send can finish before anybody notices the end (#978)"
 )]
 fn a_send_blocked_on_a_full_queue_ends_when_the_application_exits() -> termlens::Result<()> {
     const N: usize = 1 << 20;

@@ -406,9 +406,13 @@ impl Watched {
 
     /// Start `cmd`, and answer what is asked in the first `answered` bytes.
     fn program(cmd: CommandBuilder, answers: usize) -> io::Result<Self> {
+        Self::sized(cmd, answers, Self::COLS, Self::ROWS)
+    }
+
+    fn sized(cmd: CommandBuilder, answers: usize, cols: u16, rows: u16) -> io::Result<Self> {
         let size = PtySize {
-            rows: Self::ROWS,
-            cols: Self::COLS,
+            rows,
+            cols,
             pixel_width: 0,
             pixel_height: 0,
         };
@@ -1166,6 +1170,58 @@ fn mouse_sequences(reads: &Reads) -> String {
         }
     }
     found.join(" ")
+}
+
+/// Prints what becomes of a row that is highlighted to its end, as a list
+/// draws the selected one: the bytes, and the cells that a test sees.
+#[test]
+#[ignore = "diagnostic: draws highlighted rows; run with --ignored --nocapture"]
+fn what_becomes_of_a_highlighted_row() -> io::Result<()> {
+    println!();
+    println!(
+        "what becomes of a highlighted row on {}",
+        std::env::consts::OS
+    );
+    const COLS: u16 = 30;
+    for (name, before, spaces, after) in [
+        ("up to the edge", "", 25, ""),
+        ("up to a border at the edge", "|", 23, "|"),
+        ("a few spaces", "|", 3, "\x1b[2;30H|"),
+    ] {
+        let drawing = format!(
+            "\x1b[2;1H{before}\x1b[7m> one{}\x1b[27m{after}\x1b[3;1H{before}  two\x1b[5;1Hdrawn",
+            " ".repeat(spaces)
+        );
+        println!();
+        println!("[{name}] {}", escape(drawing.as_bytes()));
+        let program = steps(&["--raw-mode", "--text", &drawing, "--wait"]);
+        let mut t = termlens::Terminal::builder()
+            .size(COLS, 6)
+            .timeout(CASE_DEADLINE)
+            .args(&program)
+            .spawn(common::fixture_bin("emit"))
+            .map_err(other)?;
+        t.wait_until(|s| s.contains("drawn")).map_err(other)?;
+        let s = t.wait_idle(SETTLED).map_err(other)?;
+        for row in [1, 2] {
+            let reversed = |col: &u16| s.cell(row, *col).is_some_and(|c| c.style().reverse);
+            let all: Vec<u16> = (0..COLS).filter(reversed).collect();
+            let ends = all.first().zip(all.last());
+            println!(
+                "  row {row}: {:?}, reversed {} cells {ends:?}",
+                s.row_text(row),
+                all.len()
+            );
+        }
+        let mut cmd = CommandBuilder::new(common::fixture_bin("emit"));
+        cmd.args(&program);
+        let run = Watched::sized(cmd, 64, COLS, 6)?;
+        run.until("drawn", 1)?;
+        thread::sleep(SETTLED);
+        println!("  wire: {}", escape(&run.all()));
+        run.close()?;
+    }
+    Ok(())
 }
 
 /// Prints what comes besides what the program writes, and when: at the
