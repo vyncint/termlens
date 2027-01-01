@@ -31,14 +31,13 @@
 //! and box-drawing uses the single shift instead, so `ESC * 0 ESC N l` is
 //! `┌` and the character after it is back to the locked set. Two sets are
 //! translated: DEC Special Graphics, and the UK set (`ESC ( A`), whose one
-//! difference from ASCII is `£` at `#`; every other designation — the
-//! alternate ROMs, the other national sets — is acknowledged and reads as
-//! ASCII. `DECSC`/`DECRC` save and restore this state alongside the cursor,
-//! and `RIS` and `DECSTR` return it to power-on. Locking shifts remain G0/G1
-//! (`SO`/`SI`); `LS2`/`LS3` are not modelled. The tracker decides, the
-//! emulator rewrites: the bytes the
-//! parsers see are then a translated stream rather than a sub-slice of the
-//! read, which `emu/vt100.rs` stages.
+//! difference from ASCII is `£` at `#`; every other set xterm knows — the
+//! alternate ROMs, the other national sets — reads as ASCII (see
+//! [`designated`]). `DECSC`/`DECRC` save and restore this state alongside the
+//! cursor, and `RIS` and `DECSTR` return it to power-on. Locking shifts remain
+//! G0/G1 (`SO`/`SI`); `LS2`/`LS3` are not modelled. The tracker decides, the
+//! emulator rewrites: the bytes the parsers see are then a translated stream
+//! rather than a sub-slice of the read, which `emu/vt100.rs` stages.
 //!
 //! The same split holds the **tab stops** (see [`TabStops`]). vt100 has a
 //! hardcoded eight and no way to be told otherwise, so `HTS`, `TBC`, `CHT`
@@ -307,15 +306,49 @@ pub(crate) enum TabOp {
 
 /// Which glyph set a G0–G3 designation currently names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Charset {
-    /// ASCII — and every designation this crate has no table for: the
-    /// alternate ROMs and the national replacement sets other than the UK
-    /// one, which differ from it in a handful of positions.
+pub(super) enum Charset {
+    /// ASCII — and every set xterm knows and this crate has no table for:
+    /// the alternate ROMs and the national replacement sets other than the
+    /// UK one, which differ from it in a handful of positions.
     Ascii,
     /// The DEC United Kingdom set (`ESC ( A`): ASCII with `£` at `#`.
     Uk,
     /// DEC Special Graphics (`ESC ( 0`): the line-drawing set.
     DecSpecialGraphics,
+}
+
+/// The set that `ESC`, the intermediates `first` and `second`, and `fin` put
+/// into one of G0 to G3. `None` when they put none there: xterm, at the VT420
+/// level that it has by default, ignores the sequence, and so the slot keeps
+/// the set it has. `unhandled.rs` asks too, and lists such a sequence.
+///
+/// xterm's tables take the finals below, and `xtermDecodeSCS` decides what
+/// they stand for. At that level the alternate ROMs (`1`, `2`) and the national
+/// sets are ASCII, since those need a VT100 or a mode that is off. The DEC
+/// Technical, Supplemental and ISO Latin-1 sets have characters of their own,
+/// and are read as ASCII here for want of a table. A guess at the odd position
+/// would be a worse answer than the plain one.
+pub(super) fn designated(first: u8, second: Option<u8>, fin: u8) -> Option<Charset> {
+    match (first, second, fin) {
+        // 94 characters (`scstable`).
+        (b'(' | b')' | b'*' | b'+', None, _) => match fin {
+            b'0' => Some(Charset::DecSpecialGraphics),
+            b'A' => Some(Charset::Uk),
+            b'1' | b'2' | b'4'..=b'7' | b'9' | b'<'..=b'>' | b'B' | b'C' | b'E' => {
+                Some(Charset::Ascii)
+            }
+            b'H'..=b'K' | b'Q' | b'R' | b'Y' | b'Z' | b'`' | b'f' => Some(Charset::Ascii),
+            _ => None,
+        },
+        // With a `%` in between (`scs_pct_table`). The ones with a `"` or a `&`
+        // need a VT5xx.
+        (b'(' | b')' | b'*' | b'+', Some(b'%'), b'0' | b'2' | b'3' | b'5' | b'6' | b'=') => {
+            Some(Charset::Ascii)
+        }
+        // 96 characters, for G1 to G3 (`scs96table`). The others need a VT5xx.
+        (b'-' | b'.' | b'/', None, b'A') => Some(Charset::Ascii),
+        _ => None,
+    }
 }
 
 /// What `DECSC` saves of the character-set state — see
@@ -1789,39 +1822,12 @@ impl SeqTracker {
         *self.saved_charsets() = None;
     }
 
-    /// Apply the final byte of an `ESC ( ) * + Ps` designation.
-    ///
-    /// `0` is DEC Special Graphics and `A` the United Kingdom set, whose one
-    /// difference from ASCII is `£` at `#`. Everything else — `B` (ASCII),
-    /// the alternate-ROM sets `1` and `2`, the other national sets — reads
-    /// as ASCII: a designation acknowledged and left untranslated, which is
-    /// close enough for every one of them that guessing at the odd position
-    /// would be a worse answer than the plain one.
-    ///
-    /// A 96-character set (`ESC - A`, `ESC . A`, `ESC / A` into G1–G3) and
-    /// a `%` one (`ESC ( % 5`) read as ASCII too, for the finals xterm's
-    /// tables take at its default VT420 level: `A`, ISO Latin-1
-    /// Supplemental, after `-`, `.` and `/` (`scs96table`, where the
-    /// others are VT5xx sets or none), and `0`, `2`, `3`, `5`, `6` and `=`
-    /// after `%` (`scs_pct_table`), which `xtermDecodeSCS` makes DEC
-    /// Supplemental Graphics for `5`, and ASCII for the rest at that
-    /// level, since they need a VT5xx or national-replacement mode. Each
-    /// replaces the set in its slot. They kept it, so a slot holding DEC
-    /// Special Graphics went on drawing lines (#824). A final xterm does
-    /// not take leaves the slot as it was, there as here.
+    /// Apply the final byte of an `ESC ( ) * + Ps` designation, one for a
+    /// 96-character set (`ESC - A`) among them. What xterm does not take leaves
+    /// the slot as it was (#824, #997).
     fn designate(&mut self, final_byte: u8) {
-        let set = if self.esc_percent {
-            matches!(final_byte, b'0' | b'2' | b'3' | b'5' | b'6' | b'=').then_some(Charset::Ascii)
-        } else if matches!(self.esc_intermediate, b'-' | b'.' | b'/') {
-            (final_byte == b'A').then_some(Charset::Ascii)
-        } else {
-            Some(match final_byte {
-                b'0' => Charset::DecSpecialGraphics,
-                b'A' => Charset::Uk,
-                _ => Charset::Ascii,
-            })
-        };
-        let Some(set) = set else {
+        let second = self.esc_percent.then_some(b'%');
+        let Some(set) = designated(self.esc_intermediate, second, final_byte) else {
             return;
         };
         match self.esc_intermediate {
@@ -5207,6 +5213,60 @@ mod tests {
         }
         t.step(b'm');
         assert_eq!(t.charset_glyph(b'x'), Some("\u{2502}"), "and ground again");
+    }
+
+    /// Which set a sequence puts into its slot, for every final there is: what
+    /// xterm's tables take, and nothing for the others. `ESC ( z` put ASCII
+    /// there, so the lines after it were drawn as letters (#997).
+    #[test]
+    fn a_designation_xterm_does_not_take_leaves_the_set() {
+        // By the tables of xterm 407 (VTPrsTbl.c): `CASE_GSETS` and, for a VT3xx
+        // and up, `CASE_GSETS3`.
+        for (slots, second, taken) in [
+            ("()*+", "", "0124567<=ABCEHIJKQRYZf9>`"),
+            ("()*+", "%", "02356="),
+            ("-./", "", "A"),
+            ("()*+", "\"", ""),
+            ("()*+", "&", ""),
+            ("()*+", "%%", ""),
+            ("-./", "%", ""),
+            ("%", "", ""),
+        ] {
+            for slot in slots.chars() {
+                // The slot, and what draws from it.
+                let invoked = match slot {
+                    '(' | '%' => "",
+                    ')' | '-' => "\x0e",
+                    '*' | '.' => "\x1bN",
+                    _ => "\x1bO",
+                };
+                let lines = match slot {
+                    '-' => ')',
+                    '.' => '*',
+                    '/' => '+',
+                    '%' => '(',
+                    slot => slot,
+                };
+                for fin in '0'..='~' {
+                    let sequence = format!("\x1b{slot}{second}{fin}");
+                    let seen = drawn(format!("\x1b{lines}0{sequence}{invoked}q#").as_bytes());
+                    // Of the two characters a single shift is for the first.
+                    let rest = if matches!(slot, '*' | '.' | '+' | '/') {
+                        1
+                    } else {
+                        2
+                    };
+                    let expected = match fin {
+                        '0' if second.is_empty() && slot == lines => "\u{2500}#",
+                        'A' if second.is_empty() && slot == lines => "q\u{a3}",
+                        fin if taken.contains(fin) => "q#",
+                        _ => "\u{2500}#",
+                    };
+                    let expected: String = expected.chars().take(rest).collect();
+                    assert!(seen.starts_with(&expected), "{sequence:?}: {seen:?}");
+                }
+            }
+        }
     }
 
     /// Other national sets and the alternate ROMs read as ASCII, and a second

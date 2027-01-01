@@ -365,6 +365,9 @@ error of `spawn`. Before, a test could pass with it.
   500 ms for 11.7 s in a debug build. Now it takes the emulator 0.1 s. The
   screen, the history and the number of rows that scrolled off are the same.
   (#997)
+- A character set that xterm does not know, such as `ESC ( z`, leaves the one in
+  force, and `Screen::unsupported()` lists it. It put ASCII there, so the lines
+  that a program drew after it came out as letters. (#997)
 - `GraphicsPayload::cells()` has the one side that an application gives a kitty
   image, with 0 for the other: `c=4` alone is `Some((4, 0))`. It was `None`, and
   `c=4,r=0`, which asks kitty for the same, was not. With neither side it is
