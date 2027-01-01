@@ -498,10 +498,10 @@ It works beside `ratatui` 0.29 again.
   on Windows, which asks such a question after a resize, the key was lost. The
   answer now waits until the Esc has been read, 50 ms at the most. (#978)
 - The documentation said that with Windows' own console no test learns that a
-  program has the mouse on. Since Windows Server 2025 a test does, and `click`,
-  `drag` and `scroll` reach the program. `docs/LIMITATIONS.md` says what
-  remains on Windows: Server 2022, the cells that a `drag` crosses, and the
-  set that `mouse_modes` returns. (#978)
+  program has the mouse on, and that the focus does not reach one. Since Windows
+  Server 2025 both work. `docs/LIMITATIONS.md` says now what each method gives
+  with each console, as measured on three versions of Windows. `line_wrap` and
+  `insert_mode` need the newer console, for example. (#978)
 - `wait_frame` after a `resize`, and `resize_and_wait`, no longer return a
   picture that the application had finished before the resize. What it had
   written, and termlens had not read yet, counted as drawn after it: at 80x24
