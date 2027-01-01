@@ -123,10 +123,16 @@ fn moves(piece: &[u8]) -> bool {
         [0x1b, b'[', numbers @ .., last] => {
             b"ABCDEFGHIZ`dfgr".contains(last)
                 && numbers.iter().all(|b| matches!(b, b'0'..=b'9' | b';'))
-                || matches!(piece, b"\x1b[?6h" | b"\x1b[?6l")
+                || sets_one_of(piece, &[b"6"])
         }
         _ => false,
     }
+}
+
+/// Whether `piece` switches one of `modes` on or off, in a list or alone.
+fn sets_one_of(piece: &[u8], modes: &[&[u8]]) -> bool {
+    matches!(piece, [0x1b, b'[', b'?', list @ .., b'h' | b'l']
+        if list.split(|b| *b == b';').any(|mode| modes.contains(&mode)))
 }
 
 /// See [`Pattern::Edit`]. With a `?` it is one of the two erases that leave
@@ -142,12 +148,7 @@ fn edits(piece: &[u8]) -> bool {
 
 /// See [`Pattern::Switch`].
 fn switches(piece: &[u8]) -> bool {
-    let [0x1b, b'[', b'?', modes @ .., b'h' | b'l'] = piece else {
-        return false;
-    };
-    modes
-        .split(|b| *b == b';')
-        .any(|mode| matches!(mode, b"47" | b"1047" | b"1049"))
+    sets_one_of(piece, &[b"47", b"1047", b"1049"])
 }
 
 /// Whether each of `needs` finds a piece of its own.

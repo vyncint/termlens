@@ -66,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [30, 31, 32]
+        part: [40, 41, 42]
     steps: *steps
   mistakes:
     name: mistakes ${{ matrix.part }}

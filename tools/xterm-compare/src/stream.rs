@@ -200,6 +200,11 @@ fn escape(bytes: &[u8]) -> usize {
                 if (0x40..=0x7e).contains(&b) {
                     return i + 1;
                 }
+                // So does a character past U+00FF, which is lost with it.
+                let character = first_piece(&bytes[i..]);
+                if b > 0xc3 && character > 1 {
+                    return i + character;
+                }
             }
             bytes.len()
         }
@@ -279,6 +284,9 @@ mod tests {
         assert_eq!(pieces(b"\x1b[3"), ["\\033[3"]);
         assert_eq!(pieces(b"\x1b]2;x"), ["\\033]2;x"]);
         assert_eq!(pieces(b"\xe6\x9da\xff"), ["\\346", "\\235", "a", "\\377"]);
+        // The first of the two is lost, and the second is drawn.
+        assert_eq!(pieces("\x1b[2東東".as_bytes()), ["\\033[2東", "東"]);
+        assert_eq!(pieces("\x1b[é1m東".as_bytes()), ["\\033[é1m", "東"]);
     }
 
     /// A terminal carries such a control out and goes on with the sequence, so

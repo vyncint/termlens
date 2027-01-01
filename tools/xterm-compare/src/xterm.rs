@@ -64,8 +64,10 @@ fn settled(stream: &Stream) -> Vec<u8> {
     let stream = Stream::cut(&stream.bytes());
     let mut out = Vec::new();
     let mut before: &[u8] = b"";
-    for piece in &stream.0 {
-        let repeats = piece.starts_with(b"\x1b[") && piece.ends_with(b"b");
+    for (at, piece) in stream.0.iter().enumerate() {
+        // A sequence that was broken off is nothing to a REP behind it.
+        let whole = stream.0[at..].iter().find(|piece| !is_open(piece));
+        let repeats = whole.is_some_and(|p| p.starts_with(b"\x1b[") && p.ends_with(b"b"));
         let shifts = matches!(before, b"\x1bN" | b"\x1bO");
         let apart = !(is_text(before) && is_text(piece))
             // REP goes by what came just before it, and a single shift is
@@ -425,6 +427,9 @@ mod tests {
         // A control inside a sequence does not end it.
         assert_eq!(quoted(r"\033\rMa"), r"\033\rM|a");
         assert_eq!(quoted(r"\033[3\033[K"), r"\033[3|\033[K");
+        // One that is broken off does not come between a character and its REP.
+        assert_eq!(quoted(r"a\033[3\033[b"), r"a\033[3\033[b");
+        assert_eq!(quoted(r"a\033[3\033[Kb"), r"a|\033[3|\033[K|b");
         assert_eq!(quoted("a"), "a");
         // However the stream is cut: this is a REP.
         let cut = Stream(vec![b"a".to_vec(), b"\x1b[3".to_vec(), b"b".to_vec()]);

@@ -44,7 +44,7 @@ size: 20x6
 stream: \033[1;20H漢
 parts: wrap history
 needs: <wide>
-with: <letter> <wide> <move> <edit> <switch> \033[*b
+with: <letter> <wide> <move> <edit> <switch> \033[*b \033[漢
 shows: row * goes on in the next row in xterm, and ends there in termlens |
   the history has other row ends: *
 why: termlens notes a wrap only where the last column held something, and a
@@ -106,7 +106,7 @@ why: The same for a line feed inside a sequence, which a terminal carries out
 size: 20x6
 stream: \033[40m\033[?1049h
 parts: look
-needs: \033[*m \033[?*1049h
+needs: \033[*m \033[?*1049*h
 shows: * is *=* in xterm, plain in termlens
 why: xterm clears the alternate screen for the switch to it in the colours in
   force, as any erase, and termlens leaves it in the default ones.
@@ -179,7 +179,7 @@ size: 20x6
 stream: \033[1m漢\033[Ha
 parts: look
 needs: <wide> \033[*m <letter>|<wide>
-with: <letter> <wide> <move> <edit> <switch> \033[*m
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b \033[4*
 shows: * in xterm, *bold* in termlens | * in xterm, *dim* in termlens |
   * in xterm, *italic* in termlens | * in xterm, *underline* in termlens |
   * in xterm, *blink* in termlens | * in xterm, *reverse* in termlens |
@@ -192,7 +192,7 @@ size: 20x6
 stream: \033[é1m
 parts: text look cursor
 needs: \033[*é*|\033
-with: é <letter>
+with: é <letter> <wide> \033[*m
 why: xterm reads a character from U+00A0 to U+00FF inside a sequence as the
   ASCII character 128 below it, and termlens waits for the end of the sequence.
 
@@ -246,7 +246,7 @@ stream: abcdefghijkl\033[H\033[2K
 parts: wrap history
 needs: \033[1*K|\033[?1*K|\033[2*K|\033[?2*K|\033[1*J|\033[?1*J
   <letter>|<wide>
-with: <letter> <wide> <move> <edit> <switch>
+with: <letter> <wide> <move> <edit> <switch> \033[*b
 shows: row * goes on in the next row in xterm, and ends there in termlens |
   the history has other row ends: *
 why: xterm leaves the note of a wrap on a row that is erased whole, and
@@ -268,7 +268,7 @@ size: 20x6
 stream: \033[1;2r\033[6;20fab\033[r\033[6H\n
 parts: wrap history
 needs: \033[*;*r <letter>|<wide> <letter>|<wide>
-with: <letter> <wide> <move> <edit> <switch>
+with: <letter> <wide> <move> <edit> <switch> \033[!p
 shows: row * goes on in the next row in xterm, and ends there in termlens |
   the history has other row ends: *
 why: In the last row below the margins a wrap starts over in the same row.
@@ -279,7 +279,7 @@ size: 11x5
 stream: \033[4;11Hab\033[H\033M\033[5H\n
 parts: wrap history
 needs: \033M|\033[*T|\033[*L <letter>|<wide> <letter>|<wide>
-with: <letter> <wide> <move> <edit>
+with: <letter> <wide> <move> <edit> \033[*b
 shows: row * goes on in the next row in xterm, and ends there in termlens |
   the history has other row ends: *
 why: A row goes on nowhere once a scroll has pushed the next one out at the
@@ -310,16 +310,16 @@ size: 20x6
 stream: \033[1;2H\314\201
 parts: text history
 needs: <mark> <move>|<edit>|<switch>
-with: <letter> <wide> <move> <edit> <switch>
+with: <letter> <wide> <move> <edit> <switch> \033[*m
 why: A mark joins the character before the cursor here, and in xterm the one
   under the cursor when the cursor has been moved since the last character.
 
 [a-mark-on-a-new-row]
 size: 20x6
 stream: \033D\033[L\314\210
-parts: text cursor wrap history
+parts: text look cursor wrap history
 needs: <mark> \n|\033D|\033M|\033[*L|\033[*M|\033[*S|\033[*T
-with: <letter> <wide> <move> <edit> <switch>
+with: <letter> <wide> <move> <edit> <switch> \033[*m
 why: In a row that was just scrolled in xterm draws a mark as a character of
   its own, since the cell under the cursor has never been written.
 
@@ -465,7 +465,7 @@ size: 8x3
 stream: abcd漢\033[41m漢\033[m\033[8Ge
 parts: look
 needs: <wide> \033[*m <letter>
-with: <letter> <wide> <move> <switch> \033[*m
+with: <letter> <wide> <move> <edit> <switch> \033[*m
 shows: row *, column 7 is * | row *, column 10 is * | row *, column 19 is * |
   row *, column 79 is *
 why: For the same reason the first half keeps its old colour there when the
@@ -478,7 +478,7 @@ parts: text look
 needs: \033[*P <wide>
 with: <letter> <wide> <move> <switch> \033[*m \033[4h
 shows: * holds a blank in xterm, the second half of a wide character in termlens
-  | row * reads "*" in xterm, "*a" in termlens
+  | row * reads "*" in xterm, "*" in termlens
   | row *, column * is * in xterm, * in termlens
 why: xterm moves the rest of the row and then clears the end of it, and one
   cell more when the first of these still holds half of a wide character.
