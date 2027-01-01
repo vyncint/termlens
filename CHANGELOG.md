@@ -103,12 +103,13 @@ It works beside `ratatui` 0.29 again.
   colour of underlines back in every frame (`CSI 59 m`), and `tput reset` asks
   for 80 columns instead of 132 (`CSI ? 3 l`). termlens has neither, so its
   screen is right, and a test had to name such a sequence for nothing. What
-  switches the thing on is listed as before.
+  switches the thing on is listed as before. A control character for which no
+  terminal does anything is not listed any more either, such as NUL.
 
   | 0.11 | 0.12 |
   | --- | --- |
   | `assert_eq!(s.unsupported(), ["^[[59m"]);` after a program made with `ratatui` | `assert!(s.unsupported().is_empty());` |
-  | `^[[?3;4l`, `^[[>4;0m`, `^[[<1u` or `^[]104` in such a list | leave it out |
+  | `^[[?3;4l`, `^[[>4;0m`, `^[[<1u`, `^[]104` or `^@` in such a list | leave it out |
   | a screen saved as JSON has one of them under `unsupported` | the new one has not: accept it |
 
 - **Breaking:** `Screen::title()` is the title from before a program again,

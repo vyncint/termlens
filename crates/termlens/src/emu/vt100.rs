@@ -2827,13 +2827,34 @@ mod tests {
         }
     }
 
+    /// A control character for which a terminal does nothing is not listed: a
+    /// program that pads with NUL looks the same everywhere. ENQ asks for an
+    /// answer, and for SUB xterm draws a character.
+    #[test]
+    fn a_control_character_that_does_nothing_is_not_listed() {
+        for b in (0..=0x1f).chain([0x7f]).filter(|b| *b != 0x1b) {
+            let mut emu = emu_with(b"");
+            feed_all(&mut emu, &[b'a', b, b'b']);
+            let expected: &[&str] = match b {
+                0x05 => &["^E"],
+                0x1a => &["^Z"],
+                _ => &[],
+            };
+            let s = emu.snapshot();
+            assert_eq!(
+                s.unsupported().iter().collect::<Vec<_>>(),
+                expected,
+                "{b:#04x}"
+            );
+        }
+    }
+
     /// A `DCS`, `APC`, `PM` or `SOS` string nothing carried out was
     /// swallowed without a trace: vt100 has no callback for one (#934). It
     /// is listed as an `OSC` is, by its introducer and the first 64 bytes
     /// of its content, however it ended: by its terminator, by an ESC that
-    /// starts another sequence, or by CAN or SUB, which are listed
-    /// themselves. Between the sequences around it, whole and split at
-    /// every byte.
+    /// starts another sequence, or by CAN or SUB, of which SUB is listed
+    /// itself. Between the sequences around it, whole and split at every byte.
     #[test]
     fn a_string_nothing_carried_out_is_listed() {
         let long = "a".repeat(200);
@@ -2874,11 +2895,11 @@ mod tests {
             for (end, more) in [
                 ("\x1b\\", None),
                 ("\x1b\x1b\\", None),
-                ("\x18", Some("^X")),
+                ("\x18", None),
                 ("\x1a", Some("^Z")),
                 ("\x1b[23h", Some("^[[23h")),
                 ("\x1b\x1b[23h", Some("^[[23h")),
-                ("\x1b\x18", Some("^X")),
+                ("\x1b\x18", None),
             ] {
                 let stream = format!("\x1b[21h\x1b{introducer}{content}{end}\x1b[22hX");
                 let entry = format!("^[{introducer}{shape}");

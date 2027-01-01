@@ -582,8 +582,13 @@ impl Callbacks for Unhandled {
     }
 
     fn unhandled_control(&mut self, _: &mut crate::vt::Screen, b: u8) {
-        // SO and SI are the locking shifts the tracker handles.
-        if matches!(b, 0x0e | 0x0f) {
+        const ENQ: u8 = 0x05;
+        const SUB: u8 = 0x1a;
+        // SO and SI are the locking shifts the tracker handles. The others do
+        // nothing in xterm either (`CASE_IGNORE`, charproc.c), but for two:
+        // ENQ asks for an answer, and SUB draws a character. CAN ends a
+        // sequence, as it does here.
+        if matches!(b, 0..=0x1f | 0x7f) && !matches!(b, ENQ | SUB) {
             return;
         }
         self.record(match b {

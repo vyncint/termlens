@@ -1014,7 +1014,8 @@ compares other emulators.
 - **What nobody carries out** is noted for `Screen::unsupported`. A sequence is listed when
   it asks for something that termlens does not have. One that only switches off what was
   never on changes nothing, and is not listed: every program made with `ratatui` sends
-  `CSI 59 m` in each frame. The lists of these are in `emu/unhandled.rs`.
+  `CSI 59 m` in each frame. Nor is a control character for which xterm does nothing, such
+  as NUL. The lists of these are in `emu/unhandled.rs`.
 
 ### Why the source is copied
 
