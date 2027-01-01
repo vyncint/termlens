@@ -505,11 +505,25 @@ shows what to write instead.
   ran `git.exe`, and `python3.11` could run `python3.exe`. For `npm` the file
   `npm.cmd` is started, and not the one for other systems beside it, which
   Windows cannot start. And a name alone is looked for on `PATH`, and no longer
-  in the current folder: write `./myapp.exe` for that.
+  in the current folder: write `./myapp.exe` for that. A program that was started
+  by a relative path has the whole path as its own name.
 - On Windows, a batch file in a folder with a blank in its name was not found
   when one of its arguments had a blank too: `npm` in `C:\Program Files\nodejs`
   ended with "'C:\Program' is not recognized". Windows takes the quotes around
   the name away there. termlens hands such a file to Windows' shell itself now.
+- On Windows, a batch file such as `npm.cmd` gets its arguments as they were
+  given. Windows' shell runs it, and read some characters for itself: of
+  `http://localhost/?a=1&b=2` the program got what stands before the `&`, and
+  `react@^18` lost its `^`. termlens writes them now as `std::process::Command`
+  does. An argument with a line end in it is an error, and so are more than 8,191
+  characters in all: a batch file takes neither.
+- On Windows, the program and its folder can be paths that `std::fs::canonicalize`
+  has returned, `\\?\C:\…`. Windows' shell and many programs cannot read those.
+  termlens takes the `\\?\` away where the path means the same without it, as
+  `std::process::Command` does.
+- On Windows, a zero byte in a variable of `env` cut it off without a word, and
+  could end all variables behind it too. `spawn` returns an error, as on the other
+  systems.
 - On Windows, a test process could end without a word (0xc0000409) when two
   tests at once started a file that is called `.exe` and is no program, as a
   failed download leaves one. That is a fault of Windows, in what it does for

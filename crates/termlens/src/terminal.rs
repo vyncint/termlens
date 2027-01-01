@@ -3131,7 +3131,8 @@ impl TerminalBuilder {
     /// # }
     /// ```
     ///
-    /// No shell reads them, so nothing has to be quoted. A second call adds more.
+    /// Each arrives as it is, also in a batch file on Windows. So nothing has to be quoted. A
+    /// second call adds more.
     #[doc(alias("argument", "arguments", "parameters", "flags"))]
     #[must_use]
     pub fn args<I, S>(mut self, args: I) -> Self

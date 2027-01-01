@@ -350,6 +350,7 @@ a program as xterm does.
 | `target/debug/myapp` | no such file | `target/debug/myapp.exe` |
 | `npm` | the shell script `npm` | `npm.cmd`, which stands beside it |
 | `npm` with an argument that has a blank | `C:\Program`, which is not there | `C:\Program Files\nodejs\npm.cmd`, run by `cmd.exe` |
+| The argument `a=1&b=2` of a batch file | `a=1` | `a=1&b=2` |
 | `python3.11`, if there is none | `python3.exe` | an error |
 | A file that is no program | asks Windows to start it | an error |
 
@@ -360,11 +361,21 @@ process are there at once, that can end the process without a word (0xc0000409, 
 happened in 17 of 24 runs on Windows Server 2025, and in 3 of 24 on Server 2022. So termlens
 reads the beginning of the file first.
 
+**A batch file gets its arguments as they were given.** `cmd.exe` runs it, and reads the line
+first. So termlens writes the line as `std::process::Command` does: an argument stands in
+quotes, unless each of its characters is harmless, and a quote inside is two. A test hands on
+275 arguments, with every pair of the characters that `cmd.exe` reads.
+
+But portable-pty makes the line of a program from its words, and puts a `\` before a quote,
+where the quotes then end for `cmd.exe`. So that gets `/c %=line%`, and the line is in this
+variable. It puts the variable in first, and does not look for a `%` in it again. The name
+begins with `=`, so `set` does not list it.
+
 **`spawn` does not wait for a click** (`no_box.rs`). Of a program for another processor
 Windows can show a box that says so, and its call returns once somebody has clicked. In the
 steps of a workflow on GitHub such boxes are switched off, and at a desk they often are not.
-So termlens switches them off for the thread that starts the program, and returns the
-error. The program itself has the setting of the test process.
+So termlens switches them off for the thread that looks for the program and starts it, and
+returns the error. The program itself has the setting of the test process.
 
 **A program hears Ctrl+C, whatever the test process does** (`ctrl_c.rs`, #1083). Windows lets
 a process ignore Ctrl+C, and every process that it starts takes that over. Git's bash makes
