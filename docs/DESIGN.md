@@ -1686,6 +1686,23 @@ every screen that has the row. So the predicate of a wait reads the changed
 rows only, too. The history has a text of its own, and a row that goes there
 drops what a snapshot made of it.
 
+### Output is taken in runs
+
+Almost any byte may need something that the grid does not do by itself, so the
+emulator looks at every one with care. Most of what an application writes needs
+nothing: text in plain ASCII, and the digits and separators of a sequence. As
+many of these as follow each other are one step for the tracker (`step_run`,
+#1007), and the rewriter of colours copies them at once. The grid puts
+characters one column wide by, and draws them together as far as they fit into
+a row. Every other byte goes the long way, and so does a plain character where
+it may mean something else: in another character set, in insert mode, in a
+hyperlink.
+
+A short way that does less than the long one shows only now and then, where a
+read happens to end. So one unit test takes random output both ways and compares
+all that the tracker holds after each piece, and others end a read at every
+place.
+
 ### Blink, conceal and strikethrough
 
 The crate keeps the colours of a cell and five attributes. Blink (`5`, `6`),

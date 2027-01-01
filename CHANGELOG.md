@@ -120,6 +120,10 @@ reads that marker.
   instead of 4.1, and 16 instead of 90. `wait_stable` compares only the rows
   that were written to, as well. Screens that a test, `wait_frame` or a
   recording keeps share the rows that are the same. (#1006)
+- What a program writes is taken in faster, and a program that writes much waits
+  for it: lines of plain text at 14 MB/s instead of 1.6 in a debug build, and at
+  69 instead of 12 in a release build; whole pictures in 24-bit colours at 13
+  instead of 3.8, and at 65 instead of 21. (#1007)
 - The help of the `termlens` command is shorter, shows examples and fits a
   window of 80x24, where the main help had lines of 89 columns and `inspect
   --help` had 34 lines. The command's page is in a new order, with real

@@ -2016,16 +2016,30 @@ impl Emulator for Vt100Emulator {
         let mut unsettled = self.tracker.mid_sequence();
         // Nothing outside a read is tracked, so a read starts unsettled.
         self.wrap_settled = false;
-        for (i, &byte) in bytes.iter().enumerate() {
-            if byte == 0x1b {
-                unsettled = true;
-            }
+        let mut next = 0;
+        while next < bytes.len() {
+            let i = next;
             // A resize inside a sequence ended origin mode in the tracker
             // and owes it to vt100, where the sequence has ended (#826).
             if self.origin_owed != [false; 2] && !self.tracker.mid_sequence() {
                 self.feed_staged(&bytes[fed..i]);
                 fed = i;
                 self.end_origin_mode();
+            }
+            // Text in plain ASCII and the parameters of a CSI are nothing to
+            // what follows, which looks at one byte: they are for the
+            // tracker, which takes a run of either at once, and for the
+            // grid, with all that has yet to be fed.
+            let run = self.tracker.step_run(&bytes[i..]);
+            if run > 0 {
+                self.wrap_settled = false;
+                next += run;
+                continue;
+            }
+            next += 1;
+            let byte = bytes[i];
+            if byte == 0x1b {
+                unsettled = true;
             }
             // A line feed at the bottom margin scrolls a row in, which xterm
             // fills with the colours in force and vt100 leaves default
@@ -2955,7 +2969,9 @@ const STAND_IN: &str = "\u{FDD0}";
 /// so the three bytes always arrive in one feed.
 fn stand_in_for_replacement(bytes: &[u8]) -> Cow<'_, [u8]> {
     let from = REPLACEMENT.as_bytes();
-    if !bytes.windows(from.len()).any(|window| window == from) {
+    // The first byte is looked for by itself, which is quick and finds none
+    // in most of what an application writes.
+    if !bytes.contains(&from[0]) || !bytes.windows(from.len()).any(|window| window == from) {
         return Cow::Borrowed(bytes);
     }
     let to = STAND_IN.as_bytes();
@@ -7955,6 +7971,60 @@ mod tests {
         (whole, bytewise)
     }
 
+    /// Text and parameters are taken in runs (#1007), and a read may end
+    /// inside one: whole, cut anywhere and a character at a time, a stream
+    /// leaves the same screen.
+    #[test]
+    fn a_read_may_end_inside_a_run() {
+        const LONG: &[&str] = &[
+            "a line of text that is longer than any of these screens are wide, twice or more",
+            "\u{2500}\u{2500}\u{2500}\u{2510} and \u{e9}\u{2502}\u{2580}\u{6f22}\u{2502}",
+            "\x1b[38;2;10;20;30;48;2;40;50;60m",
+            "\x1b[38:2::10:20:30;1m",
+            "\x1b[58;5;1;7m",
+            "\x1b[4h",
+            "\x1b[4l",
+            "\x1b(0lqqk",
+            "\x1b(B",
+            "\x1b]8;;http://x/\x1b\\a link",
+            "\x1b]8;;\x1b\\",
+        ];
+        // Past what the rewriter holds of a sequence, and what vte reads.
+        let endless = format!("\x1b[1{}m", ";3;04".repeat(80));
+        for stream in 0..400 {
+            let mut numbers = upstream::Numbers(stream);
+            let (rows, cols) = numbers.size();
+            let pieces = (0..20).flat_map(|_| match numbers.below(40) {
+                0 => endless.clone().into_bytes(),
+                1..=15 => LONG[numbers.below(LONG.len())].into(),
+                _ => numbers.piece(),
+            });
+            let bytes: Vec<u8> = pieces.collect();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let new = || Vt100Emulator::new(rows, cols, 20, 50, true);
+            let mut whole = new();
+            feed_all(&mut whole, &bytes);
+
+            // The reader hands over whole characters.
+            let mut cut = new();
+            let mut rest = text;
+            while !rest.is_empty() {
+                let most = rest.chars().count().min(60);
+                let chars = 1 + numbers.below(most);
+                let at = rest
+                    .char_indices()
+                    .nth(chars)
+                    .map_or(rest.len(), |(at, _)| at);
+                feed_all(&mut cut, &rest.as_bytes()[..at]);
+                rest = &rest[at..];
+            }
+            assert_eq!(whole.snapshot(), cut.snapshot(), "{stream}: {text:?}");
+
+            let (_, bytewise) = whole_and_bytewise(rows, cols, 20, &bytes);
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream}: {text:?}");
+        }
+    }
+
     #[test]
     fn a_selector_widened_emoji_at_the_bottom_right_moves_to_the_new_bottom_row() {
         // `⚠` lands in the last column of the bottom row, and its selector
@@ -8104,6 +8174,7 @@ mod tests {
         const PIECES: &[&str] = &[
             "a",
             "bc",
+            "over several rows at once",
             "\u{6f22}",
             "\u{26a0}",
             "\u{fe0f}",
@@ -8133,6 +8204,7 @@ mod tests {
             "\x1b[99;99H",
             "\x1b[5m",
             "\x1b[31;1m",
+            "\x1b[38;2;10;20;30;48;2;40;50;60m",
             "\x1b[0m",
             "\x1b[2b",
             "\x1b[?1049h",
@@ -9393,6 +9465,9 @@ mod tests {
             // A carriage return first leaves nothing pending.
             ("abcde\r\nX", "abcde\nX\n"),
             ("abcde\r\x08X", "Xbcde\n\n"),
+            // But the row drawn behind one does, in the same read.
+            ("\rabcde\nX", "abcde\n    X\n"),
+            ("\rabcde\x08X", "abcXe\n\n"),
         ] {
             let (whole, bytewise) = whole_and_bytewise(3, 5, 0, stream.as_bytes());
             assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
@@ -9720,11 +9795,13 @@ mod tests {
         const PIECES: &[&str] = &[
             "abcde",
             "x",
+            "over several rows at once",
             "\u{6f22}",
             "\r",
             "\n",
             "\r\n",
             "\x1b[41m",
+            "\x1b[38;2;10;20;30;48;2;40;50;60m",
             "\x1b[0m",
             "\x1b[2G",
             "\x1b[5G",

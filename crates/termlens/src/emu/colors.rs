@@ -8,6 +8,10 @@
 //! its last byte is there, and put into a form both read alike. Everything
 //! else passes through as it came.
 
+use std::borrow::Cow;
+
+use super::seq::run_within;
+
 /// Where the rewriter is in the byte stream. Only enough to recognize a
 /// complete plain SGR; everything else passes through untouched, but for
 /// what arrives inside an escape and is no part of it — see
@@ -16,7 +20,11 @@
 enum State {
     Ground,
     Esc,
-    Csi,
+    /// Inside a CSI, and whether it is a plain one so far, with nothing in
+    /// it but what [`plain_param`] takes.
+    Csi {
+        plain: bool,
+    },
     /// Inside a plain CSI longer than [`CSI_HOLD_MAX`], whose parameters
     /// are held in vte's own form from there on — see [`LongParams`].
     CsiLong(LongParams),
@@ -43,7 +51,8 @@ const VTE_MAX_PARAMS: usize = 32;
 /// the `m` (a private prefix, an intermediate) makes the sequence
 /// something other than an SGR.
 fn plain_param(b: u8) -> bool {
-    matches!(b, b'0'..=b'9' | b';' | b':')
+    // The digits, `:` and `;`, which follow each other in ASCII.
+    matches!(b, b'0'..=b';')
 }
 
 /// A plain CSI past [`CSI_HOLD_MAX`], read as vte reads it: each value
@@ -171,10 +180,39 @@ impl ColorNormalizer {
     /// introducer bytes that went out with it, and the rest of the sequence is
     /// held and rewritten as ever (#755). DEL and the bytes from 0x80 are
     /// ignored inside an escape, and left out.
-    pub(super) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+    pub(super) fn feed<'b>(&mut self, bytes: &'b [u8]) -> Cow<'b, [u8]> {
         self.written.clear();
+        if self.state == State::Ground && !bytes.contains(&0x1b) {
+            // Nothing but text.
+            return Cow::Borrowed(bytes);
+        }
         let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-        for &b in bytes {
+        let mut next = 0;
+        while next < bytes.len() {
+            // Two kinds of bytes come in runs, and a run is copied at once:
+            // what is outside every sequence, and the parameters of a CSI,
+            // short of the one that reaches the bound.
+            let rest = &bytes[next..];
+            let run = match self.state {
+                State::Ground => {
+                    let run = before_esc(rest);
+                    out.extend_from_slice(&rest[..run]);
+                    run
+                }
+                State::Csi { .. } => {
+                    let free = (CSI_HOLD_MAX - 1).saturating_sub(self.pending.len());
+                    let run = run_within(&rest[..rest.len().min(free)], b'0', b';');
+                    self.pending.extend_from_slice(&rest[..run]);
+                    run
+                }
+                State::Esc | State::CsiLong(_) => 0,
+            };
+            next += run;
+            if run > 0 {
+                continue;
+            }
+            let b = bytes[next];
+            next += 1;
             // An ESC anywhere abandons whatever was being collected and starts
             // a new sequence, so the held bytes were not an SGR.
             if b == 0x1b {
@@ -208,20 +246,22 @@ impl ColorNormalizer {
                 State::Esc => {
                     self.pending.push(b);
                     if b == b'[' {
-                        self.state = State::Csi;
+                        self.state = State::Csi { plain: true };
                     } else {
                         self.release(&mut out);
                         self.state = State::Ground;
                     }
                 }
-                State::Csi => {
+                State::Csi { plain } => {
                     self.pending.push(b);
                     match b {
                         // Parameter and intermediate bytes: keep collecting,
                         // as far as the bound.
                         0x20..=0x3f => {
+                            let plain = plain && plain_param(b);
+                            self.state = State::Csi { plain };
                             if self.pending.len() >= CSI_HOLD_MAX {
-                                if self.pending[2..].iter().all(|&b| plain_param(b)) {
+                                if plain {
                                     let long = LongParams::compact(&mut self.pending);
                                     self.state = State::CsiLong(long);
                                 } else {
@@ -236,7 +276,7 @@ impl ColorNormalizer {
                         // passes through.
                         0x40..=0x7e => {
                             self.state = State::Ground;
-                            self.dispatch(b, &mut out);
+                            self.dispatch(b == b'm' && plain, &mut out);
                         }
                         // CAN or SUB, which abort the sequence: what was held
                         // goes out as it came, and vte ends it there.
@@ -256,7 +296,7 @@ impl ColorNormalizer {
                     if (0x40..=0x7e).contains(&b) {
                         long.finish(&mut self.pending);
                         self.pending.push(b);
-                        self.dispatch(b, &mut out);
+                        self.dispatch(b == b'm', &mut out);
                     } else {
                         // As in a CSI held whole: what was read goes out, and
                         // the rest of the sequence passes through as it comes.
@@ -269,7 +309,7 @@ impl ColorNormalizer {
                 }
             }
         }
-        out
+        Cow::Owned(out)
     }
 
     /// Emit what `pending` holds and has not sent, as it stands, and start
@@ -279,24 +319,28 @@ impl ColorNormalizer {
         self.pending.clear();
     }
 
-    /// Emit the CSI in `pending`, whose final byte is `fin`: rewritten if it
-    /// is an SGR [`normalize_for_grid`] has a form for, as it stands
+    /// Emit the CSI in `pending`, which is complete: rewritten if it is a
+    /// plain `sgr` that [`normalize_for_grid`] has a form for, as it stands
     /// otherwise, either way but for the `sent` bytes of its introducer that
     /// are out already. Every rewritten form begins with the same `ESC [`.
-    fn dispatch(&mut self, fin: u8, out: &mut Vec<u8>) {
-        let seq = std::mem::take(&mut self.pending);
+    fn dispatch(&mut self, sgr: bool, out: &mut Vec<u8>) {
+        let seq = &self.pending[..];
         let sent = std::mem::take(&mut self.sent);
-        let rewritten = (fin == b'm').then(|| normalize_for_grid(&seq)).flatten();
-        out.extend_from_slice(&rewritten.as_deref().unwrap_or(&seq)[sent..]);
         let params = &seq[2..seq.len() - 1];
-        if fin == b'm'
-            && (rewritten.is_some() || params.contains(&b':'))
-            && params.iter().all(|&b| plain_param(b))
-        {
+        let rewritten = if sgr {
+            normalize_for_grid(params)
+        } else {
+            None
+        };
+        out.extend_from_slice(&rewritten.as_deref().unwrap_or(seq)[sent..]);
+        if sgr && (rewritten.is_some() || params.contains(&b':')) {
             // Digits, `;` and `:` only.
             let shape = format!("^[[{}m", String::from_utf8_lossy(params));
             self.written.push((out.len() - 1, shape));
         }
+        // Emptied and not given away: most of what an application writes may
+        // be SGRs, and the next is held in the same memory.
+        self.pending.clear();
     }
 
     /// Each SGR the last [`feed`](Self::feed) put out whose record would
@@ -310,8 +354,17 @@ impl ColorNormalizer {
     }
 }
 
-/// One plain SGR in the form `vt100` reads right, or `None` to pass it
-/// through unchanged.
+/// How many bytes of `bytes` come before its first ESC, which may be none.
+fn before_esc(bytes: &[u8]) -> usize {
+    let mut run = 0;
+    while run < bytes.len() && bytes[run] != 0x1b {
+        run += 1;
+    }
+    run
+}
+
+/// The plain SGR with these parameters in the form `vt100` reads right, or
+/// `None` to pass it through unchanged.
 ///
 /// Two forms need it. An extended colour (`38`, `48`) written with
 /// sub-parameters becomes the semicolon form, in every spelling xterm's
@@ -351,11 +404,7 @@ impl ColorNormalizer {
 /// channel), and goes on to the next parameter (#823). An SGR with nothing
 /// left becomes [`SGR_IGNORED`], which no parser carries out: an empty one
 /// would be a reset.
-fn normalize_for_grid(seq: &[u8]) -> Option<Vec<u8>> {
-    let params = seq.get(2..seq.len().checked_sub(1)?)?;
-    if !params.iter().all(|&b| plain_param(b)) {
-        return None;
-    }
+fn normalize_for_grid(params: &[u8]) -> Option<Vec<u8>> {
     // The common case, checked without allocating: no form is here.
     if !misread_by_vt100(params) {
         return None;
@@ -442,7 +491,7 @@ fn normalize_for_grid(seq: &[u8]) -> Option<Vec<u8>> {
         return Some(SGR_IGNORED.to_vec());
     }
 
-    let mut out = Vec::with_capacity(seq.len());
+    let mut out = Vec::with_capacity(params.len() + 3);
     out.extend_from_slice(b"\x1b[");
     for (index, group) in normalized.iter().enumerate() {
         if index > 0 {
@@ -524,24 +573,49 @@ fn misread_by_vt100(params: &[u8]) -> bool {
     if params.contains(&b':') {
         return true;
     }
-    let mut groups = params.split(|&b| b == b';');
-    while let Some(group) = groups.next() {
-        match value(group) {
+    if !params.contains(&b'8') {
+        // No 38, 48 or 58.
+        return false;
+    }
+    let mut at = 0;
+    while let Some(code) = next_value(params, &mut at) {
+        match code {
             58 => return true,
             38 | 48 => {}
             _ => continue,
         }
-        let Some(form) = groups.next() else {
-            return false;
+        let values = match next_value(params, &mut at) {
+            None => return false,
+            Some(5) => 1,
+            Some(2) => 3,
+            Some(_) => return true,
         };
-        let Some(values) = colour_values(form) else {
-            return true;
-        };
-        if groups.by_ref().take(values).any(past_a_byte) {
-            return true;
+        for _ in 0..values {
+            if next_value(params, &mut at).is_some_and(|value| value > u32::from(u8::MAX)) {
+                return true;
+            }
         }
     }
     false
+}
+
+/// The value of the parameter that begins at `at`, which is moved to the next
+/// one, or `None` past the last. An empty one is 0, and no parameters at all
+/// are one empty one. For parameters without sub-parameters.
+fn next_value(params: &[u8], at: &mut usize) -> Option<u32> {
+    if *at > params.len() {
+        return None;
+    }
+    let digits = run_within(&params[*at..], b'0', b'9');
+    let mut value = 0u32;
+    for &digit in &params[*at..*at + digits] {
+        // As in `value`.
+        value = value
+            .saturating_mul(10)
+            .saturating_add(u32::from(digit - b'0'));
+    }
+    *at += digits + 1;
+    Some(value)
 }
 
 #[cfg(test)]
@@ -551,7 +625,7 @@ mod tests {
     /// What the rewriter makes of `bytes`, as a readable string.
     fn normalized(bytes: &[u8]) -> String {
         let mut colors = ColorNormalizer::new();
-        let mut out = colors.feed(bytes);
+        let mut out = colors.feed(bytes).into_owned();
         // Anything still held at the end of the stream is not a complete SGR.
         out.extend_from_slice(&colors.pending[colors.sent..]);
         String::from_utf8_lossy(&out).replace('\x1b', "E")
@@ -631,6 +705,7 @@ mod tests {
     #[test]
     fn a_colour_of_another_form_becomes_one_parameter_with_it() {
         assert_eq!(normalized(b"\x1b[38;1;31m"), "E[38:1;31m");
+        assert_eq!(normalized(b"\x1b[1;38;m"), "E[1;38:m");
         assert_eq!(normalized(b"\x1b[38;3;256m"), "E[38:3;256m");
         assert_eq!(normalized(b"\x1b[4;48;;1m"), "E[4;48:;1m");
         assert_eq!(normalized(b"\x1b[38;48;5;1m"), "E[38:48;5;1m");
@@ -745,7 +820,7 @@ mod tests {
         let mut colors = ColorNormalizer::new();
         let mut out = Vec::new();
         for b in &seq {
-            out.extend(colors.feed(std::slice::from_ref(b)));
+            out.extend_from_slice(&colors.feed(std::slice::from_ref(b)));
         }
         assert_eq!(readable(&out), kept);
     }
@@ -787,7 +862,7 @@ mod tests {
             let mut colors = ColorNormalizer::new();
             let mut out = Vec::new();
             for chunk in stream.chunks(read) {
-                out.extend(colors.feed(chunk));
+                out.extend_from_slice(&colors.feed(chunk));
                 assert!(colors.pending.len() <= CSI_HOLD_MAX);
                 assert!(colors.pending.capacity() <= 2 * CSI_HOLD_MAX);
             }
@@ -818,7 +893,7 @@ mod tests {
             let mut colors = ColorNormalizer::new();
             let mut out = Vec::new();
             for chunk in seq.chunks(split) {
-                out.extend(colors.feed(chunk));
+                out.extend_from_slice(&colors.feed(chunk));
             }
             assert!(italic(&out), "{}", readable(&out));
             assert_eq!(readable(&out), format!("E[\u{7}{}3mX", "0;".repeat(31)));
@@ -835,16 +910,52 @@ mod tests {
         let out = colors.feed(&seq);
         assert!(out.is_empty());
         assert_eq!(colors.pending.len(), 193);
-        let mut out = colors.feed(b"m");
+        let mut out = colors.feed(b"m").into_owned();
         out.truncate(out.len() - 1);
         assert_eq!(readable(&out), format!("E[{}65535", "65535;".repeat(31)));
+    }
+
+    /// What is alike goes in and out as a whole (#1007), and comes to the
+    /// same wherever a read ends.
+    #[test]
+    fn a_read_may_end_inside_a_run() {
+        // Long enough to pass the bound while parameters are read.
+        for zeros in [0, CSI_HOLD_MAX - 20, CSI_HOLD_MAX] {
+            let zeros = "0".repeat(zeros);
+            let stream = format!(
+                "some text\x1b[{zeros}1;38;2;10;20;30mmore\x1b[{zeros}38:5:9;4m\u{6f22}\
+                 \x1b[?{zeros}1049;25h\x1b[{zeros}3 mend\x1b[{zeros}58;5;1\x18;2mX"
+            );
+            let bytes = stream.as_bytes();
+            let fed = |pieces: &[&[u8]]| {
+                let mut colors = ColorNormalizer::new();
+                let (mut out, mut written) = (Vec::new(), Vec::new());
+                for piece in pieces {
+                    let before = out.len();
+                    out.extend_from_slice(&colors.feed(piece));
+                    let shapes = colors.take_written().into_iter();
+                    written.extend(shapes.map(|(at, shape)| (before + at, shape)));
+                }
+                (out, written)
+            };
+            let whole = fed(&[bytes]);
+            assert_eq!(whole.1.len(), 1, "one that is rewritten");
+            for at in 0..bytes.len() {
+                assert_eq!(fed(&[&bytes[..at], &bytes[at..]]), whole, "cut at {at}");
+            }
+            let single: Vec<&[u8]> = bytes.chunks(1).collect();
+            assert_eq!(fed(&single), whole);
+        }
+        // Nothing is copied where there is nothing to hold.
+        let mut colors = ColorNormalizer::new();
+        assert!(matches!(colors.feed(b"text\r\n"), Cow::Borrowed(_)));
     }
 
     #[test]
     fn a_sequence_split_across_feeds_is_not_lost() {
         let mut colors = ColorNormalizer::new();
-        assert_eq!(colors.feed(b"a\x1b[38:5"), b"a");
-        assert_eq!(colors.feed(b":9mX"), b"\x1b[38;5;9mX");
+        assert_eq!(*colors.feed(b"a\x1b[38:5"), *b"a");
+        assert_eq!(*colors.feed(b":9mX"), *b"\x1b[38;5;9mX");
     }
 
     #[test]
@@ -881,7 +992,7 @@ mod tests {
         assert_eq!(normalized(b"\x1b[3\x07\x18mX"), "E[\u{7}3\u{18}mX");
         // Held across feeds, with the control already out.
         let mut colors = ColorNormalizer::new();
-        assert_eq!(colors.feed(b"ab\x1b[38:5:9\r"), b"ab\x1b[\r");
-        assert_eq!(colors.feed(b"mX"), b"38;5;9mX");
+        assert_eq!(*colors.feed(b"ab\x1b[38:5:9\r"), *b"ab\x1b[\r");
+        assert_eq!(*colors.feed(b"mX"), *b"38;5;9mX");
     }
 }
