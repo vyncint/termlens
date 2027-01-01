@@ -51,6 +51,11 @@ reads that marker.
 
 ### Added
 
+- `termlens inspect` reaches a screen behind a key: `--wait TEXT`, `--press KEY`
+  and `--type TEXT` are done in the order in which they are written, and then
+  the screen is printed. If the text does not come or a key cannot be sent, the
+  exit code is 1, nothing goes to standard output, and the message and the
+  screen go to standard error. (#1034)
 - The README answers "which wait?" with a picture and a time line, states the
   three rules for race-free waits itself, and shows what to do with a screen
   that never stands still, a message that is visible only for a short time,
