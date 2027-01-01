@@ -6,6 +6,7 @@
 //!
 //! Fixture rules: deterministic — it redraws only after an event. The one
 //! exception is `--clock`, which is what the recipe about a clock is for.
+//! `--miscount` is the mistake that `docs/WHEN-A-TEST-FAILS.md` shows.
 
 use std::io::{self, stdout, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,7 +34,10 @@ struct App {
     selected: usize,
     /// The text typed so far, while a new task is entered.
     new: Option<String>,
+    /// Shows the time of day in the place of the number of open tasks.
     clock: bool,
+    /// Counts the tasks that are done as open ones too.
+    miscount: bool,
     /// Where the list was drawn, for a click.
     list: Rect,
 }
@@ -41,9 +45,8 @@ struct App {
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] => run(false, false),
-        ["--clock"] => run(true, false),
-        ["--crash"] => run(false, true),
+        [] => run(""),
+        [option @ ("--clock" | "--crash" | "--miscount")] => run(option),
         ["list"] => {
             for task in TASKS {
                 println!("[ ] {task}");
@@ -88,7 +91,7 @@ fn login() -> io::Result<()> {
     }
 }
 
-fn run(clock: bool, crash: bool) -> io::Result<()> {
+fn run(option: &str) -> io::Result<()> {
     // `ratatui::init` restores raw mode and the alternate screen after a
     // panic. What the program switches on itself, it has to switch off.
     let default = std::panic::take_hook();
@@ -110,10 +113,11 @@ fn run(clock: bool, crash: bool) -> io::Result<()> {
             .into(),
         selected: 0,
         new: None,
-        clock,
+        clock: option == "--clock",
+        miscount: option == "--miscount",
         list: Rect::default(),
     };
-    let result = app.run(&mut terminal, crash);
+    let result = app.run(&mut terminal, option == "--crash");
     execute!(stdout(), DisableBracketedPaste, DisableMouseCapture)?;
     ratatui::restore();
     result
@@ -197,7 +201,8 @@ impl App {
         ])
         .areas(frame.area());
 
-        let open = self.tasks.iter().filter(|task| !task.done).count();
+        let is_open = |task: &&Task| !task.done || self.miscount;
+        let open = self.tasks.iter().filter(is_open).count();
         frame.render_widget(Line::from("Tasks").cyan().bold(), title);
         let right = if self.clock {
             time_of_day()

@@ -70,6 +70,7 @@ cargo package -p termlens -p termlens-cli --locked --allow-dirty   # both crates
 .github/scripts/check-skill-snippets.sh                   # every Rust block in SKILL.md, README.md and the pages for users still compiles
 .github/scripts/check-quick-start.sh                      # the README's Quick start, followed from an empty folder: red, accepted, green, red again
 .github/scripts/check-any-language.sh                     # docs/ANY-LANGUAGE.md, followed: its steps pass, then see a change
+tools/pictures.sh --check                                 # the pictures in docs/images are what the programs draw; without --check it draws them again
 cargo deny check                          # cargo install cargo-deny
 pipx run zizmor==1.29.0 --persona=pedantic .github/   # workflow and action audit; needs GH_TOKEN for the online checks
 cargo +1.85 check --workspace --exclude ratatui-app --exclude cookbook --locked --all-targets    # the MSRV: `rust-version` in Cargo.toml (the two ratatui fixtures need 1.88)
@@ -136,7 +137,8 @@ cargo insta review            # inspect and accept/reject each diff
   through the PTY and through `TestBackend`, cell by cell.
   `fixtures/cookbook` is the `myapp` of [docs/COOKBOOK.md](docs/COOKBOOK.md):
   each recipe on that page is a file in its `tests/recipes/`, word for word.
-  Change the file first, then copy it into the page.
+  Change the file first, then copy it into the page. The pictures in
+  `docs/images` show the same program, and `tools/pictures.sh` draws them.
 - `docs/DESIGN.md` — the architecture in four layers, wait semantics, and the
   snapshot format spec. **Read this before touching `wait.rs`,
   `stillness.rs`, `intake.rs`, `output.rs`, `terminal.rs`, or the

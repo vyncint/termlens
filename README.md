@@ -1,11 +1,24 @@
 # termlens
 
 **Integration testing for terminal programs, the way you would test a web
-app.** termlens starts your real program in a real pseudo-terminal (PTY), the
-same interface that a terminal window gives it. It draws the output on a screen
-in memory, as a terminal would. A test waits for what should be on that screen,
-checks it, and compares it with a saved one: what a user would *see*, not the
-bytes that produced it. The program can be
+app.** Your test starts the real program in a real terminal, presses keys, and
+checks what a user would see:
+
+<img src="https://raw.githubusercontent.com/vyncint/termlens/main/docs/images/myapp.svg" width="478" alt="A terminal with a list of three tasks. The first one, Buy milk, is highlighted. The line below the list names the keys.">
+
+```rust
+let mut t = termlens::bin!("myapp")?;            // start the program
+t.wait_until(|s| s.contains("> Buy milk"))?;     // wait for its first screen
+t.send(termlens::Key::Down)?;                    // press a key
+t.wait_until(|s| s.contains("> Call Ada"))?;     // the highlight has moved
+termlens::assert_screen_snapshot!(t);            // the rest is as it was saved
+```
+
+termlens starts the program in a pseudo-terminal (PTY), the same interface that
+a terminal window gives it. It draws the output on a screen in memory, as a
+terminal would. A test waits for what should be on that screen, checks it, and
+compares it with a saved one: what a user would *see*, not the bytes that
+produced it. The program can be
 [written in any language](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md).
 
 [![CI](https://github.com/vyncint/termlens/actions/workflows/ci.yml/badge.svg)](https://github.com/vyncint/termlens/actions/workflows/ci.yml)
@@ -102,21 +115,18 @@ fn greets_by_name() -> termlens::Result<()> {
 ```
 
 **The first `cargo test` is red: there is no saved screen yet.** It shows the
-screen it found, with its colours below the text:
+screen it found, here with a note on each part:
 
 ```text
-size: 40x4  cursor: 2,0
-What is your name? Ada
-Hello, Ada!
+size: 40x4  cursor: 2,0        ← 40 columns, 4 rows; the cursor is in row 2, column 0
+What is your name? Ada         ← row 0: rows and columns count from 0
+Hello, Ada!                    ← row 1
 
 
 
-styles:
-1: 0-10 fg=2 bold
+styles:                        ← what is not plain text
+1: 0-10 fg=2 bold              ← row 1, columns 0 to 10: colour 2, which is green, and bold
 ```
-
-Rows and columns count from 0: the cursor is in row 2, column 0, and in row 1
-the columns 0 to 10 have colour 2, which is green, and are bold.
 
 If that is what you want to see, accept it with `cargo insta review`. From
 then on `cargo test` is green, and it turns red when the screen changes.
@@ -132,10 +142,6 @@ flowchart LR
   e -->|"it is a mistake"| f["repair<br/>the program"]
   f --> c
 ```
-
-If the text that the test waits for is gone, the wait itself fails and shows
-the screen, and there is no snapshot to review. Correct the text in the test,
-or the program.
 
 **[The cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md)
 has ten more tests to copy:** keys, a form, a password, colours, another size,
@@ -165,6 +171,24 @@ What you will need next:
 Optional features: `decode` (inline images as pixels), `regex` (patterns over
 screen rows), `serde` (a `Screen` as JSON). `insta` is on by default and
 provides `assert_screen_snapshot!`.
+
+## When a test fails
+
+**The screen is not the saved one.** In this test, a key marked a task as done,
+and the test waited for `(done)`. That came. But the program no longer counted
+the open tasks, which nobody had thought of testing:
+
+| Saved | Now |
+| --- | --- |
+| <img src="https://raw.githubusercontent.com/vyncint/termlens/main/docs/images/saved.svg" width="478" alt="The list of tasks. Call Ada is done, and the line at the top says 2 open."> | <img src="https://raw.githubusercontent.com/vyncint/termlens/main/docs/images/now.svg" width="478" alt="The same list, but the line at the top says 3 open. A red frame is around the 3."> |
+
+`cargo test` prints the difference as text, and `cargo insta review` asks what
+is right: the new screen, or the saved one.
+
+**The text that a wait looks for does not come.** Then the wait fails at its
+deadline, and the error says what it waited for and shows the screen that was
+there instead. There is no snapshot to review. Correct the program, or the text
+in the test.
 
 ## How it works
 

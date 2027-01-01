@@ -164,6 +164,10 @@ shows what to write instead.
 
 ### Added
 
+- The README and the start page on docs.rs begin with a picture of a program
+  and five lines of a test. The README also explains its first saved screen
+  part by part, and shows a failed test as two pictures. termlens draws them
+  itself, and CI compares them with what the program shows. (#1019)
 - A cookbook (`docs/COOKBOOK.md`): ten everyday jobs, such as a form, the
   mouse, a clock or a crash, each with its screen, a complete test to copy and
   what goes wrong most often. CI runs the tests on the page against a small
@@ -195,6 +199,9 @@ shows what to write instead.
 
 ### Fixed
 
+- The sides of a box are unbroken lines in a screen drawn as SVG or HTML. Each
+  row was higher than a line character, so every side was a dashed line. An
+  SVG row is 16 px high now, and was 18. (#1019)
 - The `report` action reads regular files only. A link named like a new
   snapshot, `*.snap.new`, put the first line of the file it points at into the
   log of the job. (#1010)

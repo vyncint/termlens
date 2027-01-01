@@ -270,7 +270,7 @@ impl Screen {
 
     /// The screen as a self-contained SVG: a `<rect>` per background run,
     /// the text of each run in `<text>` elements fitted to the cells they
-    /// cover, fixed cell metrics (9×18 px), a monospace fallback font stack
+    /// cover, fixed cell metrics (9×16 px), a monospace fallback font stack
     /// and no font embedding — enough for a bug report or a README, not a
     /// typeset transcript. Concealed text is drawn as blanks, as a terminal
     /// shows it; dim is opacity, and blink is an `<animate>` on the glyph's
@@ -306,7 +306,11 @@ impl Screen {
     #[must_use]
     pub fn to_svg(&self) -> String {
         const CELL_W: u32 = 9;
-        const CELL_H: u32 = 18;
+        // No more than a line character is high: 16 px at this size in
+        // DejaVu Sans Mono, Menlo, Liberation Mono and Noto Sans Mono. In a
+        // higher row, the sides of a box have a gap after each one.
+        const CELL_H: u32 = 16;
+        const BASELINE: u32 = 13;
         let width = u32::from(self.cols()) * CELL_W;
         let height = u32::from(self.rows()) * CELL_H;
         let mut out = String::new();
@@ -360,7 +364,7 @@ impl Screen {
                         "<text x=\"{}\" y=\"{}\" textLength=\"{}\" \
                          lengthAdjust=\"spacingAndGlyphs\" fill=\"{fg}\" xml:space=\"preserve\"",
                         u32::from(col) * CELL_W,
-                        y + 14,
+                        y + BASELINE,
                         u32::from(cols) * CELL_W
                     );
                     if style.bold {
@@ -426,9 +430,10 @@ impl Screen {
     /// would match the run and change nothing.
     #[must_use]
     pub fn to_html(&self) -> String {
+        // The height of a line character, as in the SVG.
         let mut out = format!(
             "<pre style=\"background:{DEFAULT_BG};color:{DEFAULT_FG};font-family:monospace;\
-             line-height:1.2;padding:8px\">"
+             line-height:1.14;padding:8px\">"
         );
         if (0..self.rows()).any(|row| runs(self, row).iter().any(|(_, _, style, _)| style.blink)) {
             out.push_str(

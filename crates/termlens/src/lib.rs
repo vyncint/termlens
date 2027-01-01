@@ -1,5 +1,7 @@
 //! Headless PTY test harness for CLI/TUI applications.
 //!
+//! <img src="https://raw.githubusercontent.com/vyncint/termlens/main/docs/images/myapp.svg" width="478" alt="A terminal with a list of three tasks. The first one, Buy milk, is highlighted. The line below the list names the keys.">
+//!
 //! `termlens` spawns your program in a **real pseudo-terminal**, feeds its
 //! output through a **VT emulator** into an in-memory **screen grid**, and
 //! lets tests **assert and snapshot on the rendered screen** instead of raw
