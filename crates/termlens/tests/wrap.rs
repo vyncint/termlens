@@ -112,6 +112,49 @@ fn logical_text_differs_from_text_only_by_the_joined_wrap() -> termlens::Result<
     Ok(())
 }
 
+/// A terminal that is made wider, and narrower again, shows the same line: it
+/// is still joined, and the columns that came in are no gap in it (#994).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY applies a resize on its own thread and re-renders the screen itself, so the rows termlens holds after it are conhost's layout (#149)"
+)]
+fn a_resize_leaves_a_wrapped_line_joined() -> termlens::Result<()> {
+    let mut t = emit(&["the quick brown fox jumps\nDONE", "--wait"])?;
+    t.wait_until(|s| s.contains("DONE"))?;
+    for cols in [30, 20] {
+        t.resize(cols, 4)?;
+        let s = t.screen();
+        assert!(s.row_wrapped(0), "{s}");
+        assert_eq!(
+            s.logical_text().trim_end(),
+            "the quick brown fox jumps\nDONE",
+            "{s}"
+        );
+    }
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// A wide character that does not fit in the last column goes to the next row,
+/// and the line goes with it (#994).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY lays out the wide character itself, so the bytes termlens reads are conhost's (#149)"
+)]
+fn a_wide_character_without_room_is_joined_to_its_line() -> termlens::Result<()> {
+    let mut t = emit_sized(6, 4, &["abcde\u{6f22}fg\nDONE", "--wait"])?;
+    t.wait_until(|s| s.contains("DONE"))?;
+    let s = t.screen();
+    assert_eq!(s.text(), "abcde\n\u{6f22}fg\nDONE\n", "{s}");
+    assert_eq!(s.logical_text(), "abcde\u{6f22}fg\nDONE\n", "{s}");
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 /// A right-aligned status line ending in an emoji with a presentation
 /// selector, on the bottom row, then a redraw of the row above: the emoji
 /// no longer fits in the last column and moves to the start of a new

@@ -54,7 +54,7 @@ fresh random token for each run.
   decision (`Terminal::resize` says why). The visible grid stays the
   fully-featured surface. History also outlives what clears a terminal's
   own: RIS and ED 3 (`CSI 3 J`, which `clear` sends, and its `CSI ? 3 J`
-  and `CSI 3:1 J` spellings) empty a terminal's scrollback, and termlens
+  spelling) empty a terminal's scrollback, and termlens
   keeps the rows it had already retained. A taller `resize` pulls back only
   what the terminal still has, so nothing from before an ED 3, whichever
   screen it was sent on (#954).
@@ -80,23 +80,6 @@ fresh random token for each run.
   a cursor saved above the bottom row, at a pending wrap or not, and a
   screen a row shorter with the cursor on the bottom row, termlens
   restores it a row higher, on the row its text moved to.
-- A `resize` that arrives while the alternate screen is up **and** a read
-  has left an escape sequence open is applied to the main screen behind it
-  as vt100 applies it, and settled when the main screen is back: a taller
-  screen there gains blank rows above the text, and a row it pulled back and
-  pushed again keeps the text it was first copied with (#678, #684). A
-  `RIS` before then leaves a row it pulled back in the history. A cursor
-  the main screen saved at a pending wrap keeps its row through such a
-  resize, where xterm moves it down by the rows a taller screen pulls
-  back out of history. Any other resize is settled as it is made. The
-  main screen is brought on display for it with bytes, and bytes would
-  cut the open sequence. For the same reason, a resize inside an open
-  sequence with the main screen up leaves a cursor the alternate screen
-  saved at a pending wrap on its row, as xterm does, where between
-  sequences it moves with that screen's text. And a resize inside a
-  `DECSTBM` under origin mode ends origin mode only once the sequence is
-  carried out, so the cursor goes to the new region's top, where xterm
-  homes it to row 0.
 
 ## Character sets, modes and tab stops
 
@@ -104,8 +87,9 @@ fresh random token for each run.
   single shifts, and two sets translated.** `ESC ( ) * + Ps` designations,
   the `SO`/`SI` locking shifts, and `ESC N`/`ESC O` (SS2/SS3, one character)
   are modelled; the DEC Special Graphics set (`0`) and the UK set (`A`,
-  `£` at `#`) are translated, and every other designation — the alternate
-  ROMs, the other national sets, the 96-character ISO Latin-1 set
+  `£` at `#`) are translated. xterm translates the UK set only after
+  `CSI ? 42 h`, and shows `#` otherwise. Every other designation — the
+  alternate ROMs, the other national sets, the 96-character ISO Latin-1 set
   (`ESC - A`, `ESC . A`, `ESC / A` into G1–G3) and the `%` sets
   (`ESC ( % 5`, DEC Supplemental Graphics, and the others xterm takes at
   its default VT420 level) — is acknowledged and reads as ASCII. A
@@ -123,10 +107,9 @@ fresh random token for each run.
   ncurses's `insch` expects on a terminal advertising `smir`; `RIS` and
   `DECSTR` clear it, and `Screen::insert_mode()` reports an application
   that left it on. A character that wraps pushes the next row right as
-  well, as xterm does. One exception: the characters REP (`CSI n b`)
-  repeats overwrite the row even in insert mode, where xterm inserts them.
-  Other ANSI modes the backend drops (`LNM` and the rest) and cursor or
-  screen-fill sequences it does not carry out — including `HPR` (`CSI a`),
+  well, as xterm does. Other ANSI modes the backend drops (`LNM` and the
+  rest) and cursor or screen-fill sequences it does not carry out —
+  including `HPR` (`CSI a`),
   `VPR` (`CSI e`) and `DECALN` (`ESC # 8`) — are not
   modelled — and *say so*: `Screen::unsupported()` lists every sequence the emulator did
   not implement, in the form `^[[20h`, so a test can tell a
@@ -143,89 +126,33 @@ fresh random token for each run.
 - **REP (`CSI n b`) repeats what xterm repeats**: the character printed
   just before it, drawn through the character set invoked now, and
   nothing when any other byte came between — a control, an SGR, a
-  character-set switch, another REP. So `x`, `ESC[31m`, `CSI 2 b` shows
+  character-set switch, another REP, or a character that only steers the
+  text, such as U+200D. So `x`, `ESC[31m`, `CSI 2 b` shows
   `x`, as in xterm. kitty (0.49.2, `screen_repeat_character`) remembers
   the last character it drew through every other sequence until a reset,
   and shows `xxx` there: an application tried only on kitty can rely on
-  that and show less here. A REP written with a sub-parameter, which
-  xterm does not take for one, draws nothing.
+  that and show less here. With a colon among its numbers (`CSI 2:1 b`) it
+  is left out and listed, like every control but SGR. xterm carries such a
+  control out as if it had no numbers, so it draws one more `x`.
 - **A soft-wrapped line is two rows.** `contains` and `find` read the grid
   row by row and do not span the wrap; `Screen::row_wrapped(row)` reports
   the backend's record of where a line wrapped, and
   `Screen::logical_text()` joins wrapped rows back together for the
-  assertion that spans one. The backend records a wrap only where the last
-  column held something: a wide character that does not fit in an empty
-  last column moves to the next row unrecorded, so on six columns
-  `abcde漢fg` reads as `abcde` and `漢fg` there.
+  assertion that spans one. The record is xterm's: text that is drawn over
+  a wrapped row leaves it, and an erase to the right ends it (#994).
 - **Autowrap cannot be turned off.** `CSI ? 7 l` (DECAWM reset) is not
   modelled: text past the right margin still wraps, and `unsupported()`
   names the sequence. `CSI ? 7 h`, which every ncurses program sends, asks
   for what the emulator already does and is not named. `DECRQM` reports the
   mode permanently set (`CSI ? 7 ; 3 $ y`, #959).
-- **A pending wrap is xterm's, but for five corners.** After a character
-  in the last column, xterm keeps the cursor on that column with the wrap
-  pending. `CUU`, `CUD`, `VPA`, `CUB`, `BS`, `ICH`, `DCH`, `RI`, a line
-  feed and the erases cancel the wrap and work from that column, and
-  `HT`, `CHT` and a resize keep it, here as there (#809, #814), as do
-  `HTS` and `TBC`, which set and clear the stop at that column. The
-  backend holds a pending wrap only as the column past the last, so five
-  cases differ from xterm. `CBT` lands on its stop with no wrap pending,
-  where xterm keeps the wrap pending there and the next character starts
-  the next row. A resize to a wider screen leaves the cursor a column past
-  the old last one, where xterm keeps it on that column with the wrap
-  pending. A cursor saved at a pending wrap keeps the wrap across any
-  resize, as xterm's save does, but after a wider one it comes back past
-  the new last column, where xterm puts it on the old last one: the next
-  character starts the next row in both, and a motion, an erase, a
-  position report or a `?1049h` before it starts from another column. A
-  resize to a screen no wider that arrives inside an escape sequence
-  drops the wrap, since the backend can be given it back only between
-  sequences: the next character is drawn on the last column, where xterm
-  starts the next row, and a cursor saved before it is saved there. And
-  a `BS` or a line feed inside an escape sequence, which a terminal
-  carries out in passing, leaves the wrap as the backend has it.
+- **A pending wrap is xterm's.** After a character in the last column the
+  cursor stays on that column, and the next character starts the next row.
+  Motions, edits and erases end the wrap and work from that column. Tabs,
+  a scroll, a resize and a switch of screens keep it (#809, #814, #997).
 - **A switch of screens keeps the cursor, the scroll region and origin
   mode**, as xterm's does: `?1049h`, `?47h` and `?47l` leave the cursor
-  where it was, and `?1049l` restores the one `?1049h` saved. Two cases
-  differ from xterm. A list naming origin mode with the set of `1049`,
-  or with a `47` that switches screens, set or reset
-  (`CSI ? 6 ; 1049 h`, `CSI ? 47 ; 6 l` on the alternate screen and the
-  like), carries the cursor from before the list, where xterm homes it
-  (#820); with the reset of `1049` the cursor is restored, and homed
-  when `6` comes after it, as in xterm. And in a list naming both
-  switches (`CSI ? 47 ; 1049 h`), xterm makes `1049`'s save on the
-  alternate screen, which `47` has switched to, so an `ESC 8` there puts
-  the cursor back where it was at the list; termlens leaves that
-  screen's earlier save in place, and `ESC 8` restores it, or homes the
-  cursor if there is none. `?1047` is not carried out at all, and
-  `unsupported()` names it.
-- **A row a character's wrap scrolls in is not filled.** A line feed,
-  `IND`, `NEL`, `RI`, `IL`, `DL`, `ICH`, `DCH`, `SU`, `SD` and a sixel
-  image's scroll fill what they bring in with the colours in force, as
-  xterm does for the `bce` that `xterm-256color` declares (#818); a kitty
-  image's scroll leaves its rows default, as kitty does. A character
-  drawn past the right margin on the bottom margin scrolls a row in too,
-  and there the backend leaves the rest of the row past the character in
-  the default background, where xterm fills it; so does a line feed
-  written inside an escape sequence, which the parser is still reading.
-  Telling the wrap that scrolls would mean reading the cursor after every
-  character drawn while a colour is in force.
-- **A wide character's stranded half keeps the attributes in force.** A
-  character drawn on a wide character's second half erases the whole
-  character in the colours in force, as xterm does; only the first
-  character after a control or a sequence can land there. But a character
-  drawn over a wide character's first half, at the start of a run of text
-  or in the middle of one, strands the second half, and so does a wide
-  character whose right half lands on another's first half. The stranded
-  half keeps all the attributes in force, where xterm keeps only the
-  colours: `東京`, `CR`, `CSI 7 m`, `abc` gives `0: 0-3 reverse`, where
-  xterm gives `0: 0-2 reverse`. The rows read the same but for one case.
-  When the right half of a wide character lands on one that ends a
-  wrapped row, the backend ends the row's soft wrap too: after
-  `abcdef東NEXT` on eight columns and `CSI 1;6 H`, `京`,
-  `Screen::row_wrapped(0)` is false and `Screen::logical_text` cuts the
-  line there, where xterm keeps it whole (#915). Catching either would
-  mean reading the grid before every character drawn.
+  where it was, and `?1049l` restores the one `?1049h` saved. `?1047` is
+  not carried out at all, and `unsupported()` names it.
 - **A character up to U+00FF inside an escape sequence is ignored.** One
   above it, such as an ellipsis, ends the sequence with no effect, as in
   xterm (#931). But xterm reads one from U+00A0 to U+00FF as the ASCII
@@ -497,11 +424,8 @@ fresh random token for each run.
   paste, mouse tracking and its encoding, focus reporting, the tab stops
   and the alternate screen, which xterm resets only on `RIS`. The keypad
   mode is not modelled. A reset taken at a pending wrap keeps the wrap,
-  and so does the cursor it saves, as in xterm, a resize since included:
-  after a `DECRC` the next character starts the second row. The backend
-  holds that save at the end of the top row rather than its start, so a
-  cursor motion, an erase, a position report or a `?1049h` made before
-  that character starts from there.
+  and so does the cursor it saves, as in xterm: after a `DECRC` the next
+  character starts the second row.
 - **Two SGR style attributes are not modelled.** Overline (`SGR 53`) and
   double underline (`SGR 21`) do not reach [`Style`](https://docs.rs/termlens/latest/termlens/struct.Style.html),
   so `with_styles()` cannot distinguish those attributes from a plain cell.
@@ -509,9 +433,6 @@ fresh random token for each run.
   animating under `prefers-reduced-motion`; the SVG one cannot, since SMIL
   is not reachable from CSS — take the HTML rendering if the motion has to
   stop.
-
-  And bold and dim are **one intensity state**, not two: the last of
-  `SGR 1`/`SGR 2` written wins, so a cell never reports both.
 
 ## The terminal input queue
 

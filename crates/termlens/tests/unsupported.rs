@@ -403,6 +403,25 @@ fn a_mixed_sgr_is_named_by_the_parameter_nobody_models() -> termlens::Result<()>
     Ok(())
 }
 
+/// A control other than SGR with a colon among its numbers is left out and
+/// listed. `CSI 2:3 H` moved the cursor to row 2 (#997).
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+)]
+fn a_control_with_a_colon_is_left_out_and_listed() -> termlens::Result<()> {
+    let mut t = emit(&[
+        "ab", "--csi", "2:3H", "c", "--csi", "2:J", "--csi", "3:1b", "done", "--wait",
+    ])?;
+    t.wait_until(|s| s.contains("done"))?;
+    assert_eq!(t.screen().row_text(0).trim_end(), "abcdone");
+    assert_eq!(shapes(&t), ["^[[2:3H", "^[[2:J", "^[[3:1b"]);
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 /// An entry shows what the application wrote: a parameter it left empty
 /// is listed empty, not as the 0 vte reads it as (#827), and a 0 it wrote
 /// is listed as one.

@@ -9,9 +9,9 @@ strikethrough, mouse modes collapsing into one value, and exotic grapheme
 clusters rendering however the backend renders them.
 
 Since 0.12 termlens carries the source of `vt100` instead of depending on the
-crate, and its copy has the three attributes (#987). That decision is in
-[DESIGN.md](DESIGN.md) §4. The comparison stands as it was measured, with the
-crate.
+crate. Its copy has the three attributes (#987), insert mode, and xterm's rules
+for the cursor (#997). That decision is in [DESIGN.md](DESIGN.md) §4. The
+comparison stands as it was measured, with the crate.
 
 ## The candidates
 
@@ -43,8 +43,8 @@ unchanged:
 
 - **Character sets** (G0–G3, SO/SI, SS2/SS3, DEC Special Graphics, UK):
   glyph substitution before the parser.
-- **Tab stops** (HTS/TBC/CHT/CBT, and plain `HT`): rewritten to `CHA`.
-- **Insert mode** (IRM): rewritten to `ICH` sized in columns.
+- **Tab stops** (HTS/TBC/CHT/CBT, and plain `HT`): a set of its own, by
+  which it moves the cursor.
 - **The unsupported record** (`Screen::unsupported`): every sequence the
   backend did not implement, from `Callbacks`, and every `DCS`, `APC`,
   `PM` or `SOS` string nothing carried out, from the sequence tracker,

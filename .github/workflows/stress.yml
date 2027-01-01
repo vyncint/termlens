@@ -101,10 +101,10 @@ jobs:
           - { os: ubuntu-latest, console: newer }
           - { os: macos-latest, console: newer }
         threads: [1, 2, 4, 8, 16]
-        # Balanced by wall time rather than by count. Measured on the suite
-        # of 0.11.15 (runs 50952038165 and 50957919013): a serial iteration
-        # costs 150 to 165s on every OS, against 90 to 105s at two threads and
-        # 45 to 80s at four to sixteen, so an even split would leave four
+        # Balanced by wall time rather than by count. Measured just before
+        # 0.12.0 (run 53132162328): a serial iteration costs 230 to 290s, and
+        # 370s with Windows' own console, against 145 to 220s at two threads
+        # and 85 to 150s at four to sixteen, so an even split would leave four
         # machines idle while the serial one finished, and the whole point of
         # sharding was the clock. Past four threads the waits the suite sits
         # through, not the CPU, set the pace. The weights are percentages of
@@ -132,14 +132,17 @@ jobs:
         # On Unix this only adds `pipefail`, which the loop does not use.
         shell: bash
     # A shard is 10 to 25 iterations, weighted so that each takes a similar
-    # wall time: 21 to 37 minutes on the suite of 0.11.15, longest on Linux.
-    # The limit is half again the longest, and no more: a shard that hangs
-    # should say so while the run is still worth watching. Linux and macOS had
-    # 30 minutes, set when a shard took a few, and a healthy run lost three
-    # shards to it at their 23rd to 25th iteration of 25 (run 47656416541) —
-    # a timeout that fires on a healthy run is a false alarm that costs more
-    # than the minutes it saves.
-    timeout-minutes: 60
+    # wall time: 38 to 66 minutes on the suite just before 0.12.0, longest
+    # with Windows' own console, where each start and each end of a program
+    # takes a little more. The limit is half again the longest, and no more: a
+    # shard that hangs should say so while the run is still worth watching.
+    # The suite grows, and two limits were too short for it already. 30
+    # minutes cut three shards off at their 23rd to 25th iteration of 25 (run
+    # 47656416541), and 60 minutes two with Windows' own console, in their
+    # last of 10 and their 23rd of 25 (run 53132162328). A timeout that fires
+    # on a healthy run is a false alarm that costs more than the minutes it
+    # saves.
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

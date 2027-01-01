@@ -227,8 +227,9 @@ error of `spawn`. Before, a test could pass with it.
   has a whole workflow and the same for your own PC. CI runs the whole suite
   of termlens with each of the two. (#978)
 - A wait that runs out on Windows says so if the console itself never sent a
-  byte. The program has then not started, and the empty screen is not your
-  test's fault. (#978)
+  byte. The program has then not started, and the empty screen is not its
+  fault. In the first four seconds the advice is to wait longer, and after
+  that to run the test again. (#978)
 - The README begins with a table of what one may want to do and where it is
   described, and `docs/README.md` is an index of all documents. Every long
   page begins with links to its sections. The pages on crates.io and docs.rs,
@@ -386,6 +387,64 @@ error of `spawn`. Before, a test could pass with it.
   reads `(MIT OR Apache-2.0) AND MIT`. If your `Cargo.toml` has the lines
   `[profile.dev.package.vt100]`, take them out: Cargo warns that they match
   nothing, and `[profile.dev.package.termlens]` alone is as fast. (#987)
+- The colours of blank cells are xterm's in three more places. The row that
+  comes in at the bottom where text wraps has the background in force to its
+  end, as it does after a line feed. The alternate screen has it when
+  `CSI ? 1049 h` opens it. And when a character is drawn over half of a wide
+  one, the other half is a blank in the colours in force, where it kept bold,
+  reverse and the other attributes too. A snapshot with a `styles:` block can
+  change: look at the difference, then accept the new one. (#818, #822, #997)
+- Insert mode pushes the row to the right in two more cases, where the row was
+  drawn over: for the characters that REP (`CSI n b`) repeats, and for one that
+  wraps in the last row, below the scroll region. (#997)
+- The cursor is where xterm has it in the last cases that differed. When a row
+  is full, the next character starts a new one. That now holds after a back tab
+  (`CSI Z`) and after a resize to a wider screen too. A resize in the middle of
+  an escape sequence counts at once, where parts of it waited for the end of the
+  sequence. A tab in such a place goes to the tab stops that are set. And a list
+  of modes such as `CSI ? 6 ; 1049 h` is carried out one by one. A saved screen
+  can change by this: look at the difference, then accept the new one. (#997)
+- A line that goes on in the next row stays one line for
+  `Screen::row_wrapped` and `Screen::logical_text` as long as it does in xterm.
+  They took it for two after a character was inserted into it, and after
+  `Terminal::resize` to another width. They also did where a wide character,
+  such as 漢, had to go to the next row because only one column was left. And
+  `CSI X` in a row now ends its line there, as `CSI K` does. Where the screen
+  has become wider, `logical_text` has no gap between the two rows. Both can
+  give another answer now, and the `wrapped` of a screen saved as JSON with
+  them: look at the difference, then accept the new one. (#994)
+- A large repeat count (`CSI n b`) does no more than a few screens full of
+  characters do. 400 times `CSI 65535 b`, 4 KB in one write, held up a wait of
+  500 ms for 11.7 s in a debug build. Now it takes the emulator 0.1 s. The
+  screen, the history and the number of rows that scrolled off are the same.
+  (#997)
+- `CSI n b` repeats nothing after a character that only steers the text, such as
+  U+200D, as in xterm. It repeated the character before that one. (#997)
+- `Screen::unsupported()` lists a title, a link or a copied text of more than
+  64 KiB. termlens keeps the first 64 KiB of such a title and refuses the others,
+  as before. Only the copied text showed that something was missing. (#997)
+- A character set that xterm does not know, such as `ESC ( z`, leaves the one in
+  force, and `Screen::unsupported()` lists it. It put ASCII there, so the lines
+  that a program drew after it came out as letters. (#997)
+- `GraphicsPayload::cells()` has the one side that an application gives a kitty
+  image, with 0 for the other: `c=4` alone is `Some((4, 0))`. It was `None`, and
+  `c=4,r=0`, which asks kitty for the same, was not. With neither side it is
+  `None`, also where both are written as 0. So it is in the escapes about an
+  animation, where the two keys are numbers of frames. A saved screen can differ
+  by this. (#997)
+- `Screen::unsupported()` lists a request for another size of the window as the
+  application wrote it. `CSI 8 t` was `^[[8;6;40t` on a screen of 6 rows, with
+  numbers that nobody had sent. (#997)
+- A control with a colon among its numbers, such as `CSI 2:3 H`, is left out and
+  listed by `Screen::unsupported()`. Only SGR has such numbers. termlens took the
+  one before the colon and carried the control out, so a test did not notice the
+  typo. `CSI 2:1 b` did nothing and was not listed. The entry is what the
+  application wrote, also where there is nothing behind the colon: `^[[2:J`.
+  (#997)
+- A cell can be bold and dim at once, as in xterm. After `CSI 1 ; 2 m` it was
+  dim only, and after `CSI 2 ; 1 m` bold only. `CSI 22 m` ends both, as before.
+  A snapshot with a `styles:` block can change: look at the difference, then
+  accept the new one.
 - `Screen::unsupported()` names a colour that is cut short or malformed, such
   as `CSI 48 m`. Such a colour changes nothing, and the list said so only when
   blink, conceal or strikethrough stood in the same sequence. These three are

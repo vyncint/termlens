@@ -13,6 +13,8 @@ mod grid;
 mod parser;
 mod perform;
 mod row;
+#[cfg(test)]
+mod rules;
 mod screen;
 #[cfg(test)]
 pub(crate) mod upstream;

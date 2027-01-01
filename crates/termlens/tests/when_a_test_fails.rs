@@ -367,11 +367,13 @@ fn rarer_messages() -> termlens::Result<()> {
     assert!(source.contains(&format!("\"{says}{{detail}}")));
 
     // Nothing makes a Windows console fall silent either.
-    let named = table.next();
-    let says = "— note: the Windows console has sent nothing at all";
-    assert_eq!(named[0], format!("`… {says} …`"));
     let source = common::page::read("crates/termlens/src/terminal.rs");
-    assert!(source.contains(&format!("\" {says}, ")));
+    for how in ["yet", "at all"] {
+        let named = table.next();
+        let says = format!("— note: the Windows console has sent nothing {how}");
+        assert_eq!(named[0], format!("`… {says} …`"));
+        assert!(source.contains(&format!("\" {says}, ")));
+    }
     table.end();
     Ok(())
 }

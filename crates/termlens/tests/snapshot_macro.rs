@@ -187,8 +187,11 @@ fn a_failed_wait_names_the_line_of_the_macro() -> termlens::Result<()> {
 
     let mut t = termlens::Terminal::builder()
         .timeout(std::time::Duration::from_millis(100))
-        .args(["--wait"])
+        .args(["up", "--wait"])
         .spawn(common::fixture_bin("emit"))?;
+    // Before that, a Windows console may not have started, and the message
+    // has a note on it.
+    t.wait_until_for(|s| s.contains("up"), std::time::Duration::from_secs(30))?;
     let (result, line) = snapshot(&mut t);
     let message = result.unwrap_err().to_string();
     let place = format!("`snapshot_after` never became true ({}:{line})", file!());

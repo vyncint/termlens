@@ -46,6 +46,8 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
                 b'8' => self.decrc(),
                 // the keypad's modes, which nothing here reads
                 b'=' | b'>' => {}
+                b'D' => self.ind(),
+                b'E' => self.nel(),
                 b'M' => self.ri(),
                 b'c' => self.ris(),
                 b'g' => self.callbacks.visual_bell(&mut self.screen),
@@ -68,6 +70,13 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
                 c,
             );
         };
+        // A number with a colon behind it (`3:1`) is for SGR alone. Any other
+        // control with one is left out, as in DEC's parsers. So it is in xterm
+        // (charproc.c 3486), which then carries it out without its numbers.
+        if c != 'm' && !is_plain(params) {
+            unhandled(self);
+            return;
+        }
         match intermediates.first() {
             None => match c {
                 '@' => self.ich(canonicalize_params_1(params, 1)),
@@ -92,44 +101,14 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
                 '`' => self.hpa(canonicalize_params_1(params, 1)),
                 'b' => self.rep(canonicalize_params_1(params, 1)),
                 'd' => self.vpa(canonicalize_params_1(params, 1)),
+                'h' => self.sm(params, unhandled),
+                'l' => self.rm(params, unhandled),
                 'm' => self.sgr(params, unhandled),
                 'r' => self.decstbm(canonicalize_params_decstbm(
                     params,
                     self.screen.grid().size(),
                 )),
-                't' => {
-                    let mut params_iter = params.iter();
-                    let op = params_iter.next().and_then(|x| x.first().copied());
-                    if op == Some(8) {
-                        let (screen_rows, screen_cols) = self.screen.size();
-                        let rows = params_iter
-                            .next()
-                            .and_then(|p| p.first().copied())
-                            .unwrap_or_else(|| screen_rows.get());
-                        let cols = params_iter
-                            .next()
-                            .and_then(|p| p.first().copied())
-                            .unwrap_or_else(|| screen_cols.get());
-                        self.callbacks.resize(&mut self.screen, (rows, cols));
-                    } else {
-                        self.callbacks.unhandled_csi(
-                            &mut self.screen,
-                            None,
-                            None,
-                            &params.iter().collect::<Vec<_>>(),
-                            c,
-                        );
-                    }
-                }
-                _ => {
-                    self.callbacks.unhandled_csi(
-                        &mut self.screen,
-                        None,
-                        None,
-                        &params.iter().collect::<Vec<_>>(),
-                        c,
-                    );
-                }
+                _ => unhandled(self),
             },
             Some(b' ') => match c {
                 'q' => {
@@ -160,6 +139,8 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
                     );
                 }
             },
+            // DECSTR reads no parameter.
+            Some(b'!') if c == 'p' && intermediates.len() == 1 => self.decstr(),
             Some(i) => {
                 self.callbacks.unhandled_csi(
                     &mut self.screen,
@@ -185,6 +166,11 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
             }
         }
     }
+}
+
+/// Whether no parameter has a sub-parameter (`3:1`).
+fn is_plain(params: &vte::Params) -> bool {
+    params.iter().all(|param| param.len() == 1)
 }
 
 fn canonicalize_params_1(params: &vte::Params, default: u16) -> u16 {

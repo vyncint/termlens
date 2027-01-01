@@ -81,9 +81,8 @@ pub(crate) fn still_there(terminals: &mut impl Terminals, entry: &Known) -> io::
 /// again: a known difference must not hide a new one.
 ///
 /// So the list is asked before a number is made smaller, which is for whoever
-/// reads the message, and a smaller one may not lead to a known difference:
-/// `SGR 22` that leaves dim on would become `SGR 1` after `SGR 2`, and bold
-/// with dim is known.
+/// reads the message. And a smaller one may not lead to a known difference,
+/// which would hide the new one behind it.
 ///
 /// What can be in any stream, by the list, is taken out at once. That finds
 /// the same, and making a stream shorter takes many comparisons.

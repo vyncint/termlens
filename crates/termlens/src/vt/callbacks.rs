@@ -7,9 +7,6 @@ pub trait Callbacks {
     /// This callback is called when the terminal requests a visual bell
     /// (typically with `\eg`).
     fn visual_bell(&mut self, _: &mut super::Screen) {}
-    /// This callback is called when the terminal requests a resize
-    /// (typically with `\e[8;<rows>;<cols>t`).
-    fn resize(&mut self, _: &mut super::Screen, _request: (u16, u16)) {}
     /// This callback is called when the terminal requests the window title
     /// to be set (typically with `\e]1;<icon_name>\a`)
     fn set_window_icon_name(&mut self, _: &mut super::Screen, _icon_name: &[u8]) {}
@@ -49,16 +46,6 @@ pub trait Callbacks {
     /// Note that this callback can be called by [`Parser::set_size`]:
     /// shrinking the terminal's height can cause rows to be pushed off
     /// scrollback.
-    ///
-    /// Also note that increasing the height of the screen with
-    /// [`Parser::set_size`] can cause the "same" row to be emitted twice in
-    /// this callback. When the theoretical amount of scrollback that we
-    /// "should" have exceeds the actual length of the scrollback buffer due to
-    /// the `scrollback_capacity` limit, we simulate pushing the "lost" rows of
-    /// scrollback by inserting blank rows at the top of the screen instead.
-    /// Like any other row, these blank rows will get emitted via this
-    /// callback, but the "lost" rows they represent have already been emitted
-    /// as well.
     ///
     /// `alternate_screen` indicates whether the row came from the alternate
     /// screen.

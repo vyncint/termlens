@@ -1,5 +1,7 @@
 //! The module beside the crate it was copied from: both are fed the same
-//! bytes, with nothing of termlens in front, and must show the same.
+//! bytes, with nothing of termlens in front, and must show the same. What the
+//! copy does otherwise on purpose is kept out of these bytes (see
+//! [`Pair::comparable`] and [`Pair::set_size`]), or not compared.
 //!
 //! The crate is a dev-dependency for this alone. When a new version of it is
 //! tried, a test that fails here names something upstream has changed, to be
@@ -12,7 +14,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 /// the second half of a wide character, its attributes and its colours. The
 /// attributes the crate does not have are left out (see
 /// [`the_copy_differs_where_it_means_to`]).
-pub(crate) type Shown<'a> = (&'a str, [bool; 7], super::Color, super::Color);
+pub(crate) type Shown<'a> = (&'a str, [bool; 6], super::Color, super::Color);
 
 macro_rules! shown {
     ($cell:expr, $color:expr) => {
@@ -21,8 +23,8 @@ macro_rules! shown {
             [
                 $cell.is_wide(),
                 $cell.is_wide_continuation(),
-                $cell.bold(),
-                $cell.dim(),
+                // Both can be on here. There the last one puts the other out.
+                $cell.bold() || $cell.dim(),
                 $cell.italic(),
                 $cell.underline(),
                 $cell.inverse(),
@@ -43,8 +45,21 @@ pub(crate) fn theirs(cell: &::vt100::Cell) -> Shown<'_> {
     shown!(cell, same_color)
 }
 
-/// A cell that nothing was drawn on.
-const BLANK: Shown<'_> = ("", [false; 7], super::Color::Default, super::Color::Default);
+/// A cell with nothing on it.
+const BLANK: Shown<'_> = ("", [false; 6], super::Color::Default, super::Color::Default);
+
+/// What is compared of a cell. Of one that is blank, or has nothing but a mark
+/// on it, the look is not: the copy clears a cell to the colours in force, as
+/// xterm does, and the crate to all attributes in force or to none. The crate
+/// also leaves a space where it clears half a wide character.
+fn compared((text, flags, fg, bg): Shown<'_>) -> Shown<'_> {
+    let drawn = text.trim_start_matches(' ');
+    if !text.is_empty() && drawn.len() == text.len() {
+        return (text, flags, fg, bg);
+    }
+    let halves = [flags[0], flags[1], false, false, false, false];
+    (drawn, halves, BLANK.2, BLANK.3)
+}
 
 fn same_color(color: ::vt100::Color) -> super::Color {
     match color {
@@ -64,9 +79,6 @@ macro_rules! record_calls {
             fn visual_bell(&mut self, _: &mut $screen) {
                 self.0.push("visual bell".to_owned());
             }
-            fn resize(&mut self, _: &mut $screen, request: (u16, u16)) {
-                self.0.push(format!("resize {request:?}"));
-            }
             fn set_window_icon_name(&mut self, _: &mut $screen, name: &[u8]) {
                 self.0.push(format!("icon {name:?}"));
             }
@@ -84,8 +96,9 @@ macro_rules! record_calls {
                 params: &[&[u16]],
                 c: char,
             ) {
-                // Which SGR is handed over differs on purpose.
-                if (i1, i2, c) != (None, None, 'm') {
+                // Which SGR is handed over differs on purpose, and insert
+                // mode is carried out here.
+                if (i1, i2) != (None, None) || !matches!(c, 'm' | 'h' | 'l') {
                     self.0.push(format!("csi {i1:?} {i2:?} {params:?} {c}"));
                 }
             }
@@ -118,20 +131,20 @@ struct State<'a> {
     /// cursor.
     modes: [bool; 4],
     /// The attributes and colours that text drawn now would have.
-    pen: ([bool; 5], super::Color, super::Color),
+    pen: ([bool; 4], super::Color, super::Color),
     history: usize,
     rows: Vec<Line<'a>>,
 }
 
-/// A row: whether it wraps into the next, and its cells.
-type Line<'a> = (bool, Vec<Shown<'a>>);
+/// The cells of a row. Whether it goes on in the next one is not compared: the
+/// copy says so wherever xterm does, and the crate more seldom.
+type Line<'a> = Vec<Shown<'a>>;
 
 macro_rules! pen {
     ($pen:expr, $fg:expr, $bg:expr) => {
         (
             [
-                $pen.bold(),
-                $pen.dim(),
+                $pen.bold() || $pen.dim(),
                 $pen.italic(),
                 $pen.underline(),
                 $pen.inverse(),
@@ -143,10 +156,10 @@ macro_rules! pen {
 }
 
 macro_rules! state {
-    ($screen:expr, $pen:expr, $line:expr) => {{
+    ($screen:expr, $cursor:expr, $pen:expr, $line:expr) => {{
         let screen = $screen;
         State {
-            cursor: screen.cursor_position(),
+            cursor: $cursor,
             modes: [
                 screen.alternate_screen(),
                 screen.application_cursor(),
@@ -154,56 +167,55 @@ macro_rules! state {
                 screen.hide_cursor(),
             ],
             pen: $pen,
-            history: screen.scrollback_len(),
+            // The copy tells the main screen's behind the alternate one too.
+            history: if screen.alternate_screen() {
+                0
+            } else {
+                screen.scrollback_len()
+            },
             rows: (0..screen.size().0.get()).map($line).collect(),
         }
     }};
 }
 
 fn our_line(row: &super::Row) -> Line<'_> {
-    (row.wrapped(), row.cells().iter().map(ours).collect())
+    row.cells().iter().map(ours).map(compared).collect()
 }
 
 /// A row of the view on display, as wide as it is.
 fn their_line(screen: &::vt100::Screen, row: u16) -> Line<'_> {
     let cells = (0..).map_while(|col| screen.cell(row, col));
-    (screen.row_wrapped(row), cells.map(theirs).collect())
+    cells.map(theirs).map(compared).collect()
 }
 
 /// Every row of the history, oldest first.
 fn our_history(screen: &super::Screen) -> Vec<String> {
-    let cols = usize::from(screen.size().1.get());
     let rows = screen.scrollback_from(0);
-    rows.map(|row| history_row(our_line(row), cols)).collect()
+    rows.map(|row| history_row(our_line(row))).collect()
 }
 
 /// The same, from a copy of the screen, since the crate's history is read
 /// through a view that has to be moved, which changes the rows in it.
 fn their_history(screen: &::vt100::Screen) -> Vec<String> {
     let mut screen = screen.clone();
-    let (rows, cols) = screen.size();
+    let (rows, _) = screen.size();
     let mut read = Vec::new();
     while read.len() < screen.scrollback_len() {
         let left = screen.scrollback_len() - read.len();
         screen.set_scrollback(left);
         let view = 0..u16::try_from(left.min(rows.get().into())).unwrap();
-        read.extend(view.map(|row| history_row(their_line(&screen, row), cols.get().into())));
+        read.extend(view.map(|row| history_row(their_line(&screen, row))));
     }
     read
 }
 
-/// A row of the history up to the last cell that shows something, and whether
-/// it wraps into the next.
-///
-/// The blank cells after it are not compared: both cut them off a row that goes
-/// into the history, but one erased while blink was on is kept here, and the
-/// crate has no blink. And where the crate has to widen a row to show it, the
-/// row no longer wraps.
-fn history_row((wrapped, mut cells): Line<'_>, cols: usize) -> String {
+/// A row of the history up to the last cell that shows something. Both cut
+/// blank cells off the end of a row that goes there, and only some of them.
+fn history_row(mut cells: Line<'_>) -> String {
     while cells.last() == Some(&BLANK) {
         cells.pop();
     }
-    format!("{:?}", (wrapped && cells.len() >= cols, cells))
+    format!("{cells:?}")
 }
 
 /// Both, fed alike.
@@ -221,9 +233,85 @@ impl Pair {
         }
     }
 
-    /// False when the crate panics, as it does at a selector that widens the
-    /// last character of the last row. termlens draws that one itself
-    /// (`draw_selector`), so neither is ever fed it.
+    /// What both are fed for `piece`, so that neither gets to where the copy
+    /// differs on purpose, or nothing if the piece itself is such a place.
+    /// The module's `README.md` lists the differences.
+    fn comparable(&self, mut piece: Vec<u8>) -> Option<Vec<u8>> {
+        let screen = self.ours.screen();
+        let (row, col) = screen.cursor_position();
+        let (rows, cols) = (screen.size().0.get(), screen.size().1.get());
+        let (top, bottom) = screen.scroll_region();
+        let outside = row < top || row > bottom;
+        if screen.wrap_next() && starts_from_the_cursor(&piece) {
+            // The cursor is on the last column here, and behind it there.
+            piece.insert(0, b'\r');
+        }
+        // A selector widens a character in the last column. The crate loses it
+        // where the row has to scroll, and then panics.
+        let selector = "\u{fe0f}".as_bytes();
+        if col + 1 >= cols && piece.windows(selector.len()).any(|at| at == selector) {
+            piece.insert(0, b'\r');
+        }
+        let csi = piece.iter().position(|&b| b == b'[').filter(|&at| {
+            let before = piece[..at].last();
+            before == Some(&b'\x1b')
+        });
+        // A sub-parameter leaves out every control but SGR here.
+        if csi.is_some() && piece.contains(&b':') && piece.last() != Some(&b'm') {
+            return None;
+        }
+        let plain_csi = csi.is_some_and(|at| !matches!(piece[at + 1], b'<'..=b'?'));
+        match piece.last() {
+            // The margins stop a cursor outside them as well here, when it
+            // moves towards them, and do not scroll by it.
+            Some(b'A' | b'B' | b'E' | b'F') if plain_csi && outside => return None,
+            Some(b'M') if piece.ends_with(b"\x1bM") && outside => return None,
+            // Rows count from the top margin under origin mode here.
+            Some(b'd') if plain_csi && screen.origin_mode() => return None,
+            // A region that is none is no region here, and one that is puts
+            // the cursor in the corner. A cursor saved under origin mode goes
+            // no further down than the region there is when it is restored.
+            Some(b'r') if plain_csi => {
+                let (first, last) = margins(&piece, rows);
+                if first >= last {
+                    return None;
+                }
+                piece.extend(b"\x1b[H\x1b7");
+            }
+            // The history is the terminal's here, and the main screen's there.
+            Some(b'J') if screen.alternate_screen() && piece.contains(&b'3') => return None,
+            // Both screens have one cursor, region and origin mode here, and
+            // each its own there. Each has a save of its own for the
+            // attributes here, and both have one there.
+            Some(b'h' | b'l') if !plain_csi && switches_screens(&piece) => {
+                if outside || (top, bottom) != (0, rows - 1) || screen.origin_mode() {
+                    piece.splice(0..0, *b"\x1b[?6l\x1b[r");
+                }
+                piece.extend(b"\x1b[?6l\x1b[r\x1b[H\x1b[m\x1b7");
+            }
+            Some(b'@') if plain_csi => {
+                // The crate inserts behind a wide character that the cursor is
+                // on the second half of.
+                let cells = screen.rows().nth(row.into())?.cells();
+                if cells.iter().any(super::Cell::is_wide) {
+                    return None;
+                }
+            }
+            // Lines deleted from the top of the screen go to the history, and
+            // the cursor goes to the left margin with both.
+            Some(b'M') if plain_csi && row == 0 => return None,
+            Some(b'L' | b'M') if plain_csi => piece.insert(0, b'\r'),
+            // Insert mode, which the crate does not have.
+            Some(b'h') if plain_csi => piece.extend(b"\x1b[4l"),
+            // A request for another size, which comes to a callback of its own
+            // there, filled in with the size there is.
+            Some(b't') if csi.is_some_and(|at| piece[at + 1..].starts_with(b"8")) => return None,
+            _ => {}
+        }
+        Some(piece)
+    }
+
+    /// False when the crate panics.
     fn process(&mut self, bytes: &[u8]) -> bool {
         let theirs = AssertUnwindSafe(|| self.theirs.process(bytes));
         if catch_unwind(theirs).is_err() {
@@ -233,19 +321,51 @@ impl Pair {
         true
     }
 
+    fn feed_both(&mut self, bytes: &[u8]) {
+        self.ours.process(bytes);
+        self.theirs.process(bytes);
+    }
+
+    /// A resize, and around it what keeps to what both do alike. The copy ends
+    /// origin mode and keeps a wrap that is to come. It brings a saved cursor
+    /// onto the screen when that is restored, and the crate at once.
     fn set_size(&mut self, rows: u16, cols: u16) {
+        let screen = self.ours.screen();
+        let (was, alternate) = (screen.size(), screen.alternate_screen());
+        let (origin, wrap) = (screen.origin_mode(), screen.wrap_next());
+        if origin {
+            self.feed_both(b"\x1b[?6l");
+        }
+        if wrap {
+            self.feed_both(b"\r");
+        }
         self.ours.set_size(nz(rows), nz(cols));
-        self.theirs.set_size(nz(rows), nz(cols));
+        // The crate's history is that of the screen on display.
+        if alternate {
+            self.theirs.process(b"\x1b[?47l");
+        }
+        resize_as_the_copy_does(&mut self.theirs, rows, cols);
+        if alternate {
+            self.theirs.process(b"\x1b[?47h");
+        }
+        if rows < was.0.get() || cols != was.1.get() {
+            self.feed_both(b"\x1b7");
+        }
     }
 
     fn assert_same(&mut self, whence: &dyn Fn() -> String) {
         let (a, b) = (self.ours.screen(), self.theirs.screen());
         let (pen, fg, bg) = (a.attrs(), same_color(b.fgcolor()), same_color(b.bgcolor()));
+        // With a wrap to come the crate's cursor is behind the last column.
+        let (row, col) = a.cursor_position();
+        let cursor = (row, col + u16::from(a.wrap_next()));
         assert_eq!(
-            state!(a, pen!(pen, pen.fgcolor, pen.bgcolor), |row| {
+            state!(a, cursor, pen!(pen, pen.fgcolor, pen.bgcolor), |row| {
                 our_line(a.rows().nth(row.into()).unwrap())
             }),
-            state!(b, pen!(b, fg, bg), |row| their_line(b, row)),
+            state!(b, b.cursor_position(), pen!(b, fg, bg), |row| {
+                their_line(b, row)
+            }),
             "{}",
             whence()
         );
@@ -262,6 +382,51 @@ impl Pair {
             assert_eq!(ours, theirs, "history row {row}, {}", whence());
         }
     }
+}
+
+/// Whether `piece` is a control that does something from where the cursor is.
+fn starts_from_the_cursor(piece: &[u8]) -> bool {
+    match piece {
+        [b'\x08'..=b'\x0c', ..] | [b'\x1b', b'M'] => true,
+        [b'\x1b', b'[', .., last] => b"@ABDJKLMPXd".contains(last),
+        _ => false,
+    }
+}
+
+/// Whether a list of private modes names one that switches screens.
+fn switches_screens(list: &[u8]) -> bool {
+    [&b"47"[..], b"1049"]
+        .iter()
+        .any(|mode| list.windows(mode.len()).any(|at| at == *mode))
+}
+
+/// The first and the last row that a plain `CSI r` sets, both from 0.
+fn margins(csi: &[u8], rows: u16) -> (u16, u16) {
+    let text = core::str::from_utf8(csi).expect("a CSI is ASCII");
+    let text = text.trim_start_matches(['\r', '\x1b', '[']);
+    let mut given = text.trim_end_matches('r').split(';').map(|param| {
+        let first = param.split(':').next().unwrap_or_default();
+        first.parse().unwrap_or(0)
+    });
+    let (top, bottom) = (given.next().unwrap_or(0), given.next().unwrap_or(0));
+    let bottom = if bottom == 0 { rows } else { bottom.min(rows) };
+    (u16::max(top, 1) - 1, bottom - 1)
+}
+
+/// The crate fills a taller screen with a blank row for each one that its
+/// history has dropped, and the copy does not (see [`super::grid`]).
+fn resize_as_the_copy_does<CB: ::vt100::Callbacks>(
+    parser: &mut ::vt100::Parser<CB>,
+    rows: u16,
+    cols: u16,
+) {
+    let was = parser.screen().size().0.get();
+    let held = u16::try_from(parser.screen().scrollback_len()).unwrap_or(u16::MAX);
+    if rows > was && held < rows - was {
+        parser.set_size(nz(was + held), nz(cols));
+        parser.screen_mut().clear_scrollback();
+    }
+    parser.set_size(nz(rows), nz(cols));
 }
 
 fn nz(n: u16) -> NonZeroU16 {
@@ -354,8 +519,6 @@ const SEQUENCES: &[&str] = &[
     "\x1b7",
     "\x1b8",
     "\x1bc",
-    "\x1bD",
-    "\x1bE",
     "\x1bM",
     "\x1b=",
     "\x1b>",
@@ -381,7 +544,6 @@ const SEQUENCES: &[&str] = &[
     "\x1b[3J",
     "\x1b[5 q",
     "\x1b[7 q",
-    "\x1b[8;5;20t",
     "\x1b[2;4r",
     "\x1b[r",
 ];
@@ -439,16 +601,22 @@ fn compare(streams: u64, seed: u64) {
                 fed.push_str(&format!("\n  resized to {rows}x{cols}"));
                 pair.set_size(rows, cols);
             } else {
-                let bytes = (0..1 + numbers.below(5)).flat_map(|_| numbers.piece());
-                let bytes: Vec<u8> = bytes.collect();
-                fed.push_str(&format!("\n  fed \"{}\"", bytes.escape_ascii()));
-                if !pair.process(&bytes) {
-                    cut_short += 1;
-                    continue 'streams;
+                fed.push_str("\n  fed ");
+                for _ in 0..1 + numbers.below(5) {
+                    let Some(bytes) = pair.comparable(numbers.piece()) else {
+                        continue;
+                    };
+                    fed.push_str(&format!("\"{}\" ", bytes.escape_ascii()));
+                    if !pair.process(&bytes) {
+                        cut_short += 1;
+                        continue 'streams;
+                    }
                 }
             }
             pair.assert_same(&|| fed.clone());
         }
+        // The main screen's, which the crate does not tell behind the other.
+        pair.feed_both(b"\x1b[?47l");
         pair.assert_same_history(&|| fed.clone());
     }
     assert!(cut_short <= streams / 50, "{cut_short} of {streams}");
@@ -465,11 +633,14 @@ fn the_module_draws_what_the_crate_draws_for_long() {
     compare(200_000, 2);
 }
 
-/// How many CSI sequences were handed over as not carried out.
+/// How many sequences were handed over as not carried out.
 #[derive(Default)]
 struct HandedOver(usize);
 
 impl super::Callbacks for HandedOver {
+    fn unhandled_escape(&mut self, _: &mut super::Screen, _: Option<u8>, _: Option<u8>, _: u8) {
+        self.0 += 1;
+    }
     fn unhandled_csi(
         &mut self,
         _: &mut super::Screen,
@@ -483,6 +654,9 @@ impl super::Callbacks for HandedOver {
 }
 
 impl ::vt100::Callbacks for HandedOver {
+    fn unhandled_escape(&mut self, _: &mut ::vt100::Screen, _: Option<u8>, _: Option<u8>, _: u8) {
+        self.0 += 1;
+    }
     fn unhandled_csi(
         &mut self,
         _: &mut ::vt100::Screen,
@@ -517,5 +691,18 @@ fn the_copy_differs_where_it_means_to() {
     for sgr in ["38", "48;5", "38;2;1;2", "48;5;300", "38;2;1:1;2;3"] {
         let seen = handed_over(format!("\x1b[{sgr}m").as_bytes());
         assert_eq!(seen, (1, 0), "SGR {sgr}");
+    }
+    // A control other than SGR with a sub-parameter is handed over here, and
+    // carried out there by the number before the colon.
+    for sequence in ["2:1C", "1:1J", "2;3:1H", "1:3r"] {
+        let seen = handed_over(format!("\x1b[{sequence}").as_bytes());
+        assert_eq!(seen, (1, 0), "{sequence:?}");
+    }
+    // A request for another size of the window comes like any other.
+    assert_eq!(handed_over(b"\x1b[8;5;20t"), (1, 0));
+    // IND, NEL and DECSTR are carried out here.
+    for sequence in ["\x1bD", "\x1bE", "\x1b[!p"] {
+        let seen = handed_over(sequence.as_bytes());
+        assert_eq!(seen, (0, 1), "{sequence:?}");
     }
 }

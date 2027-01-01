@@ -3,35 +3,24 @@ pub struct Row {
     cells: super::cells::Cells,
     /// How many blank cells [`trim`](Self::trim) has cut off the end.
     trimmed: usize,
+    /// The line goes on in the next row. This is xterm's `LINEWRAPPED`. An
+    /// insertion, a resize and an erase from the left keep it, and so does
+    /// text that is drawn over the row.
     wrapped: bool,
 }
 
 impl Row {
-    pub fn new(cols: u16) -> Self {
+    pub fn new(cols: u16, blank: super::Cell) -> Self {
         Self {
-            cells: super::cells::Cells::new(vec![super::Cell::new(); usize::from(cols)]),
+            cells: super::cells::Cells::new(vec![blank; usize::from(cols)]),
             trimmed: 0,
             wrapped: false,
         }
     }
 
-    fn cols(&self) -> u16 {
-        self.cells
-            .len()
-            .try_into()
-            // we limit the number of cols to a u16 (see Size)
-            .unwrap()
-    }
-
-    pub fn clear(&mut self, attrs: super::attrs::Attrs) {
-        for cell in self.cells.iter_mut() {
-            cell.clear(attrs);
-        }
-        self.wrapped = false;
-    }
-
-    pub fn reset(&mut self) {
-        self.cells.fill(super::Cell::new());
+    /// Makes every cell blank, and ends the line here.
+    pub fn clear(&mut self, blank: super::Cell) {
+        self.cells.fill(blank);
         self.wrapped = false;
     }
 
@@ -58,116 +47,127 @@ impl Row {
         self.cells.get(usize::from(col))
     }
 
-    pub fn get_mut(&mut self, col: u16) -> Option<&mut super::Cell> {
-        self.cells.get_mut(usize::from(col))
-    }
-
     /// Draws characters one column wide each from `col` on, as far as which
     /// the row has to reach.
     pub fn draw_narrow(&mut self, col: u16, run: &[char], attrs: super::attrs::Attrs) {
         let from = usize::from(col);
         let to = from + run.len();
-        let cells = &mut *self.cells;
-        // The other halves of the wide characters that begin or end in the
-        // columns drawn over.
-        if let Some(before) = from.checked_sub(1).map(|at| &mut cells[at]) {
-            if before.is_wide() {
-                before.clear(*before.attrs());
-            }
-        }
-        if cells[to - 1].is_wide() {
-            if let Some(after) = cells.get_mut(to) {
-                after.set(' ', attrs);
-            }
-        }
-        for (cell, c) in cells[from..to].iter_mut().zip(run) {
+        self.clear_cut(from, to, super::Cell::blank(attrs));
+        for (cell, c) in self.cells[from..to].iter_mut().zip(run) {
             cell.set_narrow(*c, attrs);
         }
     }
 
-    /// Inserts empty cells without changing the size of the row.
+    /// Puts `cell` at `col`, and its second half in the column after it when
+    /// it is wide, which the row has to have.
+    pub fn put(&mut self, col: u16, cell: super::Cell, blank: super::Cell) {
+        let from = usize::from(col);
+        let to = from + if cell.is_wide() { 2 } else { 1 };
+        self.clear_cut(from, to, blank);
+        let cells = &mut self.cells[from..to];
+        cells[0] = cell;
+        cells[1..].fill(super::Cell::second_half());
+    }
+
+    /// Adds a character without a column of its own to the character at
+    /// `col`, which may be the second half of a wide one. Returns the column
+    /// of that character when it has become wide by it.
+    pub fn add(&mut self, col: u16, c: char) -> Option<u16> {
+        let col = if self.cells[usize::from(col)].is_wide_continuation() {
+            col - 1
+        } else {
+            col
+        };
+        let cell = &mut self.cells[usize::from(col)];
+        let was_wide = cell.is_wide();
+        cell.append(c);
+        (!was_wide && cell.is_wide()).then_some(col)
+    }
+
+    /// Gives the character at `col`, which has become wide, the column after
+    /// it for its second half.
+    pub fn widen(&mut self, col: u16, blank: super::Cell) {
+        let second = usize::from(col) + 1;
+        self.clear_cut(second, second + 1, blank);
+        self.cells[second] = super::Cell::second_half();
+    }
+
+    /// Clears what would be left of the wide characters that lie only in part
+    /// in the columns from `from` up to `to`, which are about to be written
+    /// over. xterm clears such a character whole (`WriteText`, util.c).
+    fn clear_cut(&mut self, from: usize, to: usize, blank: super::Cell) {
+        let whole = self.whole_characters(from, to);
+        let cells = &mut *self.cells;
+        cells[whole.start..from].fill(blank);
+        cells[to..whole.end].fill(blank);
+    }
+
+    /// The columns from `from` up to `to`, with the other half of each wide
+    /// character that lies only in part in them.
+    fn whole_characters(&self, from: usize, to: usize) -> core::ops::Range<usize> {
+        let second_half = |col| {
+            let cell: Option<&super::Cell> = self.cells.get(col);
+            cell.is_some_and(super::Cell::is_wide_continuation)
+        };
+        let start = from - usize::from(second_half(from));
+        start..to + usize::from(second_half(to))
+    }
+
+    /// Moves the cells from `col` on `count` columns to the right, and brings
+    /// blank ones in. Cells at the end are dropped.
     ///
-    /// Cells at the end are dropped.
-    pub fn insert(&mut self, i: u16, count: u16) {
-        let count = usize::from(count).min(self.cells.len() - usize::from(i));
+    /// Two wide characters are cleared whole first, as xterm's `InsertChar`
+    /// does: one that `col` is the second half of, and one that the end of the
+    /// row would cut in two.
+    pub fn insert(&mut self, col: u16, count: u16, blank: super::Cell) {
+        let (from, cols) = (usize::from(col), self.cells.len());
+        let count = usize::from(count).min(cols - from);
         if count == 0 {
-            // Always "truncate", even when `count` is 0. However, because we
-            // didn't actually insert any cells, we don't need to follow the
-            // whole truncation procedure in `Self::set_truncated`; we can just
-            // clear the `wrapped` flag.
-            self.wrapped = false;
             return;
         }
-
-        let is_wide_continuation = self.get_mut(i).is_some_and(|cell| {
-            let is_wc = cell.is_wide_continuation();
-            if is_wc {
-                cell.set_wide_continuation(false);
-            }
-            is_wc
-        });
-
-        let slice = &mut self.cells[usize::from(i)..];
-        slice.rotate_right(count);
-        slice[..count].fill(super::Cell::new());
-        if is_wide_continuation {
-            self.get_mut(i).unwrap().set_wide_continuation(true);
+        for cut in [from, cols - count] {
+            self.clear_cut(cut, cut, blank);
         }
-        self.set_truncated();
+        let moved = &mut self.cells[from..];
+        moved.rotate_right(count);
+        moved[..count].fill(blank);
     }
 
-    /// Removes cells without changing the size of the row.
-    ///
-    /// Empty cells are added to the end.
-    pub fn remove(&mut self, range: core::ops::Range<u16>) {
+    /// Removes `count` cells from `col` on, and brings as many blank ones in
+    /// at the end. A wide character that loses a half is cleared whole first.
+    /// The line ends here, as in xterm (`ScrnDeleteChar`, screen.c).
+    pub fn remove(&mut self, col: u16, count: u16, blank: super::Cell) {
         self.wrapped = false;
-        if range.start >= range.end {
+        let (from, cols) = (usize::from(col), self.cells.len());
+        let count = usize::from(count).min(cols - from);
+        if count == 0 {
             return;
         }
-
-        self.clear_wide(range.start);
-        let last = range.end - 1;
-        if last != range.start {
-            self.clear_wide(last);
-        }
-
-        let count = usize::from(range.end - range.start);
-        let slice = &mut self.cells[usize::from(range.start)..];
-        slice[..count].fill(super::Cell::new());
-        slice.rotate_left(count);
+        let whole = self.whole_characters(from, from + count);
+        self.cells[whole].fill(blank);
+        self.cells[from..].rotate_left(count);
     }
 
-    pub fn erase(&mut self, i: u16, attrs: super::attrs::Attrs) {
-        let wide = self.cells[usize::from(i)].is_wide();
-        self.clear_wide(i);
-        self.cells[usize::from(i)].clear(attrs);
-        // `wide` is captured pre-erase on purpose: a 2-wide char occupies the
-        // logical last column at cols() - 2. saturating_sub guards the
-        // degenerate case of an orphaned wide cell in a one-column row, where
-        // cols() - 2 would underflow.
-        if i == self.cols().saturating_sub(if wide { 2 } else { 1 }) {
-            self.wrapped = false;
+    /// Clears the columns of `range`, and the other half of each wide
+    /// character that has only one in them.
+    pub fn erase(&mut self, range: core::ops::Range<u16>, blank: super::Cell) {
+        if range.is_empty() {
+            return;
         }
+        let whole = self.whole_characters(range.start.into(), range.end.into());
+        self.cells[whole].fill(blank);
     }
 
     pub fn truncate(&mut self, len: u16) {
         self.cells.truncate(usize::from(len));
-        self.set_truncated();
-    }
-
-    fn set_truncated(&mut self) {
-        self.wrapped = false;
-        if let Some(last_cell) = self.cells.last_mut() {
-            if last_cell.is_wide() {
-                last_cell.clear(*last_cell.attrs());
-            }
+        if let Some(last) = self.cells.last_mut().filter(|cell| cell.is_wide()) {
+            last.clear_text();
         }
     }
 
     fn grow_unchecked(&mut self, len: u16, cell: super::Cell) {
         debug_assert!(self.cells.len() < usize::from(len));
         self.cells.resize(len.into(), cell);
-        self.wrapped = false;
     }
 
     pub fn resize(&mut self, len: u16, cell: super::Cell) {
@@ -207,29 +207,6 @@ impl Row {
         self.wrapped
     }
 
-    pub fn clear_wide(&mut self, col: u16) {
-        let col_idx = usize::from(col);
-        let cell = &self.cells[col_idx];
-        let other = if cell.is_wide() {
-            let next = col_idx + 1;
-            if next >= self.cells.len() {
-                // Wide char at the last column with no continuation
-                // (e.g. a shrinking resize that split the pair).
-                // Clear the cell in place instead of indexing past
-                // the end.
-                let attrs = *self.cells[col_idx].attrs();
-                self.cells[col_idx].clear(attrs);
-                return;
-            }
-            &mut self.cells[next]
-        } else if cell.is_wide_continuation() {
-            &mut self.cells[usize::from(col - 1)]
-        } else {
-            return;
-        };
-        other.clear(*other.attrs());
-    }
-
     /// The text of the row, with a space for each blank cell.
     pub fn contents(&self) -> String {
         let cells = self.cells();
@@ -250,26 +227,206 @@ impl Row {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{attrs::Attrs, Cell, Color};
     use super::*;
 
-    // An orphaned wide cell (wide flag set, no continuation) in a
-    // one-column row must not make Row::erase underflow when it derives the
-    // logical last column as cols() - 2. Covers the Copilot review note on
-    // the clear_wide OOB fix: clear_wide itself was hardened, but its caller
-    // erase computed cols() - 2 == 1 - 2 from the captured `wide` value.
+    const COLS: u16 = 5;
+
+    /// The characters of a row, each with the column it begins at.
+    type Line = Vec<(u16, char)>;
+
+    fn width(c: char) -> u16 {
+        if c.is_ascii() {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Every way to fill a row with characters one and two columns wide. No
+    /// character is there twice.
+    fn lines() -> Vec<Line> {
+        let mut full = vec![];
+        let mut begun = vec![(0, Line::new())];
+        while let Some((at, line)) = begun.pop() {
+            if at == COLS {
+                full.push(line);
+                continue;
+            }
+            let (narrow, wide) = [
+                ('a', '東'),
+                ('b', '京'),
+                ('c', '大'),
+                ('d', '阪'),
+                ('e', '市'),
+            ][usize::from(at)];
+            for c in [narrow, wide] {
+                if at + width(c) <= COLS {
+                    let mut line = line.clone();
+                    line.push((at, c));
+                    begun.push((at + width(c), line));
+                }
+            }
+        }
+        full
+    }
+
+    fn cell(c: char) -> Cell {
+        let mut cell = Cell::new();
+        cell.set(c, Attrs::default());
+        cell
+    }
+
+    /// What an edit leaves in a cleared cell.
+    fn blank() -> Cell {
+        Cell::blank(Attrs {
+            bgcolor: Color::Idx(4),
+            ..Attrs::default()
+        })
+    }
+
+    fn row(line: &Line) -> Row {
+        let mut row = Row::new(COLS, Cell::new());
+        for &(col, c) in line {
+            row.put(col, cell(c), Cell::new());
+        }
+        row
+    }
+
+    /// Reads a row back, and checks each cell: a wide character has its second
+    /// half behind it, no half is alone, and a cleared cell is a `blank`.
+    fn line(row: &Row) -> Line {
+        let (mut line, mut col) = (Line::new(), 0);
+        while let Some(cell) = row.get(col) {
+            assert!(!cell.is_wide_continuation(), "a half alone: {row:?}");
+            match cell.contents().chars().next() {
+                Some(c) => line.push((col, c)),
+                None => assert_eq!(*cell, blank(), "{row:?}"),
+            }
+            col += 1;
+            if cell.is_wide() {
+                let half = row.get(col).expect("no room for the second half");
+                assert!(half.is_wide_continuation(), "no second half: {row:?}");
+                col += 1;
+            }
+        }
+        line
+    }
+
+    /// The characters of `line` without a column in `range`.
+    fn outside(line: &Line, range: core::ops::Range<u16>) -> Line {
+        let clear = |&&(col, c): &&(u16, char)| col + width(c) <= range.start || col >= range.end;
+        line.iter().filter(clear).copied().collect()
+    }
+
+    /// Of all that changes a row only a deletion ends its line, and clearing
+    /// it. Where an erase does, the grid takes the mark away.
     #[test]
-    fn erase_wide_cell_in_one_column_row_does_not_underflow() {
-        let attrs = super::super::attrs::Attrs::default();
-        let mut row = Row::new(1);
-        // A 2-wide char in the only column: a wide cell with no room for a
-        // continuation cell.
-        row.get_mut(0).unwrap().set('中', attrs);
-        assert!(row.get(0).unwrap().is_wide());
+    fn a_row_keeps_its_mark_but_for_a_deletion() {
+        type Edit = fn(&mut Row, u16, u16);
+        let edits: [(Edit, bool); 7] = [
+            (|row, at, count| row.insert(at, count, blank()), true),
+            (|row, at, count| row.erase(at..at + count, blank()), true),
+            (|row, at, _| row.put(at, cell('x'), blank()), true),
+            (|row, _, count| row.resize(count, blank()), true),
+            (
+                |row, at, count| row.resize(COLS + at + count, blank()),
+                true,
+            ),
+            (|row, _, _| row.trim(), true),
+            (|row, at, count| row.remove(at, count, blank()), false),
+        ];
+        for before in lines() {
+            for (at, count) in (0..COLS).flat_map(|at| (1..=COLS - at).map(move |n| (at, n))) {
+                for (number, (edit, stays)) in edits.iter().enumerate() {
+                    for marked in [false, true] {
+                        let mut row = row(&before);
+                        row.wrap(marked);
+                        edit(&mut row, at, count);
+                        let whence = format!("{before:?}, edit {number} at {at}, {count}");
+                        assert_eq!(row.wrapped(), marked && *stays, "{whence}");
+                    }
+                }
+            }
+        }
+        let mut cleared = row(&lines()[0]);
+        cleared.wrap(true);
+        cleared.clear(blank());
+        assert!(!cleared.wrapped());
+    }
 
-        row.erase(0, attrs);
+    #[test]
+    fn a_wide_character_that_an_edit_cuts_in_two_is_cleared_whole() {
+        for before in lines() {
+            for at in 0..COLS {
+                for count in 1..=COLS - at {
+                    let end = at + count;
+                    let edited = |edit: &dyn Fn(&mut Row)| {
+                        let mut row = row(&before);
+                        edit(&mut row);
+                        line(&row)
+                    };
 
-        let cell = row.get(0).unwrap();
-        assert!(!cell.is_wide(), "erased cell must no longer be wide");
-        assert!(!cell.has_contents(), "erased cell must be empty");
+                    let erased = edited(&|row| row.erase(at..end, blank()));
+                    assert_eq!(erased, outside(&before, at..end), "{before:?} {at}..{end}");
+
+                    let mut left = outside(&before, at..end);
+                    for (col, _) in left.iter_mut().filter(|(col, _)| *col >= end) {
+                        *col -= count;
+                    }
+                    let removed = edited(&|row| row.remove(at, count, blank()));
+                    assert_eq!(removed, left, "{before:?} {at} -{count}");
+
+                    let mut moved = vec![];
+                    for &(col, c) in &before {
+                        if col + width(c) <= at {
+                            moved.push((col, c));
+                        } else if col >= at && col + count + width(c) <= COLS {
+                            moved.push((col + count, c));
+                        }
+                    }
+                    let inserted = edited(&|row| row.insert(at, count, blank()));
+                    assert_eq!(inserted, moved, "{before:?} {at} +{count}");
+
+                    let run = ['v', 'w', 'x', 'y', 'z'];
+                    let run = &run[..usize::from(count)];
+                    let mut over = outside(&before, at..end);
+                    over.extend((at..).zip(run.iter().copied()));
+                    over.sort_unstable();
+                    let drawn = edited(&|row| row.draw_narrow(at, run, *blank().attrs()));
+                    assert_eq!(drawn, over, "{before:?} {at} {run:?}");
+                }
+
+                let mut short = row(&before);
+                short.truncate(at);
+                let kept: Line = outside(&before, at..COLS);
+                // A cut character keeps its look, so only the text is read.
+                assert_eq!(short.contents().trim_end(), {
+                    let text: String = kept.iter().map(|(_, c)| c).collect();
+                    text
+                });
+
+                if at + 2 <= COLS {
+                    let mut over = outside(&before, at..at + 2);
+                    over.push((at, '外'));
+                    over.sort_unstable();
+                    let mut put = row(&before);
+                    put.put(at, cell('外'), blank());
+                    assert_eq!(line(&put), over, "{before:?} {at}");
+
+                    // `⚠` is one column wide until U+FE0F makes it two.
+                    let mut grown = row(&before);
+                    grown.put(at, cell('⚠'), blank());
+                    assert_eq!(grown.add(at, '\u{fe0f}'), Some(at));
+                    grown.widen(at, blank());
+                    let second = usize::from(at) + 1;
+                    assert!(grown.cells()[second].is_wide_continuation());
+                    over.iter_mut()
+                        .filter(|(col, _)| *col == at)
+                        .for_each(|(_, c)| *c = '⚠');
+                    assert_eq!(line(&grown), over, "{before:?} {at}");
+                }
+            }
+        }
     }
 }

@@ -2673,11 +2673,24 @@ impl EmuState {
 
     /// Said where not one byte has come from a Windows console. Each asks the
     /// terminal something before it starts the program, so the empty screen
-    /// is no doing of the program or the test (#978).
+    /// is no doing of the program (#978).
+    ///
+    /// A console is not to blame before it had its time. Of 11,997 starts
+    /// that `tests/conpty_probe.rs` timed, on runners with up to eight busy
+    /// threads on four processors, the longest took 2.4 s to the first byte.
+    /// The limit is under the default timeout, so that a test with that one
+    /// gets the advice that helps.
     fn silent_console_note(&self) -> &'static str {
+        const HAS_STARTED_BY: Duration = Duration::from_secs(4);
         let heard = self.bytes_taken.load(Ordering::SeqCst) > 0;
         if heard || self.console.kind() == Kind::Nothing {
             return "";
+        }
+        if self.last_output.elapsed() < HAS_STARTED_BY {
+            return " — note: the Windows console has sent nothing yet, not even \
+                    the question it asks before it starts a program, so the \
+                    program has most likely not started. On a busy machine that \
+                    can take two seconds or more: give the wait more time";
         }
         " — note: the Windows console has sent nothing at all, not even the \
          question it asks before it starts a program, so the program has most \
@@ -7516,7 +7529,10 @@ impl Terminal {
     /// history on resize — the other honest option — would make a suite that
     /// exercises a responsive layout lose everything it had already asserted
     /// on. The visible grid is not reflowed either: the backend clips or pads
-    /// each row to the new width, which is the stale-frame trap above.
+    /// each row to the new width, which is the stale-frame trap above. A line
+    /// that goes on in the next row still does, so
+    /// [`logical_text`](Screen::logical_text) shows it whole, but for what a
+    /// narrower screen has clipped.
     ///
     /// A change of *height* moves the main screen's rows the way xterm
     /// does. A shorter screen drops the rows below the cursor first, then
@@ -10374,13 +10390,25 @@ mod tests {
     }
 
     /// A wait that runs out says so if the console never sent a byte, which
-    /// nothing else tells from a program that draws nothing. Not once it has
-    /// said anything, and not on Unix, where such a program is silent (#978).
+    /// nothing else tells from a program that draws nothing. The console is
+    /// at fault only once it had the time to start. Nothing is said of it
+    /// once it has said anything, nor on Unix, where such a program is silent
+    /// (#978).
     #[test]
     fn a_console_that_never_sent_a_byte_is_named() {
         let (_, _, note) = through_a_console(true, &[]);
         assert!(
-            note.contains("the Windows console has sent nothing"),
+            note.contains("the Windows console has sent nothing yet")
+                && note.ends_with("give the wait more time"),
+            "{note}"
+        );
+        let mut state = kitty_responder();
+        state.console = super::Console::starting();
+        state.last_output = Instant::now() - Duration::from_secs(4);
+        let note = state.query_note();
+        assert!(
+            note.contains("the Windows console has sent nothing at all")
+                && note.ends_with("run the test again"),
             "{note}"
         );
         let (_, _, note) = through_a_console(true, &[b"\x1b[6n"]);

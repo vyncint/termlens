@@ -106,6 +106,46 @@ const RESETS: [&str; 7] = [
 /// stop, a scroll at the last row and one at the first, and the saved cursor.
 const SHOWN: &str = "q\r\tq\x1b[99Hq\nq\x1b[Hq\x1bMq\x1b8q";
 
+/// What termlens once showed otherwise than xterm, and on which screen: the
+/// streams of entries that are no longer in `known-differences.txt`, and what
+/// searches found beside them. Chance seldom brings one of them up again.
+const REPAIRED: [(u16, u16, &str); 30] = [
+    (20, 6, "\x1b[1;2ma"),
+    (20, 6, "\x1b[1;20H漢"),
+    (20, 6, "\x1b[1;20Ha\x1b[Sb"),
+    (11, 5, "abcdefghijkl\x1b[4h\x1b[Hm"),
+    (20, 6, "\x1b[40m\x1b[6;20Hab"),
+    (20, 6, "\x1b[40m\x1b[6;20H漢"),
+    (20, 6, "\x1b[40m\x1b[6H\x1b[\nC"),
+    (20, 6, "\x1b[40m\x1b[?1049h"),
+    (20, 6, "a\x1b[4h\x1b[Hb\x1b[b"),
+    (20, 6, "\x1b[4h\x1b[1;2r\x1b[6;20Hab"),
+    (11, 5, "abcdefghijk\x1b[Zl"),
+    (11, 5, "abcdefghijk\x1b[\x08m"),
+    (11, 5, "abcdefghijk\x1b[!p\x1b8"),
+    (20, 6, "\x1b[?1049ha\x1b[?47;6l"),
+    (20, 6, "a\x1b[?1049;1049h\x1b8b"),
+    (20, 6, "\x1b[1m漢\x1b[Ha"),
+    (11, 5, "abcdefghijkl\x1b[H\x1b[2K"),
+    (8, 3, "abcdefghi\x1b[H\x1b[X"),
+    (20, 6, "\x1b[1;2r\x1b[6;20fab\x1b[r\x1b[6H\n"),
+    (11, 5, "\x1b[4;11Hab\x1b[H\x1bM\x1b[5H\n"),
+    (20, 6, "a\u{200d}\x1b[b"),
+    (20, 6, "\x1b[5H\x1b[M\nabcdefghijklmnopqrst\x1b[30mu"),
+    (11, 5, "a\x1b[?1049h\x1b[?6;47lb\x1b[5H\n"),
+    (11, 5, "\x1b[5H\x1b[Mab c漢漢def\x1b[30mg"),
+    (8, 3, "\x1b[2E\x1b[?6;47h\x1b[?47l\n"),
+    (80, 24, "\x1b[9fa\x1b[880b\x1b[5T\x1b[S"),
+    (20, 6, "\x1b[1;19f\x1b[?47;6h漢a"),
+    (20, 6, "abcdefghijklmnopqrs\x1b[bt\x1b[H\x1b[X"),
+    (11, 5, "\x1b[?47h\x1b[1;7Ha\x1b[bbcd\x1b[?47le"),
+    (
+        11,
+        5,
+        "\x1b[2r\x1b[?6h\x1b[7`a\x1b[!pb\x1b[4hc漢d\x1b[H\x1b[Be",
+    ),
+];
+
 /// All of them.
 pub(crate) fn tables() -> Vec<Collected> {
     let mut out = Vec::new();
@@ -186,6 +226,10 @@ pub(crate) fn tables() -> Vec<Collected> {
                 add("resets", SIZE, text);
             }
         }
+    }
+
+    for (cols, rows, text) in REPAIRED {
+        add("repaired differences", Size { cols, rows }, text.to_owned());
     }
 
     // To xterm the `é` is an `i`, and `CSI 5 i` hands what follows to its
