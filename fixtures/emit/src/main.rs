@@ -61,6 +61,7 @@ enum Step {
     Pid,
     Env(String),
     Environ,
+    Create(String),
     Exit(i32),
     RawMode,
     NoIcrnl,
@@ -198,6 +199,7 @@ fn parse(args: impl Iterator<Item = String>) -> (Vec<Step>, Option<usize>) {
             "--pid" => Step::Pid,
             "--env" => Step::Env(next("--env")),
             "--environ" => Step::Environ,
+            "--create" => Step::Create(next("--create")),
             "--exit" => Step::Exit(
                 next("--exit")
                     .parse()
@@ -341,6 +343,9 @@ fn run(
                 for var in vars {
                     writeln!(out, "{var}")?;
                 }
+            }
+            Step::Create(path) => {
+                std::fs::File::create(path)?;
             }
             Step::Exit(code) => {
                 out.flush()?;

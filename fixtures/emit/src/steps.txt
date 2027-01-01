@@ -19,6 +19,8 @@ NL  CR           a newline / a carriage return
 --env NAME       the value of environment variable NAME, or `unset`
 --environ        every environment variable as NAME=VALUE, one per
                  line, sorted
+--create PATH    make an empty file, or empty the one there: how far this
+                 program has got, for a test to see outside the terminal
 --exit CODE      exit now with CODE
 --panic MESSAGE  panic with MESSAGE, so the harness has a child that
                  dies the way a Rust program dies
