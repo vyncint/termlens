@@ -957,6 +957,69 @@ fn a_resize_keeps_the_marks() {
     }
 }
 
+/// A resize in each direction, on either screen and behind the other one. The
+/// cursor and the saved one go with the text and keep a wrap to come, and the
+/// margins and origin mode end (`ScreenResize`, screen.c). Origin mode comes
+/// back with the saved cursor, which has its own.
+#[test]
+fn a_resize_treats_the_cursor_alike_on_either_screen() {
+    const MAIN: Step = Feed("\x1b[?47l");
+    const ALTERNATE: Step = Feed("\x1b[?47h");
+    // Two full rows, the cursor saved on the upper one. On the lowest row, a
+    // saved cursor that did not move would end up right all the same.
+    const FULL: Step = Feed("\x1b[2;4r\x1b[?6habcde\x1b7\x1b[3Hfghij");
+    let check = |steps: &[Step], cursor: (u16, u16), saved: (u16, u16), then: [&str; 2]| {
+        for (more, at, origin, then) in [
+            ("", cursor, false, then[0]),
+            ("\x1b[H\x1b8", saved, true, then[1]),
+        ] {
+            let steps = [steps, &[Feed(more)]].concat();
+            let parser = after(5, 5, &steps);
+            let screen = parser.screen();
+            assert_eq!(screen.cursor_position(), at, "{steps:?}");
+            assert!(screen.wrap_next(), "{steps:?}");
+            let last = screen.size().0.get() - 1;
+            assert_eq!(screen.scroll_region(), (0, last), "{steps:?}");
+            assert_eq!(screen.origin_mode(), origin, "{steps:?}");
+            let steps = [&steps[..], &[Feed("X")]].concat();
+            assert_eq!(text(after(5, 5, &steps).screen()), then, "{steps:?}");
+        }
+    };
+    for (size, cursor, saved, then) in [
+        ((5, 3), (3, 2), (1, 2), ["|abc||fgh|X", "|abc|X|fgh|"]),
+        (
+            (5, 7),
+            (3, 4),
+            (1, 4),
+            ["|abcde||fghij|X", "|abcde|X|fghij|"],
+        ),
+        ((3, 5), (2, 4), (0, 4), ["|fghij|X", "abcde|X|fghij"]),
+        (
+            (7, 5),
+            (3, 4),
+            (1, 4),
+            ["|abcde||fghij|X||", "|abcde|X|fghij|||"],
+        ),
+        ((3, 7), (2, 4), (0, 4), ["|fghij|X", "abcde|X|fghij"]),
+        ((7, 3), (3, 2), (1, 2), ["|abc||fgh|X||", "|abc|X|fgh|||"]),
+    ] {
+        for screen in [MAIN, ALTERNATE] {
+            for shown in [MAIN, ALTERNATE] {
+                let steps = [screen, FULL, shown, Resize(size.0, size.1), screen];
+                check(&steps, cursor, saved, then);
+            }
+        }
+    }
+    // The rows that come back from the history take both along.
+    let history = Feed("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7");
+    check(
+        &[history, FULL, Resize(7, 5)],
+        (5, 4),
+        (3, 4),
+        ["1|2|3|abcde|5|fghij|X", "1|2|3|abcde|X|fghij|7"],
+    );
+}
+
 /// A soft reset ends the region, origin mode, insert mode, the attributes and
 /// the modes of the cursor and its keys. The cursor stays where it is, with a
 /// wrap to come. What it saves is the corner, and the wrap with it, since xterm
