@@ -75,7 +75,7 @@ jobs:
         run: cargo test --workspace --all-features --no-fail-fast 2>&1 | tee suite.log
       - name: Ask the console what it forwards, says for itself, and how long it takes
         continue-on-error: true
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: cargo test -p termlens --all-features --test conpty_probe -- --ignored --nocapture --test-threads=1 2>&1 | tee probe.log
       - name: Try the tests that are skipped for what the console or Windows does
         continue-on-error: true

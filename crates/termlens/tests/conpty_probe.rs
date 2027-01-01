@@ -394,8 +394,8 @@ struct Watched {
 }
 
 impl Watched {
-    const COLS: u16 = 120;
-    const ROWS: u16 = 40;
+    const COLS: u16 = 200;
+    const ROWS: u16 = 60;
 
     fn start(steps: &[String]) -> io::Result<Self> {
         let size = PtySize {
@@ -583,23 +583,151 @@ fn spread(mut times: Vec<Duration>) -> String {
 }
 
 /// The steps that draw a screen full of `letter`, in colours, with `end`
-/// last: in one write, or in one for each row.
+/// last, which is more than one read takes: in one write, or in one for each
+/// row.
 fn drawing(letter: char, end: &str, row_by_row: bool) -> Vec<String> {
-    let mut rows = vec![String::new(); usize::from(Watched::ROWS) - 1];
-    for (n, row) in rows.iter_mut().enumerate() {
-        row.push_str(&format!("\\e[{};1H", n + 1));
-        for colour in 0..Watched::COLS / 10 {
-            row.push_str(&format!("\\e[3{}m", colour % 8));
-            row.extend([letter; 10]);
-        }
-    }
-    rows.push(format!("\\e[{};1H{end}", Watched::ROWS));
+    let cells = letter.to_string().repeat(10);
+    let row = format!(r"\{{{} \e[31m{cells}\e[32m{cells}}}", Watched::COLS / 20);
+    let mut rows: Vec<String> = (1..Watched::ROWS)
+        .map(|n| format!(r"\e[{n};1H{row}"))
+        .collect();
+    rows.push(format!(r"\e[{};1H{end}", Watched::ROWS));
     if !row_by_row {
         rows = vec![rows.concat()];
     }
     rows.into_iter()
         .flat_map(|row| ["--raw".to_owned(), row])
         .collect()
+}
+
+/// Threads that keep the processors busy until this goes out of scope, which
+/// is also when the measuring fails: whatever runs next finds none of them.
+struct Busy {
+    stop: Arc<AtomicBool>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl Busy {
+    fn with(threads: usize) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let spin = |stop: Arc<AtomicBool>| {
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            }
+        };
+        let threads = (0..threads)
+            .map(|_| thread::spawn(spin(Arc::clone(&stop))))
+            .collect();
+        Self { stop, threads }
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The gaps between the reads of two drawings in turn, 60 ms apart: those
+/// inside a drawing, and those between two. Watched for `time`.
+fn gaps(row_by_row: bool, time: Duration) -> io::Result<(Vec<Duration>, Vec<Duration>)> {
+    let mut program = steps(&["--loop"]);
+    for letter in ['a', 'b'] {
+        program.extend(drawing(letter, &format!("end-{letter}"), row_by_row));
+        program.extend(steps(&["--sleep", "60ms"]));
+    }
+    let mut run = Watched::start(&program)?;
+    run.until("end-b", 1)?;
+    thread::sleep(time);
+    let reads = run.so_far();
+    run.child.kill()?;
+    run.finish()?;
+    // A gap is inside a drawing if some of it has come, and its end has not.
+    let (mut inside, mut between) = (Vec::new(), Vec::new());
+    let mut tail = Vec::new();
+    for pair in reads.windows(2) {
+        tail.extend_from_slice(&pair[0].1);
+        if let Some(end) = tail.windows(4).rposition(|w| w == b"end-") {
+            tail.drain(..end + 4);
+        }
+        let gap = pair[1].0 - pair[0].0;
+        if contains(&tail, b"aaaa") || contains(&tail, b"bbbb") {
+            inside.push(gap);
+        } else {
+            between.push(gap);
+        }
+    }
+    Ok((inside, between))
+}
+
+/// What programs that draw a screen and exit at once show of the time it
+/// takes.
+#[derive(Default)]
+struct Exits {
+    /// From the start to the first byte, which is the console's own.
+    first: Vec<Duration>,
+    /// From the start to the first byte of the program's.
+    text: Vec<Duration>,
+    /// From the exit to the last byte.
+    last: Vec<Duration>,
+    /// How long nothing had come after the exit, each time more did.
+    silent: Vec<Duration>,
+    /// How many did not get their last words out.
+    lost: usize,
+}
+
+impl Exits {
+    /// `runs` programs, four at a time, as tests run side by side.
+    fn of(runs: usize) -> io::Result<Self> {
+        let mut program = drawing('a', "end-a", true);
+        program.push("last words".to_owned());
+        let each = || -> io::Result<Self> {
+            let mut exits = Self::default();
+            for _ in 0..runs / 4 {
+                exits.one(&program)?;
+            }
+            Ok(exits)
+        };
+        let all = thread::scope(|scope| {
+            let threads: Vec<_> = (0..4).map(|_| scope.spawn(each)).collect();
+            let joined = threads.into_iter().map(|thread| thread.join());
+            joined.collect::<Vec<_>>()
+        });
+        let mut exits = Self::default();
+        for one in all {
+            let one = one.map_err(|_| io::Error::other("a measuring thread panicked"))??;
+            exits.first.extend(one.first);
+            exits.text.extend(one.text);
+            exits.last.extend(one.last);
+            exits.silent.extend(one.silent);
+            exits.lost += one.lost;
+        }
+        Ok(exits)
+    }
+
+    fn one(&mut self, program: &[String]) -> io::Result<()> {
+        let run = Watched::start(program)?;
+        let began = run.began;
+        let (reads, gone, closed) = run.finish()?;
+        let reads: Reads = reads.into_iter().filter(|(at, _)| *at < closed).collect();
+        self.first.extend(reads.first().map(|(at, _)| *at - began));
+        let text = reads.iter().find(|(_, bytes)| contains(bytes, b"aaaa"));
+        self.text.extend(text.map(|(at, _)| *at - began));
+        let mut since = gone;
+        for (at, _) in reads.iter().filter(|(at, _)| *at > gone) {
+            self.silent.push(*at - since);
+            since = *at;
+        }
+        self.last.push(since - gone);
+        let all: Vec<u8> = reads.into_iter().flat_map(|read| read.1).collect();
+        self.lost += usize::from(!contains(&all, b"words"));
+        Ok(())
+    }
 }
 
 /// Prints how long the gaps between the reads of one drawing are, and how
@@ -609,8 +737,6 @@ fn drawing(letter: char, end: &str, row_by_row: bool) -> Vec<String> {
 #[test]
 #[ignore = "diagnostic: measures how the console hands output on; run with --ignored --nocapture"]
 fn how_long_the_console_takes() -> io::Result<()> {
-    const DRAWINGS: usize = 120;
-    const RUNS: usize = 40;
     let processors = thread::available_parallelism().map_or(4, usize::from);
     println!();
     println!(
@@ -621,82 +747,34 @@ fn how_long_the_console_takes() -> io::Result<()> {
     for busy in [0, processors * 2] {
         println!();
         println!("with {busy} busy threads");
-        let stop = Arc::new(AtomicBool::new(false));
-        for _ in 0..busy {
-            let stop = Arc::clone(&stop);
-            thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    std::hint::spin_loop();
-                }
-            });
-        }
+        let _busy = Busy::with(busy);
         for row_by_row in [false, true] {
-            let mut program = steps(&["--loop"]);
-            for letter in ['a', 'b'] {
-                program.extend(drawing(letter, &format!("end-{letter}"), row_by_row));
-                program.extend(steps(&["--sleep", "60ms"]));
-            }
-            let mut run = Watched::start(&program)?;
-            run.until("end-b", DRAWINGS / 2)?;
-            let reads = run.so_far();
-            run.child.kill()?;
-            run.finish()?;
-            // A gap is inside a drawing if some of its letters have come,
-            // and its end has not.
-            let (mut inside, mut between) = (Vec::new(), Vec::new());
-            let mut tail = Vec::new();
-            for pair in reads.windows(2) {
-                tail.extend_from_slice(&pair[0].1);
-                let whole = tail.windows(4).rposition(|w| w == b"end-");
-                tail.drain(..whole.map_or(0, |at| at + 4));
-                let gap = pair[1].0 - pair[0].0;
-                if contains(&tail, b"aaaa") || contains(&tail, b"bbbb") {
-                    inside.push(gap);
-                } else {
-                    between.push(gap);
-                }
-            }
+            let (inside, mut between) = gaps(row_by_row, Duration::from_secs(8))?;
+            between.sort_unstable();
+            let usual = between.get(between.len() / 2).copied().unwrap_or_default();
             let how = if row_by_row {
                 "a write for each row"
             } else {
                 "one write"
             };
             println!("  gaps inside a drawing ({how}): {}", spread(inside));
-            between.sort_unstable();
-            let usual = between.get(between.len() / 2).copied().unwrap_or_default();
             println!("  gaps between two of them: half under {usual:.2?}");
         }
-        let mut program = drawing('a', "end-a", true);
-        program.push("last words".to_owned());
-        let (mut first, mut text, mut after, mut silent) = (vec![], vec![], vec![], vec![]);
-        let mut lost = 0;
-        for _ in 0..RUNS {
-            let run = Watched::start(&program)?;
-            let began = run.began;
-            let (reads, gone, closed) = run.finish()?;
-            let reads: Reads = reads.into_iter().filter(|(at, _)| *at < closed).collect();
-            first.extend(reads.first().map(|(at, _)| *at - began));
-            let letters = reads.iter().find(|(_, bytes)| contains(bytes, b"aaaa"));
-            text.extend(letters.map(|(at, _)| *at - began));
-            // How long nothing had come when more came after the exit.
-            let mut since = gone;
-            for (at, _) in reads.iter().filter(|(at, _)| *at > gone) {
-                silent.push(*at - since);
-                since = *at;
-            }
-            after.push(since - gone);
-            let all: Vec<u8> = reads.into_iter().flat_map(|read| read.1).collect();
-            lost += usize::from(!contains(&all, b"words"));
-        }
-        println!("  from the start to the first byte: {}", spread(first));
-        println!("  from the start to the program's first: {}", spread(text));
-        println!("  from the exit to the last byte: {}", spread(after));
+        let exits = Exits::of(200)?;
+        println!(
+            "  from the start to the first byte: {}",
+            spread(exits.first)
+        );
+        println!(
+            "  from the start to the program's first: {}",
+            spread(exits.text)
+        );
+        println!("  from the exit to the last byte: {}", spread(exits.last));
         println!(
             "  silences after the exit that more followed: {}",
-            spread(silent)
+            spread(exits.silent)
         );
-        println!("  programs whose last words did not come: {lost} of {RUNS}");
-        stop.store(true, Ordering::Relaxed);
+        println!("  programs whose last words did not come: {}", exits.lost);
     }
     Ok(())
 }

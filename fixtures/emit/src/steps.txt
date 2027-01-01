@@ -4,7 +4,8 @@ NL  CR           a newline / a carriage return
 --text WORD      literal text that begins with `--`, a step name or not
 --esc BYTES      ESC followed by BYTES          `--esc '(0'`  is  ESC ( 0
 --csi BYTES      ESC [ followed by BYTES         `--csi '?2026h'`
---raw SPEC       bytes with escapes: \e \n \r \t \a \\ and \xNN
+--raw SPEC       bytes with escapes: \e \n \r \t \a \\ and \xNN, and
+                 `\{40 \e[6n}` for the same bytes 40 times over
 --sleep DUR      pause for DUR: `250ms`, `1.5s`, `2s`
 --wait           read one line from stdin and discard it — "hold the
                  terminal open until the test sends Enter"

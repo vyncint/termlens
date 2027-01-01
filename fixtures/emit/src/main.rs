@@ -83,7 +83,9 @@ fn usage(reason: &str) -> ! {
 }
 
 /// Decode `--raw`: `\e` `\n` `\r` `\t` `\a` `\\` and `\xNN`; every other
-/// byte is itself. A lone or malformed escape is an error, not a guess.
+/// byte is itself. `\{N SPEC}` is SPEC decoded, N times over: Windows takes a
+/// command line of 32,767 characters at most. A lone or malformed escape is
+/// an error, not a guess.
 fn raw(spec: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(spec.len());
     let mut chars = spec.chars();
@@ -106,6 +108,20 @@ fn raw(spec: &str) -> Vec<u8> {
                     Ok(b) if hex.len() == 2 => out.push(b),
                     _ => usage(&format!("--raw: `\\x{hex}` is not two hex digits")),
                 }
+            }
+            Some('{') => {
+                let spec = chars.as_str();
+                let repeated = spec.split_once('}').and_then(|(inside, rest)| {
+                    let (times, spec) = inside.split_once(' ')?;
+                    Some((times.parse().ok()?, spec, rest))
+                });
+                let Some((times, repeated, rest)) = repeated else {
+                    usage(&format!(
+                        "--raw: `\\{{{spec}` does not begin with `\\{{N SPEC}}`"
+                    ))
+                };
+                out.extend(raw(repeated).repeat(times));
+                chars = rest.chars();
             }
             other => usage(&format!(
                 "--raw: unknown escape `\\{}`",
