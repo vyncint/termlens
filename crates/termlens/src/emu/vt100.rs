@@ -6517,11 +6517,9 @@ mod tests {
         assert_eq!(s.scrollback_cell(0, 5).map(Cell::contents), Some("S"));
     }
 
-    /// A combining mark is in the cell of the character before it, and a
-    /// needle that starts with one is found at that cell on the screen. In
-    /// the history `locate` gave the column after it, the width of all the
-    /// text before the match (#965). Every part of a row is at the same
-    /// column in both.
+    /// Every part of a row is found at the same column on the screen and in
+    /// the history (#965), or in neither: one that begins with a mark, or
+    /// ends before one, is no whole character (#983).
     #[test]
     fn locate_gives_a_history_row_the_columns_find_gave_it_on_screen() {
         use crate::screen::Location;
@@ -6548,10 +6546,9 @@ mod tests {
             for (n, &start) in bounds.iter().enumerate() {
                 for &end in &bounds[n + 1..] {
                     let needle = &line[start..end];
-                    let (row, col) = shown.find(needle).expect("part of the row");
                     assert_eq!(
                         gone.locate(needle),
-                        Some(Location::History {
+                        shown.find(needle).map(|(row, col)| Location::History {
                             row: usize::from(row),
                             col
                         }),
@@ -6562,8 +6559,10 @@ mod tests {
         }
         let mut emu = Vt100Emulator::new(2, 12, 9, crate::graphics::DEFAULT_CAPTURE, false);
         feed_all(&mut emu, "cafx\u{301} one\r\nb\r\n".as_bytes());
+        let s = emu.snapshot();
+        assert_eq!(s.locate("\u{301} one"), None);
         assert_eq!(
-            emu.snapshot().locate("\u{301} one"),
+            s.locate("x\u{301} one"),
             Some(Location::History { row: 0, col: 3 })
         );
     }

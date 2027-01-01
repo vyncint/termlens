@@ -79,12 +79,11 @@
 //! so a suite can hold a performance line as well as a correctness one.
 //!
 //! Needles are matched by what the terminal draws rather than by how it is
-//! spelled: [`contains`](Screen::contains) and [`find`](Screen::find) fold
-//! both sides to NFC, so a needle typed in an editor finds text an
-//! application normalized the other way. The fold is NFC's and no more: a
-//! mark with no precomposed form stays a character of its own, and a
-//! needle can match the base under it, as [`contains`](Screen::contains)
-//! shows. The grid keeps exactly the codepoints the application sent.
+//! spelled: [`contains`](Screen::contains) and [`find`](Screen::find) compare
+//! whole characters, both sides folded to NFC, so a needle typed in an
+//! editor finds text an application normalized the other way, and no `e` is
+//! found where the screen shows `é`. The grid keeps exactly the codepoints
+//! the application sent.
 //!
 //! With the default `insta` feature, snapshot-test whole screens — after
 //! waiting for what the application paints and for the picture to hold
@@ -176,7 +175,7 @@ impl SnapshotSource for &mut Terminal {
 impl SnapshotSource for &Screen {
     fn screen_for_snapshot(self, after: Option<&mut dyn FnMut(&Screen) -> bool>) -> Result<Screen> {
         if after.is_some() {
-            return Err(Error::Input(
+            return Err(Error::input(
                 "assert_screen_snapshot!(screen, after = …): a Screen is already one instant, \
                  so there is nothing to wait for — pass the Terminal instead"
                     .to_owned(),

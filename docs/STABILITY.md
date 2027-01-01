@@ -121,8 +121,9 @@ CHANGELOG header carry the statement above in the same words, and
 
 Additive change is not a break: a new item, a new variant of a
 `#[non_exhaustive]` enum such as `Error`, a new field of a
-`#[non_exhaustive]` struct such as `Style`, a new CLI flag, a new key in
-the JSON `state` object.
+`#[non_exhaustive]` struct such as `Style` or of a variant of `Error`, a new
+CLI flag, a new key in the JSON `state` object, and a new key in the JSON of
+a style or a cell that is written only where it is set.
 
 Every sentence below names the job or test that checks it, or says that
 nothing does. The jobs are in `.github/workflows/ci.yml`; a sentence with
@@ -172,13 +173,16 @@ to be short.
   file through the CLI.
 - **The JSON shape** (`serde` feature), format `1`, specified in DESIGN §3.
   JSON written by 0.10 or later is readable by every later release; a new
-  format number is a new candidate, never a silent change. *Checked by* the
+  format number is a new candidate, never a silent change. The other way
+  round, a release since 0.12.0 refuses by name a style or cell key that it
+  does not know, rather than reading the picture without it. *Checked by* the
   same corpus test (every JSON twin reads as the same picture as its text
   and re-serialises to its own document, and the pending-wrap file the
   published 0.11.1 wrote still reads) and by `tests/export.rs`.
 - **The CLI's contract**: the commands `inspect`, `diff` and `render`, their
   accepted flags, the exit-code meanings (0 done, 1 `diff` found a
-  difference, 2 the tool could not run) and the saved-screen input formats
+  difference or `inspect` could not do a `--wait`, `--press` or `--type`, 2
+  the tool could not run) and the saved-screen input formats
   — the text format with or without an insta header or a pre-0.11 `inspect`
   trailer, and the JSON. Flags may be added; `inspect`'s stdout is a saved
   screen. An input in the text format larger than 1 GiB is refused (#653),

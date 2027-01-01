@@ -230,7 +230,7 @@ fn a_resize_that_came_too_early_is_named_as_a_reason() -> termlens::Result<()> {
         .spawn("/bin/sh")?;
     t.wait_until(|s| s.contains("first screen"))?;
 
-    let lost = |result: termlens::Result<()>, size: &str| match result {
+    let lost = |result: termlens::Result<termlens::Screen>, size: &str| match result {
         Err(error @ termlens::Error::Timeout { .. }) => {
             let message = error.to_string();
             assert!(
@@ -242,12 +242,16 @@ fn a_resize_that_came_too_early_is_named_as_a_reason() -> termlens::Result<()> {
         }
         other => panic!("nobody heard of the resize, so the wait must time out: {other:?}"),
     };
-    let waited = t.resize_and_wait_for(50, 6, |s| s.contains("6 50"), EXPIRES);
-    lost(waited.map(drop), "50x6");
+    lost(
+        t.resize_and_wait_for(50, 6, |s| s.contains("6 50"), EXPIRES),
+        "50x6",
+    );
     t.resize(52, 6)?;
     lost(t.wait_until_for(|s| s.contains("6 52"), EXPIRES), "52x6");
-    let waited = t.snapshot_after_for(|s| s.contains("6 52"), EXPIRES);
-    lost(waited.map(drop), "52x6");
+    lost(
+        t.snapshot_after_for(|s| s.contains("6 52"), EXPIRES),
+        "52x6",
+    );
 
     t.send(Key::Enter)?;
     t.wait_until(|s| s.contains("listening"))?;
@@ -256,7 +260,7 @@ fn a_resize_that_came_too_early_is_named_as_a_reason() -> termlens::Result<()> {
     // Output has come since, so a wait that fails now does not blame it.
     match t.wait_until_for(|s| s.contains("never"), EXPIRES) {
         Err(error) => assert!(!error.to_string().contains("resize"), "{error}"),
-        Ok(()) => panic!("the program never writes that"),
+        Ok(_) => panic!("the program never writes that"),
     }
     Ok(())
 }

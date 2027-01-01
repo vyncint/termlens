@@ -782,7 +782,7 @@ pub(crate) fn open_pty(size: PtySize) -> Result<(PtyPair, LifecycleGuard)> {
             }
         }
     }
-    Err(Error::Pty(format!(
+    Err(Error::pty(format!(
         "openpty failed after {PTY_OPEN_ATTEMPTS} attempts: {last}"
     )))
 }
@@ -1103,12 +1103,11 @@ impl MouseChord {
 /// of an application that set one mode and reset another, and that is the
 /// application whose author needs telling.
 fn no_mouse_tracking() -> Error {
-    Error::Input(
+    Error::input(
         "the application has not enabled mouse tracking \
          (no CSI ?9/?1000/?1002/?1003 h is in force: none was seen, or \
          reporting was turned off after it, as a CSI ? … l of any of the \
-         four does)"
-            .into(),
+         four does)",
     )
 }
 
@@ -1122,7 +1121,7 @@ fn check_mouse_in_grid(col: u16, row: u16, cols: u16, rows: u16) -> Result<()> {
     if col < cols && row < rows {
         return Ok(());
     }
-    Err(Error::Input(format!(
+    Err(Error::input(format!(
         "mouse at ({col}, {row}) is outside the {cols}x{rows} grid \
          (columns x rows at the time of the call; valid cells are \
          col 0..{}, row 0..{})",
@@ -1403,7 +1402,7 @@ impl Recorder {
         if !state.frame_seen && state.open_update {
             // It emitted one and stalled inside it, which "never emitted"
             // misdescribed (#837): the wording wait_frame gives.
-            return Err(Error::Input(
+            return Err(Error::input(
                 "nothing to record yet — the application began a DEC 2026 synchronized \
                  update and has not ended it (Begin with no End), so no frame has completed. \
                  A recording is made of complete frames, as wait_frame is; stop once the \
@@ -1412,7 +1411,7 @@ impl Recorder {
             ));
         }
         if !state.frame_seen {
-            return Err(Error::Input(
+            return Err(Error::input(
                 "nothing to record — the application never emitted a DEC 2026 synchronized \
                  update. A recording is made of complete frames, as wait_frame is; an \
                  application that does not bracket its repaints has no frames to record, and \
@@ -3276,14 +3275,14 @@ impl TerminalBuilder {
                     .pair()
                     .master
                     .try_clone_reader()
-                    .map_err(|e| Error::Pty(format!("cloning PTY reader failed: {e}")))?,
+                    .map_err(|e| Error::pty(format!("cloning PTY reader failed: {e}")))?,
             )))),
         };
         let writer = opening
             .pair()
             .master
             .take_writer()
-            .map_err(|e| Error::Pty(format!("taking PTY writer failed: {e}")))?;
+            .map_err(|e| Error::pty(format!("taking PTY writer failed: {e}")))?;
 
         let replies_pending = Arc::new(AtomicUsize::new(0));
         // Reply bytes waiting for the writer, so the drain can refuse on a
@@ -3651,7 +3650,7 @@ fn pixel_span(cells: u16, per_cell: Option<u16>) -> u16 {
 /// the problem. A named error at the call site is the whole fix.
 fn check_size(cols: u16, rows: u16) -> Result<()> {
     if cols < MIN_DIMENSION || rows < MIN_DIMENSION {
-        return Err(Error::Size(format!(
+        return Err(Error::size(format!(
             "a terminal needs at least {MIN_DIMENSION} columns and {MIN_DIMENSION} \
              rows, got {cols}x{rows} (columns x rows); at one column the emulator \
              panics on a double-width character, and at one row it panics on a line \
@@ -3659,7 +3658,7 @@ fn check_size(cols: u16, rows: u16) -> Result<()> {
         )));
     }
     if cols > MAX_DIMENSION || rows > MAX_DIMENSION {
-        return Err(Error::Size(format!(
+        return Err(Error::size(format!(
             "{cols}x{rows} (columns x rows) is past the {MAX_DIMENSION}-per-axis \
              limit; a snapshot costs one entry per cell, so a grid this large \
              makes every wait slow enough to look like a hang"
@@ -4868,10 +4867,9 @@ impl Terminal {
         let what = if gained { "focus-in" } else { "focus-out" };
         self.ensure_deliverable(what)?;
         if !self.input_modes().focus_events {
-            return Err(Error::Input(
+            return Err(Error::input(
                 "the application has not enabled focus reporting \
-                 (no CSI ?1004 h was seen)"
-                    .into(),
+                 (no CSI ?1004 h was seen)",
             ));
         }
         let bytes: &[u8] = if gained { b"\x1b[I" } else { b"\x1b[O" };
@@ -5019,10 +5017,9 @@ impl Terminal {
         let report_motion = match modes.mouse {
             MouseMode::None => return Err(no_mouse_tracking()),
             MouseMode::Press => {
-                return Err(Error::Input(
+                return Err(Error::input(
                     "the application enabled X10 mouse tracking (CSI ?9 h), which \
-                     reports presses only — a drag has no release to report"
-                        .into(),
+                     reports presses only — a drag has no release to report",
                 ))
             }
             MouseMode::PressRelease => false,
@@ -5110,28 +5107,25 @@ impl Terminal {
         match (modes.mouse, held) {
             (MouseMode::None, _) => return Err(no_mouse_tracking()),
             (MouseMode::Press, _) => {
-                return Err(Error::Input(
+                return Err(Error::input(
                     "the application enabled X10 mouse tracking (CSI ?9 h), which \
-                     reports presses only — a terminal sends no motion in that mode"
-                        .into(),
+                     reports presses only — a terminal sends no motion in that mode",
                 ))
             }
             (MouseMode::PressRelease, _) => {
-                return Err(Error::Input(
+                return Err(Error::input(
                     "the application enabled press-and-release mouse tracking \
                      (CSI ?1000 h), which reports no motion — a move needs \
                      button-event tracking (?1002) with a button held, or any-event \
-                     tracking (?1003)"
-                        .into(),
+                     tracking (?1003)",
                 ))
             }
             (MouseMode::ButtonMotion, None) => {
-                return Err(Error::Input(
+                return Err(Error::input(
                     "the application enabled button-event mouse tracking (CSI ?1002 h), \
                      which reports motion only while a button is held, and no \
                      mouse_down holds one — a move with no button needs any-event \
-                     tracking (?1003)"
-                        .into(),
+                     tracking (?1003)",
                 ))
             }
             (MouseMode::ButtonMotion, Some(_)) | (MouseMode::AnyMotion, _) => {}
@@ -5223,10 +5217,9 @@ impl Terminal {
         match modes.mouse {
             MouseMode::None => return Err(no_mouse_tracking()),
             MouseMode::Press => {
-                return Err(Error::Input(
+                return Err(Error::input(
                     "the application enabled X10 mouse tracking (CSI ?9 h), which \
-                     reports presses only — a terminal sends no release in that mode"
-                        .into(),
+                     reports presses only — a terminal sends no release in that mode",
                 ))
             }
             MouseMode::PressRelease | MouseMode::ButtonMotion | MouseMode::AnyMotion => {}
@@ -5292,11 +5285,10 @@ impl Terminal {
             // xterm reports buttons 1 to 3 alone in X10 mode, so a wheel
             // notch never reaches an application that asked for it (#642).
             MouseMode::Press => {
-                return Err(Error::Input(
+                return Err(Error::input(
                     "the application enabled X10 mouse tracking (CSI ?9 h), which \
                      reports button presses only — a terminal sends no wheel \
-                     events in that mode"
-                        .into(),
+                     events in that mode",
                 ))
             }
             MouseMode::PressRelease | MouseMode::ButtonMotion | MouseMode::AnyMotion => {}
@@ -5328,7 +5320,7 @@ impl Terminal {
         // this position rather than saying the application chose legacy:
         // an application that enabled 1015 was told that before #640.
         if modes.mouse_encoding == MouseEncoding::Legacy && (col > 222 || row > 222) {
-            return Err(Error::Input(format!(
+            return Err(Error::input(format!(
                 "({col}, {row}) is unrepresentable in the legacy mouse \
                  encoding (max 222), which is in force because the \
                  application enabled no extended one (SGR ?1006, urxvt \
@@ -5588,7 +5580,7 @@ impl Terminal {
         }
     }
 
-    /// Block until `predicate` holds on the screen.
+    /// Block until `predicate` holds on the screen, and return that screen.
     ///
     /// The predicate is re-evaluated whenever new output arrives. Fails with
     /// [`Error::Timeout`] at the deadline (builder `timeout`), or
@@ -5612,9 +5604,10 @@ impl Terminal {
     /// half-painted screen, including half a row. Three rules (with the
     /// field stories behind them: `docs/DESIGN.md` §2):
     ///
-    /// 1. **Put everything you assert into this one predicate.** A
+    /// 1. **Assert on the screen that the wait returned.** A
     ///    [`Screen`] is one consistent instant; `wait_until(a)` followed by
-    ///    `assert!(screen().b)` is a race between two instants.
+    ///    `assert!(screen().b)` is a race between two instants. What the
+    ///    program may paint a moment after `a` belongs into the predicate.
     /// 2. **Wait on the last thing your app paints** (the rightmost text
     ///    of the bottom row, the cursor's resting position) before
     ///    snapshotting a whole screen — not on a line drawn midway.
@@ -5639,13 +5632,22 @@ impl Terminal {
     /// After a [`resize`](Self::resize), also see the stale-frame trap
     /// documented there.
     ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// let s = t.wait_until(|s| s.contains("Status: main"))?;
+    /// assert!(!s.contains("Loading"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
     /// [`Error::Timeout`] / [`Error::Eof`], each carrying the screen.
     /// [`Error::Emulator`] if the emulation itself failed, in which case the
     /// grid stopped advancing and no predicate over it means anything.
     #[track_caller]
-    pub fn wait_until(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<()> {
+    pub fn wait_until(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<Screen> {
         placed(
             self.wait_until_deadline(predicate, self.default_timeout),
             Location::caller(),
@@ -5664,7 +5666,7 @@ impl Terminal {
         &mut self,
         predicate: impl FnMut(&Screen) -> bool,
         timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<Screen> {
         placed(
             self.wait_until_deadline(predicate, timeout),
             Location::caller(),
@@ -5675,9 +5677,8 @@ impl Terminal {
         &mut self,
         predicate: impl FnMut(&Screen) -> bool,
         timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<Screen> {
         self.wait_screen_deadline(predicate, timeout, None, "wait_until")
-            .map(drop)
     }
 
     /// [`wait_screen_deadline`](Self::wait_screen_deadline) for a wait
@@ -6238,14 +6239,15 @@ impl Terminal {
 
     /// Block until the terminal has been quiet — no bytes for `quiet`, the
     /// stream not ending mid-escape-sequence, and **no synchronized update
-    /// left open**. EOF counts as idle (nothing more can arrive).
+    /// left open** — and return the screen as it then is. EOF counts as idle
+    /// (nothing more can arrive).
     ///
     /// That last condition is a guarantee, not an implementation detail: an
     /// application that has begun a DEC 2026 repaint and not finished it is
     /// mid-update in exactly the sense a half-received escape sequence is,
     /// so it is not idle. This is what makes the "settle before
-    /// whole-screen snapshots" rule work — after `wait_idle` returns, a
-    /// [`screen`](Self::screen) snapshot cannot be a torn frame. An
+    /// whole-screen snapshots" rule work: the screen that `wait_idle`
+    /// returns cannot be a torn frame. An
     /// application that opens an update and never closes it therefore times
     /// out here, and the error says so. So does one whose output goes silent
     /// inside an escape sequence or a UTF-8 character it never finishes,
@@ -6264,7 +6266,7 @@ impl Terminal {
     /// expires first — e.g. when `quiet` exceeds the timeout, or the child
     /// keeps chattering.
     #[track_caller]
-    pub fn wait_idle(&mut self, quiet: Duration) -> Result<()> {
+    pub fn wait_idle(&mut self, quiet: Duration) -> Result<Screen> {
         placed(
             self.wait_idle_deadline(quiet, self.default_timeout),
             Location::caller(),
@@ -6292,11 +6294,11 @@ impl Terminal {
     ///
     /// Same as [`wait_idle`](Self::wait_idle), against `timeout`.
     #[track_caller]
-    pub fn wait_idle_for(&mut self, quiet: Duration, timeout: Duration) -> Result<()> {
+    pub fn wait_idle_for(&mut self, quiet: Duration, timeout: Duration) -> Result<Screen> {
         placed(self.wait_idle_deadline(quiet, timeout), Location::caller())
     }
 
-    fn wait_idle_deadline(&mut self, quiet: Duration, timeout: Duration) -> Result<()> {
+    fn wait_idle_deadline(&mut self, quiet: Duration, timeout: Duration) -> Result<Screen> {
         let deadline = deadline_after(timeout);
         let mut guard = self.shared.lock();
         let frames_before = guard.frames_seen;
@@ -6309,7 +6311,7 @@ impl Terminal {
                 return Err(failure);
             }
             if guard.eof {
-                return Ok(());
+                return Ok(guard.snapshot());
             }
             let elapsed = guard.last_activity.elapsed();
             // Bytes the reader holds, kept out while this wait or anything
@@ -6320,7 +6322,7 @@ impl Terminal {
                 && !guard.utf8_pending
                 && !guard.emu.in_sync_update()
             {
-                return Ok(());
+                return Ok(guard.snapshot());
             }
 
             let now = Instant::now();
@@ -6830,7 +6832,7 @@ impl Terminal {
     #[cfg(unix)]
     pub fn signal(&mut self, signal: Signal) -> Result<()> {
         if let Some(status) = &self.exit_status {
-            return Err(Error::Input(format!(
+            return Err(Error::input(format!(
                 "cannot deliver {signal:?} to `{}`: it already exited ({status})",
                 self.command_desc
             )));
@@ -6840,7 +6842,7 @@ impl Terminal {
         if !self.reaped_elsewhere {
             match self.pid().map(child_state) {
                 Some(ChildState::Exited) => {
-                    return Err(Error::Input(format!(
+                    return Err(Error::input(format!(
                         "cannot deliver {signal:?} to `{}`: it already exited (wait_exit \
                          has its status)",
                         self.command_desc
@@ -6850,7 +6852,7 @@ impl Terminal {
             }
         }
         if self.reaped_elsewhere {
-            return Err(Error::Input(format!(
+            return Err(Error::input(format!(
                 "cannot deliver {signal:?} to `{}`: it already exited and {}, so its pid \
                  may be another process's now",
                 self.command_desc,
@@ -6858,13 +6860,13 @@ impl Terminal {
             )));
         }
         let Some(pid) = self.pid() else {
-            return Err(Error::Input(format!(
+            return Err(Error::input(format!(
                 "cannot deliver {signal:?} to `{}`: the platform reports no pid",
                 self.command_desc
             )));
         };
         let pid = libc::pid_t::try_from(pid)
-            .map_err(|_| Error::Input(format!("pid {pid} exceeds the platform's pid range")))?;
+            .map_err(|_| Error::input(format!("pid {pid} exceeds the platform's pid range")))?;
         // Our own un-reaped child, guarded above.
         send_signal(pid, signal.raw()).map_err(Error::Io)
     }
@@ -7189,7 +7191,7 @@ impl Terminal {
             if let Err(e) = master.resize(size) {
                 // The grid and the kernel must not disagree: undo the grid.
                 state.emu.set_size(old_rows, old_cols);
-                return Err(Error::Pty(format!("resize failed: {e}")));
+                return Err(Error::pty(format!("resize failed: {e}")));
             }
             state.touch();
             // An update open now was begun at the old size; the frame it
@@ -11077,7 +11079,7 @@ mod tests {
             (1, 2),
         ] {
             let err = check_size(cols, rows).expect_err(&format!("{cols}x{rows} must be refused"));
-            assert!(matches!(err, Error::Size(_)), "{cols}x{rows}: {err}");
+            assert!(matches!(err, Error::Size { .. }), "{cols}x{rows}: {err}");
         }
         for (cols, rows) in [(2, 2), (2, 8), (80, 24), (1000, 1000)] {
             assert!(
@@ -11162,7 +11164,7 @@ mod tests {
     fn mouse_in_grid_refuses_one_past_each_edge() {
         for (col, row) in [(20u16, 0), (0, 5), (20, 5), (u16::MAX, u16::MAX)] {
             let err = check_mouse_in_grid(col, row, 20, 5).unwrap_err();
-            assert!(matches!(err, Error::Input(_)), "got: {err}");
+            assert!(matches!(err, Error::Input { .. }), "got: {err}");
             let msg = err.to_string();
             assert!(msg.contains(&format!("({col}, {row})")), "{msg}");
             assert!(msg.contains("20x5"), "{msg}");

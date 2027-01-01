@@ -27,6 +27,12 @@ termlens inspect --size 40x4 python3 ask.py
 The program and its arguments are separate words. Do not put quotes around
 them.
 
+To see what comes after a key, say what to do first:
+
+```sh
+termlens inspect --size 40x4 --wait "your name?" --type Ada --press Enter python3 ask.py
+```
+
 ## 2. Notice when the first screen changes
 
 Still no Rust code. Save how the screen should look, once:
@@ -44,8 +50,8 @@ termlens inspect --size 40x4 python3 ask.py | termlens diff start.snap -
 
 ## 3. Press keys and check the answer
 
-The `termlens` command cannot press keys. For that, write a test in a small Rust
-project beside your program:
+`termlens inspect` with `--press` shows one screen. To check several, one after
+the other, write a test in a small Rust project beside your program:
 
 ```sh
 cargo new --lib screen-tests

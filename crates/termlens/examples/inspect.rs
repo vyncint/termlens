@@ -26,6 +26,10 @@
 //! inspect itself could not run: bad arguments, or a program that could
 //! not be spawned. A viewer, not a gate: the program's own status is
 //! reported, not propagated.
+//!
+//! `termlens inspect` also has `--wait`, `--press` and `--type`. They are
+//! left out here: with the library at hand, those are `wait_until`, `send`
+//! and `send_str`.
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
@@ -336,10 +340,10 @@ fn main() -> ExitCode {
     // exit against the silence, in whatever is left of the one deadline.
     let deadline = Instant::now() + timeout;
     let trailer = match t.wait_until_for(shows_something, timeout) {
-        Ok(()) => {
+        Ok(_) => {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match t.wait_idle_for(idle, remaining) {
-                Ok(()) => reap(&mut t),
+                Ok(_) => reap(&mut t),
                 Err(termlens::Error::Timeout { .. }) => at_the_deadline(),
                 Err(e) => format!("--- waiting for the program failed: {e} ---"),
             }

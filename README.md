@@ -248,12 +248,12 @@ program   draws title   draws list    draws status             (nothing more)
 
 | Call | Resolves when | Reach for it when |
 | --- | --- | --- |
-| `wait_until(pred)` | `pred(&screen)` is true — re-checked on every chunk of output | content appears; the default |
+| `wait_until(pred)` | `pred(&screen)` is true — re-checked on every chunk of output; returns that screen | content appears; the default |
 | `wait_frame(pred)` | a **complete** DEC 2026 frame satisfies `pred`; returns that frame, and each call sees a frame no earlier call did | the application brackets repaints in synchronized updates (crossterm's `BeginSynchronizedUpdate`) |
 | `snapshot_after(pred)` | `pred` holds and the picture has then held still; returns that screen | a whole-screen snapshot — what `assert_screen_snapshot!` uses |
 | `wait_stable(quiet)` | no cell, cursor or size change for `quiet`; returns the screen | settling after a resize, or without a predicate |
 | `resize_and_wait(cols, rows, pred)` | after the resize, the application has drawn (a printable character, or a changed cell) and `pred` holds; returns that screen | a resize: on Linux and macOS the old screen, still on the grid at the new size, cannot satisfy it, and output that draws nothing (a cursor hide, a query) does not count; on Windows ConPTY repaints the old screen after the resize, so name what only the new layout has |
-| `wait_idle(quiet)` | no **bytes** for `quiet`, not mid-sequence, no update open | output silence is itself the fact; a heuristic, and documented as one |
+| `wait_idle(quiet)` | no **bytes** for `quiet`, not mid-sequence, no update open; returns the screen | output silence is itself the fact; a heuristic, and documented as one |
 | `wait_exit()` | the process ended; returns its `ExitStatus` | the end of a test in which the program quits |
 
 **To test a resize**, first show that the application is listening: press a
@@ -276,8 +276,9 @@ line discipline's read buffer holds, it says "at least" that many.
 **Three rules keep a test from being flaky:**
 
 1. **Ask for everything about one moment in one wait.**
-   `wait_until(|s| s.contains("NORMAL") && s.contains("1/10"))`, and not a
-   wait followed by an `assert!`.
+   `wait_until(|s| s.contains("NORMAL") && s.contains("1/10"))`, and not one
+   wait for each. Then `assert!` on the screen that the wait returns:
+   `t.screen()` can be a later one already.
 2. **Wait for what is drawn last,** usually the status line at the bottom.
 3. **Let the screen come to rest before you compare all of it.**
    `snapshot_after(pred)` and `assert_screen_snapshot!` do that for you: they
@@ -304,18 +305,10 @@ the project's own code stays unoptimized.
 
 **A spinner or a fast clock,** one that moves more often than every 100 ms,
 never comes to rest, so `snapshot_after` ends in a timeout. Wait for what you
-need, keep the screen on which the condition was true, and mask what moves:
+need, take the screen that the wait returns, and mask what moves:
 
 ```rust
-let mut seen = None;
-t.wait_until(|s| {
-    let ready = s.contains("tick ") && s.contains("q quits");
-    if ready {
-        seen = Some(s.clone());
-    }
-    ready
-})?;
-let screen = seen.expect("the wait returned");
+let screen = t.wait_until(|s| s.contains("tick ") && s.contains("q quits"))?;
 let (row, col) = screen.find("tick ").expect("the clock");
 // Columns first, then rows. Masked cells become blanks.
 let screen = screen.mask_rect(col + 5..col + 11, row..row + 1);
@@ -323,29 +316,18 @@ termlens::assert_screen_snapshot!(&screen);
 ```
 
 **Something that is visible only for a short time,** like "Saving…":
-`wait_until` sees it as long as the program pauses after drawing it. A text
-that is overwritten at once can be missed.
+`wait_until` sees it as long as the program pauses after drawing it, and
+returns the picture of that moment. A text that is overwritten at once can be
+missed.
 
 ```rust
-t.wait_until(|s| s.contains("Saving"))?;
+let saving = t.wait_until(|s| s.contains("Saving"))?;
+termlens::assert_screen_snapshot!(&saving);
 ```
 
-**A picture of such a moment:** `snapshot_after`, and the macro built on it,
-ask for 100 ms of rest. Where the moment has a spinner, or is shorter than
-that, they return a later screen, without a hint. Keep the screen that the
-condition saw:
-
-```rust
-let mut saving = None;
-t.wait_until(|s| {
-    let shown = s.contains("Saving");
-    if shown {
-        saving = Some(s.clone());
-    }
-    shown
-})?;
-termlens::assert_screen_snapshot!(&saving.expect("the wait returned"));
-```
+Here `snapshot_after`, and the macro when you give it the terminal, would be
+the wrong tools: they ask for 100 ms of rest. Where the moment has a spinner,
+or is shorter than that, they return a later screen, without a hint.
 
 ## Snapshots that survive volatile content
 
@@ -422,6 +404,7 @@ testable.
 
 ```sh
 termlens inspect --size 120x40 myapp     # run a program, print its screen
+termlens inspect --press "?" myapp       # …the one behind a key
 termlens diff old.snap new.snap.new      # the cell diff; exit 1 if anything changed
 termlens render --svg failing.snap       # a saved screen as SVG, HTML, ANSI, JSON or text
 termlens render --svg --out shot.svg -   # …to a file, from a screen on stdin

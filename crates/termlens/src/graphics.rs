@@ -159,22 +159,32 @@ impl fmt::Display for GraphicsFormat {
 /// `GraphicsPayload::decode` refuses it rather than decoding the name
 /// (#402). termlens never opens the path or the mapping: what an
 /// application under test points at is not something a harness should read.
+///
+/// Its JSON is the variant's name, `"File"`, where the other graphics enums
+/// write `snake_case`: 0.11.2 to 0.11.16 refuse a whole saved screen over
+/// any other spelling. Both are read (#984).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum GraphicsTransmission {
     /// kitty `t=d`, and the default when a transmission names no medium:
     /// the bytes are in the escape.
+    #[cfg_attr(feature = "serde", serde(alias = "direct"))]
     Direct,
     /// kitty `t=f`: the body is the path of a file to read.
+    #[cfg_attr(feature = "serde", serde(alias = "file"))]
     File,
     /// kitty `t=t`: the body is the path of a temporary file, to be
     /// deleted after reading.
+    #[cfg_attr(feature = "serde", serde(alias = "temp_file"))]
     TempFile,
     /// kitty `t=s`: the body is the name of a POSIX shared-memory object.
+    #[cfg_attr(feature = "serde", serde(alias = "shared_memory"))]
     SharedMemory,
     /// A kitty `t=` value this crate does not know. Decoding refuses it:
     /// an unknown medium is exactly as likely to be indirect as not, and
     /// guessing is how the body of one got decoded as pixels to begin with.
+    #[cfg_attr(feature = "serde", serde(alias = "other"))]
     Other(u8),
 }
 
@@ -2897,6 +2907,52 @@ mod tests {
         let back: GraphicsPayload = serde_json::from_str(&earlier).unwrap();
         assert_eq!(back, opaque);
         assert_eq!(back.decode().unwrap().pixel(3, 0), Some([0, 0, 0, 255]));
+    }
+
+    /// The one graphics enum whose JSON is the variant's name (#984): 0.11.2
+    /// to 0.11.16 refuse a whole saved screen over any other spelling, so
+    /// that name is still written. Both are read, so that a later release can
+    /// change what is written without 0.12 refusing it.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_transmission_writes_the_json_0_11_reads_and_reads_both_spellings() {
+        for (variant, written, other) in [
+            (GraphicsTransmission::Direct, r#""Direct""#, r#""direct""#),
+            (GraphicsTransmission::File, r#""File""#, r#""file""#),
+            (
+                GraphicsTransmission::TempFile,
+                r#""TempFile""#,
+                r#""temp_file""#,
+            ),
+            (
+                GraphicsTransmission::SharedMemory,
+                r#""SharedMemory""#,
+                r#""shared_memory""#,
+            ),
+            (
+                GraphicsTransmission::Other(b'x'),
+                r#"{"Other":120}"#,
+                r#"{"other":120}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&variant).unwrap(), written);
+            for json in [written, other] {
+                let back: GraphicsTransmission = serde_json::from_str(json).unwrap();
+                assert_eq!(back, variant, "{json}");
+            }
+        }
+        // And in the payload that carries it.
+        let written = serde_json::to_string(&kitty_payload(b"a=T,f=24,s=2,v=1,t=f", b"")).unwrap();
+        let other = written.replace(r#""transmission":"File""#, r#""transmission":"file""#);
+        assert_ne!(written, other, "{written}");
+        for json in [written, other] {
+            let back: GraphicsPayload = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                back.transmission(),
+                Some(GraphicsTransmission::File),
+                "{json}"
+            );
+        }
     }
 
     /// The fields a struct hands a serializer that is not human-readable,

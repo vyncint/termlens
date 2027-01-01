@@ -509,7 +509,7 @@ is.
 
 - `wait_until(pred)` — re-evaluates `pred` on a fresh snapshot whenever the
   reader delivers bytes (condvar notification), with a 50ms poll cap as a
-  missed-wakeup backstop. An evaluation holds the state lock the reader
+  missed-wakeup backstop, and returns the snapshot it accepted (#982). An evaluation holds the state lock the reader
   needs for every read, so once one costs 5 ms or more the next waits for
   as long as the last took, then looks at the screen as it is by then
   (#854): evaluating keeps to at most half the lock's time. At
@@ -587,7 +587,7 @@ is.
 - `wait_idle(quiet)` — resolves when **no bytes for `quiet`** AND the
   stream does not end mid-escape-sequence (or mid-UTF-8-character) AND no
   synchronized update is open (a begun-but-unfinished DEC 2026 repaint is
-  by definition mid-update). The sequence conditions come from a minimal
+  by definition mid-update), and returns the screen as it then is. The sequence conditions come from a minimal
   tracker (`emu/seq.rs`) — not a VT parser, just enough state to answer
   "did the stream stop inside an update?". EOF counts as idle. An
   application that opens an update and never closes it therefore times out
@@ -793,7 +793,7 @@ matching a way of waiting:
 | you waited with | use |
 |---|---|
 | `wait_frame` | the `Screen` it returns — the matched frame, complete by construction |
-| `wait_until` | `wait_stable` after it, and the `Screen` it returns: inside an open update that is the screen from before it, as a terminal shows; or `wait_idle`, which does not return inside one, then `screen()` |
+| `wait_until` | `wait_stable` after it, and the `Screen` it returns: inside an open update that is the screen from before it, as a terminal shows; or `wait_idle`, which does not return inside one, and the `Screen` it returns |
 | `snapshot_after` | the `Screen` it returns — predicate, then stillness, in one call |
 | neither | a predicate naming the last thing the app paints, so its truth implies the repaint finished |
 
@@ -816,13 +816,21 @@ This failed roughly 2 runs in 15 under parallel load: `NORMAL` had
 landed; ` Tasks 1/10 …`, the rest of the same row, was still crossing
 the PTY. Three rules make such waits deterministic:
 
-1. **Put everything you assert into one predicate.** A `Screen` is one
-   consistent instant; two waits are two instants with a race between
-   them. The fix for the failure above is race-free by construction:
+1. **Put everything you wait for into one predicate, and assert on the
+   screen that the wait returns.** A `Screen` is one consistent instant; two
+   waits are two instants with a race between them, and so are a wait and the
+   `screen()` after it. The fix for the failure above is race-free by
+   construction:
 
    ```rust
-   t.wait_until(|s| s.contains("NORMAL") && s.contains("Tasks 1/10"))?;
+   let s = t.wait_until(|s| s.contains("NORMAL") && s.contains("Tasks 1/10"))?;
+   assert!(!s.contains("Loading"));
    ```
+
+   The returned screen is the one the predicate accepted, so it answers for
+   everything drawn up to there. What is drawn later belongs into the
+   predicate: on the screen that `NORMAL` alone accepts, `Tasks 1/10` is
+   still in flight.
 
 2. **Wait on the last thing painted.** Before snapshotting a whole
    screen, wait on the **final** thing the app draws — the rightmost
@@ -1461,6 +1469,17 @@ is specified here next to the text format (#329). Format **1**:
   cursor style is `null`, a `DECSCUSR` parameter from 0 to 6, or, where the
   application sent mode 12 alone, 7 for the default shape blinking and 8
   for the same steady (#933).
+
+**A key that the reader does not know** is refused by its name in a cell and
+in a style, as an unknown token is in the text format, and skipped in `state`
+and at the top level (#991). The cells are the picture. Releases before 0.12.0
+skipped such a key there too, and to them two screens that differ in nothing
+else are the same. An attribute can therefore be added without a new format
+number, by this rule: its key is written only where the attribute is set, as
+the text format writes its tokens. A file without it stays readable by older
+releases, and a file with it is refused by 0.12.0 and later and not misread. A
+format without field names, such as postcard, has no key to leave out: there
+the field is always written, as `GraphicsPayload` does it (#766).
 
 Nothing is omitted that a `Screen` holds, which is why reading the JSON
 back gives a `Screen` that is `==` to the original where the text format

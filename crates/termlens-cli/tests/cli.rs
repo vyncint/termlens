@@ -269,6 +269,52 @@ fn diff_color_keeps_a_stranded_wide_character_in_its_column() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A screen that a newer termlens saved can have an attribute that this one
+/// does not know. The JSON reader skipped it, so `diff` said "no difference"
+/// about two pictures that differ in it (#991). Now it is refused by name, as
+/// the text format always did with an unknown token. A key outside the
+/// picture, in `state` or at the top level, makes no difference.
+#[test]
+fn diff_refuses_an_attribute_it_does_not_know() {
+    const KEY: &str = "unknown field `overline` (a newer termlens may have written this file), \
+                       expected one of `";
+    let saved = data("before.snap");
+    let file = std::fs::read_to_string(&saved).expect("the saved screen");
+    let text = &file[file.find("size: ").expect("its first line")..];
+    let screen = Screen::parse(text).expect("a screen");
+    let json = serde_json::to_string(&screen).expect("serialize");
+    for (at, refused) in [
+        (r#""style":{"#, true),
+        (r#"[[{"#, true),
+        (r#""state":{"#, false),
+        ("{", false),
+    ] {
+        let newer = json.replacen(at, &format!(r#"{at}"overline":true,"#), 1);
+        assert_ne!(newer, json, "{at}");
+        let out = with_stdin(&["diff", &saved, "-"], &newer);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if refused {
+            assert_eq!(out.status.code(), Some(2), "{at}: {out:?}");
+            assert!(stderr.contains(KEY), "{at}: {stderr}");
+        } else {
+            assert_eq!(out.stdout, b"no difference\n", "{at}: {stderr}");
+            assert_eq!(out.status.code(), Some(0), "{at}");
+        }
+    }
+
+    let newer = text.replacen(" bold", " bold overline", 1);
+    assert_ne!(newer, text);
+    let out = with_stdin(&["diff", &saved, "-"], &newer);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        stderr.contains(
+            "unknown style token \"overline\" (a newer termlens may have written this file)"
+        ),
+        "{stderr}"
+    );
+}
+
 /// A text save and a JSON save of one screen are the same picture, a row
 /// ending in a no-break space or an ideographic space included (#724). The
 /// text form trims both with the padding and the JSON keeps them, so the
@@ -1067,6 +1113,173 @@ fn inspect_asks_about_a_quoted_command_line() -> termlens::Result<()> {
     assert_eq!(t.wait_exit()?.code(), Some(2), "{}", t.screen());
     assert!(!t.screen().contains("did you mean"), "{}", t.screen());
     Ok(())
+}
+
+/// What `termlens inspect` does with `args`, in pipes: the exit code, the
+/// standard output and the standard error.
+fn inspected(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_termlens"))
+        .args(["inspect", "--size", "40x6"])
+        .args(args)
+        .output()
+        .expect("termlens runs");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `--wait`, `--press` and `--type` are done in the order in which they are
+/// written, and the screen after the last of them is printed (#1034).
+#[test]
+fn inspect_reaches_a_screen_behind_a_key() {
+    let emit = emit();
+    // `Hello` comes only after a line that is `Ada` and nothing else.
+    let program = [&*emit, "Name? ", "--wait-for", "Ada", "Hello", "--wait"];
+    let steps = ["--wait", "Name?", "--type", "Ada", "--press", "Enter"];
+    let (code, out, err) = inspected(&[&steps[..], &program].concat());
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        out.contains("\nHello"),
+        "the screen after Enter: {out}{err}"
+    );
+    let steps = [
+        "--wait=Name?",
+        "--type=Ada",
+        "--press=enter",
+        "--wait=Hello",
+    ];
+    let (code, out, err) = inspected(&[&steps[..], &program].concat());
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("\nHello"), "{out}{err}");
+    // Another order is another input.
+    let steps = ["--wait", "Name?", "--press", "Enter", "--type", "Ada"];
+    let (code, out, err) = inspected(&[&steps[..], &program].concat());
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(!out.contains("Hello"), "Enter came first: {out}{err}");
+}
+
+/// The first key waits until the program has drawn its screen: one that comes
+/// before the program has set up its terminal arrives as another key, or not
+/// at all. And the screen that is printed is the one after the key, although
+/// the one before it has been quiet for long enough (#1034).
+#[test]
+fn inspect_presses_a_key_once_the_program_is_ready_for_it() {
+    let form = common::fixture_bin("form-echo").into_os_string();
+    let form = form.into_string().expect("utf-8 path");
+    for (steps, last) in [
+        (&["--press", "Enter"][..], "last: enter"),
+        (&["--type", "abc"], "input: abc"),
+        (&["--press", "Ctrl-Right"], "last: ctrl+right"),
+        (&["--press", "x", "--press", "Backspace"], "last: backspace"),
+    ] {
+        let (code, out, err) = inspected(&[steps, &[&*form]].concat());
+        assert_eq!(code, Some(0), "{steps:?}: {out}{err}");
+        assert!(out.contains(last), "{steps:?}, not {last:?}: {out}{err}");
+    }
+}
+
+/// After the last key the program has `--idle` to begin its answer, and the
+/// answer may come in pieces. The screen was quiet for long enough before the
+/// key, and that says nothing about the time after it (#1034).
+#[test]
+fn inspect_waits_for_the_whole_answer_to_the_last_key() {
+    let emit = emit();
+    // Raw mode, or the terminal's echo of the Enter would restart the clock.
+    let mut program = vec![&*emit, "--raw-mode", "Go? ", "--wait"];
+    for piece in ["one ", "two ", "three ", "four"] {
+        program.extend(["--sleep", "200ms", piece]);
+    }
+    program.push("--wait");
+    let steps = ["--idle", "1000", "--press", "Enter"];
+    let (code, out, err) = inspected(&[&steps[..], &program].concat());
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("one two three four"), "{out}{err}");
+}
+
+/// Esc with a key behind it is how a terminal writes Alt and that key, so
+/// `--press Esc --press x` has to leave a gap. The form ends at an Esc.
+#[cfg(unix)]
+#[test]
+fn inspect_keeps_an_esc_and_the_next_key_apart() {
+    let form = common::fixture_bin("form-echo").into_os_string();
+    let form = form.into_string().expect("utf-8 path");
+    let (code, out, err) = inspected(&["--press", "Esc", "--press", "x", &form]);
+    assert!(!out.contains("alt:x"), "{out}{err}");
+    assert_eq!(code, Some(1), "nobody is there for the `x`: {out}{err}");
+    assert!(err.contains("termlens: --press x: failed to send"), "{err}");
+    assert!(err.contains("--- exited: exit code 0 ---"), "{err}");
+}
+
+/// A text that does not come: exit code 1, nothing on standard output, where
+/// it would be saved as the screen that was asked for, and on standard error
+/// the message with the screen under it, once (#1034).
+#[test]
+fn inspect_says_which_text_did_not_come() {
+    let emit = emit();
+    let args = ["--timeout", "1", "--wait", "Goodbye", &emit, "Hi", "--wait"];
+    let (code, out, err) = inspected(&args);
+    assert_eq!((code, &*out), (Some(1), ""), "{err}");
+    assert_eq!(
+        err.replace("\r\n", "\n"),
+        "termlens: --wait \"Goodbye\": the text did not appear within 1s\n\
+         --- screen at timeout ---\n\
+         size: 40x6  cursor: 0,2\n\
+         Hi\n\n\n\n\n\n\
+         --- still running (killed on exit) ---\n"
+    );
+}
+
+/// The same when the program ends before the text comes, with how it ended.
+/// On Windows nothing says that a program has closed its terminal, so there
+/// the wait goes on to its end.
+#[cfg(unix)]
+#[test]
+fn inspect_says_that_the_program_ended_before_the_text_came() {
+    let emit = emit();
+    let (code, out, err) = inspected(&["--wait", "Goodbye", &emit, "Hi", "--exit", "3"]);
+    assert_eq!((code, &*out), (Some(1), ""), "{err}");
+    assert_eq!(
+        err,
+        "termlens: --wait \"Goodbye\": the program closed the terminal before the text \
+         appeared\n\
+         --- final screen ---\n\
+         size: 40x6  cursor: 0,2\n\
+         Hi\n\n\n\n\n\n\
+         --- exited: exit code 3 ---\n"
+    );
+}
+
+/// What is wrong with a step is said before the program is started, with exit
+/// code 2. An empty text is on every screen, so a `--wait` for it would pass
+/// where a variable is not set.
+#[test]
+fn inspect_refuses_a_step_that_cannot_be_done() {
+    for (args, message) in [
+        (&["--wait="][..], "bad --wait \"\", expected e.g. Ready"),
+        (&["--wait"], "--wait needs a TEXT argument"),
+        (&["--press"], "--press needs a KEY argument"),
+        (&["--type"], "--type needs a TEXT argument"),
+        (
+            &["--press", "Foo"],
+            "bad --press \"Foo\", expected e.g. j, Enter",
+        ),
+        (
+            &["--press=Ctrl-1"],
+            "bad --press \"Ctrl-1\": a terminal has no code for this combination",
+        ),
+    ] {
+        let program = ["no-such-program"];
+        let program = if args.len() == 1 && !args[0].contains('=') {
+            &[][..]
+        } else {
+            &program[..]
+        };
+        let (code, out, err) = inspected(&[args, program].concat());
+        assert_eq!((code, &*out), (Some(2), ""), "{args:?}: {err}");
+        assert!(err.starts_with(&format!("termlens: {message}")), "{err}");
+    }
 }
 
 /// The `--flag=value` spelling beside the two-argument one, as `diff
@@ -4116,20 +4329,25 @@ chmod +x todo.sh"#;
     let page = the_page();
     let mut script = vec![TODO];
     let mut shown = Vec::new();
+    let mut commands = 0;
     for example in page.split("```console\n").skip(1) {
         let example = example.split("```").next().expect("the block");
+        let mut command = false;
         for line in example.lines() {
-            match line.strip_prefix("$ ") {
-                Some(command) => script.push(command),
-                None => shown.push(line),
+            if let Some(begun) = line.strip_prefix("$ ") {
+                commands += 1;
+                command = true;
+                script.push(begun);
+            } else if command {
+                script.push(line);
+            } else {
+                shown.push(line);
             }
+            // A command goes on behind a backslash.
+            command &= line.ends_with('\\');
         }
     }
-    assert_eq!(
-        script.len(),
-        6,
-        "the commands of three examples: {script:?}"
-    );
+    assert_eq!(commands, 6, "the commands of four examples: {script:?}");
 
     let dir = scratch("page-examples");
     let bin = std::path::Path::new(env!("CARGO_BIN_EXE_termlens"));

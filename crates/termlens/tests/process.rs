@@ -881,7 +881,7 @@ fn signal_after_reap_is_a_typed_error_not_a_stray_kill() {
     t.wait_exit().unwrap();
 
     let err = t.signal(Signal::Term).unwrap_err();
-    assert!(matches!(err, Error::Input(_)), "got: {err}");
+    assert!(matches!(err, Error::Input { .. }), "got: {err}");
     assert!(
         err.to_string().contains("already exited"),
         "unhelpful message: {err}"
@@ -914,7 +914,7 @@ fn a_signal_to_a_program_that_already_exited_is_refused() -> termlens::Result<()
         }
         std::thread::yield_now();
     };
-    assert!(matches!(err, Error::Input(_)), "got: {err}");
+    assert!(matches!(err, Error::Input { .. }), "got: {err}");
     assert!(err.to_string().contains("already exited"), "{err}");
     // The refusal took nothing: the exit is still there to be waited for.
     let status = t.wait_exit()?;

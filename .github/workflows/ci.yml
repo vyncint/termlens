@@ -145,6 +145,9 @@ jobs:
   # --no-default-features consumer in install.yml, landed with #238: that
   # workflow's matrix now runs both shapes, and its registry step demands
   # `decode` only on the leg that asks for it.
+  #
+  # Three jobs side by side. In one, the suites ran one after the other for
+  # twelve minutes, twice as long as any other job here.
   features:
     name: features
     runs-on: ubuntu-latest
@@ -155,7 +158,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: .github/scripts/check-feature-isolation.sh
       # The other end of what a consumer can have: the lowest version of
@@ -172,8 +174,33 @@ jobs:
       - run: .github/scripts/check-beside-ratatui.sh
       - run: cargo test -p termlens --no-default-features
       - run: cargo test -p termlens --no-default-features --features decode
+
+  features-regex-serde:
+    name: features-regex-serde
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test -p termlens --no-default-features --features regex
       - run: cargo test -p termlens --no-default-features --features serde
+
+  features-default:
+    name: features-default
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -439,7 +466,8 @@ jobs:
       # The `report` action's tag is pinned in three hand-maintained files
       # and the workspace version is a fourth copy of the same number; two
       # releases bumped two of the three and missed the action's own README
-      # (#386). This is the check that keeps the four in step.
+      # (#386). This is the check that keeps the four in step, and the version
+      # of the command that the action installs (#1010).
       - run: .github/scripts/check-report-pin.sh
       # A published crate that ships its tests ships tests that cannot pass
       # outside the workspace: the library's build fixture binaries, and the
@@ -449,6 +477,23 @@ jobs:
       # The audited unsafe block count documented in SECURITY.md matches the
       # codebase (#706), and there is no unsafe code but those blocks (#864).
       - run: .github/scripts/check-unsafe-blocks.sh
+
+  # Both crates as crates.io gets them, built from their packages: the tool
+  # against the library beside it, before either is published. release.yml's
+  # publish job needs this workflow, so it can leave the building to this job,
+  # which holds no token (#1010). It also tells of a tool whose package does
+  # not build before its library is out.
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: cargo package -p termlens -p termlens-cli --locked --allow-dirty
 
   deny:
     name: deny
@@ -519,7 +564,7 @@ jobs:
   required-green:
     name: required-green
     if: always()
-    needs: [fmt, clippy, test, features, windows-check, illumos-check, windows, msrv, semver, docs, deny, zizmor, gates-listed, skill]
+    needs: [fmt, clippy, test, features, features-regex-serde, features-default, package, windows-check, illumos-check, windows, msrv, semver, docs, deny, zizmor, gates-listed, skill]
     runs-on: ubuntu-latest
     steps:
       - name: Verify every needed job succeeded

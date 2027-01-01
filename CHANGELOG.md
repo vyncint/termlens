@@ -19,6 +19,75 @@ reads that marker.
 
 ### Changed
 
+- **Breaking:** a needle matches whole characters. `contains`, `find`,
+  `find_all`, `find_all_styled`, `locate` and `mask_matching` found a base
+  under a mark wherever Unicode has no single character for the two: `q` in
+  `q` with U+0353 under it, or a Thai consonant without its vowel sign, but
+  not `e` in `é`. Now none of them is found. The presentation selectors
+  U+FE0E and U+FE0F are left out on both sides, so `⚠ Low` finds `⚠️ Low`.
+  `locate` follows the same rules in the history, and `mask_matching` masks
+  what `find_all` finds. The `regex` methods are unchanged. (#983)
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `s.contains("q")` is true where the screen shows `q` with U+0353 under it | false; write the whole character, `s.contains("q\u{353}")` |
+  | `s.contains("\u{353}")` looks for a mark alone | `s.text().contains('\u{353}')` |
+  | `s.contains("⚠ Low")` is false where the screen shows `⚠️ Low` | true |
+
+- **Breaking:** `GraphicsTransmission` is `#[non_exhaustive]`, like
+  `GraphicsProtocol`, `GraphicsAction` and `GraphicsFormat` (#984). It came
+  later than the three (#429) and missed the attribute, so a variant for a
+  medium that kitty adds would have broken every exhaustive `match` on it.
+  None of the 21 public projects that use termlens (2026-12-22) matches on
+  it.
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | a `match` on a `GraphicsTransmission` that names all five variants | needs a `_` arm: a minor release can add a variant |
+
+- The JSON of a `GraphicsTransmission` reads in both spellings, `"File"`
+  and the `"file"` that the other graphics enums use (#984). It is still
+  written as `"File"`, because 0.11.2 to 0.11.16 refuse a whole saved
+  screen over the other one.
+- **Breaking:** `wait_until` and `wait_until_for` return the `Screen` that
+  the predicate accepted, and `wait_idle` and `wait_idle_for` the one that was
+  quiet, as every other wait for a picture does. A test that looked at
+  `screen()` next looked at another instant, and the program could have drawn
+  in between. `t.wait_until(…)?;` compiles as before, without a new warning.
+  (#982)
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `t.wait_until(a)?; assert!(!t.screen().contains("b"));` | still compiles; better is `let s = t.wait_until(a)?; assert!(!s.contains("b"));` |
+  | `t.wait_until(a)` as the last expression of a helper that returns `Result<()>` | `t.wait_until(a).map(drop)`, or return the `Screen` |
+  | an arm `Ok(()) => …` | `Ok(_) => …` |
+  | `.map(\|()\| t.screen())` | nothing: the wait returns that screen |
+
+- **Breaking:** the variants of `Error` have named fields and are
+  `#[non_exhaustive]`, all but `Io`, so that one can get a further field
+  without breaking a test that matches it. `Pty`, `Size`, `Input` and `Parse`,
+  which held one `String`, have a `message`, and `Parse` has the number of the
+  `line` beside it, which stood in its text alone. What an error prints is
+  unchanged. (#992)
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `Error::Timeout { waiting_for, timeout, screen }` in a pattern | `Error::Timeout { waiting_for, timeout, screen, .. }`, and `..` in the patterns of `Eof`, `Spawn`, `Emulator` and `Write` too |
+  | `Error::Size(_)`, and so `Pty`, `Input` and `Parse` | `Error::Size { .. }` |
+  | `Error::Input(message)` | `Error::Input { message, .. }` |
+  | the line number cut out of the text of `Error::Parse(text)` | `Error::Parse { line, .. }`, an `Option<usize>` |
+  | a test that builds such a variant itself | not possible outside of termlens; call something that fails that way |
+
+- A saved screen in JSON is refused over a key that termlens does not know in
+  a cell or a style. The message names the key and says that a newer termlens
+  may have written the file, and so does the one for an unknown token in the
+  text format. The key was skipped, so `termlens diff` would have said "no
+  difference" about two pictures that differ in an attribute of a later
+  release. No release has written such a key. (#991)
+- The `report` action installs the version of the `termlens` command that it
+  was released with, where it installed the newest one. An action pinned to a
+  commit or a tag now runs the same program every day. `cli-version: latest`
+  asks for the newest release. (#1010)
 - A failed wait names the file and line that called it at the end of its
   first line, so a test with several waits that ends in `?` says which one
   failed; with `assert_screen_snapshot!` it is the line of the macro, and a
@@ -51,6 +120,11 @@ reads that marker.
 
 ### Added
 
+- `termlens inspect` reaches a screen behind a key: `--wait TEXT`, `--press KEY`
+  and `--type TEXT` are done in the order in which they are written, and then
+  the screen is printed. If the text does not come or a key cannot be sent, the
+  exit code is 1, nothing goes to standard output, and the message and the
+  screen go to standard error. (#1034)
 - The README answers "which wait?" with a picture and a time line, states the
   three rules for race-free waits itself, and shows what to do with a screen
   that never stands still, a message that is visible only for a short time,
@@ -69,6 +143,9 @@ reads that marker.
 
 ### Fixed
 
+- The `report` action reads regular files only. A link named like a new
+  snapshot, `*.snap.new`, put the first line of the file it points at into the
+  log of the job. (#1010)
 - Corrected fourteen documentation inaccuracies and omissions across
   `README.md`, `skills/termlens/SKILL.md`, `docs/LIMITATIONS.md`,
   `docs/STABILITY.md`, and the rustdoc of `Screen` and `Terminal`

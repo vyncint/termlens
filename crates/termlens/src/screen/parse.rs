@@ -120,7 +120,7 @@ impl Screen {
         let mut lines = text.lines();
         let header = lines
             .next()
-            .ok_or_else(|| Error::Parse("empty input; expected a `size: …` header".into()))?;
+            .ok_or_else(|| Error::parse(None, "empty input; expected a `size: …` header"))?;
         let (cols, rows, cursor) = parse_header(header)?;
 
         // The grid is the number of lines the header declares, and nothing
@@ -174,16 +174,24 @@ impl Screen {
             .map(|(offset, line)| (grid + offset + 2, line));
         if let Some((number, line)) = rest.find(|(_, line)| !line.trim().is_empty()) {
             if line.trim_end() != "styles:" {
-                return Err(Error::Parse(format!(
-                    "line {number}: expected `styles:` or the end of the text after the {rows}-row grid, got {}",
-                    Quoted(line)
-                )));
+                let got = Quoted(line);
+                return Err(Error::parse(
+                    number,
+                    format!(
+                        "expected `styles:` or the end of the text after the {rows}-row grid, \
+                         got {got}"
+                    ),
+                ));
             }
             parse_styles(rest, &mut screen)?;
         }
         Ok(screen)
     }
 }
+
+/// What an error says behind a name that this build does not know, in the
+/// text format and in the JSON (#991).
+pub(super) const NEWER: &str = " (a newer termlens may have written this file)";
 
 /// A line as an error quotes it: with its control characters written out, and
 /// cut after 80 characters. A file that is no saved screen can be one line of
@@ -202,10 +210,13 @@ impl std::fmt::Display for Quoted<'_> {
 /// `size: <cols>x<rows>  cursor: <row>,<col>` or `cursor: hidden`.
 fn parse_header(line: &str) -> Result<(u16, u16, (u16, u16, bool))> {
     let bad = || {
-        Error::Parse(format!(
-            "line 1: expected `size: COLSxROWS  cursor: ROW,COL` (or `cursor: hidden`), got {}",
-            Quoted(line)
-        ))
+        Error::parse(
+            1,
+            format!(
+                "expected `size: COLSxROWS  cursor: ROW,COL` (or `cursor: hidden`), got {}",
+                Quoted(line)
+            ),
+        )
     };
     let rest = line.strip_prefix("size: ").ok_or_else(bad)?;
     let (size, cursor) = rest.split_once("cursor:").ok_or_else(bad)?;
@@ -213,17 +224,21 @@ fn parse_header(line: &str) -> Result<(u16, u16, (u16, u16, bool))> {
     let cols: u16 = cols.parse().map_err(|_| bad())?;
     let rows: u16 = rows.parse().map_err(|_| bad())?;
     if cols == 0 || rows == 0 {
-        return Err(Error::Parse(format!(
-            "line 1: a screen has at least one column and one row, got {cols}x{rows}"
-        )));
+        return Err(Error::parse(
+            1,
+            format!("a screen has at least one column and one row, got {cols}x{rows}"),
+        ));
     }
     // The grid is allocated from this header before any line is read, so a
     // declared size no terminal can have is refused here (#583).
     if cols > MAX_DIMENSION || rows > MAX_DIMENSION {
-        return Err(Error::Parse(format!(
-            "line 1: {cols}x{rows} is past the {MAX_DIMENSION}-per-axis limit of a terminal, \
-             so no termlens wrote this screen"
-        )));
+        return Err(Error::parse(
+            1,
+            format!(
+                "{cols}x{rows} is past the {MAX_DIMENSION}-per-axis limit of a terminal, \
+                 so no termlens wrote this screen"
+            ),
+        ));
     }
     let cursor = cursor.trim();
     let cursor = if cursor == "hidden" {
@@ -241,9 +256,10 @@ fn parse_header(line: &str) -> Result<(u16, u16, (u16, u16, bool))> {
         // wrote.
         let c = if c == cols { cols - 1 } else { c };
         if r >= rows || c >= cols {
-            return Err(Error::Parse(format!(
-                "line 1: cursor {r},{c} is outside the {cols}x{rows} grid"
-            )));
+            return Err(Error::parse(
+                1,
+                format!("cursor {r},{c} is outside the {cols}x{rows} grid"),
+            ));
         }
         (r, c, true)
     };
@@ -346,13 +362,14 @@ fn lay_out_row(
     first: bool,
 ) -> Result<()> {
     let too_wide = || {
-        Error::Parse(format!(
-            "line {number}: the row is wider than the {cols} columns the header declares"
-        ))
+        Error::parse(
+            number,
+            format!("the row is wider than the {cols} columns the header declares"),
+        )
     };
     let mut col = 0usize;
     for ch in line.chars() {
-        let width = cell_width(ch).map_err(|why| Error::Parse(format!("line {number}: {why}")))?;
+        let width = cell_width(ch).map_err(|why| Error::parse(number, why))?;
         if width == 0 {
             // The cell that owns the glyph before this mark. A wide
             // character advanced the column by two, so one step back lands
@@ -366,9 +383,10 @@ fn lay_out_row(
                 }
             });
             let Some(owner) = owner.filter(|&c| !row[c].contents.is_empty()) else {
-                return Err(Error::Parse(format!(
-                    "line {number}: {ch:?} has no character to combine with"
-                )));
+                return Err(Error::parse(
+                    number,
+                    format!("{ch:?} has no character to combine with"),
+                ));
             };
             row[owner].contents.push(ch);
             // The selector widens the cell it joins when the cluster is
@@ -439,7 +457,7 @@ fn parse_styles<'a>(
         if line.is_empty() || line == "(none)" {
             continue;
         }
-        let bad = |what: &str| Error::Parse(format!("line {number}: {what} in {}", Quoted(line)));
+        let bad = |what: &str| Error::parse(number, format!("{what} in {}", Quoted(line)));
         let (row, spans) = line
             .split_once(": ")
             .ok_or_else(|| bad("expected `ROW: SPANS`"))?;
@@ -478,7 +496,10 @@ fn parse_styles<'a>(
                         } else if let Some(color) = token.strip_prefix("bg=") {
                             style.bg = parse_color(color).ok_or_else(|| bad("bad colour"))?;
                         } else {
-                            return Err(bad("unknown style token"));
+                            return Err(bad(&format!(
+                                "unknown style token {}{NEWER}",
+                                Quoted(token)
+                            )));
                         }
                     }
                 }
@@ -670,7 +691,7 @@ mod tests {
             "size: 4x1  cursor: 0,0\nhi\n\nstyles:\n0: 0 Bold",
         ] {
             assert!(
-                matches!(Screen::parse(written), Err(Error::Parse(_))),
+                matches!(Screen::parse(written), Err(Error::Parse { .. })),
                 "{written:?}"
             );
         }
@@ -883,7 +904,7 @@ mod tests {
         for ch in ['\u{1b}', '\u{1}', '\t'] {
             let input = format!("size: 8x1  cursor: 0,0\na{ch}b");
             let err = Screen::parse(&input).unwrap_err();
-            assert!(matches!(err, Error::Parse(_)), "{ch:?}: {err}");
+            assert!(matches!(err, Error::Parse { .. }), "{ch:?}: {err}");
             let text = err.to_string();
             assert!(
                 text.contains("line 2") && text.contains(&format!("{ch:?}")),
@@ -943,9 +964,10 @@ mod tests {
         let token = Screen::parse("size: 2x1  cursor: 0,0\nab\n\nstyles:\n0: 0 shiny")
             .unwrap_err()
             .to_string();
-        assert!(
-            token.contains("line 5") && token.contains("unknown style token"),
-            "{token}"
+        assert_eq!(
+            token,
+            "could not parse a saved screen: line 5: unknown style token \"shiny\" \
+             (a newer termlens may have written this file) in \"0: 0 shiny\""
         );
         let junk = Screen::parse("size: 2x1  cursor: 0,0\nab\nextra\n")
             .unwrap_err()
