@@ -94,7 +94,8 @@ gh run watch                                  # ubuntu, macos, windows × 5 shar
 #    of the three twice before the gate that catches it existed (#386);
 #    `check-report-pin.sh` fails whenever one disagrees with this number,
 #    and so it does for the version of the command that the action installs,
-#    the default of `cli-version` in its action.yml.
+#    the default of `cli-version` in its action.yml. The same gate holds
+#    `conpty@vX.Y.Z`, which is pinned in the files it lists with `conpty:`.
 #    Two more copies of the version have no gate: SKILL.md's "Written
 #    against **termlens X.Y.Z**" line, and the bug report form's version
 #    placeholder, which still said 0.5.0 through eleven later releases,

@@ -61,7 +61,7 @@ cargo build -p termlens-cli                              # then the CLI's docume
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 .github/scripts/check-candidate-statement.sh              # README, CHANGELOG and STABILITY state the candidate in the same words
-.github/scripts/check-report-pin.sh                       # the three report@v refs and the version the action installs agree with the workspace version
+.github/scripts/check-report-pin.sh                       # the report@v and conpty@v refs and the version the report action installs agree with the workspace version
 .github/scripts/check-package-contents.sh                 # neither published crate ships its tests/, which cannot pass outside the workspace, and both ship LICENSE-MIT and LICENSE-APACHE
 cargo package -p termlens -p termlens-cli --locked --allow-dirty   # both crates build from what crates.io gets, the command against the library beside it
 .github/scripts/check-unsafe-blocks.sh                    # SECURITY.md's audited unsafe block count matches the codebase, and there is no other unsafe code
@@ -125,6 +125,8 @@ cargo insta review            # inspect and accept/reject each diff
 - `.github/actions/report/` — the composite action that renders failing
   screens into a pull request's step summary; this repository's `test` job
   runs it with `if: failure()`.
+- `.github/actions/conpty/` — the composite action that puts Microsoft's
+  newer Windows console on PATH, checked against its hash (#978).
 - `fixtures/` — deterministic terminal apps the integration suite drives;
   workspace members, never published. `fixtures/ratatui-app` is the one
   ratatui application, and carries its own test: the same `draw` through

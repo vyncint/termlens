@@ -6,10 +6,11 @@
 # a listed file that lost its ref entirely, and a file with two refs where
 # only one was bumped. Three more model the version of the command that the
 # action installs: its own, an older one, and none, which means the newest
-# (#1010). They are written against an injected version so they do not go
-# stale with the workspace every release; the last assertion drops the
-# injection and runs the repository's own four files against the real
-# workspace version, which is what a green CI run means.
+# (#1010). One pins the `conpty` action, whose pin is ahead of the workspace
+# version until the release it comes with (#978). They are written against an
+# injected version so they do not go stale with the workspace every release;
+# the last assertion drops the injection and runs the repository's own files
+# against the real workspace version, which is what a green CI run means.
 #
 # Usage: tools/report-pin-gate-selftest/run.sh
 set -euo pipefail
@@ -28,7 +29,7 @@ expect() {
   shift 3
   got=0
   if [ "$version" = "-" ]; then
-    "$gate" "$@" > out.log 2>&1 || got=$?
+    (cd "$root" && "$gate") > out.log 2>&1 || got=$?
   else
     REPORT_PIN_VERSION="$version" "$gate" "$@" > out.log 2>&1 || got=$?
   fi
@@ -49,12 +50,14 @@ expect 9.9.9 nonzero "one stale ref among two fails" twice.md
 expect 9.9.9 zero "an action that installs its own version passes" matching.yml
 expect 9.9.9 nonzero "an action that installs an older version fails" stale.yml
 expect 9.9.9 nonzero "an action that installs the newest version fails" newest.yml
-expect - zero "this repository's own four files pass" "$root/README.md" \
-  "$root/.github/actions/report/README.md" "$root/skills/termlens/SKILL.md" \
-  "$root/.github/actions/report/action.yml"
+expect 0.11.16 zero "the release that conpty comes with may be ahead" conpty:conpty.md
+expect 0.12.0 zero "and is its pin once that is made" conpty:conpty.md
+expect 0.12.1 nonzero "and is stale after that" conpty:conpty.md
+expect 9.9.9 nonzero "a file that pins only the other action fails" conpty:matching.md
+expect - zero "this repository's own files pass"
 
 rm -f out.log
 if [ "$status" -eq 0 ]; then
-  echo "report-pin gate selftest: 8 expectation(s), the gate fails when it should"
+  echo "report-pin gate selftest: 12 expectation(s), the gate fails when it should"
 fi
 exit "$status"

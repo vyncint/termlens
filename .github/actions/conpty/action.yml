@@ -1,0 +1,91 @@
+# Microsoft's newer console host for the steps that follow, on a Windows
+# runner (#978). The console host is what stands between a program and its
+# terminal on Windows. The one that ships with Windows draws a program's
+# output on a screen of its own and sends its drawing of that, so frames,
+# pictures, most modes and the program's questions never reach a test. The
+# newer one sends the output as the program wrote it. Microsoft publishes it
+# as a package, and termlens uses it when its folder is on PATH.
+#
+# One `uses:` line before the tests. It fetches the package from nuget.org,
+# checks it against the hash below, and puts two of its files into a folder
+# of their own: `conpty.dll` and `OpenConsole.exe`, which have to be of one
+# version and made for the runner's processor. Nothing is installed. On
+# Linux and macOS the step does nothing and says so.
+#
+# windows.yml runs the whole suite behind this action, and gives it a package
+# that is not the one named.
+name: termlens conpty
+description: Put Microsoft's newer console host on PATH, so that termlens tests on Windows see what a program wrote.
+
+inputs:
+  version:
+    description: >-
+      Another version of the package Microsoft.Windows.Console.ConPTY than
+      the one this action was tested with. It needs sha256 as well.
+    required: false
+    default: ""
+  sha256:
+    description: >-
+      The SHA-256 of that version's package, which
+      `(Get-FileHash package.zip).Hash` prints.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Nothing to do on this system
+      if: runner.os != 'Windows'
+      shell: bash
+      run: echo "termlens conpty has nothing to do on $RUNNER_OS, only Windows has a console host"
+
+    - name: Put the console host on PATH
+      if: runner.os == 'Windows'
+      # Windows PowerShell and not `pwsh`, which a runner of one's own may
+      # not have.
+      shell: powershell
+      env:
+        VERSION: ${{ inputs.version }}
+        SHA256: ${{ inputs.sha256 }}
+      # What goes onto PATH is one fixed folder, made here.
+      run: | # zizmor: ignore[github-env]
+        $ErrorActionPreference = 'Stop'
+        $package = 'Microsoft.Windows.Console.ConPTY'
+        $version = '1.25.261218001'
+        $sha256 = '86e2d70f26646b6d717471d31d3c66651de9c2d96fd3e893a798e1682c9054ed'
+        if ($env:VERSION -or $env:SHA256) {
+          if (-not $env:VERSION -or -not $env:SHA256) {
+            throw 'Give version and sha256 together. The hash says which package a version stands for.'
+          }
+          $version = $env:VERSION
+          $sha256 = $env:SHA256
+        }
+        if ($version -notmatch '\A[0-9A-Za-z.-]+\z') {
+          throw "'$version' is not a version of $package"
+        }
+        $processor = "$env:RUNNER_ARCH".ToLower()
+        if ($processor -notin 'x64', 'arm64') {
+          throw "There is no console host for a runner with the processor '$env:RUNNER_ARCH', only for x64 and arm64"
+        }
+
+        # Of a fixed name, so that no input gets onto PATH.
+        $work = Join-Path $env:RUNNER_TEMP 'termlens-conpty'
+        if (Test-Path $work) { Remove-Item $work -Recurse -Force }
+        $folder = Join-Path $work 'host'
+        New-Item $folder -ItemType Directory -Force | Out-Null
+        $zip = Join-Path $work 'package.zip'
+        # curl comes with Windows, and tries again when the server is busy.
+        curl.exe --fail --silent --show-error --location --retry 5 --retry-connrefused --output $zip "https://www.nuget.org/api/v2/package/$package/$version"
+        if ($LASTEXITCODE -ne 0) {
+          throw "nuget.org did not give out $package $version"
+        }
+        $found = (Get-FileHash $zip -Algorithm SHA256).Hash
+        if ($found -ne $sha256) {
+          throw "The package $package $version is not the expected one: its SHA-256 is $($found.ToLower()), not $($sha256.ToLower())"
+        }
+        $unpacked = Join-Path $work 'package'
+        Expand-Archive $zip -DestinationPath $unpacked
+        Copy-Item "$unpacked/runtimes/win-$processor/native/conpty.dll" $folder
+        Copy-Item "$unpacked/build/native/runtimes/$processor/OpenConsole.exe" $folder
+        $folder | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+        "termlens conpty: console host $version ($processor) is on PATH for the steps that follow, in $folder"

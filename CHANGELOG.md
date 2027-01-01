@@ -55,6 +55,14 @@ reads that marker.
 
 ### Added
 
+- **Windows with Microsoft's newer console.** The console that ships with
+  Windows draws a program's output again before a test sees it. Frames,
+  pictures, mouse modes and the program's questions get lost there. Microsoft
+  publishes a newer one that sends the output on as it is, and termlens works
+  with it once its folder is on PATH. In GitHub Actions one line does that:
+  `uses: vyncint/termlens/.github/actions/conpty@v0.12.0`. [The action's
+  page](https://github.com/vyncint/termlens/blob/main/.github/actions/conpty/README.md)
+  has a whole workflow and the same for your own PC. (#978)
 - `termlens inspect` reaches a screen behind a key: `--wait TEXT`, `--press KEY`
   and `--type TEXT` are done in the order in which they are written, and then
   the screen is printed. If the text does not come or a key cannot be sent, the
