@@ -1599,6 +1599,25 @@ was repeated by `REP`. Before, the emulator had to make room with an `ICH` in
 front of each run of text, which meant knowing beforehand where the text would
 land.
 
+### Held against a real xterm
+
+Most of these rules are xterm's, and were taken from its source. A test of one
+repeats what its author understood there. `tools/xterm-compare` asks a terminal
+instead (#980): it writes the same output to a real xterm and to termlens, and
+compares the characters, their colours and attributes, the wraps, the rows that
+scrolled away, the cursor and the modes. CI does that for every pull request,
+with each sequence by itself, with what this repository's tests write, and with
+random output of fixed seeds.
+
+Where the two differ today, `tools/xterm-compare/known-differences.txt` has an
+entry: the shortest output that shows it, and the reason. The entries are in
+three chapters, by who would have to change something: termlens, nobody, or
+xterm. A difference without an entry fails the job, and so does an entry that
+is no longer true. So the list says at any time how far the two are apart.
+
+`docs/LIMITATIONS.md` remains the place for whoever uses termlens. The tool's
+README names what is not compared, such as a change of the window's size.
+
 ## 5. Environment policy
 
 Tests must be hermetic. `TERM=xterm-256color` is always set (unless the
