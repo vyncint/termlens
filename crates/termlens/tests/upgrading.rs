@@ -110,6 +110,16 @@ fn what_the_compiler_shows() -> termlens::Result<()> {
         "add an arm `_ => …`",
     ]);
     assert_eq!(medium(GraphicsTransmission::File), "somewhere else");
+    page.row(&[
+        "Cargo warns that `[profile.dev.package.vt100]` in your `Cargo.toml` matches nothing",
+        "Take its two lines out. Those for `termlens` are enough.",
+    ]);
+    let manifest = common::page::read("crates/termlens/Cargo.toml");
+    let needs = manifest
+        .split("\n[")
+        .find(|part| part.starts_with("dependencies]"))
+        .expect("the library depends on something");
+    assert!(!needs.contains("vt100"), "{needs}");
     page.end();
     Ok(())
 }

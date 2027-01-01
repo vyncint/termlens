@@ -86,8 +86,7 @@ error of `spawn`. Before, a test could pass with it.
   `#[non_exhaustive]`, all but `Io`, so that one can get a further field
   without breaking a test that matches it. `Pty`, `Size`, `Input` and `Parse`,
   which held one `String`, have a `message`, and `Parse` has the number of the
-  `line` beside it, which stood in its text alone. What an error prints is
-  unchanged. (#992)
+  `line` beside it, which stood in its text alone. (#992)
 
   | 0.11 | 0.12 |
   | --- | --- |

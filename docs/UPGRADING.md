@@ -1,9 +1,13 @@
 # Upgrading termlens
 
 What to change in your tests when you move to a new version. Each table has
-what you have now on the left, and what to write instead on the right. Versions
-that are not here need no change. What else is new is in the
-[changelog](../CHANGELOG.md), and each section there begins with a short part.
+what you have now on the left, and what to write instead on the right. A version
+after 0.9 that is not here needs no change in a test. But in any version a saved
+screen can come out different, because it has come closer to that of a real
+terminal. Look at the difference, then accept the new one.
+
+What else is new is in the [changelog](../CHANGELOG.md), and each section there
+begins with a short part.
 
 - [From 0.11 to 0.12](#from-011-to-012)
 - [From 0.10 to 0.11](#from-010-to-011)
@@ -35,6 +39,7 @@ shows, then those that only a run shows.
 | `Error::Input(message)` | `Error::Input { message, .. }` |
 | a test that builds an `Error` itself, other than `Error::Io` | call something that fails that way |
 | a `match` on `GraphicsTransmission` with all five variants | add an arm `_ => …` |
+| Cargo warns that `[profile.dev.package.vt100]` in your `Cargo.toml` matches nothing | Take its two lines out. Those for `termlens` are enough. |
 
 ### A run shows these
 
