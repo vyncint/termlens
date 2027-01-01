@@ -163,15 +163,15 @@ error of `spawn`. Before, a test could pass with it.
 - A wait looks at the screen after each read of the program's output, and a
   look now costs what has changed since the last one, where it read every cell
   again. One step of a test, a key and a wait for the picture that follows,
-  takes 0.1 ms instead of 3.1 at 80x24 in a debug build if two rows change, and
-  0.3 ms instead of 50 at 300x100; a picture that is drawn anew takes 1.2 ms
-  instead of 4.1, and 16 instead of 90. `wait_stable` compares only the rows
+  takes 0.1 ms instead of 3 at 80x24 in a debug build if two rows change, and
+  0.2 ms instead of 44 at 300x100; a picture that is drawn anew takes 0.7 ms
+  instead of 4, and 8 instead of 76. `wait_stable` compares only the rows
   that were written to, as well. Screens that a test, `wait_frame` or a
   recording keeps share the rows that are the same. (#1006)
 - What a program writes is taken in faster, and a program that writes much waits
-  for it: lines of plain text at 14 MB/s instead of 1.6 in a debug build, and at
-  69 instead of 12 in a release build; whole pictures in 24-bit colours at 13
-  instead of 3.8, and at 65 instead of 21. (#1007)
+  for it: lines of plain text at 15 MB/s instead of 1.7 in a debug build, and at
+  69 instead of 14 in a release build; whole pictures in 24-bit colours at 13
+  instead of 3.9, and at 69 instead of 21. (#1007)
 - The skill for coding agents is a folder. An agent reads its `SKILL.md` for
   every task, and that is a fifth of its former size. Seven pages in
   `references/` are read when a task needs them: the cookbook, all messages,
