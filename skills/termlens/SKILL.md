@@ -88,10 +88,11 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
    paints, or use `snapshot_after`, which waits for the predicate and then
    for the picture to hold still for 100 ms before handing you the screen.
 
-3. **One predicate per instant.** Everything you assert about one moment
+3. **One predicate per instant.** Everything you wait for about one moment
    goes into one closure: `wait_until(|s| s.contains("NORMAL") &&
-   s.contains("Tasks 1/10"))`. `wait_until(a)` followed by
-   `assert!(screen().b)` is a race between two instants.
+   s.contains("Tasks 1/10"))`. Assert on the screen that the wait returns:
+   `t.wait_until(a)?` followed by `assert!(t.screen().b)` is a race between
+   two instants.
 
 4. **Spawn your own binary with `termlens::bin!("myapp")`.** It expands to
    the builder chain every test otherwise repeats — `size(80, 24)`,
@@ -166,9 +167,10 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
 12. **The grid is Unicode-aware; think in cells.** A double-width character
     (CJK, most emoji) occupies two cells: the leading one `is_wide()`, the
     next `is_wide_continuation()`. `find` reports real terminal columns.
-    `contains`, `find` and the `regex` methods fold both sides to NFC
-    (a pattern too: give its flags inline, `(?i)`) and search the **visible
-    screen only** — text that scrolled off is in `full_text()` (and
+    `contains` and `find` compare whole characters, both sides folded to
+    NFC: no `e` is found in `é`, and `⚠` finds `⚠️`. The `regex` methods
+    fold too (give a pattern's flags inline, `(?i)`). All of them search the
+    **visible screen only** — text that scrolled off is in `full_text()` (and
     `locate` says which region holds a needle), and a line that wrapped is
     two rows, so a needle spanning the wrap is found by `logical_text()`,
     not by `contains`. `find_all` lists every match; a volatile cell is
@@ -361,7 +363,7 @@ fn cells_styles_and_wide_characters() -> termlens::Result<()> {
     let mut t = termlens::bin!("myapp")?;
     let s = t.snapshot_after(|s| s.contains("Ready"))?;
 
-    // Text: visible screen, NFC-folded, trailing padding never matched.
+    // Text: visible screen, whole characters, trailing padding never matched.
     assert!(s.contains("Alpha") && s.contains("Beta"), "{s}");
     assert_eq!(s.find("Ready"), Some((23, 0)), "status line sits on the last row: {s}");
 
@@ -519,10 +521,10 @@ environment variables and defaults, see
 
 | Method | Returns | Use for |
 |---|---|---|
-| `wait_until(\|s\| bool)` | `()` | a fact about the screen |
+| `wait_until(\|s\| bool)` | `Screen` | a fact about the screen; the one it holds on comes back |
 | `snapshot_after(\|s\| bool)` | `Screen` | a fact, then a settled whole-screen snapshot |
 | `wait_stable(quiet)` | `Screen` | the picture unchanged for `quiet`; bells and no-op repaints do not reset it |
-| `wait_idle(quiet)` | `()` | no *bytes* for `quiet` — a weaker, older sibling of `wait_stable` |
+| `wait_idle(quiet)` | `Screen` | no *bytes* for `quiet` — a weaker, older sibling of `wait_stable` |
 | `wait_frame(\|s\| bool)` | `Screen` | complete DEC 2026 frames only (rule 8) |
 | `resize_and_wait(cols, rows, \|s\| bool)` | `Screen` | a resize: the predicate is asked only once the app has drawn after it (a printable character, or a changed cell; a cursor hide, a mode or a query alone does not count), so on Linux and macOS the old screen at the new size cannot pass it. The first screen it holds on comes back, and the rest may still be on its way: name the text drawn last. On Windows ConPTY repaints the old screen after a resize, so there, and where the app paints on its own, name what only the new layout has |
 | `wait_exit()` | `ExitStatus` | the child's exit; `success()`, `code() -> Option<u32>`, `signal() -> Option<&str>` |
@@ -550,7 +552,7 @@ navigation and function keys: `Key::Right.ctrl()`, `Key::F(5).ctrl().shift()`
 
 | Accessor | Returns |
 |---|---|
-| `contains(&str)` / `find(&str)` / `find_all(&str)` | `bool` / `Option<(row, col)>` / `Vec<(row, col)>` — visible grid, NFC-folded |
+| `contains(&str)` / `find(&str)` / `find_all(&str)` | `bool` / `Option<(row, col)>` / `Vec<(row, col)>` — visible grid, whole characters, NFC-folded |
 | `locate(&str)` | `Option<Location>`: `Screen { row, col }` or `History { row, col }`, with `is_on_screen()`, `is_in_history()` and `col()` — and deliberately **no** `row()`: a grid row and a history row are different things, so match on the variant when the row matters |
 | `logical_text()` / `row_wrapped(row)` | wrapped rows joined back into lines / where the backend wrapped |
 | `find_by(\|&Cell\| bool)` | `Option<(row, col)>` |
@@ -589,7 +591,7 @@ directory (see §9b).
 |---|---|
 | `std::thread::sleep(Duration::from_millis(500)); let s = t.screen();` | `let s = t.snapshot_after(\|s\| s.contains("…"))?;` |
 | `t.wait_until(\|s\| s.contains("title"))?; insta::assert_snapshot!(t.screen());` | `let s = t.snapshot_after(\|s\| s.contains("…last painted…"))?; insta::assert_snapshot!(s);` |
-| `t.wait_until(a)?; assert!(t.screen().b);` | `t.wait_until(\|s\| a(s) && b(s))?;` |
+| `t.wait_until(a)?; assert!(t.screen().b);` | `let s = t.wait_until(a)?; assert!(s.b);`, and where the app draws `b` after `a`: `t.wait_until(\|s\| a(s) && b(s))?;` |
 | `.size(0, 0)` / `.size(1, 1)` | leave the 80x24 default, or `.size(cols, rows)` with both in 2..=1000 |
 | `Terminal::builder().spawn("myapp")` | `termlens::bin!("myapp")?` — a name on `PATH` is not your binary, and under `env_clear` there is no `PATH` |
 | `t.click(row, col)` / passing `s.find("x")` coordinates to `t.drag(b, …)` unchanged | `t.click(col, row)`; destructure the `find` result and pass each coordinate in column-first order |

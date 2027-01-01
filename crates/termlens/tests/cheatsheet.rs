@@ -590,7 +590,7 @@ fn cheatsheet_limits_and_defaults_table() -> termlens::Result<()> {
             Terminal::builder()
                 .size(cols, rows)
                 .spawn(util::fixture_bin("emit")),
-            Err(Error::Size(_))
+            Err(Error::Size { .. })
         ));
     }
     for (cols, rows) in [(2, 2), (1000, 2), (2, 1000)] {
