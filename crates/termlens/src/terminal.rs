@@ -433,10 +433,10 @@ trait PtyInput: Write {
         Room::Unknown
     }
 
-    /// How much input a read would find, up to [`UNREAD_COUNT_CAP`], or 0
-    /// where that is not asked.
-    fn unread(&mut self) -> usize {
-        0
+    /// How much input a read would find, up to [`UNREAD_COUNT_CAP`], or
+    /// `None` where nobody says.
+    fn unread(&mut self) -> Option<usize> {
+        None
     }
 }
 
@@ -493,11 +493,9 @@ impl PtyInput for PtyWriter {
     }
 
     #[cfg(target_os = "linux")]
-    fn unread(&mut self) -> usize {
-        match &self.ask {
-            Some((_, Some(slave))) => unread_on(slave).unwrap_or(0),
-            _ => 0,
-        }
+    fn unread(&mut self) -> Option<usize> {
+        let (_, slave) = self.ask.as_ref()?;
+        unread_on(slave.as_deref()?)
     }
 }
 
@@ -4205,7 +4203,7 @@ fn wait_for_room(
         // well: one can take that long on a machine too busy to run this
         // thread.
         if full.is_none()
-            && ((pty.unread() >= UNREAD_COUNT_CAP && pty.room(Duration::ZERO) == Room::Full)
+            && ((pty.unread() >= Some(UNREAD_COUNT_CAP) && pty.room(Duration::ZERO) == Room::Full)
                 || (looks > 4 && began.elapsed() >= HELD_UP))
         {
             *full = Some(began);
@@ -4239,7 +4237,7 @@ fn write_burst(
     // reads: Linux takes one in past its limit, and then nothing until as
     // much has been read. Half of what a read can find is enough to tell: a
     // full queue shows less than all of it for a moment after each read.
-    let crowded = burst.bytes.len() > WRITE_CHUNK && pty.unread() >= UNREAD_COUNT_CAP / 2;
+    let crowded = burst.bytes.len() > WRITE_CHUNK && pty.unread() >= Some(UNREAD_COUNT_CAP / 2);
     let mut sizes = if crowded { &[] } else { OPENING }.iter();
     while start < burst.bytes.len() {
         let began = Instant::now();
@@ -4292,8 +4290,8 @@ fn write_burst(
     Ok(())
 }
 
-/// How long what comes next waits behind an Esc that the test has typed, at
-/// most.
+/// How long what comes next waits behind an Esc that the test has typed,
+/// where nobody says whether the program has read it.
 ///
 /// Whoever reads the two in one go sees no Escape key, or not the one behind
 /// it. An Esc and a letter are Alt with that letter. Of an Esc and a key with
@@ -4305,17 +4303,32 @@ fn write_burst(
 ///
 /// A person leaves more time between two keys. Alt with a key is one input
 /// ([`Key::Alt`]), so two inputs never have to be one. A program that itself
-/// waits for more after an Esc, as Node.js does for 500 ms, needs a longer
-/// pause: [`Terminal::send_after`].
+/// waits for more after an Esc, as vim does for 100 ms and Node.js for 500,
+/// needs a longer pause: [`Terminal::send_after`].
 const ESC_ALONE: Duration = Duration::from_millis(50);
 
-/// Wait until an Esc that went out at `since` has been read, which only
-/// Linux tells, or until [`ESC_ALONE`] has passed. Most are read at once:
-/// on Linux half of what follows waits less than 20 µs.
+/// The same for an Esc that is still unread, as only Linux says. The program
+/// is at work on the key before it, or has no turn on a busy machine: with 50
+/// ms, one that needs 60 for a key read each Esc together with what came next.
+///
+/// Less than a send waits at the least, which is twice [`ACK_FLOOR`]. So one
+/// behind an Esc that nobody reads does not fail for it.
+const ESC_UNREAD: Duration = Duration::from_millis(150);
+
+/// Wait until an Esc that went out at `since` has been read, or until the
+/// time for it has passed. Most are read at once: on Linux half of what
+/// follows waits less than 20 µs.
 fn leave_the_esc_alone(pty: &mut dyn PtyInput, since: Instant, closing: &AtomicBool) {
     while !closing.load(Ordering::Relaxed) {
-        let left = ESC_ALONE.saturating_sub(since.elapsed());
-        if left.is_zero() || (cfg!(target_os = "linux") && pty.unread() == 0) {
+        let limit = match pty.unread() {
+            // Asked twice. Behind more than 4,095 bytes Linux has the Esc in a
+            // second queue for a moment, where a read does not find it yet.
+            Some(0) if pty.unread() == Some(0) => break,
+            Some(_) => ESC_UNREAD,
+            None => ESC_ALONE,
+        };
+        let left = limit.saturating_sub(since.elapsed());
+        if left.is_zero() {
             break;
         }
         thread::sleep(left.min(FIRST_LOOK));
@@ -5477,13 +5490,21 @@ impl Terminal {
     /// # }
     /// ```
     ///
-    /// On the wire, Esc followed at once by `j` is the same as Alt+j. Most programs need no
-    /// pause there, because termlens lets them [read the Esc first](crate::Key::Esc). But one made
-    /// with Node.js waits half a second after an Esc, and takes what comes by then for Alt with
-    /// that key.
+    /// On the wire, Esc followed at once by `j` is the same as Alt+j. A program made with crossterm,
+    /// which `ratatui` uses, needs no pause there: termlens lets it
+    /// [read the Esc first](crate::Key::Esc). But some programs themselves wait for more after an
+    /// Esc, and take what comes by then for one key with it:
     ///
-    /// It is a real pause, which the time limit does not cover. And it is a guess: a
-    /// program that is slow to read may still see both keys together.
+    /// | Program | How long it waits |
+    /// |---|---|
+    /// | Neovim, or made with Bubble Tea 2 | 50 ms |
+    /// | vim, or made with Textual | 100 ms |
+    /// | made with Node.js | half a second |
+    /// | vim without its `defaults.vim` | a second |
+    /// | made with `prompt_toolkit` | up to one and a half |
+    ///
+    /// The pause is a real one, which the time limit does not cover. And it is a guess: on a busy
+    /// machine a program can wait for longer.
     ///
     /// # Errors
     ///
@@ -10541,8 +10562,8 @@ mod tests {
         }
 
         impl PtyInput for Behind {
-            fn unread(&mut self) -> usize {
-                self.unread
+            fn unread(&mut self) -> Option<usize> {
+                Some(self.unread)
             }
         }
 
@@ -10928,12 +10949,14 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::mpsc;
 
-        use super::{writer_loop, InputFlow, PtyInput, WriteRequest, ESC_ALONE};
+        use super::{writer_loop, InputFlow, PtyInput, WriteRequest, ESC_ALONE, ESC_UNREAD};
 
-        /// Whoever reads the input finds an Esc after so many looks, or
-        /// has closed the terminal.
+        /// How much is unread at the first look, the second, and so on.
+        type Unread = fn(usize) -> Option<usize>;
+
+        /// Whoever reads the input, or `None` who has closed the terminal.
         struct Reader {
-            looks: Option<usize>,
+            unread: Option<Unread>,
             asked: usize,
             writes: Vec<(Instant, Vec<u8>)>,
             /// Typed once the first piece is out.
@@ -10942,7 +10965,7 @@ mod tests {
 
         impl io::Write for Reader {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.looks.ok_or(io::ErrorKind::BrokenPipe)?;
+                self.unread.ok_or(io::ErrorKind::BrokenPipe)?;
                 self.writes.push((Instant::now(), bytes.to_vec()));
                 if let Some((tx, request)) = self.later.take() {
                     tx.send(request).expect("the writer takes more");
@@ -10956,9 +10979,9 @@ mod tests {
         }
 
         impl PtyInput for Reader {
-            fn unread(&mut self) -> usize {
+            fn unread(&mut self) -> Option<usize> {
                 self.asked += 1;
-                usize::from(self.looks.is_some_and(|looks| self.asked < looks))
+                self.unread?(self.asked)
             }
         }
 
@@ -10975,7 +10998,7 @@ mod tests {
             ..typed(b"\x1b[1;1R")
         };
         // Write what is queued, and see what went out, and how far apart.
-        let write_then = |looks, queued: Vec<WriteRequest>, later: Option<WriteRequest>| {
+        let write_then = |unread, queued: Vec<WriteRequest>, later: Option<WriteRequest>| {
             let (tx, rx) = mpsc::channel();
             let pending = AtomicUsize::new(queued.iter().map(|request| request.replies).sum());
             let bytes = AtomicUsize::new(queued.iter().map(|request| request.reply_bytes).sum());
@@ -10983,7 +11006,7 @@ mod tests {
                 tx.send(request).unwrap();
             }
             let mut reader = Reader {
-                looks,
+                unread,
                 asked: 0,
                 writes: Vec::new(),
                 later: later.map(|request| (tx, request)),
@@ -10996,20 +11019,26 @@ mod tests {
             let writes = reader.writes.into_iter().map(|(_, bytes)| bytes);
             (writes.collect::<Vec<_>>(), gaps, reader.asked)
         };
-        let write = |looks, queued| write_then(looks, queued, None);
-        const NEVER: Option<usize> = Some(usize::MAX);
+        let write = |unread, queued| write_then(unread, queued, None);
+        const NEVER: Option<Unread> = Some(|_| Some(1));
+        const NOBODY_KNOWS: Option<Unread> = Some(|_| None);
 
         // Nobody reads the Esc, or nobody knows.
-        let queued = vec![typed(b"a"), typed(b"\x1b"), answer(), typed(b"b")];
-        let (writes, gaps, _) = write(NEVER, queued);
-        assert_eq!(writes, [&b"a\x1b"[..], b"\x1b[1;1Rb"]);
-        assert!(gaps[0] >= ESC_ALONE, "{gaps:?}");
+        for (unread, least) in [(NEVER, ESC_UNREAD), (NOBODY_KNOWS, ESC_ALONE)] {
+            let queued = vec![typed(b"a"), typed(b"\x1b"), answer(), typed(b"b")];
+            let (writes, gaps, _) = write(unread, queued);
+            assert_eq!(writes, [&b"a\x1b"[..], b"\x1b[1;1Rb"]);
+            assert!(gaps[0] >= least, "{gaps:?}");
+        }
 
-        // It is read at the third look.
-        if cfg!(target_os = "linux") {
-            let (writes, _, asked) = write(Some(3), vec![typed(b"\x1b"), answer(), answer()]);
+        // It is read at the third look, or at the fourth: what the second one
+        // says alone is not believed. Two looks in a row have to say it.
+        const THIRD: Option<Unread> = Some(|look| Some(usize::from(look < 3)));
+        const FOURTH: Option<Unread> = Some(|look| Some([1, 0, 1, 0, 0][look - 1]));
+        for (unread, looks) in [(THIRD, 4), (FOURTH, 5)] {
+            let (writes, _, asked) = write(unread, vec![typed(b"\x1b"), answer(), answer()]);
             assert_eq!(writes, [&b"\x1b"[..], b"\x1b[1;1R\x1b[1;1R"]);
-            assert_eq!(asked, 3);
+            assert_eq!(asked, looks);
         }
 
         // A key and a second Esc wait as an answer does, and what was typed
@@ -11017,10 +11046,10 @@ mod tests {
         let keys = vec![typed(b"\x1b"), typed(b"j"), typed(b"k"), typed(b"\x1b")];
         let (writes, gaps, _) = write(NEVER, keys);
         assert_eq!(writes, [&b"\x1b"[..], b"jk\x1b"]);
-        assert!(gaps[0] >= ESC_ALONE, "{gaps:?}");
+        assert!(gaps[0] >= ESC_UNREAD, "{gaps:?}");
         let (writes, gaps, _) = write(NEVER, vec![typed(b"\x1b"), typed(b"\x1b")]);
         assert_eq!(writes, [b"\x1b", b"\x1b"]);
-        assert!(gaps[0] >= ESC_ALONE, "{gaps:?}");
+        assert!(gaps[0] >= ESC_UNREAD, "{gaps:?}");
 
         // None of these has an Esc before it: an answer, a paste, and Alt
         // with a key, which is one input.

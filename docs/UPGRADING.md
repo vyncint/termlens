@@ -64,7 +64,9 @@ shows, then those that only a run shows.
 | `s.unsupported()` lists `^[[?3;4l`, `^[[>4;0m`, `^[[<1u`, `^[]104` or another sequence that only switches off what was never on, or a control character that does nothing, such as `^@` | They are not on the list. |
 | a test looks for `waiting for the screen predicate to hold` in the text of an error | Look for the beginning, `timed out after` or `terminal closed (EOF)`, which stays. |
 | a test looks for `already exited` or `the child is gone` there | Look for `has ended`: `the program has ended: exit code 0`. |
+| a test sends another key right behind an `Esc` that ends the program | That key can be an error, `the program has ended`. Take it out, and wait for the end: `t.wait_exit()?`. |
 | a screen saved as SVG or HTML | Its rows are lower, 16 px in an SVG where they were 18, so that the sides of a box have no gaps. Accept the new one. |
+| a snapshot of the `{:?}` of a `Screen`, as `insta::assert_debug_snapshot!` takes it | The colours and styles of the screen are listed below its text. Look at the difference, then accept the new one. |
 | a snapshot with styles, of a program that writes bold and dim at once, or a double or curly underline | The text is both bold and dim, and it is underlined. Look at the difference, then accept the new one. |
 | the same, of a program that draws in colour, such as over half of a wide character, or past the end of the last row | Blank cells have the colours of xterm in more places. Look at the difference, then accept the new one. |
 | `s.logical_text()` cuts a wrapped line in two after a resize, or before a wide character | It stays one line. What a narrower window has cut off is missing in it. |
@@ -87,9 +89,10 @@ let screen = t.wait_until(|s| s.contains("Saved"))?;
 assert!(!screen.contains("modified"));
 ```
 
-A key right after `Esc` needs no pause any more, because termlens lets the program
-read the `Esc` first. So a `sleep` or a `send_after` there can go. Keep it for a
-program that itself waits for more, as one made with Node.js does for half a second.
+A key right after `Esc` needs no pause any more in a program made with crossterm, such
+as one with `ratatui`, because termlens lets the program read the `Esc` first. Keep the
+pause for a program that itself waits for more after one: vim, Neovim, and those made
+with Textual, Bubble Tea or Node.js. `send_after` says for how long.
 
 ## From 0.10 to 0.11
 

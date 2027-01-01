@@ -101,7 +101,7 @@ enough that the program pauses after drawing it, even for a millisecond.
 
 1. **Never sleep.** A sleep is too short on a busy machine and too long
    everywhere else. Every wait above returns as soon as it can. A key right
-   after `Esc` needs no pause either.
+   after `Esc` needs none either, except in vim and a few others: `send_after`.
 2. **Look at the screen that the wait returns.** `t.screen()` after a wait is
    another moment. Does the program draw the second thing later than the
    first? Then ask for both in one wait:

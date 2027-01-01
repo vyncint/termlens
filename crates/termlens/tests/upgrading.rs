@@ -340,14 +340,36 @@ fn what_a_run_shows() -> termlens::Result<()> {
     says_so(t.signal(termlens::Signal::Term).unwrap_err());
 
     page.row(&[
+        "a test sends another key right behind an `Esc` that ends the program",
+        "That key can be an error, `the program has ended`. Take it out, and wait for the end: \
+         `t.wait_exit()?`.",
+    ]);
+    let mut t = Terminal::builder()
+        .timeout(Duration::from_secs(30))
+        .spawn(common::fixture_bin("form-echo"))?;
+    t.wait_until(|s| s.contains("form-echo ready"))?;
+    t.send(Key::Esc)?;
+    assert!(t.wait_exit()?.success());
+    says_so(t.send(Key::Enter).unwrap_err());
+
+    page.row(&[
         "a screen saved as SVG or HTML",
         "Its rows are lower, 16 px in an SVG where they were 18, so that the sides of a box have \
          no gaps. Accept the new one.",
     ]);
-    let s = t.screen();
+    let s = emit(&["bye"])?.screen();
     let height = format!("height=\"{}\"", 16 * s.rows());
     assert!(s.to_svg().contains(&height), "{}", s.to_svg());
     assert!(s.to_html().contains("line-height:1.14;"), "{}", s.to_html());
+
+    page.row(&[
+        "a snapshot of the `{:?}` of a `Screen`, as `insta::assert_debug_snapshot!` takes it",
+        "The colours and styles of the screen are listed below its text. Look at the difference, \
+         then accept the new one.",
+    ]);
+    let red = "size: 8x1  cursor: 0,0\nred\n\nstyles:\n0: 0-2 fg=1";
+    let s = Screen::parse(&format!("{red}\n"))?;
+    assert_eq!(format!("{s:?}"), format!("Screen(\n{red}\n)"));
 
     page.row(&[
         "a snapshot with styles, of a program that writes bold and dim at once, or a double or \
