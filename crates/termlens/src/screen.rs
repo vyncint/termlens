@@ -1910,6 +1910,8 @@ impl Screen {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     #[doc(alias("fullscreen", "full screen", "smcup", "1049"))]
     #[must_use]
     pub fn alternate_screen(&self) -> bool {
@@ -1994,6 +1996,8 @@ impl Screen {
     /// [an example](Self::alternate_screen) of a check that a mode is off at the end.
     ///
     /// This is a mode of the terminal, and not the one of an editor such as vim.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
     #[doc(alias = "IRM")]
     #[must_use]
     pub fn insert_mode(&self) -> bool {
@@ -2019,6 +2023,8 @@ impl Screen {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
     #[doc(alias("autowrap", "DECAWM", "long line", "overflow"))]
     #[must_use]
     pub fn line_wrap(&self) -> bool {

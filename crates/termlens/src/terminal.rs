@@ -3479,8 +3479,6 @@ impl TerminalBuilder {
     /// `CSI 16 t` get no answer, and the system reports zero pixels. That is also what
     /// many real terminals do. A [`resize`](Terminal::resize) changes the size of the
     /// window in pixels, and not that of a cell.
-    ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
     #[doc(alias = "pixels")]
     #[must_use]
     pub fn cell_size(mut self, width: u16, height: u16) -> Self {
@@ -5492,7 +5490,7 @@ impl Terminal {
     ///
     /// Some programs then stop an animation or draw in grey.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
@@ -5508,7 +5506,7 @@ impl Terminal {
     /// Tells the program that its window is active again. [`focus_out`](Self::focus_out)
     /// has [an example](Self::focus_out) with both.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///

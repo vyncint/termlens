@@ -5345,6 +5345,10 @@ mod tests {
         // a letter too.
         assert_eq!(drawn(b"\x1b*0\x1bc\x1bNl"), "l");
         assert_eq!(drawn(b"\x1b+0\x1bO\x1bc\x1b+0l"), "l");
+        // And so are G3, and G1, which SO switches to. SO itself ends too.
+        assert_eq!(drawn(b"\x1b+0\x1bc\x1bOl"), "l");
+        assert_eq!(drawn(b"\x1b)0\x1bc\x0eq"), "q");
+        assert_eq!(drawn(b"\x1b)0\x0e\x1bc\x1b)0q"), "q");
     }
 
     /// Only a byte in ground state is a character: the same bytes inside an
