@@ -26,8 +26,28 @@ jobs:
         with:
           toolchain: stable
       - name: Install xterm
-        run: sudo apt-get install -y --no-install-recommends xterm xvfb xauth xfonts-base
-      - name: The whole check
+        run: sudo apt-get install -y --no-install-recommends xterm xvfb xauth xfonts-base strace
+      - name: Where the time goes
         run: |
-          time cargo build --locked -p xterm-compare
-          time timeout 900 tools/xterm-compare/run.sh --seed 1 --seeds 3 --streams 5000 --at-most 400
+          cargo build --locked -p xterm-compare
+          (
+            for i in $(seq 1 27); do
+              sleep 15
+              echo "--- sample $i: $(cat /proc/loadavg)"
+              top -b -n 1 -w 180 -c | sed -n '7,17p'
+              free -m | sed -n 2p
+              echo "processes: $(ps -e -o comm= | sort | uniq -c | sort -rn | head -5 | tr '\n' ' ')"
+              if [ $((i % 4)) -eq 0 ]; then
+                for pid in $(ps -C xterm -o pid= --sort=-time | head -2) $(pidof Xvfb); do
+                  echo "--- calls of $pid: $(tr '\0' ' ' < "/proc/$pid/cmdline" | cut -c1-60)"
+                  sudo timeout 2 strace -f -c -p "$pid" 2>&1 | head -12 || true
+                done
+              fi
+            done
+          ) > samples.txt 2>&1 &
+          sampler=$!
+          timeout 420 tools/xterm-compare/run.sh --seed 1 --seeds 1 --streams 4400 --at-most 400 > out.txt 2>&1 || true
+          kill "$sampler" || true
+          cat samples.txt
+          echo "=== the tool"
+          cat out.txt
