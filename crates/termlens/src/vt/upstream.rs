@@ -270,6 +270,13 @@ impl Pair {
             Some(b'a' | b'e') if plain_csi => return None,
             // Insert mode, which the crate does not have.
             Some(b'h') if plain_csi => piece.extend(b"\x1b[4l"),
+            // Swapped colours, whose end is a visual bell here.
+            Some(b'h') if piece.starts_with(b"\x1b[?") => {
+                let mut modes = piece[3..piece.len() - 1].split(|&b| b == b';');
+                if modes.any(|mode| mode == b"5") {
+                    return None;
+                }
+            }
             _ => {}
         }
         Some(piece)
@@ -584,6 +591,8 @@ fn the_copy_differs_where_it_means_to() {
         let seen = handed_over(format!("\x1b[?{mode}").as_bytes());
         assert_eq!(seen, (0, 1), "mode {mode}");
     }
+    // The end of swapped colours is a visual bell here.
+    assert_eq!(handed_over(b"\x1b[?5h\x1b[?5l"), (1, 2));
     // The cursor moves from where it is, and the screen is filled, here.
     for sequence in ["[2a", "[2e", "#8"] {
         let seen = handed_over(format!("\x1b{sequence}").as_bytes());

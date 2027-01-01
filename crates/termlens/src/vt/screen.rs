@@ -7,6 +7,8 @@ const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
 /// Line wrap is switched off. A terminal begins with it on.
 const MODE_NO_LINE_WRAP: u8 = 0b0010_0000;
+/// The whole screen is asked for in swapped colours. No cell shows it.
+const MODE_SWAPPED_COLORS: u8 = 0b0100_0000;
 
 /// Represents the overall terminal state.
 #[derive(Clone, Debug)]
@@ -702,6 +704,11 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             let screen = &mut self.screen;
             match param {
                 [1] => screen.set_mode(MODE_APPLICATION_CURSOR),
+                // Kept for its end alone, in `decrst`.
+                [5] => {
+                    screen.set_mode(MODE_SWAPPED_COLORS);
+                    unhandled(self);
+                }
                 [6] => screen.grid_mut().set_origin_mode(true),
                 // A wrap that is still to come stays so, here and in
                 // `decrst`: xterm switches its flag alone (charproc.c 7598).
@@ -739,6 +746,13 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             let screen = &mut self.screen;
             match param {
                 [1] => screen.clear_mode(MODE_APPLICATION_CURSOR),
+                // Colours that were swapped and are so no longer are a flash.
+                // The terminal description of xterm has both for `flash`, and
+                // ncurses and `tput` send them with a short pause between.
+                [5] if screen.mode(MODE_SWAPPED_COLORS) => {
+                    screen.clear_mode(MODE_SWAPPED_COLORS);
+                    self.callbacks.visual_bell(&mut self.screen);
+                }
                 [6] => screen.grid_mut().set_origin_mode(false),
                 [7] => screen.set_mode(MODE_NO_LINE_WRAP),
                 [25] => screen.set_mode(MODE_HIDE_CURSOR),

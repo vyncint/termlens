@@ -27,6 +27,8 @@ section 4 says why termlens carries a copy.
 - Line wrap can be switched off (`CSI ? 7 l`). A character that comes when the
   row is full then takes the place of the last one there. The crate has no such
   mode and hands the sequence to `unhandled_csi`.
+- The end of swapped colours (`CSI ? 5 l` after `CSI ? 5 h`) is a visual bell. For
+  the crate that is `ESC g` alone.
 - `HPR` (`CSI a`), `VPR` (`CSI e`) and `DECALN` (`ESC # 8`) are carried out. The
   crate has none of them.
 - A colour that is cut short or malformed (`CSI 48 m`) is handed to

@@ -390,6 +390,10 @@ error of `spawn`. Before, a test could pass with it.
   `Screen::unsupported()` listed these, and nothing else was left of them. Which
   kind of line it is, is not kept. A snapshot with styles can change: look at the
   difference, then accept the new one. (#997)
+- `Screen::visual_bells()` counts a flash that `flash()` of ncurses or
+  `tput flash` makes. With `TERM=xterm-256color`, which termlens sets, they swap
+  the colours of the whole screen and, after a short pause, swap them back
+  (`CSI ? 5 h`, `CSI ? 5 l`). Only `ESC g` was counted, which they send for tmux.
 - Three sequences that `Screen::unsupported()` listed are carried out as in
   xterm: `CSI a` and `CSI e` move the cursor to the right and down from where it
   is, and `ESC # 8` fills the screen with an `E` in every cell.

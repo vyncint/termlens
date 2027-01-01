@@ -259,6 +259,41 @@ fn every_kind_of_underline_is_one() {
     }
 }
 
+/// A flash is a visual bell. For xterm and many others, `flash()` of ncurses
+/// and `tput flash` swap the colours of the whole screen for a moment, and for
+/// screen and tmux they send `ESC g`. No cell shows swapped colours, so that
+/// they were asked for stays in the list.
+#[test]
+fn a_flash_is_a_visual_bell() {
+    for (stream, flashes) in [
+        ("\x1bg", 1),
+        ("\x1b[?5h\x1b[?5l", 1),
+        ("\x1b[?5htext\x1b[2J\x1b[?5l", 1),
+        ("\x1b[?5h\x1b[?5l\x1b[?5h\x1b[?5l", 2),
+        ("\x1b[?25;5h\x1b[?5;25l", 1),
+        // They are swapped or not, and cannot be so twice.
+        ("\x1b[?5h\x1b[?5h\x1b[?5l", 1),
+        ("\x1b[?5h\x1b[?5l\x1b[?5l", 1),
+        // Swapped for good, or never, is no flash.
+        ("\x1b[?5h", 0),
+        ("\x1b[?5l", 0),
+        ("\x1b[?5:1h\x1b[?5l", 0),
+        ("\x1b[?5h\x1b[?5:1l", 0),
+        // A reset ends them, and a soft one does not, as in xterm.
+        ("\x1b[?5h\x1bc\x1b[?5l", 0),
+        ("\x1b[?5h\x1b[!p\x1b[?5l", 1),
+    ] {
+        let bytes = stream.as_bytes();
+        for cut in 0..bytes.len() {
+            let s = after(10, 2, &[&bytes[..cut], &bytes[cut..]]);
+            let bells = (s.visual_bells(), s.bells());
+            assert_eq!(bells, (flashes, 0), "{stream:?}, cut at {cut}");
+        }
+    }
+    let s = screen(10, 2, "\x1b[?5h\x1b[?5l");
+    assert_eq!(s.unsupported(), ["^[[?5h"]);
+}
+
 /// `CSI a` moves the cursor to the right from where it is, and `CSI e` down.
 /// Nothing scrolls, and the margins stop them in origin mode alone, as in
 /// xterm (`CASE_HPR` and `CASE_VPR`, charproc.c 3958-3975).

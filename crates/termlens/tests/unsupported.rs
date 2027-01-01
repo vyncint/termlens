@@ -220,20 +220,23 @@ fn the_overflow_counts_distinct_shapes() -> termlens::Result<()> {
     Ok(())
 }
 
-/// A visual bell is a different event from an audible one, and a request to
-/// resize the window is recorded rather than honoured.
+/// A visual bell is a different event from an audible one, whether it is one
+/// sequence or, as from `tput flash` for xterm, colours that are swapped for a
+/// moment. A request to resize the window is recorded rather than honoured.
 #[test]
 #[cfg_attr(
     windows,
     ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn a_visual_bell_and_a_resize_request_are_observable() -> termlens::Result<()> {
-    let mut t = emit(&["--esc", "g", "--csi", "8;10;60t", "DONE", "--wait"])?;
+    let flashes = ["--esc", "g", "--csi", "?5h", "--csi", "?5l"];
+    let request = ["--csi", "8;10;60t", "DONE", "--wait"];
+    let mut t = emit(&[&flashes[..], &request].concat())?;
     t.wait_until(|s| s.contains("DONE"))?;
     let s = t.screen();
-    assert_eq!(s.visual_bells(), 1, "{s}");
+    assert_eq!(s.visual_bells(), 2, "{s}");
     assert_eq!(s.bells(), 0, "a flash is not a beep: {s}");
-    assert_eq!(shapes(&t), ["^[[8;10;60t"]);
+    assert_eq!(shapes(&t), ["^[[?5h", "^[[8;10;60t"]);
     assert_eq!(s.size(), (40, 4), "the grid is the test's to size: {s}");
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());

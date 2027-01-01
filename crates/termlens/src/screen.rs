@@ -1392,9 +1392,16 @@ impl Screen {
         }
     }
 
-    /// Visual bells (`ESC g`) the application requested — a flash rather
-    /// than a beep, and a different event from [`bells`](Self::bells), so an
-    /// application that flashes on an invalid key is assertable as such.
+    /// How often the application made the screen flash, which is a different
+    /// event from a beep ([`bells`](Self::bells)). An application that flashes
+    /// on an invalid key can be tested for it.
+    ///
+    /// Two ways to flash are counted, those of `flash()` in ncurses and of
+    /// `tput flash`. For xterm they swap the colours of the whole screen and,
+    /// after a short pause, swap them back (`CSI ? 5 h`, `CSI ? 5 l`). For tmux
+    /// they send `ESC g`. The first counts when the colours are back, however
+    /// long that took. No cell shows them swapped, so
+    /// [`unsupported`](Self::unsupported) lists the `CSI ? 5 h`.
     #[must_use]
     pub fn visual_bells(&self) -> u64 {
         self.state.visual_bells
