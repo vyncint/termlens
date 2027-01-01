@@ -19,10 +19,10 @@ application's own texts where the comments say so.
 termlens spawns your **real binary** in a **real pseudo-terminal**, drains
 its output on a reader thread through a VT emulator into an in-memory
 **screen grid**, and lets a test wait on and assert against that grid —
-Playwright for the terminal. Linux and macOS in full; on Windows (ConPTY)
-screen assertions work and frame assertions do not — `wait_frame`,
-`record`, graphics and mouse modes are Unix-only there, and a test that
-needs one is `#[cfg_attr(windows, ignore = "…")]` with the reason.
+Playwright for the terminal. Linux and macOS in full. On Windows it depends
+on the console that stands between the app and termlens: the one Windows
+ships with shows screens, and Microsoft's newer one shows frames, graphics
+and mouse modes too (rule on Windows in §4).
 
 **The API is stable.** 0.11.0 is the stability candidate: the documented
 public API in every feature configuration, the snapshot text format, the
@@ -209,10 +209,14 @@ the project's own code stays unoptimized.
   to `Terminal::builder().spawn(path)` instead.
 - The binary is built by `cargo test` before the tests run. Tests run in
   parallel by default; each spawns its own PTY, which is fine.
-- The crate builds and runs on Windows over ConPTY. Do not gate whole files
-  with `#![cfg(unix)]`; mark the individual tests the platform cannot
-  honour — frames, graphics, mouse modes, signals — with
-  `#[cfg_attr(windows, ignore = "…")]` naming the reason.
+- The crate builds and runs on Windows. Do not gate whole files with
+  `#![cfg(unix)]`. Tests of `wait_frame`, `record`, graphics, mouse modes or
+  the answers to an app's queries need Microsoft's newer console there. In CI
+  put this line before the tests; it does nothing on Linux and macOS:
+  `- uses: vyncint/termlens/.github/actions/conpty@v0.12.0`.
+  Where that console is missing such a test fails by a timeout, so without
+  the line mark it `#[cfg_attr(windows, ignore = "…")]` with the reason.
+  `Terminal::signal` works on neither console.
 
 ## 5. Recipes
 
@@ -329,7 +333,7 @@ fn honours_no_color_at_a_custom_size() -> termlens::Result<()> {
     // One fact about the new layout. The predicate is asked only once the
     // app has drawn after the resize, so the old screen cannot pass it, and
     // the first screen it holds on comes back: name the text drawn last, or
-    // the rest may still be missing. On Windows ConPTY repaints the old
+    // the rest may still be missing. Windows' own console repaints the old
     // screen after a resize, so there name something only the new layout has.
     let narrow = t.resize_and_wait(60, 30, |s| s.contains("Ready"))?;
     assert_eq!(narrow.size(), (60, 30), "{narrow}");
@@ -524,7 +528,7 @@ environment variables and defaults, see
 | `wait_stable(quiet)` | `Screen` | the picture unchanged for `quiet`; bells and no-op repaints do not reset it |
 | `wait_idle(quiet)` | `()` | no *bytes* for `quiet` — a weaker, older sibling of `wait_stable` |
 | `wait_frame(\|s\| bool)` | `Screen` | complete DEC 2026 frames only (rule 8) |
-| `resize_and_wait(cols, rows, \|s\| bool)` | `Screen` | a resize: the predicate is asked only once the app has drawn after it (a printable character, or a changed cell; a cursor hide, a mode or a query alone does not count), so on Linux and macOS the old screen at the new size cannot pass it. The first screen it holds on comes back, and the rest may still be on its way: name the text drawn last. On Windows ConPTY repaints the old screen after a resize, so there, and where the app paints on its own, name what only the new layout has |
+| `resize_and_wait(cols, rows, \|s\| bool)` | `Screen` | a resize: the predicate is asked only once the app has drawn after it (a printable character, or a changed cell; a cursor hide, a mode or a query alone does not count), so the old screen at the new size cannot pass it. The first screen it holds on comes back, and the rest may still be on its way: name the text drawn last. Windows' own console repaints the old screen after a resize, so there, and where the app paints on its own, name what only the new layout has |
 | `wait_exit()` | `ExitStatus` | the child's exit; `success()`, `code() -> Option<u32>`, `signal() -> Option<&str>` |
 | `wait_until_matches(&Regex)` | `Screen` | feature `regex`: a pattern over a row of the screen — the expect-style wait, on the grid |
 | `record()` … `.stop()` | `Recording` | every complete DEC 2026 frame with its time; `frames()`, `duration()` (to the last frame), `write_asciicast(path)` for a file `asciinema` plays — its header carries when recording began, what was recorded and the child's `TERM` |
@@ -597,7 +601,7 @@ directory (see §9b).
 | `t.wait_frame(…)` against a ratatui app | `t.snapshot_after(…)` unless the app emits synchronized updates |
 | `t.click(3, 4)?` as the first thing after spawn | `t.wait_until(\|s\| s.mouse_mode() != MouseMode::None)?;` first |
 | `t.send(Key::Enter)?` as the first thing after spawn | `t.wait_until(\|s\| s.contains("> Alpha"))?;` first — until the app has set raw mode, Enter arrives as Ctrl+J, Backspace is lost and Ctrl+C kills it (Linux, macOS) |
-| `t.resize(100, 30)?; t.wait_until(\|s\| s.contains("Ready"))?;` | `t.resize_and_wait(100, 30, \|s\| s.contains("Ready"))?;` — the plain wait passes on the old screen, which has the new size at once, and this one waits for the app to draw again; on Windows name what only the new layout has, since ConPTY repaints the old screen after a resize |
+| `t.resize(100, 30)?; t.wait_until(\|s\| s.contains("Ready"))?;` | `t.resize_and_wait(100, 30, \|s\| s.contains("Ready"))?;` — the plain wait passes on the old screen, which has the new size at once, and this one waits for the app to draw again; on Windows name what only the new layout has, since Windows' own console repaints the old screen after a resize |
 | `t.resize(100, 30)?` right after the first screen | a key with a visible effect first: `t.send(Key::Char('j'))?; t.wait_until(\|s\| s.contains("> Beta"))?;` — an app that does not look for events yet never hears of the resize |
 | `let s = t.resize_and_wait(100, 30, \|s\| s.contains("100x30"))?; insta::assert_snapshot!(s);` | `t.resize(100, 30)?; termlens::assert_screen_snapshot!(t, after = \|s\| s.contains("100x30"));` — the first screen with the new size can be half drawn |
 | `.timeout(Duration::from_secs(60))` to stop a flake | find the race (rules 2 and 3); use `_for` on the one slow step |

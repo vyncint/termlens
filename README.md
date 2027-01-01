@@ -541,18 +541,35 @@ the bug is in the terminal layer — the layer nothing else tests.
 
 ## Platform support
 
-| | Linux | macOS | Windows (ConPTY) |
-| --- | :-: | :-: | :-: |
-| Screen assertions — grid, styles, cursor, modes, title, links, resize, typed input, `wait_until` / `wait_stable` / `snapshot_after`, `bin!` | ✔ | ✔ | ✔ |
-| Frame assertions — `wait_frame`, `frame_timings`, `record` | ✔ | ✔ | — |
-| Graphics, mouse modes, focus events, `Terminal::signal`, the responder's outbound claims | ✔ | ✔ | — |
+On Windows a console stands between your application and termlens, and there
+are two. The one that ships with Windows draws the application's output itself
+and passes only its drawing on. Microsoft's newer one, a separate download,
+passes the output on as the application wrote it.
 
-ConPTY renders the child's output into a screen of its own and re-emits
-that, so what termlens claims on Windows is what survives the re-render.
-The whole suite runs on `windows-latest` as a required check; each test the
-platform cannot honour is `#[cfg_attr(windows, ignore = "…")]` with the
-reason. The measurement is `tests/conpty_probe.rs`; the decision is
-[docs/STABILITY.md](https://github.com/vyncint/termlens/blob/main/docs/STABILITY.md) §1.
+| | Linux | macOS | Windows, its own console | Windows, the newer console |
+| --- | :-: | :-: | :-: | :-: |
+| Screens: text, styles, cursor, title, links, resize, typed input, `wait_until` / `wait_stable` / `snapshot_after`, `bin!` | ✔ | ✔ | ✔ | ✔ |
+| Frames: `wait_frame`, `frame_timings`, `record` | ✔ | ✔ | — | ✔ |
+| Graphics, mouse modes, focus events, and answers to what the application asks the terminal | ✔ | ✔ | — | ✔ |
+| `Terminal::signal` | ✔ | ✔ | — | — |
+
+In a GitHub workflow one line brings the newer console. Put it before the step
+that runs the tests:
+
+```yaml
+- uses: vyncint/termlens/.github/actions/conpty@v0.12.0
+```
+
+On Linux and macOS it does nothing.
+[Its page](https://github.com/vyncint/termlens/blob/main/.github/actions/conpty/README.md)
+has a whole workflow, and the same thing for your own machine. Without the
+newer console termlens works with the one Windows has, as before.
+
+termlens runs its own suite on Windows with each of the two, and a pull
+request needs both to pass. What was measured is in
+[docs/STABILITY.md](https://github.com/vyncint/termlens/blob/main/docs/STABILITY.md) §1,
+and what each of them cannot do in
+[docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md#windows).
 
 ## Stability and versioning
 

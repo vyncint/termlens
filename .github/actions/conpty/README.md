@@ -89,6 +89,8 @@ On a PC with an ARM processor, take `win-arm64` and `arm64` in place of
 | Does it change my Windows? | No. Two files go into a folder, and only programs that find that folder on PATH can use them |
 | Which Windows does it run on? | Windows 10 version 1809 or later and Windows Server 2019 or later, on x64 and arm64 |
 | Who makes it, and under which licence? | Microsoft, from the source of Windows Terminal, under the MIT licence |
+| What about a PC without it? | Tests that need it fail there. Follow the section above once on that PC |
+| What does "the Windows console has sent nothing at all" mean? | The console never started, and so neither did the program. That is a [known fault](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md#windows) on a very busy machine. Run the test again |
 | Does termlens download anything by itself? | No. Neither the crate nor the command contains the files or fetches them |
 | How do I know it is the right file? | The action holds the package's SHA-256 and stops if the download differs |
 | Will my snapshots differ? | A screen's text and colours should not. What can differ is what Windows' own console changes or swallows, such as modes and the title |
@@ -99,8 +101,8 @@ The action fetches one package,
 [Microsoft.Windows.Console.ConPTY](https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY),
 from nuget.org, and takes two files out of it: `conpty.dll` and
 `OpenConsole.exe`, of one version and for the runner's processor. The folder
-with the two is on PATH for the steps that follow, in the same job. They work
-in every job of their own only after the action has run there too.
+with the two is on PATH for the steps that follow, in the same job. Each job
+has a machine of its own, so put the step into every job with such tests.
 
 Inputs, both optional:
 

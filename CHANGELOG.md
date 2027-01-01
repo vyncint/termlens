@@ -70,10 +70,13 @@ reads that marker.
   Windows draws a program's output again before a test sees it. Frames,
   pictures, mouse modes and the program's questions get lost there. Microsoft
   publishes a newer one that sends the output on as it is, and termlens works
-  with it once its folder is on PATH. In GitHub Actions one line does that:
-  `uses: vyncint/termlens/.github/actions/conpty@v0.12.0`. [The action's
-  page](https://github.com/vyncint/termlens/blob/main/.github/actions/conpty/README.md)
-  has a whole workflow and the same for your own PC. (#978)
+  with it once its folder is on PATH. `wait_frame`, `record`, `graphics`,
+  `mouse_modes`, `focus_events`, `unsupported` and the answers to the
+  program's questions then work as on Linux and macOS. In GitHub Actions one
+  line does that: `uses: vyncint/termlens/.github/actions/conpty@v0.12.0`.
+  [The action's page](https://github.com/vyncint/termlens/blob/main/.github/actions/conpty/README.md)
+  has a whole workflow and the same for your own PC. CI runs the whole suite
+  of termlens with each of the two. (#978)
 - A wait that runs out on Windows says so if the console itself never sent a
   byte. The program has then not started, and the empty screen is not your
   test's fault. (#978)

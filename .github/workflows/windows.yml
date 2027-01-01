@@ -11,8 +11,10 @@ name: windows
 # - the tests that are skipped there, each of which names what this console
 #   or Windows cannot do. One that passes needs its skip no longer;
 # - the probe (`tests/conpty_probe.rs`): per escape sequence whether the
-#   master read what the child wrote, what the console says for itself, and
-#   how long it takes, on a quiet machine and on a busy one.
+#   master read what the child wrote, what the console says for itself, what
+#   becomes of typed keys and mouse reports, and how long the console takes,
+#   on a quiet machine and on a busy one. `-f probe=NAME` runs the parts with
+#   NAME in their name and leaves the suite out.
 #
 # The logs are the artifact; the pass count and the probe's figures go to the
 # job summary so no download is needed. Run it when a claim about Windows in
@@ -129,7 +131,7 @@ jobs:
             echo "## Probe"
             echo
             echo '```'
-            tr -d '\r' < probe.log | sed -nE '/^(how long the console|what the console|conpty probe on)/,/^test result/p'
+            tr -d '\r' < probe.log | sed -nE '/^(how long the console|what becomes of|what the console|conpty probe on)/,/^test result/p'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -41,7 +41,8 @@ pub(crate) enum Kind {
 /// What each of them needs time for. The figures are from
 /// `tests/conpty_probe.rs` on GitHub's runners, which have 4 processors:
 /// Windows Server 2022 and 2025, and for the newer console Windows 11 on ARM
-/// too (run 53080188560). "Busy" is with eight threads that never rest.
+/// too (runs 53080188560 and 53083427503). "Busy" is with four or eight
+/// threads that never rest.
 impl Kind {
     /// How long a silence is before the application has paused: long enough
     /// for one that is writing to fill the PTY again, and short enough that
@@ -50,13 +51,14 @@ impl Kind {
     /// Windows' own console sleeps for 8 ms between two drawings, by a clock
     /// that may tick only every 15.6 ms. So the rest of a repaint comes some
     /// 24 ms behind its first part, and no shorter silence says that the
-    /// application left on display what is there: of 754 gaps inside a
-    /// repaint the longest was 26.3 ms, and five were over 25 ms.
+    /// application left on display what is there: of 1,505 gaps inside a
+    /// repaint the longest was 26.3 ms, and ten were over 25 ms.
     ///
     /// The newer one hands on each write as it is made, and is as fast as a
-    /// PTY: of 22,644 gaps between two rows, each a write of its own, 99 in
-    /// 100 were under 0.25 ms, and the longest was 0.7 ms. On a busy machine
-    /// half of them took 40 ms, which no pause can allow for.
+    /// PTY: of 45,501 gaps between two rows, each a write of its own, 99 in
+    /// 100 were under 0.25 ms, and the longest was 1.1 ms. On a busy machine
+    /// half of them took 40 ms, and on Server 2022 half a second, which no
+    /// pause can allow for.
     pub(crate) fn pause(self) -> Duration {
         Duration::from_millis(match self {
             Kind::Draws => 25,
@@ -69,12 +71,12 @@ impl Kind {
     ///
     /// Half a second, for what a helper that has the terminal open still
     /// writes. On Unix only such a helper keeps the end from coming. Windows'
-    /// own console sends its last drawing in that time too, up to 19.4 ms
-    /// after the exit (400 exits).
+    /// own console sends its last drawing in that time too, up to 20.6 ms
+    /// after the exit (1,800 exits).
     ///
     /// The newer one has nothing to send by then: it writes what the program
-    /// wrote into the pipe before the program's own write returns. In 1,000
-    /// exits, 400 of them on a busy machine, the last byte had come before
+    /// wrote into the pipe before the program's own write returns. In 2,800
+    /// exits, 1,600 of them on a busy machine, the last byte had come before
     /// the exit was seen. So this is for the reader alone, which has to get
     /// its turn, and a test does not wait half a second for a helper that
     /// hardly any program has. With the second look that `output_is_in` takes

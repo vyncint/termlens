@@ -1107,8 +1107,8 @@ impl Screen {
     ///
     /// On Windows this needs Microsoft's newer console
     /// ([Platform support](https://github.com/vyncint/termlens#platform-support)).
-    /// Windows' own keeps the request back, and on recent versions makes one
-    /// of its own, so it says nothing about the application there.
+    /// Windows' own keeps the request back since Windows Server 2025 and makes
+    /// one itself, so it says nothing about the application there.
     #[must_use]
     pub fn focus_events(&self) -> bool {
         self.state.focus_events
@@ -1126,6 +1126,11 @@ impl Screen {
     /// *set* the application asked for — which distinguishes an
     /// application that enabled `?1002` and `?1003` from one that enabled
     /// `?1003` alone — see [`mouse_modes`](Self::mouse_modes).
+    ///
+    /// On Windows this needs Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
+    /// Windows' own passes the request on only from an application that reads
+    /// its input as escape sequences, which crossterm does not do there.
     #[must_use]
     pub fn mouse_mode(&self) -> MouseMode {
         self.state.mouse
@@ -1248,6 +1253,10 @@ impl Screen {
     /// The payloads themselves — placement, declared size, format, and with
     /// the `decode` feature the pixels — are on
     /// [`GraphicsSeen::payloads`](crate::GraphicsSeen::payloads).
+    ///
+    /// On Windows this needs Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
+    /// Windows' own passes no picture on.
     #[must_use]
     pub fn graphics(&self) -> GraphicsSeen {
         self.state.graphics.clone()

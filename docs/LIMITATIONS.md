@@ -527,61 +527,75 @@ fresh random token for each run.
   holds; a raw-mode program can have more queued behind that, so at 4,095
   the note says "at least 4095 bytes" (5,000 and 10,000 queued were both
   counted as 4,095). Elsewhere the note is left out rather than guessed:
-  the other Unixes are not measured, and on Windows ConPTY keeps typed
+  the other Unixes are not measured, and on Windows the console keeps typed
   input on its own side of the pipe, where nothing can count it.
 
 ## Windows
 
-- **Windows: screen assertions yes, frame assertions no.** The crate builds
-  and the whole suite runs on `windows-latest` in CI, over ConPTY through
-  `portable-pty`. ConPTY is not a passthrough — it renders the child's
-  output into a screen of its own and re-emits *that* — so what termlens
-  can honestly claim there is what survives the re-render: the grid (text,
-  cells, styles, cursor, wide characters, box drawing, title, links by URL,
-  clipboard, bracketed paste, cursor shape, bell, the alternate screen),
-  resize, typed input, `wait_until` / `wait_stable` / `snapshot_after`,
-  `bin!`. What it cannot claim, and documents as Unix-only: `wait_frame` and
-  `frame_timings` (ConPTY closes a DEC 2026 bracket *before* the content it
-  wrapped); `GraphicsPayload` and everything under `graphics` (kitty and
-  sixel never arrive); the responder's outbound claims — `Graphics`,
-  `background_rgb`, `foreground_rgb`, `cell_size` — since DA1, OSC 10/11,
-  XTGETTCAP and DECRQM are answered by ConPTY itself and never reach
-  termlens; `mouse_modes` and `mouse_mode`; `focus_events` (ConPTY turns
-  1004 on for itself); link ids (ConPTY assigns its own); `Terminal::signal`;
-  the tab-stop extension a `resize` performs (ConPTY applies
-  `ResizePseudoConsole` on its own thread, so a program's output written
-  right after a resize can be laid out at the old width — after `resize()`
-  on Windows, wait for the program's own repaint before asserting on
-  layout, with a predicate naming what only the new layout shows — and its
-  re-render never forwards the program's HT); a timeout
-  that names the escape sequence or character a quiet program stopped
-  inside (ConPTY keeps the unfinished sequence to itself, so `wait_idle`
-  and `wait_stable` see a terminal that is simply quiet); a timeout's count
-  of the input a program left unread (ConPTY keeps typed input on its own
-  side of the pipe); whether a send that ran out of time went to a program
-  reading slowly or to one that stopped (ConPTY takes input in whether or
-  not the program reads it, so the error says only that the input was
-  still going in); and bytes that are not UTF-8 (Rust's console stdio
-  refuses to write them). The
-  tests for each are `#[cfg_attr(windows, ignore = "…")]` with
-  the reason in the attribute; the probe that measured all of this is
-  `tests/conpty_probe.rs`, and the `windows` workflow re-runs it on demand.
-  The `windows-latest` leg is a required check. This is decision 1 of
-  [STABILITY.md](STABILITY.md).
-- **On Windows, a wait after a resize must name something only the new
-  layout has.** ConPTY repaints the screen itself after a resize, with the
-  text from before it, so output that draws arrives even when the program
-  draws nothing, and a predicate the content from before the resize
-  satisfies passes on that repaint. Measured on `windows-latest` (run
-  45393517904): `resize_and_wait` with `contains("READY")`, against a
-  program that ignores the resize, returned on the text it had drawn
-  before, where Linux and macOS time out. So `resize_and_wait` keeps the
-  old screen from answering only on Linux and macOS; on Windows the
-  predicate has to tell the layouts apart — the size as the program
-  reports it, or text that needs the new width, never `Screen::size`,
-  which is new at once — and the tests that pin it on Linux and macOS (the
-  two timeouts, and a cursor hide or a query ahead of the repaint) are
-  Windows-ignored for it.
+On Windows a console stands between an application and termlens, and there are
+two: the one that ships with Windows, and a newer one that Microsoft publishes
+by itself. termlens uses the newer one once its folder is on PATH, and
+[the `conpty` action's page](../.github/actions/conpty/README.md) shows how to
+get it. This is decision 1 of [STABILITY.md](STABILITY.md), and
+`tests/conpty_probe.rs` measured what follows, on Windows Server 2022 and
+2025 and on Windows 11 on ARM.
+
+- **With Windows' own console: screen assertions yes, frame assertions no.**
+  It draws the application's output on a screen of its own and sends its
+  drawing. What survives that can be asserted: the grid (text, cells, styles,
+  cursor, wide characters, box drawing, title, links by URL, clipboard,
+  bracketed paste, cursor shape, bell, the alternate screen), resize, typed
+  input, `wait_until`, `wait_stable`, `snapshot_after`, `wait_exit` and
+  `bin!`. What does not survive:
+  - `wait_frame`, `frame_timings` and `record`. The console ends a DEC 2026
+    update *before* what was drawn in it.
+  - `GraphicsPayload` and everything under `graphics`. Kitty and sixel
+    pictures never arrive.
+  - What `answer_queries` was told to answer: `Graphics`, `background_rgb`,
+    `foreground_rgb` and `cell_size`. The console answers DA1, OSC 10/11,
+    XTGETTCAP and DECRQM itself.
+  - `mouse_mode` and `mouse_modes`. The console passes the modes on only
+    while the application reads its input as escape sequences, which one
+    that uses crossterm does not, and never the UTF-8 encoding, mode 1005.
+  - `focus_events`. On Server 2025 the console keeps the application's
+    request back and makes one of its own, so this is true from the start.
+  - `unsupported`, and the ids of links. The console drops what it does not
+    know and gives links ids of its own.
+  - A tab stop that a `resize` adds, and the layout of what is written right
+    after one. The console applies the resize on a thread of its own, so
+    both can be as for the old width. Wait for the application's own repaint
+    first.
+  - The name of an escape sequence that a quiet application stopped inside.
+    The console keeps the unfinished sequence, so a wait sees silence.
+- **With Microsoft's newer console: what Linux and macOS have, without what
+  Windows has not.** It sends the output as the application wrote it, with
+  frames, pictures, modes and questions. The next point is what remains.
+- **What Windows does not have, with either console:**
+  - `Terminal::signal`. Windows has no signals.
+  - How much typed input an application left unread, and whether a send that
+    ran out of time went to one that reads slowly or to one that stopped. The
+    console takes typed input whether or not the application reads it, so the
+    error says only that the input was still going in.
+  - An application that closes its terminal and goes on. The console stays
+    open until the test ends, so no wait ends with `Error::Eof` before the
+    application has exited.
+  - Bytes that are not UTF-8. Rust's standard output writes U+FFFD for them
+    since Rust 1.101 and refused them before, and it keeps half a character
+    until the rest of it is written.
+  - A typed tab that is echoed as a tab: the console echoes spaces. And
+    crossterm has no paste event there, so a paste arrives as keys.
+- **With Windows' own console, a wait after a resize must name something only
+  the new layout has.** It repaints the screen itself after a resize, with the
+  text from before it, so output that draws arrives even when the application
+  draws nothing, and a predicate the content from before the resize satisfies
+  passes on that repaint. Measured on `windows-latest` (run 45393517904):
+  `resize_and_wait` with `contains("READY")`, against a program that ignores
+  the resize, returned on the text it had drawn before, where Linux and macOS
+  time out. So the predicate has to tell the layouts apart — the size as the
+  program reports it, or text that needs the new width, never `Screen::size`,
+  which is new at once. Microsoft's newer console repaints nothing, and there
+  `resize_and_wait` keeps the old screen from answering as it does on Linux
+  and macOS.
 - **With Windows' own console, `wait_stable` takes 25 ms without output for a
   pause**, and so do `snapshot_after` and `assert_screen_snapshot!`, where 2 ms
   are one everywhere else. What arrives is what the console draws, and it
@@ -598,8 +612,14 @@ fresh random token for each run.
   A program can leave one behind that writes to its terminal once the program
   has exited. On Linux and macOS, and with Windows' own console, such a helper
   has half a second. Here nothing says that it is there, and the wait ends
-  after a tenth of a second (#978). Wait for the helper's text with
-  `wait_until` before the program exits.
+  after a tenth of a second (#978). If a test needs the helper's text, have
+  the program stay until `wait_until` has seen it.
+- **With Microsoft's newer console and `answer_queries(false)`, an application
+  can wait half a second after a resize.** When it asks Windows for the size
+  of its window or for the cursor, the console first asks the terminal where
+  the cursor is, `CSI 6 n`. termlens cannot tell that question from one of the
+  application's, so it leaves it unanswered too, and the console goes on
+  without the answer after half a second.
 - **On a busy Windows machine a console may never start.** This is a known
   fault of Microsoft's newer one
   ([reported](https://redirect.github.com/microsoft/terminal/issues/20970),
@@ -609,7 +629,7 @@ fresh random token for each run.
   has sent nothing at all". Run the test again, and fewer at a time if it
   comes back.
 - **`termlens inspect` on Windows learns of an exit from the reap, not the
-  terminal.** ConPTY never reports the terminal closing, so a program that
+  terminal.** No console reports the terminal closing, so a program that
   has just exited ends inspect's wait by the silence window rather than an
   EOF, and inspect then gives the reap 2 s (500 ms elsewhere) before its
   trailer calls the program still running. A program whose exit status

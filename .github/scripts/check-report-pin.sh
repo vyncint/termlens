@@ -38,7 +38,8 @@ files=("$@")
 if [ "${#files[@]}" -eq 0 ]; then
   files=(README.md .github/actions/report/README.md skills/termlens/SKILL.md
     .github/actions/report/action.yml
-    conpty:.github/actions/conpty/README.md)
+    conpty:README.md conpty:.github/actions/conpty/README.md
+    conpty:skills/termlens/SKILL.md)
 fi
 
 # Whether release $1 comes before release $2.

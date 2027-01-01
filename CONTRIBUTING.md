@@ -206,7 +206,9 @@ cargo insta review            # inspect and accept/reject each diff
   the reason says what is missing. A test fails when the setting and the
   console do not match. Without a Windows machine, start `windows.yml` on
   your branch: it runs both, tries the skipped tests too, and prints what
-  each console does with the output.
+  each console does with the output and with what is typed. To run one part
+  of that probe alone, name it: `gh workflow run windows.yml --ref BRANCH -f
+  probe=what_becomes`.
 - Snapshot updates must be **reviewed diffs**: run `cargo insta review` and
   look at every change. Never blind-accept with `cargo insta accept` or
   `INSTA_UPDATE=always`. A snapshot diff you can't explain is a bug report.

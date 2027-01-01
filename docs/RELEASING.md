@@ -95,13 +95,13 @@ gh run watch                                  # ubuntu, macos, windows with each
 #    `check-report-pin.sh` fails whenever one disagrees with this number,
 #    and so it does for the version of the command that the action installs,
 #    the default of `cli-version` in its action.yml. The same gate holds
-#    `conpty@vX.Y.Z`, which is pinned in the files it lists with `conpty:`.
+#    `conpty@vX.Y.Z`, pinned in the README, the skill and that action's page.
 #    Two more copies of the version have no gate: SKILL.md's "Written
 #    against **termlens X.Y.Z**" line, and the bug report form's version
 #    placeholder, which still said 0.5.0 through eleven later releases,
 #    0.6.0 to 0.11.1, until #432 caught it.
 $EDITOR Cargo.toml crates/termlens-cli/Cargo.toml
-$EDITOR README.md .github/actions/report/README.md skills/termlens/SKILL.md
+$EDITOR README.md .github/actions/{report,conpty}/README.md skills/termlens/SKILL.md
 $EDITOR .github/actions/report/action.yml     # default: "X.Y.Z" under cli-version
 $EDITOR .github/ISSUE_TEMPLATE/bug_report.yml # placeholder: "X.Y.Z (or git SHA)"
 cargo check --workspace                       # refreshes Cargo.lock

@@ -3043,6 +3043,13 @@ impl TerminalBuilder {
     /// would otherwise hang until the test times out. Disable only to
     /// test how your app behaves against a mute terminal; unanswered
     /// queries are then named inside wait-timeout errors.
+    ///
+    /// On Windows this needs Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
+    /// Windows' own answers most of them itself. What a console asks for
+    /// itself as it starts is answered always. With the newer one and `false`,
+    /// an application can wait half a second after a resize, as
+    /// `docs/LIMITATIONS.md` explains.
     #[must_use]
     pub fn answer_queries(mut self, answer: bool) -> Self {
         self.answer_queries = answer;
@@ -3722,8 +3729,9 @@ fn frames_phrase(n: u64) -> String {
 /// and spacing evaluations only moves when the wait answers: on Windows,
 /// where a timed sleep can last a scheduler tick whatever it asks for,
 /// spacing an ordinary screen's evaluations made `resize_and_wait` answer
-/// on ConPTY's repaint of the old screen in 9 of 200 runs, against none in
-/// 240 without it (windows.yml runs 47642410377 and 47642938151).
+/// on the repaint of the old screen by Windows' own console in 9 of 200
+/// runs, against none in 240 without it (windows.yml runs 47642410377 and
+/// 47642938151).
 const PACE_FROM: Duration = Duration::from_millis(5);
 
 /// When a wait should look next instead of now, given when its last
@@ -4691,6 +4699,10 @@ impl Terminal {
     /// terminal; drive the application as usual while it runs, and drop it
     /// — or [`stop`](Recorder::stop) it — when the recording is over; a
     /// recorder that goes out of scope stops collecting.
+    ///
+    /// On Windows this needs Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
+    /// Windows' own ends an update before it sends what was drawn in it.
     pub fn record(&mut self) -> Recorder {
         let mut state = RecordingState::new(self.record_budget, self.capture_graphics);
         let started = SystemTime::now()
@@ -4744,6 +4756,9 @@ impl Terminal {
     /// the eight frames [`wait_frame`](Self::wait_frame) retains: a timing is
     /// three words where a frame is a whole grid, so there is no reason for a
     /// cost to be forgotten as soon as its content ages out.
+    ///
+    /// On Windows this needs Microsoft's newer console, as
+    /// [`wait_frame`](Self::wait_frame) does.
     #[must_use]
     pub fn frame_timings(&self) -> Vec<FrameTiming> {
         self.shared.lock().timings.iter().copied().collect()
@@ -6045,9 +6060,9 @@ impl Terminal {
     /// # }
     /// ```
     ///
-    /// (Unix in the example, because `wait_frame` is: ConPTY closes a DEC
-    /// 2026 bracket before the content it wrapped — see the Windows section
-    /// of `docs/LIMITATIONS.md`.)
+    /// On Windows this needs Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
+    /// Windows' own ends an update before it sends what was drawn in it.
     ///
     /// # Errors
     ///
@@ -6590,9 +6605,9 @@ impl Terminal {
     /// Between two snapshots the reader watches the picture too, comparing
     /// what is on display with what the last snapshot showed whenever more
     /// output comes. Another picture is a change if the application left it
-    /// there, pausing for 2 ms, or for 25 on Windows, or for a reply, even
-    /// when the next snapshot finds the first again: two pictures in turn, or
-    /// a spinner whose cycle has come round, are not still (#899). Another in
+    /// there, pausing for 2 ms, or for 25 with Windows' own console, or for a
+    /// reply, even when the next snapshot finds the first again: two pictures
+    /// in turn, or a spinner whose cycle has come round, are not still (#899). Another in
     /// the middle of its output may be the first part of a repaint of the
     /// same one, so an unchanging screen repainted on a timer settles however
     /// many reads a repaint takes, once pauses with the picture there make up
@@ -7384,28 +7399,31 @@ impl Terminal {
     /// once, so it tells nothing apart — as the stale-frame trap advises for
     /// every resize.
     ///
-    /// # On Windows
+    /// # With Windows' own console
     ///
-    /// **Name something only the new layout has.** ConPTY repaints the
-    /// screen itself after a resize, with the text from before it, so the
-    /// old frame arrives after this call as output that draws, even when the
-    /// application draws nothing at all, and a predicate it satisfies can
-    /// pass on that repaint: measured on `windows-latest` (run 45393517904),
-    /// where a program that ignores the resize satisfied `contains("READY")`
-    /// with the text it had drawn before it. ConPTY also applies the resize
-    /// on a thread of its own, so what the application writes right after
-    /// this call can still be laid out at the old width (#499).
+    /// **Name something only the new layout has.** The console that ships
+    /// with Windows repaints the screen itself after a resize, with the text
+    /// from before it, so the old frame arrives after this call as output
+    /// that draws, even when the application draws nothing at all, and a
+    /// predicate it satisfies can pass on that repaint: measured on
+    /// `windows-latest` (run 45393517904), where a program that ignores the
+    /// resize satisfied `contains("READY")` with the text it had drawn
+    /// before it. It also applies the resize on a thread of its own, so what
+    /// the application writes right after this call can still be laid out at
+    /// the old width (#499). Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support))
+    /// repaints nothing.
     ///
     /// # Errors
     ///
     /// Whatever [`resize`](Self::resize) returns, before anything is waited
     /// for. Then [`Error::Timeout`] at the deadline (builder `timeout`) and
     /// [`Error::Eof`] as soon as the terminal closes with the predicate
-    /// false, each carrying the screen, as from `wait_until`. On Linux and
-    /// macOS a timeout says when nothing at all was read after the resize,
-    /// or when what was read drew nothing. An application that does not
-    /// repaint when resized produces that, and so does one that was not
-    /// listening yet; on Windows ConPTY's own repaint arrives regardless.
+    /// false, each carrying the screen, as from `wait_until`. A timeout says
+    /// when nothing at all was read after the resize, or when what was read
+    /// drew nothing. An application that does not repaint when resized
+    /// produces that, and so does one that was not listening yet; with
+    /// Windows' own console its repaint arrives regardless.
     #[track_caller]
     pub fn resize_and_wait(
         &mut self,
