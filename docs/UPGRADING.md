@@ -45,7 +45,8 @@ shows, then those that only a run shows.
 
 | Before | Now |
 | --- | --- |
-| `t.send(key)?; t.wait_stable(q)?;` could return the screen from before the key | It waits for the answer to the key. A snapshot that was recorded too early fails: look at the difference, then accept the new one. |
+| `t.send(key)?; t.wait_stable(q)?;` could return the screen from before the key | It returns the answer to the key if that begins within `q`. A snapshot that was recorded too early fails: look at the difference, then accept the new one. |
+| the same, with a program that can need longer than `q` for its answer | Name what the answer shows: `t.snapshot_after(\|s\| s.contains("page 2"))?` |
 | `t.wait_idle(q)?;` as a pause before the first input to a program that draws nothing, such as `cat` | It times out. Send at once: the terminal keeps the input until the program reads it. |
 | `s.contains("q")` is true where the screen shows a `q` with a mark under it | Write the whole character: `s.contains("q\u{353}")`. |
 | `s.contains("\u{353}")` looks for the mark alone | `s.text().contains('\u{353}')` |

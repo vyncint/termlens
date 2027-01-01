@@ -194,6 +194,10 @@ that and does not remove it. Look for one of these:
    Press a key and wait for its effect first.
 5. **Something outside the test:** a port or a folder that two tests use at
    the same time, or the time of day.
+6. **The console that ships with Windows.** There a key can wait until the next
+   one is typed, if it arrives just as the program begins to read text.
+   Microsoft's newer console does not do that, and
+   [the limits](LIMITATIONS.md#windows) say how to get it.
 
 To make it happen more often, run it again and again beside others:
 

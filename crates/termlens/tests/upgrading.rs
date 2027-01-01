@@ -130,8 +130,8 @@ fn what_a_run_shows() -> termlens::Result<()> {
 
     page.row(&[
         "`t.send(key)?; t.wait_stable(q)?;` could return the screen from before the key",
-        "It waits for the answer to the key. A snapshot that was recorded too early fails: \
-         look at the difference, then accept the new one.",
+        "It returns the answer to the key if that begins within `q`. A snapshot that was \
+         recorded too early fails: look at the difference, then accept the new one.",
     ]);
     let quiet = Duration::from_millis(500);
     let mut t = emit(&["menu", "--wait", "--sleep", "50ms", "answer", "--wait"])?;
@@ -140,6 +140,15 @@ fn what_a_run_shows() -> termlens::Result<()> {
     t.send(Key::Enter)?;
     let screen = t.wait_stable(quiet)?;
     assert!(screen.contains("answer"), "{screen}");
+    page.row(&[
+        "the same, with a program that can need longer than `q` for its answer",
+        "Name what the answer shows: `t.snapshot_after(|s| s.contains(\"page 2\"))?`",
+    ]);
+    let mut t = emit(&["page 1", "--wait", "--sleep", "400ms", "page 2", "--wait"])?;
+    t.wait_until(|s| s.contains("page 1"))?;
+    t.send(Key::Enter)?;
+    let screen = t.snapshot_after(|s| s.contains("page 2"))?;
+    assert!(screen.contains("page 2"), "{screen}");
 
     page.row(&[
         "`t.wait_idle(q)?;` as a pause before the first input to a program that draws nothing, \
