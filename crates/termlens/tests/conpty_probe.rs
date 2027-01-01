@@ -383,7 +383,7 @@ fn what_the_pty_layer_forwards() -> io::Result<()> {
 /// The reads of a terminal's output, each with the time it returned.
 type Reads = Vec<(Instant, Vec<u8>)>;
 
-/// The `emit` fixture on a raw PTY, with every read of its output timed.
+/// A fixture on a raw PTY, with every read of its output timed.
 struct Watched {
     began: Instant,
     master: Option<Box<dyn MasterPty + Send>>,
@@ -398,6 +398,14 @@ impl Watched {
     const ROWS: u16 = 60;
 
     fn start(steps: &[String]) -> io::Result<Self> {
+        let mut cmd = CommandBuilder::new(common::fixture_bin("emit"));
+        cmd.args(steps);
+        // Only the console's questions, which come first.
+        Self::program(cmd, 64)
+    }
+
+    /// Start `cmd`, and answer what is asked in the first `answered` bytes.
+    fn program(cmd: CommandBuilder, answers: usize) -> io::Result<Self> {
         let size = PtySize {
             rows: Self::ROWS,
             cols: Self::COLS,
@@ -415,8 +423,7 @@ impl Watched {
             let (mut start, mut answered) = (Vec::new(), [0; 2]);
             while let Ok(n @ 1..) = output.read(&mut buf) {
                 let read = (Instant::now(), buf[..n].to_vec());
-                // Only the console's questions, which come first.
-                if start.len() < 64 {
+                if start.len() < answers {
                     start.extend_from_slice(&read.1);
                     let mut writer = types.lock().unwrap_or_else(PoisonError::into_inner);
                     let _ = answer(&start, &mut answered, &mut **writer);
@@ -424,8 +431,6 @@ impl Watched {
                 to.lock().unwrap_or_else(PoisonError::into_inner).push(read);
             }
         });
-        let mut cmd = CommandBuilder::new(common::fixture_bin("emit"));
-        cmd.args(steps);
         let began = Instant::now();
         let child = pair.slave.spawn_command(cmd).map_err(other)?;
         Ok(Self {
@@ -479,6 +484,302 @@ impl Watched {
             .map_err(|_| io::Error::other("the reader thread panicked"))?;
         let reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
         Ok((reads.clone(), gone, closed))
+    }
+}
+
+impl Watched {
+    /// End the program, if it has not ended, and close the terminal.
+    fn close(mut self) -> io::Result<()> {
+        // It may be gone already.
+        let _ = self.child.kill();
+        self.child.wait()?;
+        drop(self.writer);
+        drop(self.master.take());
+        self.reader
+            .join()
+            .map_err(|_| io::Error::other("the reader thread panicked"))
+    }
+
+    fn all(&self) -> Vec<u8> {
+        self.so_far().into_iter().flat_map(|read| read.1).collect()
+    }
+
+    /// Whether `seen` holds of the output within `limit`, asked all the time.
+    fn soon(&self, limit: Duration, seen: impl Fn(&[u8]) -> bool) -> bool {
+        let asked = Instant::now();
+        loop {
+            if seen(&self.all()) {
+                return true;
+            }
+            if asked.elapsed() > limit {
+                return false;
+            }
+            thread::yield_now();
+        }
+    }
+}
+
+/// What became of something typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Fate {
+    /// The program had it at once.
+    Taken,
+    /// The program had it once another key was typed.
+    Late,
+    /// The program had the next key, and not this one.
+    Lost,
+    /// The program had neither.
+    Stuck,
+}
+
+const SOON: Duration = Duration::from_secs(3);
+
+/// `\e[?2026l` behind `text`: the frame that shows it is complete. Windows'
+/// own console ends the frame first.
+fn framed(all: &[u8], text: &str) -> bool {
+    let Some(at) = all.windows(text.len()).rposition(|w| w == text.as_bytes()) else {
+        return false;
+    };
+    cfg!(all(windows, not(newer_conpty))) || contains(&all[at..], b"\x1b[?2026l")
+}
+
+/// Type `key` into `form-echo`, `pause` after the frame that answers the
+/// last of `sizes`.
+fn key_into_a_form(key: &str, sizes: &[(u16, u16)], pause: Duration) -> io::Result<(Fate, String)> {
+    let form = CommandBuilder::new(common::fixture_bin("form-echo"));
+    let mut run = Watched::program(form, usize::MAX)?;
+    if !run.soon(CASE_DEADLINE, |all| framed(all, "form-echo ready")) {
+        return Err(other(format!("no form: {}", escape(&run.all()))));
+    }
+    let mut from = 0;
+    for &(cols, rows) in sizes {
+        from = run.all().len();
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let master = run.master.as_ref().expect("open until it is finished");
+        master.resize(size).map_err(other)?;
+        let text = format!("last: resize:{cols}x{rows}");
+        if !run.soon(CASE_DEADLINE, |all| framed(all, &text)) {
+            return Err(other(format!("no {text}: {}", escape(&run.all()[from..]))));
+        }
+    }
+    let asked = Instant::now();
+    while asked.elapsed() < pause {
+        std::hint::spin_loop();
+    }
+    let typed = run.all().len();
+    run.type_in(key.as_bytes())?;
+    let quits = key == "\x1b";
+    let gone = |run: &mut Watched, limit| -> io::Result<bool> {
+        let asked = Instant::now();
+        while asked.elapsed() < limit {
+            if run.child.try_wait()?.is_some() {
+                return Ok(true);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(false)
+    };
+    let taken = if quits {
+        gone(&mut run, SOON)?
+    } else {
+        run.soon(SOON, |all| contains(&all[typed..], b"input: x"))
+    };
+    let mut fate = Fate::Taken;
+    if !taken {
+        let before = run.all().len();
+        run.type_in(b"y")?;
+        let heard = run.soon(SOON, |all| contains(&all[before..], b"y"));
+        let all = run.all();
+        fate = if quits && gone(&mut run, Duration::from_millis(500))?
+            || contains(&all[before..], b"xy")
+        {
+            Fate::Late
+        } else if heard {
+            Fate::Lost
+        } else {
+            Fate::Stuck
+        };
+    }
+    let all = run.all();
+    let wire = format!(
+        "{} [typed] {}",
+        escape(&all[from..typed]),
+        escape(&all[typed..])
+    );
+    run.close()?;
+    Ok((fate, wire))
+}
+
+/// Type five mouse reports, each by itself or all at once, into a program
+/// that reads all their bytes.
+fn reports_into_a_reader(at_once: bool) -> io::Result<(Fate, String)> {
+    const REPORTS: [&str; 5] = [
+        "\x1b[<0;5;3M",
+        "\x1b[<2;6;3M",
+        "\x1b[<32;7;3M",
+        "\x1b[<2;7;3m",
+        "\x1b[<0;7;3m",
+    ];
+    let bytes = REPORTS.concat().len().to_string();
+    let program = steps(&[
+        "--raw-mode",
+        "--raw",
+        r"\e[?1002h\e[?1006h",
+        "LR ",
+        "--read",
+        &bytes,
+        " all",
+        "--wait",
+    ]);
+    let run = Watched::start(&program)?;
+    run.until("LR", 1)?;
+    if at_once {
+        run.type_in(REPORTS.concat().as_bytes())?;
+    } else {
+        for report in REPORTS {
+            run.type_in(report.as_bytes())?;
+        }
+    }
+    let mut fate = Fate::Taken;
+    if !run.soon(SOON, |all| contains(all, b"all")) {
+        run.type_in("z".repeat(REPORTS.concat().len()).as_bytes())?;
+        let heard = run.soon(SOON, |all| contains(all, b"all"));
+        fate = if heard { Fate::Lost } else { Fate::Stuck };
+    }
+    let wire = escape(&run.all());
+    run.close()?;
+    Ok((fate, wire))
+}
+
+/// The same key through termlens, as its tests type it.
+fn key_through_termlens(sizes: &[(u16, u16)]) -> io::Result<(Fate, String)> {
+    let mut t = termlens::Terminal::builder()
+        .size(80, 24)
+        .timeout(SOON)
+        .spawn(common::fixture_bin("form-echo"))
+        .map_err(other)?;
+    let shown = |t: &mut termlens::Terminal, text: &str| -> io::Result<()> {
+        if cfg!(all(windows, not(newer_conpty))) {
+            t.wait_until(|s| s.contains(text)).map_err(other)?;
+        } else {
+            t.wait_frame(|s| s.contains(text)).map_err(other)?;
+        }
+        Ok(())
+    };
+    shown(&mut t, "form-echo ready")?;
+    for &(cols, rows) in sizes {
+        t.resize(cols, rows).map_err(other)?;
+        shown(&mut t, &format!("last: resize:{cols}x{rows}"))?;
+    }
+    t.send(termlens::Key::Esc).map_err(other)?;
+    if t.wait_exit().is_ok() {
+        return Ok((Fate::Taken, String::new()));
+    }
+    let _ = t.send_str("y");
+    let heard = t.wait_until(|s| s.contains("input: y")).is_ok();
+    let gone = t.wait_exit().is_ok();
+    let fate = match (gone, heard) {
+        (true, _) => Fate::Late,
+        (false, true) => Fate::Lost,
+        (false, false) => Fate::Stuck,
+    };
+    Ok((fate, t.screen().text()))
+}
+
+/// Run `one` `runs` times, `at_a_time` of them together, and print what
+/// became of what was typed, with the output of the first that were not
+/// taken.
+fn fates(
+    name: &str,
+    runs: usize,
+    at_a_time: usize,
+    one: impl Fn() -> io::Result<(Fate, String)> + Sync,
+) {
+    let began = Instant::now();
+    let all = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        for _ in 0..at_a_time {
+            scope.spawn(|| {
+                for _ in 0..runs / at_a_time {
+                    let fate = one();
+                    all.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(fate);
+                }
+            });
+        }
+    });
+    let all = all.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let mut counts = std::collections::BTreeMap::new();
+    for fate in &all {
+        let key = match fate {
+            Ok((fate, _)) => format!("{fate:?}").to_lowercase(),
+            Err(_) => "no answer".to_owned(),
+        };
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    println!();
+    println!(
+        "{name}, {at_a_time} at a time, {:.0} s: {counts:?}",
+        began.elapsed().as_secs_f64()
+    );
+    let missed = all
+        .iter()
+        .filter(|fate| !matches!(fate, Ok((Fate::Taken, _))));
+    for fate in missed.take(3) {
+        match fate {
+            Ok((fate, seen)) => println!("  {fate:?}: {seen}"),
+            Err(e) => println!("  {e}"),
+        }
+    }
+}
+
+/// Prints what becomes of what is typed: a key right behind the frame that
+/// answers a resize, and mouse reports one after another.
+#[test]
+#[ignore = "diagnostic: counts the keys and mouse reports that arrive; run with --ignored --nocapture"]
+fn what_becomes_of_what_is_typed() {
+    println!();
+    println!("what becomes of what is typed on {}", std::env::consts::OS);
+    common::fixture_bin("emit");
+    common::fixture_bin("form-echo");
+    const SIZES: &[(u16, u16)] = &[(60, 12), (40, 8), (100, 30)];
+    let none = Duration::ZERO;
+    for at_a_time in [1, 4] {
+        fates(
+            "Esc through termlens, behind three resizes",
+            200,
+            at_a_time,
+            || key_through_termlens(SIZES),
+        );
+        fates("Esc through termlens, no resize", 200, at_a_time, || {
+            key_through_termlens(&[])
+        });
+        fates("Esc behind three resizes", 200, at_a_time, || {
+            key_into_a_form("\x1b", SIZES, none)
+        });
+        fates("Esc behind three resizes and 30 ms", 200, at_a_time, || {
+            key_into_a_form("\x1b", SIZES, Duration::from_millis(30))
+        });
+        fates("Esc, no resize", 200, at_a_time, || {
+            key_into_a_form("\x1b", &[], none)
+        });
+        fates("x behind three resizes", 200, at_a_time, || {
+            key_into_a_form("x", SIZES, none)
+        });
+    }
+    for at_a_time in [1, 4, 16] {
+        fates("five mouse reports, one by one", 320, at_a_time, || {
+            reports_into_a_reader(false)
+        });
+        fates("five mouse reports in one write", 320, at_a_time, || {
+            reports_into_a_reader(true)
+        });
     }
 }
 
