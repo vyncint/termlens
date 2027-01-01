@@ -114,10 +114,6 @@ impl Grid {
             0
         };
 
-        if let Some(row) = self.rows.last_mut() {
-            // The last row is maintained to always be a valid row
-            row.wrap(false);
-        }
         for row in &mut self.rows {
             row.resize(size.cols(), super::Cell::new());
         }
@@ -155,8 +151,19 @@ impl Grid {
     }
 
     /// Whether the next character starts the row below.
+    #[cfg(test)]
     pub fn wrap_next(&self) -> bool {
         self.wrap_next
+    }
+
+    /// How many columns the row has left for the next character. None when a
+    /// wrap is to come, which a tab or a resize can leave in any column.
+    pub fn room(&self) -> u16 {
+        if self.wrap_next {
+            0
+        } else {
+            self.size.cols() - self.pos.col
+        }
     }
 
     /// The first and the last row of the scroll region.
@@ -252,10 +259,6 @@ impl Grid {
         self.rows.iter()
     }
 
-    pub fn drawing_row(&self, row: u16) -> Option<&super::row::Row> {
-        self.drawing_rows().nth(usize::from(row))
-    }
-
     pub fn drawing_row_mut(&mut self, row: u16) -> Option<&mut super::row::Row> {
         self.rows.get_mut(usize::from(row))
     }
@@ -264,10 +267,6 @@ impl Grid {
         self.drawing_row_mut(self.pos.row)
             // we assume self.pos.row is always valid
             .unwrap()
-    }
-
-    pub fn drawing_cell(&self, pos: Pos) -> Option<&super::Cell> {
-        self.drawing_row(pos.row).and_then(|r| r.get(pos.col))
     }
 
     pub fn scrollback_capacity(&self) -> usize {
@@ -298,7 +297,15 @@ impl Grid {
         self.erase_row_forward(blank);
     }
 
+    /// Clears everything up to the cursor. From the last cell of the screen
+    /// xterm takes this for an erase of all of it (`do_erase_display`, util.c),
+    /// which ends the line in the last row too.
     pub fn erase_all_backward(&mut self, blank: super::Cell) {
+        if usize::from(self.pos.row) + 1 == self.rows.len() && self.pos.col + 1 == self.size.cols()
+        {
+            self.erase_all(blank);
+            return;
+        }
         for row in self.rows.iter_mut().take(self.pos.row.into()) {
             row.clear(blank);
         }
@@ -316,15 +323,20 @@ impl Grid {
         }
     }
 
+    /// The line still goes on in the next row if it did: xterm ends it only
+    /// where it erases to the right (`ClearLine` and `ClearRight`, util.c).
     pub fn erase_row(&mut self, blank: super::Cell) {
         self.wrap_next = false;
-        self.current_row_mut().clear(blank);
+        let cols = self.size.cols();
+        self.current_row_mut().erase(0..cols, blank);
     }
 
     pub fn erase_row_forward(&mut self, blank: super::Cell) {
         self.erase_cells(self.size.cols(), blank);
     }
 
+    /// The line goes on in the next row if it did, as after
+    /// [`erase_row`](Self::erase_row).
     pub fn erase_row_backward(&mut self, blank: super::Cell) {
         self.wrap_next = false;
         let end = self.pos.col + 1;
@@ -343,11 +355,16 @@ impl Grid {
         self.current_row_mut().remove(col, count, blank);
     }
 
+    /// Erases `count` cells from the cursor on. The line ends in this row
+    /// then, also when cells are left behind them: in xterm this and an erase
+    /// to the end of the row are one function (`ClearRight`, util.c).
     pub fn erase_cells(&mut self, count: u16, blank: super::Cell) {
         self.wrap_next = false;
         let col = self.pos.col;
         let end = col.saturating_add(count).min(self.size.cols());
-        self.current_row_mut().erase(col..end, blank);
+        let row = self.current_row_mut();
+        row.erase(col..end, blank);
+        row.wrap(false);
     }
 
     /// Brings `count` rows in above the cursor's, which the last ones of the
@@ -460,8 +477,6 @@ impl Grid {
         for row in &mut between[..num_removed] {
             row.clear(blank);
         }
-        // self.scroll_bottom is maintained to always be a valid row
-        self.rows[usize::from(self.scroll_bottom)].wrap(false);
     }
 
     /// Sets the scroll region and goes to the first row, which under origin
@@ -573,35 +588,18 @@ impl Grid {
         self.wrap_next = false;
     }
 
-    pub fn col_wrap<F>(&mut self, width: u16, wrap: bool, blank: super::Cell, on_row: F)
+    /// Starts the next row, in which the line goes on. The row is marked for
+    /// that whatever its last column holds, and before anything scrolls, so
+    /// the mark goes with it. Below the scroll region nothing does, and in the
+    /// last row of the screen there is no next one: the cursor starts the same
+    /// row again (`WrapLine`, charproc.c 6965).
+    pub fn wrap_line<F>(&mut self, blank: super::Cell, on_row: F)
     where
         F: FnMut(&super::row::Row),
     {
-        if !self.wrap_next && self.pos.col <= self.size.cols() - width {
-            // there is room left in the row
-            return;
-        }
-
-        let mut prev_pos = self.pos;
-        self.pos.col = 0;
-        let scrolled = u16::from(self.row_inc_scroll(blank, on_row));
-        if prev_pos.row == 0 && scrolled > 0 {
-            // we're trying to scroll but we're already at the top of the
-            // grid - this can happen when the grid height is set to 1. in
-            // this case, we want to do the scrolling (via row_inc_scroll)
-            // but don't want to set the wrap state (since it never makes
-            // sense on a 1-height grid).
-            return;
-        }
-
-        prev_pos.row -= scrolled;
-        let new_pos = self.pos;
-        self.drawing_row_mut(prev_pos.row)
-            // we assume self.pos.row is always valid, and so prev_pos.row
-            // must be valid because it is always less than or equal to
-            // self.pos.row
-            .unwrap()
-            .wrap(wrap && prev_pos.row + 1 == new_pos.row);
+        self.current_row_mut().wrap(true);
+        self.row_inc_scroll(blank, on_row);
+        self.col_set(0);
     }
 }
 

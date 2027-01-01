@@ -135,10 +135,8 @@ fresh random token for each run.
   row by row and do not span the wrap; `Screen::row_wrapped(row)` reports
   the backend's record of where a line wrapped, and
   `Screen::logical_text()` joins wrapped rows back together for the
-  assertion that spans one. The backend records a wrap only where the last
-  column held something: a wide character that does not fit in an empty
-  last column moves to the next row unrecorded, so on six columns
-  `abcde漢fg` reads as `abcde` and `漢fg` there.
+  assertion that spans one. The record is xterm's: text that is drawn over
+  a wrapped row leaves it, and an erase to the right ends it (#994).
 - **Autowrap cannot be turned off.** `CSI ? 7 l` (DECAWM reset) is not
   modelled: text past the right margin still wraps, and `unsupported()`
   names the sequence. `CSI ? 7 h`, which every ncurses program sends, asks

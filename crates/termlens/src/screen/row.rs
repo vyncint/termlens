@@ -87,7 +87,19 @@ impl Row {
     /// Append the text of the cells as the application sent them, a blank
     /// one as a space.
     pub(super) fn push_text(&self, out: &mut String) {
-        for cell in &self.cells {
+        Self::push_cells(&self.cells, out);
+    }
+
+    /// The same up to the last cell that holds something, for a row whose line
+    /// goes on in the next one. The blank cells behind it are not of the line:
+    /// a wide character did not fit there, or the screen has become wider.
+    pub(super) fn push_drawn(&self, out: &mut String) {
+        let last = self.cells.iter().rposition(|c| !c.contents().is_empty());
+        Self::push_cells(&self.cells[..last.map_or(0, |last| last + 1)], out);
+    }
+
+    fn push_cells(cells: &[Cell], out: &mut String) {
+        for cell in cells {
             if cell.is_wide_continuation() {
                 continue;
             }

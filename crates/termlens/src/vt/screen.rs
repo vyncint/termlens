@@ -120,7 +120,7 @@ impl Screen {
     /// terminal, if it exists.
     #[cfg(test)]
     pub(crate) fn cell(&self, row: u16, col: u16) -> Option<&super::Cell> {
-        self.grid().drawing_cell(super::grid::Pos { row, col })
+        self.rows().nth(row.into())?.get(col)
     }
 
     /// Returns whether the alternate screen is currently in use.
@@ -241,55 +241,13 @@ impl Screen {
         Some(width)
     }
 
-    // if this is the initial codepoint in a new cell, we need to determine
-    // whether wrapping that character to the next row should set the row's
-    // wrapping flag
-    fn new_character_should_wrap(&self, width: u16) -> bool {
-        let pos = self.grid().pos();
-        let size = self.grid().size();
-
-        // it doesn't make any sense to wrap if the last column in a row
-        // didn't already have contents. don't try to handle the case
-        // where a character wraps because there was only one column left
-        // in the previous row - literally everything handles this case
-        // differently, and this is tmux behavior (and also the
-        // simplest). i'm open to reconsidering this behavior, but only
-        // with a really good reason (xterm handles this by introducing
-        // the concept of triple width cells, which i really don't want
-        // to do).
-        let mut wrap = false;
-        if self.grid().wrap_next() || pos.col + width > size.cols() {
-            let last_cell = self
-                .grid()
-                .drawing_cell(super::grid::Pos {
-                    row: pos.row,
-                    col: size.cols() - 1,
-                })
-                // pos.row is valid, since it comes directly from
-                // self.grid().pos() which we assume to always have a
-                // valid row value. size.cols - 1 is also always a valid
-                // column.
-                .unwrap();
-            if last_cell.has_contents() || last_cell.is_wide_continuation() {
-                wrap = true;
-            }
-        }
-
-        wrap
-    }
-
     // draws as many of these characters, each one column wide, as the row has
     // room for after the cursor, and returns how many that is
     fn draw_narrow(&mut self, run: &[char]) -> usize {
         let (attrs, blank, insert) = (self.attrs, self.blank(), self.insert_mode());
         let grid = self.grid_mut();
-        let pos = grid.pos();
-        let room = if grid.wrap_next() {
-            0
-        } else {
-            usize::from(grid.size().cols() - pos.col)
-        };
-        let run = &run[..run.len().min(room)];
+        let col = grid.pos().col;
+        let run = &run[..run.len().min(grid.room().into())];
         if !run.is_empty() {
             // there is room for so many, so it is a column
             let width = run.len().try_into().unwrap();
@@ -298,8 +256,8 @@ impl Screen {
                 // off the row.
                 grid.insert_cells(width, blank);
             }
-            grid.current_row_mut().draw_narrow(pos.col, run, attrs);
-            grid.col_end(pos.col + width);
+            grid.current_row_mut().draw_narrow(col, run, attrs);
+            grid.col_end(col + width);
         }
         run.len()
     }
@@ -385,22 +343,22 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             self.combine(c);
             return;
         }
-        let wrap = screen.new_character_should_wrap(width);
         screen.last_char = Some(c);
         let mut cell = super::Cell::new();
         cell.set(c, screen.attrs);
-        self.draw(cell, wrap);
+        self.draw(cell);
     }
 
     /// Draws a character in the cursor's row, or at the start of the next
-    /// when that has too few columns left, and `wrap` says that the line goes
-    /// on there.
-    fn draw(&mut self, cell: super::Cell, wrap: bool) {
+    /// when that has too few columns left.
+    fn draw(&mut self, cell: super::Cell) {
         let width = if cell.is_wide() { 2 } else { 1 };
         let (blank, insert) = (self.screen.blank(), self.screen.insert_mode());
         let on_row = Self::on_row(&self.screen, &mut self.callbacks);
         let grid = self.screen.grid_mut();
-        grid.col_wrap(width, wrap, blank, on_row);
+        if grid.room() < width {
+            grid.wrap_line(blank, on_row);
+        }
         if insert {
             grid.insert_cells(width, blank);
         }
@@ -439,7 +397,7 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
         };
         emoji.set_attrs(attrs);
         row.erase(col..cols, blank);
-        self.draw(emoji, false);
+        self.draw(emoji);
     }
 
     // control codes

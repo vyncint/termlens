@@ -36,6 +36,11 @@ section 4 says why termlens carries a copy.
 - When a row is full, the cursor stays on its last column, and a flag says that
   the next character starts the row below. What ends that in xterm ends it here.
   The crate has the cursor one column further, where an erase finds nothing.
+- A row is marked as going on in the next one wherever a character goes there,
+  also a wide one that leaves the last column empty. The mark stays through an
+  insertion, a resize and an erase from the left. A deletion, an erase to the
+  right and the clearing of whole rows take it away. The crate marks fewer rows
+  and takes the mark away for more.
 - The cursor, the scroll region and origin mode belong to the terminal, and each
   screen has a saved cursor with its attributes. In the crate each screen has
   its own of the first three, and both have one save for the attributes.

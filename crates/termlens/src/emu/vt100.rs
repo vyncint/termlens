@@ -6204,6 +6204,188 @@ mod tests {
         whole
     }
 
+    /// For each row of the screen a `+` when its line goes on in the next one,
+    /// and a `-` when it ends there.
+    fn marks(screen: &Screen) -> String {
+        let marked = (0..screen.rows()).map(|row| screen.row_wrapped(row));
+        marked
+            .map(|marked| if marked { '+' } else { '-' })
+            .collect()
+    }
+
+    /// A line that has wrapped is one line until it is cut, as xterm has it:
+    /// an insertion left two of it, and so did a wide character that had no
+    /// room (#994). The first nine are also what xterm 407 was seen to show.
+    #[test]
+    fn a_wrapped_line_is_one_line_until_it_is_cut() {
+        for (rows, cols, stream, marked, text, logical) in [
+            // A wide character that has to go to the next row, by REP too.
+            (
+                3,
+                20,
+                "\x1b[1;20H\u{6f22}",
+                "+--",
+                "\n\u{6f22}\n",
+                "\u{6f22}\n",
+            ),
+            (
+                2,
+                11,
+                "\u{6f22}\x1b[5b",
+                "+-",
+                "\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}\n\u{6f22}",
+                "\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}\u{6f22}",
+            ),
+            (
+                3,
+                8,
+                "\u{6f22}\u{6f22}a\x1b[2b\u{6f22}",
+                "+--",
+                "\u{6f22}\u{6f22}aaa\n\u{6f22}\n",
+                "\u{6f22}\u{6f22}aaa\u{6f22}\n",
+            ),
+            // Inserted into the first row, in both ways.
+            (
+                2,
+                11,
+                "abcdefghijkl\x1b[4h\x1b[Hm",
+                "+-",
+                "mabcdefghij\nl",
+                "mabcdefghijl",
+            ),
+            (
+                3,
+                8,
+                "abcdefghi\x1b[H\x1b[@",
+                "+--",
+                " abcdefg\ni\n",
+                " abcdefgi\n",
+            ),
+            // ECH cuts the line, wherever in the row it is.
+            (
+                3,
+                8,
+                "abcdefghi\x1b[H\x1b[X",
+                "---",
+                " bcdefgh\ni\n",
+                " bcdefgh\ni\n",
+            ),
+            // The wrap that a soft reset has saved, and one after a back tab.
+            (
+                3,
+                20,
+                "\x1b[2;20Ha\x1b[!p\x1b8b",
+                "+--",
+                "\nb                  a\n",
+                "b                  a\n",
+            ),
+            (
+                2,
+                11,
+                "abcdefghijk\x1b[Zl",
+                "+-",
+                "abcdefghijk\nl",
+                "abcdefghijkl",
+            ),
+            (
+                4,
+                11,
+                "abcdefghijk\x1b[S\x1b[4;11Hab",
+                "--+-",
+                "\n\n          a\nb",
+                "\n\n          ab",
+            ),
+            // The table of the issue.
+            (2, 5, "abcdefg\x1b[1;2H\x1b[@", "+-", "a bcd\nfg", "a bcdfg"),
+            (
+                2,
+                5,
+                "abcdefg\x1b[1;2H\x1b[4hx",
+                "+-",
+                "axbcd\nfg",
+                "axbcdfg",
+            ),
+            (2, 5, "abcdefg\x1b[1;2H\x1b[P", "--", "acde\nfg", "acde\nfg"),
+            (2, 5, "abcdefg\x1b[1;2H\x1b[K", "--", "a\nfg", "a\nfg"),
+            (2, 5, "abcde\r\nfg", "--", "abcde\nfg", "abcde\nfg"),
+            // Spaces that were written are of the line, and cells that were
+            // cleared only before the last character.
+            (2, 5, "ab   cd", "+-", "ab\ncd", "ab   cd"),
+            (
+                2,
+                5,
+                "abcdefg\x1b[1;2H\x1b[1K",
+                "+-",
+                "  cde\nfg",
+                "  cdefg",
+            ),
+            (2, 5, "abcdefg\x1b[1;2H\x1b[2K", "+-", "\nfg", "fg"),
+            // White space at the end is cut from the whole line.
+            (2, 5, "ab      ", "+-", "ab\n", "ab"),
+            // The last row goes on in itself below a region, and there is no
+            // other to join. Its white space at the end is cut all the same.
+            (3, 5, "\x1b[1;2r\x1b[3;4Ha b", "--+", "\n\nb  a", "\n\nb  a"),
+        ] {
+            let s = cut_anywhere(rows, cols, 10, stream).snapshot();
+            let now = (marks(&s), s.text(), s.logical_text());
+            let expected = (marked.to_owned(), text.to_owned(), logical.to_owned());
+            assert_eq!(now, expected, "{stream:?}: {s}");
+        }
+    }
+
+    /// A resize leaves a wrapped line one line, through the history and back
+    /// too, and a wider screen puts no gap into it. Columns that a narrower one
+    /// has cut off are gone (#994).
+    #[test]
+    fn a_resize_leaves_a_wrapped_line_one_line() {
+        let with_history = |stream: &str| {
+            let mut emu = Vt100Emulator::new(6, 10, 10, 0, false);
+            feed_all(&mut emu, stream.as_bytes());
+            emu
+        };
+        for (sizes, logical) in [
+            (&[][..], "abcdefghijKLM"),
+            (&[(8, 10)], "abcdefghijKLM"),
+            (&[(6, 20)], "abcdefghijKLM"),
+            (&[(6, 11)], "abcdefghijKLM"),
+            (&[(6, 9)], "abcdefghiKLM"),
+            (&[(6, 20), (6, 10)], "abcdefghijKLM"),
+            (&[(6, 9), (6, 10)], "abcdefghiKLM"),
+            (&[(1, 10), (6, 10)], "abcdefghijKLM"),
+            (&[(1, 20), (6, 15)], "abcdefghijKLM"),
+        ] {
+            // Two spaces at the end of the row are written, and stay in it.
+            for (line, logical) in [
+                ("abcdefghijKLM", logical.to_owned()),
+                (
+                    "abcdefgh  KLM",
+                    logical.replace("ij", "  ").replace('i', " "),
+                ),
+            ] {
+                let mut emu = with_history(line);
+                for &(rows, cols) in sizes {
+                    emu.set_size(rows, cols);
+                }
+                let s = emu.snapshot();
+                assert!(s.row_wrapped(0), "{line:?} {sizes:?}: {s}");
+                assert_eq!(s.logical_text().trim_end(), logical, "{sizes:?}: {s}");
+            }
+        }
+        // While the first row is in the history, the second is no line that
+        // goes on, and in the other order only the first is left.
+        let mut emu = with_history("abcdefghijKLM");
+        emu.set_size(1, 10);
+        assert_eq!(emu.snapshot().scrollback_text(), "abcdefghij");
+        assert_eq!(marks(&emu.snapshot()), "-");
+        let mut emu = with_history("abcdefghijKLM\x1b[H");
+        emu.set_size(1, 10);
+        let s = emu.snapshot();
+        assert_eq!(
+            (marks(&s), s.logical_text()),
+            ("+".into(), "abcdefghij".into())
+        );
+    }
+
     /// A resize that comes while a read has left a sequence open is the same
     /// as one before that sequence. It waited for the end of it behind the
     /// alternate screen and under origin mode, and a wrap to come was lost
@@ -6385,8 +6567,9 @@ mod tests {
     fn a_selector_moved_off_the_last_column_lands_where_vt100_puts_it() {
         // Where the row does not scroll vt100 already moved the emoji
         // right, and termlens now moves it itself: the result must be
-        // vt100's own, cell for cell, wrap flags and cursor included — over
-        // a wide character, too, whose second half the emoji lands on.
+        // vt100's own, cell for cell, cursor included — over a wide
+        // character, too, whose second half the emoji lands on. Only the
+        // row that the emoji leaves goes on in the next one here (#994).
         for stream in [
             "\x1b[2;20H\u{26a0}\u{fe0f}X",
             "\x1b[3;1H\u{6f22}bc\x1b[2;1H0123456789012345678\u{2764}\u{fe0f}",
@@ -6402,8 +6585,9 @@ mod tests {
                 raw.screen().cursor_position(),
                 "{stream:?}"
             );
+            let (to, _) = ours.cursor_position();
             for (row, line) in (0..4).zip(ours.rows()) {
-                assert_eq!(line.wrapped(), raw.screen().row_wrapped(row), "{stream:?}");
+                assert_eq!(line.wrapped(), row + 1 == to, "{stream:?}");
                 for col in 0..20 {
                     assert_eq!(
                         ours.cell(row, col).map(upstream::ours),
@@ -7490,7 +7674,8 @@ mod tests {
     fn a_character_over_a_wide_character_that_ends_its_row_keeps_the_soft_wrap() {
         for (then, logical) in [
             ("\x1b[1;8HX", "abcdef XNEXT\n"),
-            ("\x1b[1;7HX", "abcdefX NEXT\n"),
+            // The half left over is cleared, and the line has nothing in it.
+            ("\x1b[1;7HX", "abcdefXNEXT\n"),
             // What joined the character first goes with it.
             ("\x1b[1;8H\u{301}X", "abcdef XNEXT\n"),
             // The `X` that takes the last column leaves a wrap pending, as

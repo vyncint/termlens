@@ -57,6 +57,13 @@ fn history(screen: &Screen) -> String {
     rows.collect::<Vec<_>>().join("|")
 }
 
+/// For each row a `+` when its line goes on in the next one, and a `-` when it
+/// ends there.
+fn marks<'a>(rows: impl Iterator<Item = &'a super::Row>) -> String {
+    rows.map(|row| if row.wrapped() { '+' } else { '-' })
+        .collect()
+}
+
 /// A character in the last column leaves the cursor there, and the next one
 /// starts the row below (`WriteText`, util.c, which sets `do_wrap`). What moves
 /// the cursor, erases or shifts cells calls `ResetWrap` and goes on from the
@@ -427,6 +434,168 @@ fn both_screens_have_one_cursor_and_one_region() {
         let now = (screen.cursor_position(), screen.scroll_region());
         assert_eq!(now, (cursor, region), "{sequence:?}");
         assert_eq!(screen.origin_mode(), origin, "{sequence:?}");
+    }
+}
+
+/// A character that has to go to the next row marks the one it leaves, whatever
+/// is in the last column of it, and wherever the cursor comes to (`WrapLine`,
+/// charproc.c 6965). A row that is only full has no mark yet.
+#[test]
+fn a_character_that_does_not_fit_marks_the_row_it_leaves() {
+    for (sequence, rows, marked) in [
+        ("abcde", "abcde||", "---"),
+        ("abcde\r\nf", "abcde|f|", "---"),
+        ("abcde\nf", "abcde|    f|", "---"),
+        ("abcdef", "abcde|f|", "+--"),
+        ("abcde\u{301}f", "abcde\u{301}|f|", "+--"),
+        ("abcdefghijklmno", "abcde|fghij|klmno", "++-"),
+        // A wide one leaves the last column empty.
+        ("abcd\u{6771}", "abcd|\u{6771}|", "+--"),
+        ("\x1b[1;5H\u{6771}", "|\u{6771}|", "+--"),
+        ("\u{6771}\x1b[2b", "\u{6771}\u{6771}|\u{6771}|", "+--"),
+        // So does one that a selector makes wide in the last column.
+        ("\x1b[1;5H\u{26a0}\u{fe0f}", "|\u{26a0}\u{fe0f}|", "+--"),
+        ("\x1b[4habcd\u{6771}", "abcd|\u{6771}|", "+--"),
+        // The wrap that a soft reset saves comes in a row that is empty.
+        ("\x1b[2Habcde\x1b[!p\x1b8X", "|Xbcde|", "+--"),
+        // The mark goes along when the row scrolls for it, in a region too.
+        ("\x1b[3Habcdef", "|abcde|f", "-+-"),
+        ("\x1b[3;1Hend\x1b[1;2r\x1b[2Habcdef", "abcde|f|end", "+--"),
+        // Below the region nothing scrolls, and the last row starts again.
+        ("\x1b[1;2r\x1b[3;5Hab", "||b   a", "--+"),
+    ] {
+        let parser = after(3, 5, &[Feed(sequence)]);
+        let screen = parser.screen();
+        let now = (text(screen), marks(screen.rows()));
+        assert_eq!(now, (rows.to_owned(), marked.to_owned()), "{sequence:?}");
+    }
+    // On a screen of one row it goes to the history with the row.
+    let parser = after(1, 5, &[Feed("abcdefghijk")]);
+    let screen = parser.screen();
+    assert_eq!(history(screen), "abcde|fghij");
+    assert_eq!(marks(screen.scrollback_from(0)), "++");
+    assert_eq!(marks(screen.rows()), "-");
+}
+
+/// The mark goes with an erase from the cursor to the right, which `ECH` is as
+/// well, with a deletion, and with the clearing of whole rows (`ClearRight`,
+/// util.c, `ScrnDeleteChar` and `ClearBufRows`, screen.c). Nothing else takes it
+/// away, so a row keeps it that is cleared from the left, or as a whole by
+/// `EL 2`.
+#[test]
+fn a_row_is_marked_until_it_is_cleared_to_the_right() {
+    const LONG: &str = "abcdefghijklmnopq";
+    const SAME: &str = "abcde|fghij|klmno|pq";
+    for (sequence, rows, marked) in [
+        ("", SAME, "+++-"),
+        ("x", "abcde|fgxij|klmno|pq", "+++-"),
+        ("\x1b[2;1Hvwxyz", "abcde|vwxyz|klmno|pq", "+++-"),
+        ("\x1b[2;5H\u{6771}", "abcde|fghij|\u{6771}mno|pq", "+++-"),
+        ("\t\x08\r\n\x1b[2;4H\x1b[A", SAME, "+++-"),
+        ("\x1b[@", "abcde|fg hi|klmno|pq", "+++-"),
+        ("\x1b[9@", "abcde|fg|klmno|pq", "+++-"),
+        ("\x1b[4hx", "abcde|fgxhi|klmno|pq", "+++-"),
+        ("\x1b[P", "abcde|fgij|klmno|pq", "+-+-"),
+        ("\x1b[9P", "abcde|fg|klmno|pq", "+-+-"),
+        ("\x1b[X", "abcde|fg ij|klmno|pq", "+-+-"),
+        ("\x1b[9X", "abcde|fg|klmno|pq", "+-+-"),
+        ("\x1b[K", "abcde|fg|klmno|pq", "+-+-"),
+        ("\x1b[?K", "abcde|fg|klmno|pq", "+-+-"),
+        ("\x1b[1K", "abcde|   ij|klmno|pq", "+++-"),
+        ("\x1b[2;5H\x1b[1K", "abcde||klmno|pq", "+++-"),
+        ("\x1b[2K", "abcde||klmno|pq", "+++-"),
+        ("\x1b[J", "abcde|fg||", "+---"),
+        ("\x1b[1J", "|   ij|klmno|pq", "-++-"),
+        ("\x1b[2J", "|||", "----"),
+        ("\x1b[H\x1b[J", "|||", "----"),
+        ("\x1b[L", "abcde||fghij|klmno", "+-++"),
+        ("\x1b[M", "abcde|klmno|pq|", "++--"),
+        ("\x1b[S", "fghij|klmno|pq|", "++--"),
+        ("\x1b[T", "|abcde|fghij|klmno", "-+++"),
+        ("\x1b[H\x1bM", "|abcde|fghij|klmno", "-+++"),
+        ("\x1b[4H\n", "fghij|klmno|pq|", "++--"),
+        // The last row of the region keeps its mark, whatever is below now.
+        ("\x1b[2;3r\x1b[2H\x1b[L", "abcde||fghij|pq", "+-+-"),
+        ("\x1b[2;3r\x1b[T", "abcde||fghij|pq", "+-+-"),
+        ("\x1b[2;3r\x1b[2H\x1bM", "abcde||fghij|pq", "+-+-"),
+        ("\x1b[2;3r\x1b[2H\x1b[9L", "abcde|||pq", "+---"),
+        ("\x1b[2;3r\x1b[2H\x1b[M", "abcde|klmno||pq", "++--"),
+        ("\x1b[2;3r\x1b[S", "abcde|klmno||pq", "++--"),
+        // Each screen has rows of its own.
+        ("\x1b[?47h", "|||", "----"),
+        ("\x1b[?1049h\x1b[?1049l", SAME, "+++-"),
+        (
+            "\x1b[?47h\x1b[Habcdefg\x1b[?47l\x1b[?47h",
+            "abcde|fg||",
+            "+---",
+        ),
+        ("\x1b[?47h\x1b[Habcdefg\x1b[?1049h", "|||", "----"),
+        ("\x1bc", "|||", "----"),
+    ] {
+        let parser = after(4, 5, &[Feed(LONG), Feed("\x1b[2;3H"), Feed(sequence)]);
+        let screen = parser.screen();
+        let now = (text(screen), marks(screen.rows()));
+        assert_eq!(now, (rows.to_owned(), marked.to_owned()), "{sequence:?}");
+    }
+    // An erase from the last cell backwards is one of the whole screen, and so
+    // the last row's mark is gone as well (`do_erase_display`, util.c).
+    for (sequence, rows, marked) in [
+        ("", "|||y   x", "---+"),
+        ("\x1b[4;5H\x1b[1J", "|||", "----"),
+        ("\x1b[4;4H\x1b[1J", "|||    x", "---+"),
+        ("\x1b[4;5H\x1b[1K", "|||", "---+"),
+        ("\x1b[3;5H\x1b[1J", "|||y   x", "---+"),
+        ("\x1b[4;5H\x1b[J", "|||y", "----"),
+    ] {
+        let last = "\x1b[1;2r\x1b[4;5Hxy\x1b[r";
+        let parser = after(4, 5, &[Feed(last), Feed(sequence)]);
+        let screen = parser.screen();
+        let now = (text(screen), marks(screen.rows()));
+        assert_eq!(now, (rows.to_owned(), marked.to_owned()), "{sequence:?}");
+    }
+}
+
+/// A resize copies the mark with the row (`copyLineData`, screen.c), into the
+/// history and back as well, and whether the next row is still there or not.
+#[test]
+fn a_resize_keeps_the_marks() {
+    for (steps, rows, marked) in [
+        (&[Feed("abcdefg"), Resize(3, 8)][..], "abcde|fg|", "+--"),
+        (&[Feed("abcdefg"), Resize(3, 3)], "abc|fg|", "+--"),
+        (
+            &[Feed("abcdefg"), Resize(3, 8), Resize(3, 5)],
+            "abcde|fg|",
+            "+--",
+        ),
+        (
+            &[Feed("abcdefg"), Resize(3, 2), Resize(3, 9)],
+            "ab|fg|",
+            "+--",
+        ),
+        (&[Feed("abcdefg"), Resize(5, 5)], "abcde|fg|||", "+----"),
+        (&[Feed("abcdefg"), Resize(1, 5)], "fg", "-"),
+        (
+            &[Feed("abcdefg"), Resize(1, 7), Resize(3, 7)],
+            "abcde|fg|",
+            "+--",
+        ),
+        (&[Feed("abcdefg\x1b[H"), Resize(1, 5)], "abcde", "+"),
+        (
+            &[
+                Feed("abcdefg\x1b[?1049h"),
+                Resize(3, 9),
+                Resize(1, 4),
+                Resize(3, 5),
+                Feed("\x1b[?1049l"),
+            ],
+            "abcde|fg|",
+            "+--",
+        ),
+    ] {
+        let parser = after(3, 5, steps);
+        let screen = parser.screen();
+        let now = (text(screen), marks(screen.rows()));
+        assert_eq!(now, (rows.to_owned(), marked.to_owned()), "{steps:?}");
     }
 }
 

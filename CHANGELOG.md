@@ -351,6 +351,15 @@ error of `spawn`. Before, a test could pass with it.
   sequence. And a list of modes such as `CSI ? 6 ; 1049 h` is carried out one by
   one. A saved screen can change by this: look at the difference, then accept
   the new one. (#997)
+- A line that goes on in the next row stays one line for
+  `Screen::row_wrapped` and `Screen::logical_text` as long as it does in xterm.
+  They took it for two after a character was inserted into it, and after
+  `Terminal::resize` to another width. They also did where a wide character,
+  such as 漢, had to go to the next row because only one column was left. And
+  `CSI X` in a row now ends its line there, as `CSI K` does. Where the screen
+  has become wider, `logical_text` has no gap between the two rows. Both can
+  give another answer now, and the `wrapped` of a screen saved as JSON with
+  them: look at the difference, then accept the new one. (#994)
 - `Screen::unsupported()` names a colour that is cut short or malformed, such
   as `CSI 48 m`. Such a colour changes nothing, and the list said so only when
   blink, conceal or strikethrough stood in the same sequence. These three are

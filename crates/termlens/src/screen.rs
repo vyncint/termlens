@@ -1395,16 +1395,16 @@ impl Screen {
         self.state.insert_mode
     }
 
-    /// Whether `row` ended in a **soft wrap** — the application wrote past
-    /// the right margin and the terminal continued on the next row — rather
-    /// than in a line end. The backend's own record; `false` for a row
-    /// outside the screen.
+    /// Whether `row` ended in a **soft wrap** rather than in a line end: the
+    /// next character did not fit into it, and the terminal went on with it in
+    /// the next row. `false` for a row outside the screen.
     ///
-    /// This is the fact [`logical_text`](Self::logical_text) joins rows on.
-    /// The backend records a wrap only where the last column held
-    /// something, so a wide character that moved to the next row because it
-    /// did not fit in an empty last column leaves the row `false`
-    /// (`docs/LIMITATIONS.md`).
+    /// [`logical_text`](Self::logical_text) joins rows by this. It is kept as
+    /// xterm keeps it. The line ends in this row after a deletion in it
+    /// (`CSI P`), after an erase from the cursor to the right (`CSI K`,
+    /// `CSI X`, `CSI J`), and after any `CSI J` that clears the whole row. An
+    /// insertion, text drawn over the row, and a
+    /// [`resize`](crate::Terminal::resize) leave it as it was.
     #[must_use]
     pub fn row_wrapped(&self, row: u16) -> bool {
         self.state
@@ -1420,6 +1420,12 @@ impl Screen {
     /// rows above and below the content included as blank lines just as
     /// there.
     ///
+    /// A row that goes on in the next one counts up to the last cell with
+    /// something in it. The cells behind that are empty where a wide character
+    /// did not fit, and after a resize to a wider screen, and the line has no
+    /// gap there. A resize to a narrower screen cuts the characters off that
+    /// have no column any more, and they are missing here too.
+    ///
     /// A line long enough to wrap is two rows on the grid, and a needle
     /// spanning the wrap is not found by [`contains`](Self::contains) or
     /// [`find`](Self::find), which read the grid row by row. This is the
@@ -1431,28 +1437,21 @@ impl Screen {
     #[must_use]
     pub fn logical_text(&self) -> String {
         let mut out = String::new();
-        let mut line = String::new();
-        // A leading blank row appends no bytes, so `out.is_empty()` does not
-        // mean "no line emitted yet" — it dropped every blank row above the
-        // first with content (#377).
-        let mut first = true;
-        for row in 0..self.rows {
-            line.push_str(&self.row_text(row));
-            if self.row_wrapped(row) {
+        // Where the line begins that is being put together at the end of it.
+        let mut line = 0;
+        for (row, cells) in (0..self.rows).zip(self.cells.iter()) {
+            let last = row + 1 == self.rows;
+            // The last row can say that it goes on too, and nothing is below.
+            if self.row_wrapped(row) && !last {
+                cells.push_drawn(&mut out);
                 continue;
             }
-            if !first {
+            cells.push_trimmed(&mut out);
+            out.truncate(line + out[line..].trim_end().len());
+            if !last {
                 out.push('\n');
             }
-            first = false;
-            out.push_str(line.trim_end());
-            line.clear();
-        }
-        if !line.is_empty() {
-            if !first {
-                out.push('\n');
-            }
-            out.push_str(line.trim_end());
+            line = out.len();
         }
         out
     }
