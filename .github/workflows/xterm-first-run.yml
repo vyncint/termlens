@@ -33,7 +33,7 @@ jobs:
         shell: bash
         env:
           PART: ${{ matrix.part }}
-          MINUTES: 15
+          MINUTES: 30
           WHAT: ${{ github.job }}
         run: |
           case "$WHAT" in
@@ -51,12 +51,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [7, 9]
+        part: [20]
     steps: *steps
   mistakes:
     name: mistakes ${{ matrix.part }}
-    # Once the list knows what the tables show.
-    if: false
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     strategy:
