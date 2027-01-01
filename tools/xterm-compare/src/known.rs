@@ -11,6 +11,7 @@ pub(crate) struct Known {
     /// The shortest stream that shows it, and the screen it shows it on.
     pub(crate) stream: Stream,
     pub(crate) size: Size,
+    /// All that can differ by it.
     pub(crate) parts: Vec<Part>,
     /// What a stream must hold to show this difference. Each pattern takes a
     /// piece of its own.
@@ -101,7 +102,10 @@ fn moves(piece: &[u8]) -> bool {
         [0x08..=0x0d] | [0x1b, b'8' | b'D' | b'E' | b'M'] => true,
         [0x1b, b'[', numbers @ .., last] => {
             b"ABCDEFGHIZ`df".contains(last)
-                && numbers.iter().all(|b| b.is_ascii_digit() || *b == b';')
+                // A terminal carries out a control inside a sequence at once.
+                && numbers
+                    .iter()
+                    .all(|b| matches!(b, b'0'..=b'9' | b';' | 0x08..=0x0d))
         }
         _ => false,
     }
@@ -123,13 +127,13 @@ fn each_finds_one(needs: &[Pattern], pieces: &[&[u8]]) -> bool {
 
 impl Known {
     /// Whether this is why `shortest`, which cannot be made shorter, differs
-    /// in `part`.
-    pub(crate) fn explains(&self, part: Part, shortest: &Stream) -> bool {
+    /// in these `parts`.
+    pub(crate) fn explains(&self, parts: &[Part], shortest: &Stream) -> bool {
         let named = |piece: &Vec<u8>| {
             let mut all = self.needs.iter().chain(&self.with);
             all.any(|pattern| pattern.matches(piece))
         };
-        self.parts.contains(&part) && shortest.0.iter().all(named) && {
+        parts.iter().all(|part| self.parts.contains(part)) && shortest.0.iter().all(named) && {
             let pieces: Vec<&[u8]> = shortest.0.iter().map(Vec::as_slice).collect();
             each_finds_one(&self.needs, &pieces)
         }
@@ -220,7 +224,7 @@ fn entry(name: &str, fields: &[(String, String)]) -> Result<Known, String> {
         with: patterns(field("with").unwrap_or_default())?,
         why: field("why")?.to_owned(),
     };
-    if !known.explains(known.parts[0], &known.stream) {
+    if !known.explains(&known.parts, &known.stream) {
         return Err("`needs` and `with` do not fit its own stream".to_owned());
     }
     Ok(known)
@@ -251,11 +255,12 @@ mod tests {
     #[test]
     fn an_entry_explains_what_has_its_part_and_all_it_needs() {
         let one = &read(ENTRY).unwrap()[0];
-        assert!(one.explains(Part::Text, &stream(r"a\033[H")));
-        assert!(one.explains(Part::Look, &stream(r"\033[17Hab\n\r")));
-        assert!(!one.explains(Part::Cursor, &stream(r"a\033[H")));
-        assert!(!one.explains(Part::Text, &stream(r"a\033[K")));
-        assert!(!one.explains(Part::Text, &stream(r"b\033[H")));
+        assert!(one.explains(&[Part::Text], &stream(r"a\033[H")));
+        assert!(one.explains(&[Part::Look], &stream(r"\033[17Hab\n\r")));
+        assert!(!one.explains(&[Part::Cursor], &stream(r"a\033[H")));
+        assert!(!one.explains(&[Part::Text, Part::Cursor], &stream(r"a\033[H")));
+        assert!(!one.explains(&[Part::Text], &stream(r"a\033[K")));
+        assert!(!one.explains(&[Part::Text], &stream(r"b\033[H")));
         let rest = one.taken_out_of(&stream(r"a\033[3Hb\033[H\033[K"));
         assert_eq!(rest, stream(r"ab\033[K"));
     }
@@ -263,17 +268,17 @@ mod tests {
     #[test]
     fn a_piece_that_is_named_nowhere_is_another_difference() {
         let one = &read(ENTRY).unwrap()[0];
-        assert!(!one.explains(Part::Text, &stream(r"a\033[H\033[K")));
-        assert!(!one.explains(Part::Text, &stream(r"xa\033[H")));
+        assert!(!one.explains(&[Part::Text], &stream(r"a\033[H\033[K")));
+        assert!(!one.explains(&[Part::Text], &stream(r"xa\033[H")));
     }
 
     #[test]
     fn each_need_takes_a_piece_of_its_own() {
         let two = ENTRY.replace(r"needs: \033[*H a", "needs: <letter> a \\033[*H");
         let two = &read(&two).unwrap()[0];
-        assert!(two.explains(Part::Text, &stream(r"a\033[Hb")));
-        assert!(two.explains(Part::Text, &stream(r"b\033[Ha")));
-        assert!(!two.explains(Part::Text, &stream(r"a\033[H")));
+        assert!(two.explains(&[Part::Text], &stream(r"a\033[Hb")));
+        assert!(two.explains(&[Part::Text], &stream(r"b\033[Ha")));
+        assert!(!two.explains(&[Part::Text], &stream(r"a\033[H")));
     }
 
     #[test]
@@ -301,6 +306,7 @@ mod tests {
             ("<move>", r"\033[H", true),
             ("<move>", r"\n", true),
             ("<move>", r"\0338", true),
+            ("<move>", r"\033[3\n4C", true),
             ("<move>", r"\033[3:4C", false),
             ("<move>", r"\033[2J", false),
             ("<move>", "A", false),

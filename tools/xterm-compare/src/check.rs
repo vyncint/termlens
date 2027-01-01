@@ -40,7 +40,8 @@ pub(crate) enum Verdict {
     Known(Vec<usize>),
     New(Box<Finding>),
     /// They differed, and do not in an xterm that has shown nothing else.
-    Unsteady(Stream, Size),
+    /// What is in here is from the one that had.
+    Unsteady(Box<Finding>),
 }
 
 fn differences(
@@ -97,7 +98,13 @@ pub(crate) fn examine(
                     .is_some_and(|all| all.iter().any(|d| d.part == part)),
             )
         })?;
-        let Some(cause) = known.iter().position(|k| k.explains(part, &shortest)) else {
+        let parts: Vec<Part> = differences(terminals, &shortest, size)?
+            .unwrap_or_default()
+            .iter()
+            .map(|d| d.part)
+            .collect();
+        let cause = known.iter().position(|k| k.explains(&parts, &shortest));
+        let Some(cause) = cause.filter(|_| !parts.is_empty()) else {
             return confirmed(terminals, shortest, size, part);
         };
         if !causes.contains(&cause) {
@@ -119,20 +126,27 @@ fn confirmed(
     size: Size,
     part: Part,
 ) -> io::Result<Verdict> {
-    terminals.renew();
-    if let Some((xterm, termlens)) = terminals.show(&stream, size)? {
-        let differences = xterm.differences(&termlens);
-        if differences.iter().any(|d| d.part == part) {
-            return Ok(Verdict::New(Box::new(Finding {
-                stream,
+    let look = |terminals: &mut _| -> io::Result<Option<Box<Finding>>> {
+        let shown = Terminals::show(terminals, &stream, size)?;
+        Ok(shown.map(|(xterm, termlens)| {
+            Box::new(Finding {
+                stream: stream.clone(),
                 size,
+                differences: xterm.differences(&termlens),
                 xterm,
                 termlens,
-                differences,
-            })));
-        }
-    }
-    Ok(Verdict::Unsteady(stream, size))
+            })
+        }))
+    };
+    let before = look(terminals)?;
+    terminals.renew();
+    let now = look(terminals)?;
+    Ok(match (now, before) {
+        (Some(now), _) if now.differences.iter().any(|d| d.part == part) => Verdict::New(now),
+        (_, Some(before)) => Verdict::Unsteady(before),
+        // It differed, so termlens did carry it out.
+        (_, None) => Verdict::LeftOut,
+    })
 }
 
 #[cfg(test)]

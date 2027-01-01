@@ -415,7 +415,7 @@ fn one(
     }
     match examine(&mut real, known, stream, size)? {
         Verdict::New(found) => {
-            print!("{}", new_difference(&found, "this stream"));
+            print!("\nA NEW DIFFERENCE\n{}", told(&found));
             Ok(false)
         }
         Verdict::Known(causes) => {
@@ -438,10 +438,10 @@ fn one(
 /// So many sentences say what one stream is about.
 const MOST_LINES: usize = 8;
 
-/// What is said of a new difference.
-fn new_difference(found: &Finding, from: &str) -> String {
+/// What differs, the stream that shows it, and both screens.
+fn told(found: &Finding) -> String {
     let quoted = found.stream.quoted();
-    let mut out = format!("\nA NEW DIFFERENCE, from {from}\n");
+    let mut out = String::new();
     for difference in found.differences.iter().take(MOST_LINES) {
         out.push_str(&format!(
             "  {}: {}\n",
@@ -554,7 +554,7 @@ impl<'a> Report<'a> {
                     .or_default();
                 *seen += 1;
                 if *seen == 1 {
-                    print!("{}", new_difference(&found, from));
+                    print!("\nA NEW DIFFERENCE, from {from}\n{}", told(&found));
                     self.error(&format!(
                         "termlens and xterm differ for '{}' on {} cells: {}",
                         found.stream.quoted(),
@@ -563,12 +563,11 @@ impl<'a> Report<'a> {
                     ));
                 }
             }
-            Verdict::Unsteady(stream, size) => {
+            Verdict::Unsteady(found) => {
                 self.unsteady += 1;
                 println!(
-                    "\nUNSTEADY, from {from}: '{}' on {size} cells differed once, and not in \
-                         a new xterm",
-                    stream.quoted()
+                    "\nUNSTEADY, from {from}. This differed, and in a new xterm it does not:\n{}",
+                    told(&found)
                 );
             }
         }
