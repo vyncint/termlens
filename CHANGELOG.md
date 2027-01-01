@@ -185,10 +185,11 @@ error of `spawn`. Before, a test could pass with it.
   that had crashed. Now its first line says `the program has ended: exit code
   0`, or `killed by signal: Segmentation fault`, or that the program closed its
   terminal and is still running. A wait that runs out of time says it too,
-  where something that the program started holds the terminal open. The status
-  is only looked at: `wait_exit` returns it afterwards, and the drop stops
-  helpers that were left behind, as before. An exit code of Windows with the
-  first bit set, its way to report a crash, is written as `0xc0000005`. (#996)
+  where something that the program started holds the terminal open, or where
+  termlens is still at work on what the program wrote last. The status is only
+  looked at: `wait_exit` returns it afterwards, and the drop stops helpers that
+  were left behind, as before. An exit code of Windows with the first bit set,
+  its way to report a crash, is written as `0xc0000005`. (#996)
 - A wait that runs out of time names the last thing the application wrote,
   where that is a sequence that termlens does not carry out: the application
   may be waiting for an answer to it. Only the questions that termlens knows

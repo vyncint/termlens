@@ -88,6 +88,7 @@ that end in `.snap.new`, and `cargo insta accept` takes all of them.
 | You see | What happened | What to do |
 | --- | --- | --- |
 | `… — the program has ended: exit code 3, and something it started still has the terminal open` | The program is over, but a helper that it started goes on. So the wait could not know that nothing more comes. | Find out why the program ended, and let it stop its helpers. |
+| `… — the program has ended: exit code 3, and not all of its output is on the screen yet` | The program is over, and termlens was still at work on what it wrote last. That takes longest on a large screen in a debug build. | Give the wait more time. |
 | `… — the application is inside an unfinished DEC 2026 synchronized update …` | The program stopped in the middle of a picture. | Find out what it waits for there. |
 | `… — the application has not completed a repaint since the frame this terminal last returned …` | `wait_frame` waits for the next picture, and none came. | Is the text there already? Then use `wait_until`. |
 | ``failed to send literal text to `myapp`: the application is reading its input more slowly than the deadline allows …`` | It does read, but not so much in so little time. The rest still arrives, so do not send it again. | Give the terminal a longer `timeout`, or send less at once. |

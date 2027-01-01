@@ -102,6 +102,8 @@ struct ExitWatch {
     /// Whether nothing had come for [`DRAWN`] when last asked, once the grace
     /// was over.
     idle: bool,
+    /// See [`output_was_in`](Self::output_was_in).
+    was_in: bool,
 }
 
 /// When the child was first seen reaped, and by which byte of the output all
@@ -119,6 +121,7 @@ impl ExitWatch {
             shared,
             reaped: None,
             idle: false,
+            was_in: false,
         }
     }
 
@@ -202,6 +205,13 @@ impl ExitWatch {
             }
         };
         caught_up || state.bytes_read >= reaped.output_ends_by
+    }
+
+    /// Whether [`output_is_in`](Self::output_is_in) now, or was at an earlier
+    /// call. The child writes no more, so what has come since is a helper's.
+    fn output_was_in(&mut self, state: &EmuState, left: Option<bool>) -> bool {
+        self.was_in = self.was_in || self.output_is_in(state, left);
+        self.was_in
     }
 }
 
@@ -5760,10 +5770,12 @@ impl Terminal {
 
     /// The timeout note's clause on a program that has ended, or nothing.
     ///
-    /// A wait is over as soon as the terminal closes. So where it ran out of
-    /// time all the same, something else has the terminal open: a helper the
-    /// program started, which can write to it for as long as it likes. Said
-    /// only once the end of the output had its time to come in.
+    /// A wait is over as soon as the terminal closes. Where it ran out of time
+    /// all the same, something else can have the terminal open: a helper that
+    /// the program started, which writes to it for as long as it likes. Or
+    /// termlens is still at work on what the program wrote last, and the end
+    /// of the terminal comes after that. So the helper is named only once all
+    /// of it is on the screen, which has a moment to come in.
     fn ended_note(&mut self) -> String {
         if EXIT_CLOSES_THE_TERMINAL {
             return String::new();
@@ -5773,10 +5785,17 @@ impl Terminal {
             fate => fate,
         };
         let by = self.ends_by();
-        let closed = self.shared.wait_until(by, |state| state.eof.then_some(()));
+        let mut is_in = false;
+        let closed = self.shared.wait_until(by, |state| {
+            self.exit_watch.reaped(state, Instant::now());
+            let left = || left_to_read(self.master.as_deref()?);
+            is_in = self.exit_watch.output_was_in(state, left());
+            state.eof.then_some(())
+        });
         let open = match closed {
             Ok(()) => "",
-            Err(Expired) => ", and something it started still has the terminal open",
+            Err(Expired) if is_in => ", and something it started still has the terminal open",
+            Err(Expired) => ", and not all of its output is on the screen yet",
         };
         format!(" — {fate}{open}")
     }
@@ -9523,6 +9542,44 @@ mod tests {
             other => panic!("expected Error::Emulator, got {other:?}"),
         }
         assert_eq!(late_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A program that has ended, and a helper of it that has the terminal
+    /// open: the message names the helper, but not as long as termlens holds
+    /// output that it has not drawn. That may be the program's last.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_helper_is_named_once_all_the_output_is_on_the_screen() {
+        use std::time::Duration;
+
+        let mut t = crate::Terminal::builder()
+            .args([
+                "-c",
+                "sh -c 'trap \"\" HUP; echo up; sleep 30' & read line; exit 3",
+            ])
+            .spawn("sh")
+            .expect("spawns");
+        t.wait_until_for(|s| s.contains("up"), Duration::from_secs(10))
+            .expect("the helper is up");
+        t.send_str("\r").expect("the program is reading");
+        while t.ended_note().is_empty() {
+            std::thread::yield_now();
+        }
+        let shared = Arc::clone(&t.shared);
+        let held = shared.take();
+        // As if nothing had looked before.
+        t.exit_watch = super::ExitWatch::new(Arc::clone(&t.shared));
+        let ended = " — the program has ended: exit code 3";
+        assert_eq!(
+            t.ended_note(),
+            format!("{ended}, and not all of its output is on the screen yet")
+        );
+        drop(held);
+        let helper = format!("{ended}, and something it started still has the terminal open");
+        assert_eq!(t.ended_note(), helper);
+        // What the program wrote stays on the screen, whatever comes now.
+        let _held = shared.take();
+        assert_eq!(t.ended_note(), helper);
     }
 
     /// `Recorder::stop` after an emulator panic returns the panic, as

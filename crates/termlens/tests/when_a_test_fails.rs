@@ -259,6 +259,14 @@ fn rarer_messages() -> termlens::Result<()> {
         assert_eq!(table.next()[0], helper);
     }
 
+    // On a fast machine all of it is there at once.
+    let says = ", and not all of its output is on the screen yet";
+    assert_eq!(
+        table.next()[0],
+        format!("`… — the program has ended: exit code 3{says}`")
+    );
+    assert!(common::page::read("crates/termlens/src/terminal.rs").contains(&format!("\"{says}\"")));
+
     let mut t = up(r"\e[?2026h")?;
     row(
         &mut table,

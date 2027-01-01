@@ -299,6 +299,38 @@ fn a_terminal_that_stays_open_is_waited_for_once() -> termlens::Result<()> {
     Ok(())
 }
 
+/// A program without a helper that leaves much work behind: each of these bytes
+/// clears or scrolls a large screen. A wait that runs out while termlens is
+/// still at it named a helper that did not exist.
+#[cfg(unix)]
+#[test]
+fn a_wait_names_no_helper_where_there_is_none() -> termlens::Result<()> {
+    const SCRIPT: &str = "n=0; while [ $n -lt 3000 ]; do n=$((n + 1)); \
+         printf '\\033[2J\\033[50Sx'; done; exit 3";
+    let mut t = Terminal::builder()
+        .size(300, 100)
+        .timeout(PATIENCE)
+        .args(["-c", SCRIPT])
+        .spawn("sh")?;
+    let pid = t.pid().expect("a pid");
+    let start = Instant::now();
+    while !has_ended(pid) {
+        assert!(start.elapsed() < PATIENCE, "the program does not end");
+        std::thread::yield_now();
+    }
+    let error = t
+        .wait_until_for(|_| false, Duration::ZERO)
+        .expect_err("it cannot pass");
+    let line = first_line(&error);
+    assert!(
+        line.contains(" — the program has ended: exit code 3"),
+        "{line}"
+    );
+    assert!(!line.contains("something it started"), "{line}");
+    assert_eq!(t.wait_exit()?.code(), Some(3));
+    Ok(())
+}
+
 /// A wait that fails, and a program that is at work: nothing about an end.
 #[test]
 fn a_wait_says_nothing_of_a_program_that_runs() -> termlens::Result<()> {
