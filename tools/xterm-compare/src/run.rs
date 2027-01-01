@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::check::{examine, still_there, Explained, Finding, Terminals, Verdict};
+use crate::check::{examine, still_there, Entry, Explained, Finding, Terminals, Verdict};
 use crate::collect::collect;
 use crate::generate::{Generator, Size};
 use crate::known::{self, Known};
@@ -239,7 +239,8 @@ enum Job {
 
 enum Outcome {
     StillThere,
-    Gone(usize),
+    /// An entry of the list that is not true, or was not compared.
+    NotTrue(usize, Entry),
     Examined {
         from: String,
         verdict: Verdict,
@@ -379,8 +380,8 @@ fn work(real: &mut Real, known: &[Known], generator: &Generator, job: Job) -> Ou
         Job::Known(at) => {
             let entry = &known[at];
             return match twice(real, |real| still_there(real, entry)) {
-                Ok(true) => Outcome::StillThere,
-                Ok(false) => Outcome::Gone(at),
+                Ok(Entry::True) => Outcome::StillThere,
+                Ok(now) => Outcome::NotTrue(at, now),
                 Err(e) => Outcome::Failed {
                     from: format!("the known difference [{}]", entry.name),
                     says: e.to_string(),
@@ -520,7 +521,8 @@ struct Report<'a> {
     left_out: u64,
     /// How often each entry of the list was the cause.
     causes: Vec<u64>,
-    gone: u32,
+    /// Entries of the list that are not true, or were not compared.
+    not_true: u32,
     /// How often each new difference came up, by its shortest stream.
     new: HashMap<(Stream, Size), u64>,
     unsteady: u32,
@@ -538,7 +540,7 @@ impl<'a> Report<'a> {
             same: 0,
             left_out: 0,
             causes: vec![0; known.len()],
-            gone: 0,
+            not_true: 0,
             new: HashMap::new(),
             unsteady: 0,
             failed: 0,
@@ -552,16 +554,23 @@ impl<'a> Report<'a> {
     fn take(&mut self, outcome: Outcome) {
         match outcome {
             Outcome::StillThere => {}
-            Outcome::Gone(at) => {
-                self.gone += 1;
+            Outcome::NotTrue(at, now) => {
+                self.not_true += 1;
                 let entry = &self.known[at];
-                self.error(&format!(
-                    "[{}] in known-differences.txt is no longer true: on {} cells both show the \
-                     same for '{}'. Take the entry out.",
-                    entry.name,
-                    entry.size,
-                    entry.stream.quoted()
-                ));
+                let (name, stream) = (&entry.name, entry.stream.quoted());
+                self.error(&if now == Entry::LeftOut {
+                    format!(
+                        "[{name}] in known-differences.txt is not compared any more: termlens \
+                         names something in '{stream}' that it does not carry out, see \
+                         `Screen::unsupported()`. Take the entry out only if that is meant."
+                    )
+                } else {
+                    format!(
+                        "[{name}] in known-differences.txt is no longer true: on {} cells both \
+                         show the same for '{stream}'. Take the entry out.",
+                        entry.size
+                    )
+                });
             }
             Outcome::Failed { from, says } => {
                 self.failed += 1;
@@ -655,7 +664,7 @@ impl<'a> Report<'a> {
                 self.failed
             )));
         }
-        let good = new.is_empty() && self.gone == 0 && self.unsteady == 0;
+        let good = new.is_empty() && self.not_true == 0 && self.unsteady == 0;
         if !good {
             println!("\nHow to read this, and what to do: tools/xterm-compare/README.md");
         }

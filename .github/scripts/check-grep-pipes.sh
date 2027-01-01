@@ -19,7 +19,7 @@ set -euo pipefail
 
 if [ $# -eq 0 ]; then
   cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-  set -- .github/scripts/*.sh tools/*.sh tools/*/run.sh .github/actions/*/action.yml .github/workflows/*.yml
+  set -- .github/scripts/*.sh tools/*.sh tools/*/*.sh .github/actions/*/action.yml .github/workflows/*.yml
 fi
 
 python3 - "$@" <<'PY'

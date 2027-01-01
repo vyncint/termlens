@@ -25,7 +25,9 @@
 #   - a gate CI no longer runs, still listed in §1
 #
 # And required-green must need every job of ci.yml (#946). One it did not
-# need could fail on a pull request that still merged.
+# need could fail on a pull request that still merged. So could one whose step
+# or job has `continue-on-error`, a step with `if: false`, and every job if
+# required-green itself lost its `if: always()`.
 #
 # Usage: tools/gates-listed-selftest/run.sh
 set -euo pipefail
@@ -119,6 +121,18 @@ with_job another
 sed 's/^\(    needs: \[fmt, \)/\1another, /' "$scratch/ci.yml" > "$scratch/needed.yml"
 sed 's/^- Required checks: /&`another`, /' "$doc" > "$scratch/CONTRIBUTING.md"
 expect "one it needs and §7 names passes" zero "$scratch/needed.yml" "$scratch/CONTRIBUTING.md"
+
+# A gate that cannot fail is none.
+with_step "a step that may fail fails" nonzero \
+  '- run: cargo fmt --all --check' '  continue-on-error: true'
+for never in 'if: false' 'if: ${{ false }}' "if: 'false'  # for now"; do
+  with_step "a step with $never fails" nonzero '- run: cargo fmt --all --check' "  $never"
+done
+with_step "a step for one system passes" zero \
+  '- run: cargo fmt --all --check' "  if: matrix.os == 'macos-latest'"
+sed '/^  required-green:/,$ { /^    if: always()$/d; }' "$ci" > "$scratch/ci.yml"
+expect "required-green without if: always() fails" nonzero "$scratch/ci.yml" "$doc" \
+  'no `if: always()` under the required-green job'
 
 # What CI gives a step is part of the gate (#858).
 sed "s/^RUSTDOCFLAGS='-D warnings' cargo doc/cargo doc/" "$doc" > "$scratch/CONTRIBUTING.md"

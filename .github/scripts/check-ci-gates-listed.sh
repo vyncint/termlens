@@ -5,7 +5,8 @@
 # promises the workflow is the source of truth when the two disagree; this
 # is what makes the promise hold. It also holds §7's "Required checks" list
 # to the jobs `required-green` needs, which drifted twice with nothing
-# comparing them (#509, #861), and those to the jobs ci.yml has (#946).
+# comparing them (#509, #861), and those to the jobs ci.yml has (#946). And a
+# gate has to be able to fail: none has `continue-on-error` or `if: false`.
 # Usage: check-ci-gates-listed.sh [ci.yml] [CONTRIBUTING.md]
 set -euo pipefail
 
@@ -245,6 +246,25 @@ while IFS= read -r cmd; do
   echo "::error::CONTRIBUTING.md §1 lists \`$cmd\` but CI does not run it, or runs it with another toolchain or flags"
   status=1
 done <<<"$doc_cmds"
+
+# A step or a job with one of these is green whatever its gate says.
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  echo "::error::$ci has \`$(sed -E 's/^[[:space:]-]+//' <<<"$line")\`, so a gate there can fail and the pull request still merges"
+  status=1
+done <<<"$(grep -E '^[[:space:]-]*(continue-on-error:|if:[[:space:]]*["'\'']?(false|\$\{\{[[:space:]]*false[[:space:]]*\}\})["'\'']?[[:space:]]*(#.*)?$)' <<<"$ci_code" || true)"
+# And the one check that the ruleset asks for runs in every case. Without this
+# it is skipped when a job has failed, and GitHub takes a skipped check for a
+# passed one.
+always="$(awk '
+  /^  required-green:/ { inside = 1; next }
+  inside && /^  [^ ]/ { exit }
+  inside && /^    if:[ \t]*always\(\)[ \t]*$/ { print; exit }
+' <<<"$ci_code")"
+if [ -z "$always" ]; then
+  echo "::error::$ci has no \`if: always()\` under the required-green job, so it is skipped when a job has failed, and a skipped check lets the pull request merge"
+  status=1
+fi
 
 # zizmor is pinned in the workflow; the doc must name the same pin.
 pin="$(grep -o 'zizmor==[0-9.]*' "$ci" | head -1 || true)"
