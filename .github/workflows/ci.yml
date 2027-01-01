@@ -108,7 +108,7 @@ jobs:
       # So is every other markdown file: the command's README is a crates.io
       # page too, and was not given to the gate (#947). The link selftest
       # fails when a file is missing here.
-      - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md
+      - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md
       # What the README tells a new user to do, on this system too (#1017);
       # `skill` has the Linux run and the gate's selftest.
       - run: .github/scripts/check-quick-start.sh
