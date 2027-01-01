@@ -17,8 +17,8 @@ fn readme_example_compiles_and_runs() -> termlens::Result<()> {
         .spawn(util::fixture_bin("hello-tui"))?;
 
     // The README's most distinctive line: wait for the marker, settle,
-    // snapshot with styles — the macro makes the three decisions rule 2 of
-    // `docs/DESIGN.md` §2 used to ask the reader to make by hand. The macro
+    // snapshot with styles — the macro makes the decisions that
+    // "The three rules" in `docs/DESIGN.md` ask for. The macro
     // is behind the default `insta` feature, so the no-default-features leg
     // takes the low-level spelling with the same three steps.
     #[cfg(feature = "insta")]

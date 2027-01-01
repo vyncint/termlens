@@ -6,7 +6,7 @@
 //! Pattern note: every program that must *print something we assert on*
 //! ends with a `--wait`, and we send Enter only after the assertion.
 //! Output written immediately before exit can be discarded by macOS's PTY
-//! teardown (docs/DESIGN.md §2); keeping the child alive until the harness
+//! teardown ("The instant-exit caveat" in docs/DESIGN.md); keeping the child alive until the harness
 //! has seen the bytes makes these tests deterministic on every platform.
 
 use std::{

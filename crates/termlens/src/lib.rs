@@ -1,120 +1,89 @@
-//! Headless PTY test harness for CLI/TUI applications.
+//! Tests for programs that run in a terminal: full-screen apps, prompts, command line
+//! tools.
 //!
 //! <img src="https://raw.githubusercontent.com/vyncint/termlens/main/docs/images/myapp.svg" width="478" alt="A terminal with a list of three tasks. The first one, Buy milk, is highlighted. The line below the list names the keys.">
 //!
-//! `termlens` spawns your program in a **real pseudo-terminal**, feeds its
-//! output through a **VT emulator** into an in-memory **screen grid**, and
-//! lets tests **assert and snapshot on the rendered screen** instead of raw
-//! bytes — Playwright for the terminal.
+//! termlens starts your program in a real terminal that nobody sees. The test presses
+//! keys, waits for what should come, and looks at the screen as a user would.
 //!
-//! - It is *not* an expect-style stream matcher (see `rexpect`/`expectrl`).
-//! - It is *not* an SVG transcript generator for docs (see `term-transcript`).
-//! - It *is*: real PTY + emulated screen + snapshot assertions.
-//!
-//! # Example
+//! # A first test
 //!
 //! ```
-//! use std::time::Duration;
 //! use termlens::{Key, Terminal};
 //!
 //! # fn main() -> termlens::Result<()> {
 //! let mut t = Terminal::builder()
 //!     .size(80, 24)
-//!     .env("TERM", "xterm-256color") // the default; shown for completeness
-//!     .timeout(Duration::from_secs(10))
-//!     .args(["-c", r#"read line; echo "got: $line"; read quit"#])
+//!     .args(["-c", r#"read name; echo "Hello, $name"; read line"#])
 //!     .spawn("sh")?;
 //!
-//! t.send_str("hello")?;
+//! t.send_str("Ada")?;
 //! t.send(Key::Enter)?;
-//! t.wait_until(|screen| screen.contains("got: hello"))?;
+//! let screen = t.wait_until(|s| s.contains("Hello, Ada"))?;
+//! assert!(!screen.contains("error"));
 //!
-//! t.send(Key::Enter)?; // release `read quit`; the script finishes
-//! let status = t.wait_exit()?;
-//! assert!(status.success());
+//! t.send(Key::Enter)?;
+//! assert!(t.wait_exit()?.success());
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! Every `wait_*` call runs under a deadline — the builder's
-//! [`timeout`](TerminalBuilder::timeout) (default 5s) or a per-call one
-//! ([`wait_until_for`](Terminal::wait_until_for) and friends) — and a
-//! timeout error [embeds the screen](Error::Timeout) so a CI log alone
-//! shows what the application was displaying. A background reader thread
-//! drains the PTY continuously — no output is lost between waits — and
-//! answers the queries a real terminal answers, so capability-probing apps
-//! run instead of hanging.
+//! If a wait fails, the test prints the screen as it was. So you see in the log of a CI run
+//! what was wrong.
 //!
-//! Where the application brackets its repaints in DEC 2026 synchronized
-//! updates, [`wait_frame`](Terminal::wait_frame) evaluates predicates only
-//! on **complete frames** and returns the one it matched — never a torn
-//! repaint, and each call observes a frame no earlier call did. Content
-//! that scrolls off the top is retained as well, so
-//! [`full_text`](Screen::full_text) answers "this reached the terminal"
-//! without the test having to know which region currently holds it.
+//! # Where to go
 //!
-//! Input is mode-aware: [mouse clicks](Terminal::click),
-//! [pastes](Terminal::paste), modifier [chords](Chord), and cursor keys
-//! are encoded exactly as the application configured its terminal — and a
-//! [drag](Terminal::drag) reports one motion per cell crossed, so an
-//! application that acts along the path sees the path. [Focus
-//! events](Terminal::focus_out) go the other way, reaching an application
-//! that enabled mode 1004 so the unfocused branch of a UI can be driven at
-//! all. The terminal's out-of-band state — the window title, the
-//! alternate-screen flag, the input modes, the last `OSC 52`
-//! [clipboard](Screen::clipboard) write, the
-//! [cursor shape](Screen::cursor_shape) the application asked for, and the
-//! `OSC 8` [hyperlinks](Screen::links) it emitted — is readable from every
-//! [`Screen`] as plain accessors. Both of those last two leave the grid
-//! identical: a bar cursor and a block cursor draw the same cells, and a
-//! hyperlink's label renders as ordinary text with its URL nowhere on the
-//! screen, so a test asserting a link used to pass against an application
-//! that emitted none.
+//! | I want to | Go to |
+//! |---|---|
+//! | start a program of my own package | [`bin!`] |
+//! | start any other program, with arguments and a folder | [`Terminal::builder`] |
+//! | press a key, or type a text | [`send`](Terminal::send), [`send_str`](Terminal::send_str) |
+//! | wait for something on the screen | [`wait_until`](Terminal::wait_until) |
+//! | compare the whole screen with a saved one | [`assert_screen_snapshot!`] |
+//! | find a text, or the selected row | [`find`](Screen::find), [`find_all_styled`](Screen::find_all_styled) |
+//! | check a colour | [`cell`](Screen::cell), [`Style`] |
+//! | keep a clock out of a snapshot | [`mask_matching`](Screen::mask_matching) |
+//! | click, or change the size of the window | [`click`](Terminal::click), [`resize_and_wait`](Terminal::resize_and_wait) |
+//! | check how the program ended | [`wait_exit`](Terminal::wait_exit) |
+//! | understand why a test failed | [`Error`] |
 //!
-//! Behaviour that leaves the screen **identical** is assertable too, which
-//! no content predicate can manage: [`repaints`](Screen::repaints) counts
-//! completed frames (so "one input became four repaints" is catchable),
-//! [`bells`](Screen::bells) counts `BEL`, and
-//! [`graphics`](Screen::graphics) counts the inline images an application
-//! transmitted — often to assert that it transmitted *none*.
-//! [`frame_timings`](Terminal::frame_timings) adds what each repaint cost,
-//! so a suite can hold a performance line as well as a correctness one.
+//! Three pages have nearly everything: [`Terminal`] is what a test does, [`Screen`] is what it
+//! sees, and [`TerminalBuilder`] is how the program starts.
 //!
-//! Needles are matched by what the terminal draws rather than by how it is
-//! spelled: [`contains`](Screen::contains) and [`find`](Screen::find) compare
-//! whole characters, both sides folded to NFC, so a needle typed in an
-//! editor finds text an application normalized the other way, and no `e` is
-//! found where the screen shows `é`. The grid keeps exactly the codepoints
-//! the application sent.
+//! # What else a test can see
 //!
-//! With the default `insta` feature, snapshot-test whole screens — after
-//! waiting for what the application paints and for the picture to hold
-//! still, which [`snapshot_after`](Terminal::snapshot_after) does in one
-//! call:
+//! - **What a snapshot does not show:** the [title](Screen::title) of the window, a
+//!   [link](Screen::links) behind a text, a copy to the [clipboard](Screen::clipboard), the
+//!   [shape of the cursor](Screen::cursor_shape), the [bell](Screen::bells) and
+//!   [pictures](Screen::graphics).
+//! - **Text that has left the screen at the top:** [`full_text`](Screen::full_text).
+//! - **Complete pictures only,** in programs that say when one is complete:
+//!   [`wait_frame`](Terminal::wait_frame). Then a test can also count them
+//!   ([`repaints`](Screen::repaints)), time them ([`frame_timings`](Terminal::frame_timings))
+//!   and record them ([`record`](Terminal::record)).
 //!
-//! ```no_run
-//! # fn main() -> termlens::Result<()> {
-//! # let mut t = termlens::Terminal::builder().spawn("true")?;
-//! let screen = t.snapshot_after(|s| s.contains("Ready"))?;
-//! #[cfg(feature = "insta")]
-//! insta::assert_snapshot!(screen); // or termlens::assert_screen_snapshot!(screen)
-//! # Ok(())
-//! # }
-//! ```
+//! The terminal answers the questions that programs ask at the start, for example for its
+//! colours or the place of the cursor. So they don't hang.
 //!
-//! Testing a binary of your own package? [`bin!`] spawns
-//! `CARGO_BIN_EXE_<name>` under the harness defaults — a fixed grid, a
-//! cleared environment, a deadline — with builder calls after the name to
-//! override any of them.
+//! # Documents
 //!
-//! Ten complete tests to copy, from a command that prints something to a
-//! crash, are in the
-//! [cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md).
-//! What a failed test prints, what it means and what to do are in
-//! ["When a test fails"](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md).
-//! Keys, coordinate orders, colour numbers, environment variables and defaults
-//! are on one page, the
-//! [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md).
+//! - [Cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md): eleven complete
+//!   tests to copy.
+//! - [When a test fails](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md):
+//!   every message, what it means and what to do.
+//! - [Cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md): keys,
+//!   colours, orders and defaults on one page.
+//! - [Limitations](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md): what
+//!   cannot be tested, above all on Windows.
+//!
+//! # Features
+//!
+//! | Feature | Gives you | On by default |
+//! |---|---|---|
+//! | `insta` | snapshots with [`assert_screen_snapshot!`] | yes |
+//! | `regex` | patterns: `Terminal::wait_until_matches`, `Screen::mask_matches` and others | no |
+//! | `serde` | a screen as JSON, and back | no |
+//! | `decode` | the pixels of a picture that the program sent | no |
 
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -200,61 +169,40 @@ impl SnapshotSource for &Screen {
 #[cfg_attr(docsrs, doc(cfg(feature = "insta")))]
 pub use insta;
 
-/// Snapshot a terminal's screen the way a TUI snapshot has to be taken:
-/// **settled**, **with its styles**, through [`insta::assert_snapshot!`].
+/// Compares the screen with the saved one, and waits first until the picture is at rest.
 ///
 /// ```no_run
+/// # use termlens::assert_screen_snapshot;
 /// # fn main() -> termlens::Result<()> {
 /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-/// termlens::assert_screen_snapshot!(t);                                  // settle 100ms, styles on
-/// termlens::assert_screen_snapshot!(t, styles = false);                  // text only
-/// termlens::assert_screen_snapshot!(t, after = |s| s.contains("Ready")); // wait for it, then settle
-/// termlens::assert_screen_snapshot!(t.screen());                         // a Screen you already hold
-/// termlens::assert_screen_snapshot!(t, @"");                             // inline, filled by `cargo insta review`
-/// termlens::assert_screen_snapshot!(t, after = |s| s.contains("Ready"), styles = false, @"");
+/// assert_screen_snapshot!(t);                                  // as it is, once it is at rest
+/// assert_screen_snapshot!(t, after = |s| s.contains("Ready")); // wait for a text first
+/// assert_screen_snapshot!(t, styles = false);                  // the text, without its colours
+/// assert_screen_snapshot!(t, styles = false, after = |s| s.contains("Ready"));     // or both
+/// assert_screen_snapshot!(t.screen());                         // a screen that you have already
+/// assert_screen_snapshot!(t, @"");                             // saved here, in the test itself
 /// # Ok(())
 /// # }
 /// ```
 ///
-/// # The three decisions it makes
+/// The first run has nothing to compare with, and fails. Look at the screen with
+/// `cargo insta review`, and accept it. From then on the test fails when the screen
+/// differs. The saved screens are files of [insta](https://insta.rs).
 ///
-/// A snapshot of a TUI needs three decisions every time, and forgetting any
-/// one produces a test that passes for the wrong reason:
+/// # What it does for you
 ///
-/// 1. **Wait for the picture to settle.** `wait_until(pred)` guarantees the
-///    bytes that made `pred` true were processed — and nothing more. A
-///    repaint has no end marker, so the predicate can fire on a half-painted
-///    screen, including half a row. Given a [`Terminal`], this macro takes
-///    the screen after it has held still for 100 ms
-///    ([`wait_stable`](Terminal::wait_stable)); with `after = pred` it waits
-///    for the predicate first and then for the stillness
-///    ([`snapshot_after`](Terminal::snapshot_after)). Name the *last* thing
-///    the application paints; `docs/DESIGN.md` §2 says why. The 100 ms count
-///    from the last change or the last input, whichever came later, and not
-///    before the program has drawn something: a snapshot right after a key
-///    shows what the key did, if the program answers within that time.
-/// 2. **Snapshot the styles, not only the text.** A TUI regression is as often
-///    a colour as a character — a highlight on the wrong row, a masked field
-///    printed in clear — and the text rendering cannot see either. Styles are
-///    on by default; `styles = false` is the text-only snapshot.
-/// 3. **Snapshot one instant.** Every accessor of the [`Screen`] the macro
-///    records reads the same snapshot, so what insta shows is one consistent
-///    picture, never two waits' worth.
+/// 1. **It waits until nothing has changed for 100 ms,** as
+///    [`snapshot_after`](Terminal::snapshot_after) does. So half a picture is not saved.
+///    The time counts from the last key too: a snapshot right after a key shows what the key
+///    did, if the program answers within that time. With `after = …` it first waits for a
+///    text, however long the program takes. Name what is drawn last.
+/// 2. **It saves the colours too.** Otherwise nobody notices that the highlight is in another
+///    row. `styles = false` leaves them out.
 ///
-/// A predicate given by name is borrowed, not moved, so one predicate can
-/// serve several snapshots and still be called after them. One that only
-/// reads needs no `mut` binding; an `FnMut`, which changes what it
-/// captures, needs `let mut`, as calling it directly would.
+/// With a [`Screen`] instead of a [`Terminal`] there is nothing to wait for, so `after = …` is
+/// an error there.
 ///
-/// Given a [`Screen`] instead of a terminal, the macro records it as it is
-/// (`after =` is refused: an instant has nothing to wait for). Failures come
-/// from insta unchanged; review them with `cargo insta review`. The macro
-/// uses `?`, so the test returns [`Result`], as every test should: a failed
-/// wait then ends it with its message and the screen printed ([`Error`]
-/// shows how that looks).
-///
-/// `insta::assert_snapshot!(t.screen())` remains the low-level spelling for
-/// a screen already waited for by hand.
+/// The macro uses `?`, so the test has to return [`termlens::Result`](crate::Result).
 #[cfg(feature = "insta")]
 #[cfg_attr(docsrs, doc(cfg(feature = "insta")))]
 #[macro_export]
@@ -320,41 +268,35 @@ macro_rules! assert_screen_snapshot {
     };
 }
 
-/// Spawn one of this package's binaries under the harness defaults.
-///
-/// `termlens::bin!("myapp")` is the chain every integration test of a
-/// binary starts from:
-///
-/// ```ignore
-/// Terminal::builder()
-///     .size(80, 24)                       // a fixed grid, so snapshots are stable
-///     .env_clear()                        // none of your variables reach the app
-///     .timeout(Duration::from_secs(5))    // a hang is a readable failure, not a stuck job
-///     .spawn(env!("CARGO_BIN_EXE_myapp"))
-/// ```
-///
-/// Any builder method can follow the name as a call, and later calls
-/// override the defaults:
+/// Starts a program of the package that the test belongs to.
 ///
 /// ```ignore
 /// let mut t = termlens::bin!("myapp")?;
-/// let mut t = termlens::bin!("myapp", size(120, 40), env("NO_COLOR", "1"))?;
-/// let mut t = termlens::bin!("myapp", timeout(Duration::from_secs(30)), args(["--fast"]))?;
+/// let mut t = termlens::bin!("myapp", args(["--fast"]), env("NO_COLOR", "1"))?;
+/// let mut t = termlens::bin!("myapp", size(120, 40), timeout(Duration::from_secs(30)))?;
 /// ```
 ///
-/// The app finds your home folder without `HOME` too, because the system
-/// knows it. Give one that keeps settings there a folder of its own, with
-/// `env("HOME", dir)`, or the test depends on what you have saved.
+/// Without more words the window has 80x24 cells, the environment is empty, and a wait takes
+/// 5 seconds at most. After the name you can call all methods of [`TerminalBuilder`], and what
+/// you say there counts.
 ///
-/// The test has to be in a file under `tests/`, not in `src/`, and in the
-/// package the program belongs to: Cargo says where the program is, in
-/// `CARGO_BIN_EXE_<name>`, only to integration tests and benchmarks.
-/// Anywhere else, and for a misspelled name, this is a compile error that
-/// says so. The examples above are not compiled as doctests for the same
-/// reason.
-/// To spawn a program that is not one of your own binaries, or with
-/// different defaults, use [`Terminal::builder`] directly — the macro adds
-/// nothing else.
+/// It is short for:
+///
+/// ```ignore
+/// Terminal::builder()
+///     .size(80, 24)
+///     .env_clear()
+///     .timeout(Duration::from_secs(5))
+///     .spawn(env!("CARGO_BIN_EXE_myapp"))
+/// ```
+///
+/// **The program finds your home folder without `HOME` too,** because the system knows it.
+/// If it keeps settings there, the test would depend on yours. So give it a folder of its own:
+/// `env("HOME", dir)`.
+///
+/// **The test has to be in a file under `tests/`,** in the package of the program. Only there
+/// Cargo says where the program is. Otherwise the test does not compile, and the message says
+/// why. For any other program use [`Terminal::builder`].
 #[macro_export]
 macro_rules! bin {
     ($name:literal $(, $method:ident $args:tt)* $(,)?) => {

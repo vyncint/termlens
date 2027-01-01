@@ -245,256 +245,192 @@ fn text_pieces(
     pieces
 }
 
-impl Screen {
-    /// The screen as ANSI: one line per row, every cell painted through SGR
-    /// sequences derived from its [`Style`], a reset at each row's end, a
-    /// newline after every row. Paste it into a terminal and the failure is
-    /// on screen, in colour, in the shape the user saw. The cursor is not
-    /// encoded; it is in the header of the text rendering.
-    ///
-    /// Concealed text is emitted as `SGR 8` and left to the terminal, as a
-    /// real one would; default colours are left to the terminal too.
-    #[must_use]
-    pub fn to_ansi(&self) -> String {
-        let mut out = String::new();
-        for row in 0..self.rows() {
-            for (_, _, style, text) in runs(self, row) {
-                if !style.is_default() {
-                    out.push_str(&sgr(&style));
-                }
-                out.push_str(&text);
-                if !style.is_default() {
-                    out.push_str("\x1b[0m");
-                }
+/// [`Screen::to_ansi`].
+pub(super) fn ansi(screen: &Screen) -> String {
+    let mut out = String::new();
+    for row in 0..screen.rows() {
+        for (_, _, style, text) in runs(screen, row) {
+            if !style.is_default() {
+                out.push_str(&sgr(&style));
             }
-            out.push('\n');
-        }
-        out
-    }
-
-    /// The screen as a self-contained SVG: a `<rect>` per background run,
-    /// the text of each run in `<text>` elements fitted to the cells they
-    /// cover, fixed cell metrics (9×16 px), a monospace fallback font stack
-    /// and no font embedding — enough for a bug report or a README, not a
-    /// typeset transcript. Concealed text is drawn as blanks, as a terminal
-    /// shows it; dim is opacity, and blink is an `<animate>` on the glyph's
-    /// own opacity — the background `<rect>` is a sibling, so it keeps
-    /// painting, as it does in a terminal.
-    ///
-    /// No font in the stack advances exactly one cell, so each `<text>`
-    /// says how long it is — `textLength`, its cells at 9 px each — and
-    /// asks for the glyphs to be fitted to that length
-    /// (`lengthAdjust="spacingAndGlyphs"`). Text then stays on the grid the
-    /// `<rect>`s are on: a wide character fills its two columns, and the
-    /// border of a box ends at its corner. The fit stretches the glyphs as
-    /// well as spacing them: a narrow one by the few percent its font's
-    /// advance is short of 9 px, and a CJK one, 14 px in its font, to 18,
-    /// so it is drawn some 30% wider than a terminal draws it. A run
-    /// is split where narrow cells meet wide ones, since one fit suits
-    /// glyphs of one width. Two things the fit cannot do: a glyph the
-    /// viewer takes from a fallback font of another width shifts its
-    /// neighbours within that one `<text>`, and a viewer that ignores
-    /// `textLength` lays the text out at its font's own advance, off the
-    /// grid.
-    ///
-    /// Unlike the HTML rendering, the SVG one cannot honour
-    /// `prefers-reduced-motion`: SMIL is not reachable from CSS, and an
-    /// `<animate>` has no media-query form. A reader who needs the motion
-    /// stopped should take the HTML rendering, which does honour it.
-    ///
-    /// The root carries `role="img"` and a `<title>` naming the picture —
-    /// `termlens screen, 80x24`, and the application's own
-    /// [`title`](Self::title) after it when one was set. These files are made
-    /// to be attached to a pull request or a bug report, where an image with
-    /// no accessible name is announced as nothing at all.
-    #[must_use]
-    pub fn to_svg(&self) -> String {
-        const CELL_W: u32 = 9;
-        // No more than a line character is high: 16 px at this size in
-        // DejaVu Sans Mono, Menlo, Liberation Mono and Noto Sans Mono. In a
-        // higher row, the sides of a box have a gap after each one.
-        const CELL_H: u32 = 16;
-        const BASELINE: u32 = 13;
-        let width = u32::from(self.cols()) * CELL_W;
-        let height = u32::from(self.rows()) * CELL_H;
-        let mut out = String::new();
-        let _ = writeln!(
-            out,
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" \
-             viewBox=\"0 0 {width} {height}\" font-family=\"'JetBrains Mono', 'Fira Code', \
-             Menlo, Consolas, 'DejaVu Sans Mono', monospace\" font-size=\"14\" \
-             role=\"img\">"
-        );
-        // The accessible name, and the first child because that is where a
-        // reader looks for it (#316). The size alone is a poor name but an
-        // honest one; the application's own title is the better one when it
-        // set one, and it is arbitrary text, so it is escaped like any cell.
-        out.push_str("<title>");
-        let mut name = format!("termlens screen, {}x{}", self.cols(), self.rows());
-        if !self.title().is_empty() {
-            name.push_str(": ");
-            name.push_str(self.title());
-        }
-        escape_xml(&name, &mut out);
-        out.push_str("</title>\n");
-        let _ = writeln!(
-            out,
-            "<rect width=\"{width}\" height=\"{height}\" fill=\"{DEFAULT_BG}\"/>"
-        );
-        for row in 0..self.rows() {
-            let y = u32::from(row) * CELL_H;
-            for (col, cols, style, _) in runs(self, row) {
-                let (fg, bg) = painted(&style);
-                let x = u32::from(col) * CELL_W;
-                if bg != DEFAULT_BG {
-                    let _ = writeln!(
-                        out,
-                        "<rect x=\"{x}\" y=\"{y}\" width=\"{}\" height=\"{CELL_H}\" fill=\"{bg}\"/>",
-                        u32::from(cols) * CELL_W
-                    );
-                }
-                // Concealed text is blanks, as a terminal shows it.
-                if style.conceal {
-                    continue;
-                }
-                let decorated = style.underline || style.strikethrough;
-                for (col, cols, text) in text_pieces(self, row, col, cols, decorated) {
-                    // The length is the piece's cells, and the glyphs are
-                    // fitted to it, not only spaced out over it: stretched
-                    // by the few percent their advance is short of the
-                    // cell, box-drawing characters go on meeting each other.
-                    let _ = write!(
-                        out,
-                        "<text x=\"{}\" y=\"{}\" textLength=\"{}\" \
-                         lengthAdjust=\"spacingAndGlyphs\" fill=\"{fg}\" xml:space=\"preserve\"",
-                        u32::from(col) * CELL_W,
-                        y + BASELINE,
-                        u32::from(cols) * CELL_W
-                    );
-                    if style.bold {
-                        out.push_str(" font-weight=\"bold\"");
-                    }
-                    if style.italic {
-                        out.push_str(" font-style=\"italic\"");
-                    }
-                    if style.dim {
-                        out.push_str(" opacity=\"0.6\"");
-                    }
-                    let mut decoration = Vec::new();
-                    if style.underline {
-                        decoration.push("underline");
-                    }
-                    if style.strikethrough {
-                        decoration.push("line-through");
-                    }
-                    if !decoration.is_empty() {
-                        let _ = write!(out, " text-decoration=\"{}\"", decoration.join(" "));
-                    }
-                    out.push('>');
-                    escape_xml(&text, &mut out);
-                    if style.blink {
-                        // A hard toggle, not a fade, and the glyph alone:
-                        // the background `<rect>` above is a sibling. An
-                        // SMIL animation outranks the attribute it
-                        // animates, so a dim blink carries dim's 0.6 in its
-                        // values or it would animate back to full opacity.
-                        let opacity = if style.dim { "0.6" } else { "1" };
-                        let _ = write!(
-                            out,
-                            "<animate attributeName=\"opacity\" values=\"{opacity};0\" \
-                             calcMode=\"discrete\" dur=\"1s\" repeatCount=\"indefinite\"/>"
-                        );
-                    }
-                    out.push_str("</text>\n");
-                }
+            out.push_str(&text);
+            if !style.is_default() {
+                out.push_str("\x1b[0m");
             }
         }
-        out.push_str("</svg>\n");
-        out
+        out.push('\n');
     }
+    out
+}
 
-    /// The screen as HTML: a `<pre>` with one `<span style>` per run, so it
-    /// pastes into a GitHub step summary or a pull-request comment. The
-    /// same run model as [`to_svg`](Self::to_svg); concealed text is shown
-    /// as blanks, without its underline or strikethrough, as in the SVG
-    /// and in xterm, and blink is a `termlens-blink` animation on the run's
-    /// colour — not its opacity — so a dim blinking run keeps its dim and
-    /// the run's background keeps painting, as it does in a terminal. Dim
-    /// is the same picture as the SVG's: the foreground at 60% over the
-    /// run's background, written as that blended colour, so the background
-    /// stays at full strength. The
-    /// `@keyframes` live in a `<style>` element inside the `<pre>` (a
-    /// `style` attribute cannot hold one) and travel only when a run
-    /// blinks, so a screen without one renders as it always has. A
-    /// `prefers-reduced-motion` rule beside them stops the animation for
-    /// a reader who asked for that; the selector matches the inline style,
-    /// since that is where the `animation` lands. The rule's `animation`
-    /// is `!important`: a declaration in a `style` attribute outranks
-    /// every normal declaration from a style sheet, so without it the rule
-    /// would match the run and change nothing.
-    #[must_use]
-    pub fn to_html(&self) -> String {
-        // The height of a line character, as in the SVG.
-        let mut out = format!(
-            "<pre style=\"background:{DEFAULT_BG};color:{DEFAULT_FG};font-family:monospace;\
-             line-height:1.14;padding:8px\">"
-        );
-        if (0..self.rows()).any(|row| runs(self, row).iter().any(|(_, _, style, _)| style.blink)) {
-            out.push_str(
-                "<style>@keyframes termlens-blink{50%{color:transparent}}\
-                 @media(prefers-reduced-motion:reduce){\
-                 [style*=termlens-blink]{animation:none!important}}</style>",
-            );
-        }
-        for row in 0..self.rows() {
-            for (_, cols, style, text) in runs(self, row) {
-                let shown: String = if style.conceal {
-                    " ".repeat(usize::from(cols))
-                } else {
-                    text
-                };
-                if style.is_default() {
-                    escape_xml(&shown, &mut out);
-                    continue;
-                }
-                let (fg, bg) = painted(&style);
-                // Dim fades the glyph and not the cell, as the SVG's text
-                // opacity does over its `<rect>`: an `opacity` on the span
-                // would fade the run's background with it (#645).
-                let fg = if style.dim { dimmed(&fg, &bg) } else { fg };
-                let mut css = format!("color:{fg};background:{bg}");
+/// [`Screen::to_svg`].
+pub(super) fn svg(screen: &Screen) -> String {
+    const CELL_W: u32 = 9;
+    // No more than a line character is high: 16 px at this size in
+    // DejaVu Sans Mono, Menlo, Liberation Mono and Noto Sans Mono. In a
+    // higher row, the sides of a box have a gap after each one.
+    const CELL_H: u32 = 16;
+    const BASELINE: u32 = 13;
+    let width = u32::from(screen.cols()) * CELL_W;
+    let height = u32::from(screen.rows()) * CELL_H;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" \
+         viewBox=\"0 0 {width} {height}\" font-family=\"'JetBrains Mono', 'Fira Code', \
+         Menlo, Consolas, 'DejaVu Sans Mono', monospace\" font-size=\"14\" \
+         role=\"img\">"
+    );
+    // The accessible name, and the first child because that is where a
+    // reader looks for it (#316). The size alone is a poor name but an
+    // honest one; the application's own title is the better one when it
+    // set one, and it is arbitrary text, so it is escaped like any cell.
+    out.push_str("<title>");
+    let mut name = format!("termlens screen, {}x{}", screen.cols(), screen.rows());
+    if !screen.title().is_empty() {
+        name.push_str(": ");
+        name.push_str(screen.title());
+    }
+    escape_xml(&name, &mut out);
+    out.push_str("</title>\n");
+    let _ = writeln!(
+        out,
+        "<rect width=\"{width}\" height=\"{height}\" fill=\"{DEFAULT_BG}\"/>"
+    );
+    for row in 0..screen.rows() {
+        let y = u32::from(row) * CELL_H;
+        for (col, cols, style, _) in runs(screen, row) {
+            let (fg, bg) = painted(&style);
+            let x = u32::from(col) * CELL_W;
+            if bg != DEFAULT_BG {
+                let _ = writeln!(
+                    out,
+                    "<rect x=\"{x}\" y=\"{y}\" width=\"{}\" height=\"{CELL_H}\" fill=\"{bg}\"/>",
+                    u32::from(cols) * CELL_W
+                );
+            }
+            // Concealed text is blanks, as a terminal shows it.
+            if style.conceal {
+                continue;
+            }
+            let decorated = style.underline || style.strikethrough;
+            for (col, cols, text) in text_pieces(screen, row, col, cols, decorated) {
+                // The length is the piece's cells, and the glyphs are
+                // fitted to it, not only spaced out over it: stretched
+                // by the few percent their advance is short of the
+                // cell, box-drawing characters go on meeting each other.
+                let _ = write!(
+                    out,
+                    "<text x=\"{}\" y=\"{}\" textLength=\"{}\" \
+                     lengthAdjust=\"spacingAndGlyphs\" fill=\"{fg}\" xml:space=\"preserve\"",
+                    u32::from(col) * CELL_W,
+                    y + BASELINE,
+                    u32::from(cols) * CELL_W
+                );
                 if style.bold {
-                    css.push_str(";font-weight:bold");
+                    out.push_str(" font-weight=\"bold\"");
                 }
                 if style.italic {
-                    css.push_str(";font-style:italic");
+                    out.push_str(" font-style=\"italic\"");
                 }
-                if style.blink {
-                    css.push_str(";animation:termlens-blink 1s step-end infinite");
+                if style.dim {
+                    out.push_str(" opacity=\"0.6\"");
                 }
-                // A concealed run's lines go with its text, as in the SVG,
-                // which skips the run: xterm draws concealed cells with the
-                // background as their foreground, and the underline and
-                // strikethrough in the foreground.
                 let mut decoration = Vec::new();
-                if style.underline && !style.conceal {
+                if style.underline {
                     decoration.push("underline");
                 }
-                if style.strikethrough && !style.conceal {
+                if style.strikethrough {
                     decoration.push("line-through");
                 }
                 if !decoration.is_empty() {
-                    let _ = write!(css, ";text-decoration:{}", decoration.join(" "));
+                    let _ = write!(out, " text-decoration=\"{}\"", decoration.join(" "));
                 }
-                let _ = write!(out, "<span style=\"{css}\">");
-                escape_xml(&shown, &mut out);
-                out.push_str("</span>");
+                out.push('>');
+                escape_xml(&text, &mut out);
+                if style.blink {
+                    // A hard toggle, not a fade, and the glyph alone:
+                    // the background `<rect>` above is a sibling. An
+                    // SMIL animation outranks the attribute it
+                    // animates, so a dim blink carries dim's 0.6 in its
+                    // values or it would animate back to full opacity.
+                    let opacity = if style.dim { "0.6" } else { "1" };
+                    let _ = write!(
+                        out,
+                        "<animate attributeName=\"opacity\" values=\"{opacity};0\" \
+                         calcMode=\"discrete\" dur=\"1s\" repeatCount=\"indefinite\"/>"
+                    );
+                }
+                out.push_str("</text>\n");
             }
-            out.push('\n');
         }
-        out.push_str("</pre>\n");
-        out
     }
+    out.push_str("</svg>\n");
+    out
+}
+
+/// [`Screen::to_html`].
+pub(super) fn html(screen: &Screen) -> String {
+    // The height of a line character, as in the SVG.
+    let mut out = format!(
+        "<pre style=\"background:{DEFAULT_BG};color:{DEFAULT_FG};font-family:monospace;\
+         line-height:1.14;padding:8px\">"
+    );
+    if (0..screen.rows()).any(|row| runs(screen, row).iter().any(|(_, _, style, _)| style.blink)) {
+        out.push_str(
+            "<style>@keyframes termlens-blink{50%{color:transparent}}\
+             @media(prefers-reduced-motion:reduce){\
+             [style*=termlens-blink]{animation:none!important}}</style>",
+        );
+    }
+    for row in 0..screen.rows() {
+        for (_, cols, style, text) in runs(screen, row) {
+            let shown: String = if style.conceal {
+                " ".repeat(usize::from(cols))
+            } else {
+                text
+            };
+            if style.is_default() {
+                escape_xml(&shown, &mut out);
+                continue;
+            }
+            let (fg, bg) = painted(&style);
+            // Dim fades the glyph and not the cell, as the SVG's text
+            // opacity does over its `<rect>`: an `opacity` on the span
+            // would fade the run's background with it (#645).
+            let fg = if style.dim { dimmed(&fg, &bg) } else { fg };
+            let mut css = format!("color:{fg};background:{bg}");
+            if style.bold {
+                css.push_str(";font-weight:bold");
+            }
+            if style.italic {
+                css.push_str(";font-style:italic");
+            }
+            if style.blink {
+                css.push_str(";animation:termlens-blink 1s step-end infinite");
+            }
+            // A concealed run's lines go with its text, as in the SVG,
+            // which skips the run: xterm draws concealed cells with the
+            // background as their foreground, and the underline and
+            // strikethrough in the foreground.
+            let mut decoration = Vec::new();
+            if style.underline && !style.conceal {
+                decoration.push("underline");
+            }
+            if style.strikethrough && !style.conceal {
+                decoration.push("line-through");
+            }
+            if !decoration.is_empty() {
+                let _ = write!(css, ";text-decoration:{}", decoration.join(" "));
+            }
+            let _ = write!(out, "<span style=\"{css}\">");
+            escape_xml(&shown, &mut out);
+            out.push_str("</span>");
+        }
+        out.push('\n');
+    }
+    out.push_str("</pre>\n");
+    out
 }
 
 #[cfg(test)]

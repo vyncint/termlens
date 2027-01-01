@@ -505,6 +505,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo doc --no-deps
       - run: cargo doc --no-deps --all-features
+      # Those pages have an example for every method, headings over the
+      # methods, and no issue number that nobody can look up there (#1026).
+      - run: .github/scripts/check-reference.sh
+      - run: tools/reference-gate-selftest/run.sh
       # The stability-candidate statement is made in README.md, the CHANGELOG
       # header and docs/STABILITY.md, in the same words (#328, #334). Three
       # copies of one promise drift; this is the check that stops it.

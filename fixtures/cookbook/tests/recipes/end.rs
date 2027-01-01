@@ -6,6 +6,7 @@ fn assert_given_back(s: &Screen) {
     assert!(s.cursor_visible(), "the cursor is still hidden:\n{s}");
     assert_eq!(s.mouse_mode(), MouseMode::None, "the mouse is still on");
     assert!(!s.bracketed_paste(), "pastes still come in brackets");
+    assert!(s.line_wrap(), "long lines are cut off");
 }
 
 #[test]

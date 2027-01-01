@@ -8,82 +8,57 @@
 //! the bytes always match what the application configured its terminal to
 //! send.
 
-/// A key press to send to the terminal.
+/// A key to press with [`Terminal::send`](crate::Terminal::send).
 ///
-/// Encodings follow xterm defaults; see [`Key::encode`].
-///
-/// Marked `#[non_exhaustive]`: the keyboard is open-ended — F13+, the
-/// keypad and the media keys are all absent today — and a `Key` is
-/// something tests *construct* (`t.send(Key::Enter)`) far more often than
-/// they match on, so the attribute costs downstream code a `_ =>` arm in
-/// the rare match and buys every future key a place to land without a
-/// major release. The cost lands on `match`, which needs a wildcard arm even
-/// when it already names every variant that exists today:
-///
-/// ```compile_fail
+/// ```no_run
 /// # use termlens::Key;
-/// fn arity(k: Key) -> u8 {
-///     match k {
-///         Key::Char(_) | Key::Ctrl(_) | Key::Alt(_) | Key::F(_) => 0,
-///         Key::Enter | Key::Esc | Key::Tab | Key::BackTab | Key::Backspace => 1,
-///         Key::Insert | Key::Delete | Key::Up | Key::Down | Key::Left => 2,
-///         Key::Right | Key::Home | Key::End | Key::PageUp | Key::PageDown => 3,
-///     }
-/// }
+/// # fn main() -> termlens::Result<()> {
+/// # let mut t = termlens::Terminal::builder().spawn("true")?;
+/// t.send(Key::Enter)?;
+/// t.send(Key::Char('j'))?;
+/// t.send(Key::Ctrl('c'))?;
+/// t.send(Key::Right.ctrl())?;        // Ctrl and an arrow
+/// t.send(Key::F(5).ctrl().shift())?; // Ctrl, Shift and F5
+/// # Ok(())
+/// # }
 /// ```
 ///
-/// One `_` arm is the whole cost, and constructing is unaffected:
+/// With a letter, Ctrl and Alt are keys of their own: [`Key::Ctrl`] and [`Key::Alt`]. With an
+/// arrow, Home, End, Page Up, Page Down, Insert, Delete or F1 to F12 they are added:
+/// [`ctrl`](Key::ctrl), [`alt`](Key::alt) and [`shift`](Key::shift).
 ///
-/// ```
-/// # use termlens::Key;
-/// fn arity(k: Key) -> u8 {
-///     match k {
-///         Key::Enter => 1,
-///         _ => 0,
-///     }
-/// }
-/// assert_eq!(arity(Key::Enter), 1);
-/// assert_eq!(arity(Key::Insert), 0);
-/// ```
+/// Each key sends what xterm sends. The
+/// [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) has all of
+/// them in a table.
+///
+/// A later version can add keys. So a `match` needs an arm `_ => …`.
+#[doc(alias("press", "keypress", "keyboard", "arrow", "function key", "enter"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Key {
-    /// A literal character, sent as its UTF-8 bytes.
+    /// A character, such as `Key::Char('j')`. For a word use
+    /// [`send_str`](crate::Terminal::send_str).
     Char(char),
-    /// Enter / Return. Sends CR (`\r`), which the PTY line discipline
-    /// delivers as end-of-line in both raw and canonical modes. While the
-    /// application has new line mode on (`CSI 20 h`), it sends `\r\n`, as in
-    /// xterm.
+    /// Enter, or Return (`\r`). In new line mode (`CSI 20 h`) it sends `\r\n`.
+    #[doc(alias("return", "newline"))]
     Enter,
-    /// The Escape key alone (byte `0x1B`).
+    /// Escape (`0x1B`).
     ///
-    /// **Wire ambiguity**: `Esc` immediately followed by another key is
-    /// byte-identical to an [`Alt`](Key::Alt) chord, and every input
-    /// parser resolves it as one — real keyboards are saved only by human
-    /// inter-key delay, which [`send`](crate::Terminal::send) does not
-    /// add. Where the `Esc` has an observable effect, wait for it and the
-    /// next key is unambiguous:
-    ///
-    /// ```text
-    /// t.send(Key::Esc)?;
-    /// t.wait_until(|s| s.contains("NORMAL"))?; // Esc took effect
-    /// t.send(Key::Char('?'))?;                 // now unambiguous
-    /// ```
-    ///
-    /// Where it has none — leaving a text field's insert mode often changes
-    /// nothing visible — there is nothing to wait *for*, and
-    /// [`send_after`](crate::Terminal::send_after) puts a named delay
-    /// between the two writes instead.
+    /// **Before the next key, wait for what Esc does.** If another key follows at once, a program
+    /// cannot tell the two from Alt and that key. Is there nothing to wait for? Then leave a moment
+    /// in between, with [`send_after`](crate::Terminal::send_after).
+    #[doc(alias = "escape")]
     Esc,
     /// Tab (`0x09`).
     Tab,
     /// Shift-Tab (`ESC [ Z`).
     BackTab,
-    /// Backspace. Sends DEL (`0x7F`), xterm's default erase byte.
+    /// Backspace (`0x7F`), which deletes to the left.
+    #[doc(alias = "delete")]
     Backspace,
     /// Insert (`ESC [ 2 ~`).
     Insert,
-    /// Forward delete (`ESC [ 3 ~`).
+    /// Delete (`ESC [ 3 ~`), which deletes to the right.
     Delete,
     /// Up arrow (`ESC [ A`).
     Up,
@@ -101,22 +76,20 @@ pub enum Key {
     PageUp,
     /// Page Down (`ESC [ 6 ~`).
     PageDown,
-    /// Function key F1–F12. [`Key::encode`] panics outside that range.
+    /// A function key: `Key::F(1)` to `Key::F(12)`. Another number panics when it is sent.
+    #[doc(alias = "function key")]
     F(u8),
-    /// A Control chord: `Ctrl('c')` sends `0x03`. Accepts letters (case
-    /// insensitive), `@ [ \ ] ^ _`, space, and `?` (DEL). [`Key::encode`]
-    /// panics for characters with no control mapping.
+    /// Ctrl and a character: `Key::Ctrl('c')`. It takes letters, a space and `@ [ \ ] ^ _ ?`.
+    /// Another character panics when it is sent.
+    #[doc(alias = "control")]
     Ctrl(char),
-    /// An Alt (Meta) chord: ESC followed by the character's UTF-8 bytes.
+    /// Alt and a character: `Key::Alt('x')`. It sends Esc and the character.
+    #[doc(alias("meta", "option"))]
     Alt(char),
 }
 
 impl Key {
-    /// The exact bytes this key sends, per xterm defaults (normal cursor
-    /// mode). [`Terminal::send`](crate::Terminal::send) prefers the
-    /// mode-aware encoding, switching cursor keys to `ESC O _` while the
-    /// application has DECCKM set, and Enter to `\r\n` in new line mode
-    /// (`CSI 20 h`).
+    /// The bytes that the key sends.
     ///
     /// ```
     /// # use termlens::Key;
@@ -125,12 +98,13 @@ impl Key {
     /// assert_eq!(Key::F(5).encode(), b"\x1b[15~");
     /// ```
     ///
+    /// [`Terminal::send`](crate::Terminal::send) sends the arrow keys, Home and End in another form
+    /// (`ESC O A`) when the program has asked for it, and adds `\n` to Enter in new line mode.
+    ///
     /// # Panics
     ///
-    /// Panics for `Key::F(0)` / `Key::F(n > 12)` and for `Key::Ctrl(c)`
-    /// where `c` has no control-code mapping. These are programming errors
-    /// in the test itself, so failing loudly beats sending garbage to the
-    /// application under test.
+    /// For `Key::F(n)` other than F1 to F12, and for `Key::Ctrl(c)` with a character that has no
+    /// control code.
     #[must_use]
     #[track_caller]
     pub fn encode(self) -> Vec<u8> {
@@ -211,8 +185,7 @@ mod sealed {
     impl Sealed for super::Chord {}
 }
 
-/// Anything [`Terminal::send`](crate::Terminal::send) can send: a [`Key`]
-/// or a modifier [`Chord`]. Sealed — the set is fixed by the crate.
+/// What [`Terminal::send`](crate::Terminal::send) takes: a [`Key`] or a [`Chord`].
 pub trait Input: sealed::Sealed {
     /// Encode for the wire. `application_cursor` selects the DECCKM form
     /// where the key has one.
@@ -250,8 +223,7 @@ impl Input for Chord {
     }
 }
 
-/// A modifier chord over a special key — `Ctrl-Right`, `Shift-Up`,
-/// `Alt-PageDown`, `Ctrl-Shift-F5`. Build it from a [`Key`]:
+/// A key together with Ctrl, Alt or Shift. Begin with a [`Key`]:
 ///
 /// ```
 /// use termlens::Key;
@@ -260,7 +232,8 @@ impl Input for Chord {
 /// assert_eq!(Key::F(5).ctrl().shift().encode(), b"\x1b[15;6~");
 /// ```
 ///
-/// For plain character chords keep using [`Key::Ctrl`] / [`Key::Alt`].
+/// With a letter use [`Key::Ctrl`] or [`Key::Alt`].
+#[doc(alias("modifier", "shortcut", "combination"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Chord {
     key: Key,
@@ -270,35 +243,34 @@ pub struct Chord {
 }
 
 impl Key {
-    /// A `Ctrl` chord over this special key (arrows, Home/End,
-    /// PageUp/Down, Insert, Delete, F1–F12).
+    /// Adds Ctrl to an arrow, Home, End, Page Up, Page Down, Insert, Delete or F1 to F12.
     ///
     /// # Panics
     ///
-    /// Panics for keys without a CSI-modifier form — for `Key::Char` use
-    /// [`Key::Ctrl`] / [`Key::Alt`] instead.
+    /// For any other key. With a letter use [`Key::Ctrl`].
     #[must_use]
     #[track_caller]
     pub fn ctrl(self) -> Chord {
         Chord::over(self).ctrl()
     }
 
-    /// An `Alt` chord over this special key. See [`Key::ctrl`].
+    /// Adds Alt, to the same keys as [`ctrl`](Key::ctrl).
     ///
     /// # Panics
     ///
-    /// Panics for keys without a CSI-modifier form.
+    /// For any other key. With a letter use [`Key::Alt`].
     #[must_use]
     #[track_caller]
     pub fn alt(self) -> Chord {
         Chord::over(self).alt()
     }
 
-    /// A `Shift` chord over this special key. See [`Key::ctrl`].
+    /// Adds Shift, to the same keys as [`ctrl`](Key::ctrl).
     ///
     /// # Panics
     ///
-    /// Panics for keys without a CSI-modifier form.
+    /// For any other key. A capital letter is `Key::Char('J')`, and Shift with Tab is
+    /// [`Key::BackTab`].
     #[must_use]
     #[track_caller]
     pub fn shift(self) -> Chord {

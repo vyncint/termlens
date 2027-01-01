@@ -8,11 +8,16 @@ saved screens is [SNAPSHOT-FORMAT.md](SNAPSHOT-FORMAT.md).
 On this page:
 [1. Four layers](#1-four-layers) · [2. Wait semantics](#2-wait-semantics) ·
 [3. What a `Screen` holds](#3-what-a-screen-holds-and-how-it-is-saved) ·
-[4. Why the emulator sits behind a trait](#4-emulator-abstraction--why) ·
+[4. The emulator](#4-the-emulator) ·
 [5. Environment policy](#5-environment-policy) ·
 [6. Input encoding](#6-input-encoding)
 
 ## 1. Four layers
+
+**In short:** termlens starts your program in a pseudo-terminal (PTY), an
+imitation of a terminal that the system offers. A thread reads everything the
+program prints and passes it to a small terminal emulator. A `Screen` is a copy
+of what that emulator shows at one moment.
 
 ```mermaid
 flowchart TB
@@ -34,1329 +39,797 @@ flowchart TB
   class l1,l2,l3,l4 ours
 ```
 
-Data flows up (solid): child writes → PTY master → reader thread →
-emulator → screen snapshots → assertions. Input flows down (dashed),
-encoded to match the modes the application enabled (§6) → PTY master →
-child.
+Output goes up, along the solid arrows: the program writes, the reader thread
+reads, the emulator draws, and a wait looks at a `Screen`. Input goes down, along
+the dashed ones, in the form that fits the modes the program has switched on
+([section 6](#6-input-encoding)).
 
-**The reader thread** is the linchpin. It drains the PTY *continuously*, not
-just inside `wait_*` calls, so a chatty program can never fill the kernel
-PTY buffer and deadlock, and no output is lost "between" waits. It owns
-nothing but a duplicate of the master and the shared `Monitor<EmuState>`
-(the state's mutex, and who waits for it): every chunk is fed to the
-emulator under the lock, then waiters are notified. On EOF (child exited and
-released the terminal — reported as 0-read on macOS, EIO on Linux) it sets
-the `eof` flag and exits. It is never joined: nothing it is in the middle of
-may hang `Drop`.
+**The reader thread reads all the time,** and not only during a wait. So a program
+that prints a lot never fills the kernel's buffer and stops, and nothing is lost
+between two waits. The thread has a duplicate of the PTY's master and a share of
+the `Monitor<EmuState>`: the state, its mutex, and who waits for it. It passes
+each piece of output to the emulator under the lock and then wakes the waits. At
+the end of the output it sets `eof` and ends. Nobody joins it, because nothing it
+may be stuck in may hold up a `Drop`.
 
-It ends with the terminal too, whoever still has the PTY open. A `read(2)`
-already asleep cannot be ended from outside, so on Unix the thread waits for
-output in `poll(2)` (`select(2)` on macOS) and looks every 50 ms whether the
-terminal was dropped; if so it takes in what is there, no more than a PTY
-holds, and exits, and the writer thread after it (`output.rs`). It used to
-sleep in the read, and a helper that had left the program's group with
-`setsid` and kept its terminal then kept two threads, two descriptors and the
-PTY for as long as it ran, and a core busy if it wrote on (#917). For the same
-reason no read is made to find the end of the output where `poll` tells it, a
-hang-up with nothing left to read, found twice in a row: a program can let go
-of its terminal and open it again, and if it does so in between, that read
-sleeps until it writes.
+**It ends with the terminal, whoever still has the PTY open.** Nothing outside can
+end a `read(2)` that sleeps. So on Unix the thread waits in `poll(2)`, on macOS in
+`select(2)`, and looks every 50 ms whether the terminal was dropped. If so it
+takes in what is there, no more than a PTY holds, and ends, and the writer thread
+after it (`output.rs`). Why: #917, a helper that left the program's group and kept
+its terminal kept both threads too.
 
-### The reader answers queries
+For the same reason it never reads only to find the end. A hang-up with nothing
+left to read, seen twice in a row, tells the end. A program can close its terminal
+and open it again, and a read in between would sleep until it writes.
 
-Applications ask their terminal questions — DSR `CSI 6 n` (cursor
-position), DA1/DA2 (device attributes), `CSI 18 t` (text-area size),
-`OSC 10/11 ; ?` (colors, also as a list: `OSC 10 ; ? ; ?` asks for
-both) — and block on the reply. A mute harness turns
-every capability probe into a hang. termlens therefore answers, by
-default, exactly what a real terminal answers and nothing more: the DA1
-identity, which `ESC Z` (DECID) gets too, is VT220-with-color
-(`?62;22c`), claiming no feature the
-emulator cannot render, and kitty's `CSI ? u` probe is deliberately left
-unanswered because its protocol resolves via the DA1 reply, exactly as
-on a real non-kitty terminal.
+### A program asks its terminal something
 
-`DECRQM` ("is private mode *n* set?") is answered too, and answering it
-is what lets an application that *probes* before using synchronized
-output turn it on against termlens — so `wait_frame` can work against a
-program nobody modified for us. Every reply is truthful or absent:
-modes whose state the emulator holds exactly report set/reset, and
-anything else reports "not recognized" rather than a guess. The ANSI
-form (`CSI Ps $ p`) is answered as xterm's `do_ansi_rqm` answers it,
-where termlens does what xterm does: insert mode and new line mode, which
-termlens carries out, report set/reset (#830); the modes xterm knows and
-never sets report "permanently reset", and CRM reset; KAM and SRM, which
-termlens does not model, report the state it carries out whatever the
-application sets, xterm's default, since that is no guess; and every
-other ANSI mode "not recognized".
+**In short:** Many programs ask their terminal something when they start, and wait
+for the answer. termlens answers what it knows, as a terminal does. Where it would
+have to guess it stays silent, and the next timeout says so.
 
-The mouse tracking modes used to show where that line falls. The
-backend collapses `9`/`1000`/`1002`/`1003` into one mutually exclusive
-value — rightly, for the *input* path: a terminal reports in exactly one
-protocol, the last mode enabled wins, and disabling any of them turns
-reporting off, which is what xterm does and what `click` must encode
-for. But that value cannot say which members of the group an
-application *asked for*; crossterm's `EnableMouseCapture` sends three at
-once and only the last survives, so a probe for `1002` while `1003` was
-also on could only be answered "not recognized" — honest, and provoked
-on every run. The sequence tracker now keeps the requested set, beside
-the focus flag and the window title that live there for the same reason
-(the backend does not model them), so `DECRQM` answers each tracking
-mode on its own evidence and `Screen::mouse_modes` reports the set,
-while `Screen::mouse_mode` and the input path report the one protocol.
-Both are facts; each is reported where it belongs. The one protocol is
-the tracker's as well (#693): the backend turns its value off only on a
-reset of the mode it holds, so after `?1002h ?1000l` it went on
-reporting, where xterm — for which a reset of any of the four ends
-reporting — sends nothing. The same reset empties the requested set
-(#832): xterm then holds no tracking mode, and `DECRQM` there answers
-each one reset, so a set that kept the modes the reset did not name
-had `DECRQM` report a mode on that nothing reported in. A reset of
-`1001`, highlight tracking, ends reporting too, as in xterm (#962);
-setting it is not implemented, and is on the unsupported list.
-With no tracking mode active — the state every application probes from
-at startup — every tracking mode reports reset, which is what lets
-capability detection succeed: answering "not recognized" there would
-close a loop on itself, where the application concludes the terminal has
-no mouse, never enables tracking, and `click` then refuses, blaming the
-application for a decision we caused.
+```mermaid
+sequenceDiagram
+  participant P as program
+  participant R as reader thread
+  participant E as emulator
+  participant W as writer thread
+  P->>R: text, the question CSI 6 n, more text
+  R->>E: everything up to the end of the question
+  E-->>R: the cursor is in row 3, column 7
+  R-)W: the answer, into a queue
+  R->>E: more text
+  W->>P: CSI 3 ; 7 R
+```
 
-Two answers are **declared rather than derived**, and they are the exception
-that shows where the honesty rule actually points. A cell size in pixels
-(`cell_size`, answering `CSI 14 t` and `CSI 16 t`, and filling the PTY's
-pixel fields so `TIOCGWINSZ` agrees) and inline-graphics support
-(`graphics`, adding `4` to DA1 or answering kitty's `a=q`) are facts about a
-terminal, not about an emulator, so there is nothing for us to be truthful
-*about* until a test says which terminal it is simulating. Both default to
-claiming nothing, which keeps every existing suite where it was.
+The emulator stops at each question, as it does at the end of a frame. So the
+answer is about the moment of the question, and not about what came after it in
+the same read. Answers are made under the lock of the state and written after it
+is given back. Nobody ever holds that lock and the writer's together.
 
-What makes the declaration legitimate rather than a lie is the failure it
-removes. An application that **asks before drawing** is told no, correctly
-takes its text path, and its pixel branch then never executes — so the branch
-is not unasserted, it is unreachable, and no test can say anything about code
-that does not run. That is the same shape as the `?2026` finding: one
-unrecognized query was the difference between an unmodified binary being
-untestable-by-frame and fully frame-testable. Declining by default is right;
-having no way to decline differently was not.
-
-`OSC 52` is the one sequence we **capture** rather than answer. A write
-(`OSC 52 ; targets ; base64`) is not a question, and the only evidence a
-test could otherwise see is the application's own toast — which proves the
-code path ran and nothing about the payload, when the payload is the
-behaviour under test. So the decoded most-recent write lands on the
-snapshot (`Screen::clipboard`), with the target selections exactly as the
-application named them, since writing to the wrong one is a real bug. A
-payload we cannot decode — bad base64, not UTF-8, or past the capture
-bound — reports as `None` and never as `Some("")`: a test asserting an
-empty clipboard must not pass on something we failed to read. Clipboard
-*reads* (`OSC 52 ; … ; ?`) are questions, and stay named-but-unanswered
-like the rest.
-
-Precision: the emulator stops consuming at each query byte (the same
-mechanism as frame boundaries), so a cursor-position report reflects the
-cursor *at the query*, not after later output in the same chunk moved
-it. Under origin mode (`DECOM`) the report counts rows from the top
-margin, as xterm's does, so an application that restores the position
-with `CUP` lands where it was (#689). The margins, origin mode and the
-motions they stop follow xterm (#821), and so does a switch of screens: the
-terminal has one cursor, one region and one origin mode, and each screen a
-saved cursor of its own (#820). Replies are built under the state
-lock but written after it is released — the state lock and the writer
-lock are never held together.
-
-**Nothing writes to the child on a thread that cannot afford to wait.**
-Every write — query replies and typed input alike — is handed to a
-dedicated writer thread over an unbounded queue, capped on reply bytes
-(below). Typed input carries an acknowledgement channel, so the test
-thread applies the terminal's deadline and returns `Error::Write` with the
-screen ("the application is not reading its input") instead of blocking
-forever; there is no portable way to ask whether a PTY write *would*
-block, since `POLLOUT` on a macOS master reports writable and then blocks
-anyway. The acknowledgement is waited for in `POLL_CAP` slices with the
-terminal looked at between them, because nothing else ends a write the
-application exits under: Linux leaves a master write asleep when the other
-side closes. Such a send fails as the terminal closes and names the exit,
-rather than blaming a program that is gone for not reading (#770). How much
-of it went is not said, since what went in may never have been read.
-
-**The writer hands `write(2)` a piece at a time, cut between two keys.** A
-blocked write reports no count, so a send written in one piece said nothing
-until all of it was in, and one to an application reading slowly failed
-blaming it for not reading at all (#907). A piece ends where a key, a mouse
-report, a query's reply or a character ends, never inside one: an
-application whose read comes between two pieces gets the first alone, and
-cut every 1 KiB a burst of arrow keys reached it with an ESC as the last
-byte of a read, which many a program takes for the Escape key (#916). The
-first pieces of a burst are the large ones, 2 KiB and 1.5 KiB, so that a
-send still arrives in the reads it would, and the rest are 256 bytes. Where
-an application lets more pile up than one read can find (4,095 bytes on
-Linux) the kernel cuts at that place, wherever it falls, as it does in a
-real terminal. Each send is acknowledged as soon as its own last byte is
-out, whatever is queued behind it in the same burst: a key the application
-had read already ran out its deadline, and failed, over the replies after
-it (#944).
-
-**What a send that gives up says of the application rests on when it was
-last seen to read.** That is when input went in that a full queue could
-take for no other reason. What an empty queue takes in at once says nothing:
-counted as progress, it made a program that never read one that reads
-slowly, at any deadline of 150 ms or less (#919).
-
-- On Linux the thread polls the master for room and writes when there is
-  some, since a write that blocks there is let on only once 16 to 20 KB
-  more have been read: at a byte every millisecond, long past the default
-  deadline. Nobody is woken as room appears, so it looks again and again,
-  at most 50 ms apart. The queue counts as full once a read would find
-  4,095 bytes (the slave's `FIONREAD`) and there is still no room, or after
-  50 ms without room, which is the rule in canonical mode, where the count
-  is of whole lines. With pieces of the sizes above a full queue has room
-  again after 300 bytes have been read, and then after every 512 (measured
-  on Linux 7.0).
-- On the other Unixes the write blocks. One held up for 50 ms, or past what
-  any queue holds (4 KB on macOS), counts as one into a full queue.
-- On Windows the console takes input in whether or not the application reads it
-  (a program that never read took 800 KB in a second), so there the send
-  says only that the input was still going in, and how much went.
-
-The application counts as reading for a quarter of the deadline after it
-was seen to, for twice as long as that read took to make room, or for half a
-second (no longer than the send waited), whichever is longest. An idle macOS
-runner left up to 340 ms between two reads of an application that sleeps for
-20 ms after each. The send then says that it reads more slowly than the
-deadline allows, how many of its bytes were written and, when none were, how
-many are queued ahead of them.
-
-The thread writes through a duplicate of the master, so that the PTY
-layer's own writer can stay with the terminal and close under the
-lifecycle lock (§2). Where there is no descriptor to duplicate — Windows,
-where portable-pty exposes none — the thread is handed that writer itself.
-It used not to be started there at all, so every send was written on the
-test thread with no deadline, and every reply on the reader thread, under
-one lock; a full ConPTY input pipe would have hung the test and stopped
-the drain behind it (#771).
-
-Which failures are errors and which are panics is a deliberate split, not
-an accident of history. `send`/`send_str`/`paste`/`click`/`drag`/`scroll`
-and the mouse's step-by-step calls all return `Result`, because *whether
-the child is still there to receive input* is a fact about the run,
-discovered at runtime, and a test may legitimately want to handle it.
-`Key::F(13)` still panics, because there is no thirteenth function key on
-any terminal and never will be: that is a mistake in the test's own
-source, and the same category as indexing a slice out of bounds.
-Environmental failures are errors; impossible arguments are panics.
-
-Replies go to that same thread, fire-and-forget: writing them from the
-reader thread would block whenever the application stopped reading its
-input; the drain would stop, the child would then block writing into a
-full output buffer, and the harness would deadlock itself with no test
-input involved.
-
-**The queue is unbounded, capped on undelivered reply *bytes*, and the writer
-coalesces everything queued into one burst.** That shape is the third
-attempt, and the two it replaced are worth recording, because each was a
-plausible invariant that turned out to be the wrong one.
-
-One slot per *reply* filled at 64 answers. A startup batch of 200 probes lost
-27 with nothing blocked anywhere — confirmed by spacing the same queries a
-millisecond apart, which answered all 200. So the source comment claiming a
-full queue meant the application had stopped reading was simply false; the
-reader was outrunning our own writer.
-
-One slot per *read* fixed that on a fast machine, where a batch arrives in a
-single read. On a slow one the application's writes dribble out, the same 400
-queries arrive in hundreds of reads, and 64 slots ran out again — 235 of 400
-on a loaded macOS runner, at the same number twice, which is what a fixed
-ceiling looks like rather than a race.
-
-Slots were never the thing worth bounding. What must be bounded is memory, so
-that is what is: an unbounded channel with a 1 MiB ceiling on queued reply
-bytes. The reader therefore can never block on the hand-off — which is the
-constraint that rules out backpressuring it at all, since a blocked reader
-stops the drain and deadlocks the harness — a real application is never
-shorted, and a hostile one still cannot grow memory without limit.
-
-A discard is now rare, which moves the diagnosis: an application that
-genuinely never reads leaves its answers *stuck in a blocked write* rather
-than dropped, so both are counted — a lock-free pending count the writer
-clears only once bytes are actually out — and the next wait's error names the
-total. An application seen to read in the last half second is not said to
-be one that does not: its replies wait behind input it is still
-reading, such as the rest of a send that gave up, and the error says that
-(#942).
-
-**How much of that is knowable depends on the terminal mode, and one mode
-on Linux hides it.** In raw (non-canonical) mode, which is the mode of every
-application that reads its replies, a write into a full terminal input queue
-blocks, on Linux as on macOS: the stuck replies stay in our writer, so they
-are counted, and the next wait's error names them. Measured on Linux 7.0, a
-raw-mode application that never read took 1,800 to 3,200 six-byte replies
-(11 to 19 KB) before its queue was full, the fewest where each came in by
-itself, or 19,499 bytes of one long send; and once it did read, every reply
-arrived. In canonical mode Linux's `n_tty` driver instead *discards* input
-once its buffer (`N_TTY_BUF_SIZE`, 4 KB) is full: the write succeeds, the
-kernel throws the bytes away, and nothing distinguishes that from delivery.
-We cannot report what we were never told, so on Linux a canonical-mode
-application that never reads produces a timeout carrying the screen and no
-reply count; it can later read 4,095 bytes, about 680 replies, and the rest
-are gone. Past either limit the application has to read as it asks, exactly
-as it would against a real terminal.
-
-**What the application left unread is counted at a timeout, where it can
-be (#790).** Input an application has stopped reading sits in the
-terminal's input queue, and a wait then timed out on a screen that read as
-an application drawing nothing in answer: one outside suite blamed the
-harness for keys queued behind a stalled read. The master cannot see that
-queue — its `FIONREAD` counts the other direction, and with 100 bytes
-queued it and `TIOCOUTQ` read 0 on Linux — and the slave's `FIONREAD`
-can. So a timeout opens the slave by name (`O_NOCTTY`), asks, and closes
-it, and the note says "the application left N bytes of input unread" when
-the count is not zero. termlens keeps no slave descriptor past that one
-call, since one would hide the EOF every exit is read from, and after the
-close the master still sees it. The count is the kernel's answer to "how
-much would a read return now": every queued byte in raw mode, query
-replies included, and only complete lines in canonical mode, up to what
-the line discipline's read buffer holds. On Linux that is 4,095 bytes:
-n_tty's buffer is `N_TTY_BUF_SIZE`, 4 KiB, and input past it waits in the
-tty's own buffers, where `FIONREAD` does not look. A raw-mode program that
-read nothing was sent 5,000 and then 10,000 bytes, the kernel took them
-all and the program read them all later, and both were counted as 4,095,
-which the note gave as the whole. So at 4,095 the note says "at least
-4095 bytes". Linux is measured, macOS reads `FIONREAD` from its terminal
-queues too and CI's leg runs the test that holds the count, and everywhere
-else the note is left out, never guessed: the other Unixes are unmeasured,
-and a Windows console keeps typed input on its own side of the pipe.
-
-`XTGETTCAP` is answered from a table of capabilities the crate actually
-implements, and every entry was checked against the code that implements it
-rather than copied from a terminfo file — the key capabilities are literally
-the bytes `send` writes for the key in the cursor-key mode the application
-has set at the query, SS3 forms under DECCKM as xterm answers them, so an
-application that reads them and then matches incoming input against them
-matches what we send (#831). Each key is known by its terminfo and its
-termcap name (`kcuu1` and `ku`, `kend` and `@7`), as `colors`/`Co` and
-`name`/`TN` are. Anything else gets
-the explicit "unsupported" reply, which is the half that matters: a
-capability we guessed at would be believed, while a refusal lets the
-application decide instead of wait. One request may ask for many names,
-and each gets a reply of its own. They are read up to 4096 bytes, more
-than 500 names; past that the whole ones are answered and the next timeout
-names the request, since the rest get no reply (#932).
-
-Whatever remains unanswered (DECRQSS, XTGETXRES, the `CSI t` reports other
-than the text-area and pixel sizes, …) is recorded, and the next wait
-timeout names it: "the application queried the terminal (`^[[14t`) and
-received no answer" — a hang becomes a diagnosis. The record keeps eight
-distinct shapes and counts the rest, each once; the most recent query is named
-whatever came before it, and the note claims a cause only when no output
-arrived in a later read than that query. `answer_queries(false)` mutes the
-responder for tests that need a silent terminal; the diagnosis still
-works.
-
-A question that is in none of those tables stood in `Screen::unsupported()`
-and not in the timeout, so the application looked as if it hung by itself
-(#993). A longer table would only move the edge, and nothing in a sequence
-tells whether it is a question. But an application that waits for an answer
-writes nothing after it. So where the output *ends* in a sequence that
-nobody carried out, a timeout names it: "the last thing the application
-wrote was `^[[?4m`, which termlens does not carry out; if it waits for an
-answer to that, none will come". It stays an "if", and a mode or a
-notification that comes last is named too: of 19 installed programs,
-`vim -u NONE` ends its first picture with that question and goes on without
-the answer.
-
-### On Unix termlens starts the child itself
-
-portable-pty opens the PTY, but on Unix it no longer starts the child. Its
-`spawn_command` closes every descriptor above stdio between fork and exec,
-and one of them is the close-on-exec pipe through which std reports a
-failed `exec`. When the program exists but cannot be executed, the child's
-write into that pipe failed and std aborted the child. `spawn` then
-returned `Ok` with a process already dead of SIGABRT (#563; upstream,
-wezterm/wezterm#7893). The usual causes are a missing `#!` interpreter (a
-`\r` left by CRLF line endings counts), a missing dynamic loader, and an
-argument list over the kernel's limit.
-
-`src/spawn.rs` builds the command portable-pty 0.9.0 would build, and has
-two ways to start it:
-
-- **`posix_spawn`**, where the C library can do all of it in one call: glibc
-  2.34 or newer. No code of the test process runs in the child then.
-- **`fork` and `execve`** everywhere else (macOS, musl, an older glibc),
-  through `std::process::Command`.
-
-Both give the child the same:
-
-- **Resolution** finds the same file by the same rules. `./x` and `../x`
-  are looked up in the working directory alone, and a bare name along the
-  child's `PATH`, each entry taken from the working directory. There a
-  candidate must pass `access(X_OK)` and must not be a directory. `sub/x` is
-  looked up in the working directory first and then along `PATH` (#592).
-  `argv[0]` is the name as given.
-- **The working directory** is the test process's unless the builder names
-  one, and a child is never started anywhere else. portable-pty gives way
-  to the child's `HOME` when the directory it is handed is not there; here
-  that is an error, on every platform, also for one deleted since the
-  builder looked. The test process's own directory can be deleted while it
-  is in it. It has no name then, and is handed over as `.`, so the child
-  inherits it as `std::process::Command`'s does (#935).
-- **The environment** is the same: the inherited one unless `env_clear`,
-  less `COLUMNS` and `LINES` (§5), plus the `SHELL` that portable-pty fills
-  in from the login shell when the process has none, then termlens's pins
-  and the test's own variables.
-- **The session** is the child's own, with the PTY as its controlling
-  terminal. Seven signals go back to their defaults and the mask is emptied.
-  portable-pty's umask step is left out, because it acts only on a umask
-  termlens never sets.
-- **Descriptors** above stdio do not reach the program. `posix_spawn` closes
-  them. After a `fork` they are marked close-on-exec: a successful exec
-  closes exactly what portable-pty closed, and a failed one still has std's
-  pipe to report through.
-- **A script without a `#!` line** is run by `/bin/sh`, as in every shell.
-  The kernel does not execute such a file (`ENOEXEC`). Nor does it execute
-  an empty one or a program for another processor, and the C library's
-  `execvp` hands those to the shell too: a binary then ended in a syntax
-  error, and an empty file with exit code 0. So termlens looks at the
-  beginning of the file (#1002). The shell gets it only when it is not empty,
-  has no NUL byte in its first line, as every binary has, and names no other
-  interpreter. After a `fork` the same child tries the file and then the
-  shell. macOS closes the terminal as the first child that had it exits, so a
-  second one would find it dead.
-
-A unit test in `spawn.rs` starts one probe each way, and once through
-portable-pty, and requires the same answers about argv[0], signals,
-directory, environment, descriptors, umask, process group and controlling
-terminal. A portable-pty release that changes its own spawn fails that test
-instead of drifting apart from this one.
-
-**Why not `fork` everywhere (#1003).** A forked child has a copy of the test
-process with one thread in it. A lock that another thread held at that moment
-is held there for ever. The child used to list its descriptors with memory
-from Rust's allocator. In a test binary whose allocator takes a lock, as a heap
-profiler's does, the child could wait for that lock without end, `spawn` for
-the child, and every other terminal for `spawn`. What runs in the child now
-takes no such memory: the strings are made before the `fork`, `close_range`
-marks the descriptors in one call, and where the kernel has no such call the C
-library's `opendir` lists them.
-
-`fork` is also slow in a large process, because it copies the page tables, and
-every other start and end of a terminal waits for it. Measured in a debug
-build, on Linux with glibc 2.43:
-
-| Memory the test process holds | `spawn` with `fork` | with `posix_spawn` |
+| The program asks | with | and gets |
 |---|---|---|
-| next to nothing | 2.1 ms | 1.4 ms |
-| 100 MB | 3.9 ms | 1.4 ms |
-| 300 MB | 8.4 ms | 1.4 ms |
-| 1 GB | 29 ms | 1.4 ms |
+| what kind of terminal it is | DA1 (`CSI c`, `ESC Z`), DA2 | `?62;22c`, a VT220 with colours. It claims nothing that the emulator cannot do |
+| where the cursor is | DSR, `CSI 6 n` | the place. In origin mode the rows count from the top margin, as in xterm (#689) |
+| how large the text area is | `CSI 18 t` | columns and rows |
+| which colours it has | `OSC 10 ; ?`, `OSC 11 ; ?`, or both in one | the two of the builder |
+| whether a mode is on | DECRQM, `CSI ? n $ p`, `CSI n $ p` | on, off, or "not known", see below |
+| what a key sends, and other capabilities | XTGETTCAP | what termlens does, see below |
+| the size of a cell, and whether pictures are shown | `CSI 14 t`, `CSI 16 t`, DA1, `a=q` | only what the test has declared, see below |
 
-The error names the culprit where the kernel's errno would point at the
-wrong file. `ENOENT` for a script that is plainly there means a missing
-`#!` interpreter, which is named. For a binary it means a missing loader.
-`EACCES` from an interpreter that cannot be run names the interpreter, and
-for a file without its executable bit says that.
-`EACCES` for a path that is not a regular file says what the path is, a
-directory (#839) or a named pipe, and such a path is never opened to look
-for a `#!` line: opening a named pipe waits for a writer, and the spawn
-holds the lifecycle lock (#951). A failure before the exec, such as a NUL
-in an argument or a directory that cannot be entered, reads as std reports
-it, with the directory named in the second case.
+kitty asks with `CSI ? u` whether its keyboard protocol is there. That stays
+unanswered on purpose: the protocol says that a program learns "no" from the
+answer to DA1, as on any other terminal.
 
-Reporting the exec has a price. Either way returns only once the exec has
-happened, and holds the lifecycle lock until then. On a machine whose
-security software inspects every exec, it is held for the length of that
-inspection.
+**Modes.** An answer is true or "not recognized". That matters, because a program
+that asks before it uses synchronized output then switches it on, and `wait_frame`
+works with a program that nobody changed for termlens.
 
-**When `posix_spawn` is not used.** Three things are looked at:
+- A mode whose state is known exactly is reported as set or reset.
+- The ANSI form is answered as xterm does it: insert mode and new line mode by
+  their state, and what xterm knows and never sets as permanently reset. Keyboard
+  lock and local echo are not modelled. They are reported as termlens behaves, and
+  that is xterm's default (#830).
+- With no mouse mode on, each of them is reported as reset. "Not recognized" there
+  would close a circle: the program would take it that there is no mouse, never
+  ask for one, and `click` would then blame the program.
 
-- Two of the calls it takes are newer than the glibc that Rust itself asks
-  for: `posix_spawn_file_actions_addchdir_np` (2.29) and
-  `posix_spawn_file_actions_addclosefrom_np` (2.34). They are looked up at
-  run time. A binary that named them would not even start on an older system.
-- Under qemu's user mode, which `cross test` uses, and under valgrind, a
-  program that could not be executed is reported as started. So one that
-  cannot be (`/dev/null/x`) is tried, once in a test process. Unless that
-  gives the one right error, `fork` is used for all.
-- A program named by a descriptor (`/proc/self/fd/9`) is not found, because
-  the descriptors are closed before the exec. It is started with `fork`. Any
-  other error of `posix_spawn` is the answer, since nothing was started.
+**The mouse modes are kept twice,** because there are two questions. A terminal
+reports clicks in one way, that of the last mode that was switched on, and `click`
+has to encode for it (`Screen::mouse_mode`). But a program can ask for several:
+crossterm sends three. Which ones it asked for is in `Screen::mouse_modes`, and
+DECRQM answers from that. Switching off any of the four ends all reports and
+empties the set, as in xterm. Both are kept by the sequence tracker. Why: #693,
+#832, #962.
 
-One difference is known. With glibc 2.34 to 2.37, and where a sandbox refuses
-`clone3`, a program started with `posix_spawn`, by anybody, finds the C
-library's two internal signals (32 and 33) ignored. No effect is known.
+**Capabilities.** XTGETTCAP is answered from a table of what termlens does, and not
+from a terminfo file. A key's entry holds the bytes that `send` writes for it in
+the cursor-key mode in force. So a program that reads the table and compares its
+input with it finds a match (#831). Any other name gets the answer "unsupported".
+That is the half that matters: a program would believe a guess, and a refusal lets
+it decide. One request may ask for many names, and each gets an answer, up to
+4096 bytes of names (#932).
 
-**Why not on macOS.** Its `posix_spawn` has a flag for a session of the
-child's own too. But its kernel makes that session after it has opened the
-child's files, and only a session's leader gets a controlling terminal by
-opening one. The child would have no controlling terminal: no Ctrl-C, and no
-hang-up when the terminal closes. (From the source of its kernel,
-`exec_handle_file_actions` and `setsid_internal` in `kern_exec.c`.) A trial
-with `sh` seems to show the opposite, because `sh` is bash there, and bash opens
-its terminal once more by itself when it starts.
+**Two answers are declared by the test, and not derived.** The size of a cell in
+pixels (`cell_size`) and whether pictures are shown (`graphics`) are facts about a
+terminal, and the emulator has neither. Both are "no" until the test says
+otherwise. Why there is a way to say it: a program that asks before it draws is
+told no, and rightly takes its other path. Its code for pictures never runs then,
+and no test can reach it.
 
-The slave is opened by name (`tty_name`, `O_NOCTTY`), because portable-pty
-does not expose its own handle. Three cases still go to portable-pty
-unchanged:
+**What stays unanswered is named.** The next timeout says "the application queried
+the terminal (…) and received no answer". It keeps eight different questions and
+counts the rest. It names the last one, and calls it a cause only if no output
+came in a later read. `answer_queries(false)` switches the answers off and not the
+message.
 
-- a process whose children the kernel reaps, because SIGCHLD is ignored
-  or carries `SA_NOCLDWAIT`, where only the `fork` is left. std panics when
-  it cannot reap a failed exec, and every wait fails there anyway;
-- a bare name that is not on `PATH`. portable-pty's diagnosis is what
-  termlens has always reported, word for word. Any other name is a file,
-  however that file stands, so its exec reports the OS's reason. Until then
-  `target/debug/app` was said to be missing from `PATH`, which was never the
-  place to look (#631), and a file behind a locked directory not to exist
-  (#1002);
-- a slave that cannot be named or opened.
+A question that no table knows cannot be recognized as one. But a program that
+waits for an answer writes nothing after it. So when the output ends in a sequence
+that nobody carried out, a timeout names that one: "if it waits for an answer to
+that, none will come". It says "if", because a mode can come last too. Why: #993.
 
-These are the old behaviour, not new risk. On Windows ConPTY reports a
-failed `CreateProcess` itself, and portable-pty spawns the child as before.
+**The clipboard is captured, and not answered.** `OSC 52` with data is no question.
+It is the payload under test, and the program's own message "copied" proves only
+that the code ran. So the last write is in the `Screen`, decoded, with the
+selections as the program named them. Data that cannot be read is `None` and never
+an empty text, so that a test for an empty clipboard does not pass on it. Reading
+the clipboard (`OSC 52` with `?`) is a question, and stays unanswered.
 
-termlens's own descriptors are all close-on-exec, the second writer it
-duplicates from the master included. One window remains, and it belongs to
-the PTY layer. `openpty` creates the pair without close-on-exec, and
-portable-pty marks it a moment later. A child that another thread of the
-test process forks inside that window inherits the PTY. If it holds the
-slave, that terminal reports no EOF until the child exits. It is measured
-at a few in a thousand concurrent spawns, and only alongside processes the
-test starts itself.
+### A test writes to the program
 
-### Windows: a console stands between, and it decides what is claimed
+**In short:** Keys and answers go through one queue to a thread of their own, because
+a write can block for as long as the program does not read. A send waits for that
+thread up to its deadline, and then says what it saw.
 
-`portable-pty` gives the same four layers a ConPTY backend. But there a
-console stands between the child and layer 1, a program of its own, and there
-are two:
+**The queue has no limit in its number, and one in bytes:** 1 MiB for answers. The
+reader thread puts them in, and it may never block: a reader that waits stops the
+drain, the program then waits for the drain, and both wait for ever. A limit of a
+number of entries was tried twice, one for each answer and one for each read, and
+both lost answers of programs that did nothing wrong. Everything in the queue is
+written in one go.
 
-- **Windows' own**, `conhost.exe`, is a terminal emulator. It renders the
-  child's bytes into a screen and re-emits *its* rendering.
-- **The newer one** is a package that Microsoft publishes, `conpty.dll` with
-  `OpenConsole.exe`. It sends the child's bytes on as they are. termlens uses
-  it when its folder is on PATH, and the `conpty` action puts it there
-  (#978).
+**A send is acknowledged when its last byte is written,** whatever stands behind it
+in the queue (#944). The test's thread waits for that in steps of `POLL_CAP`, and
+looks at the terminal in between, because on Linux a write to a closed terminal
+can sleep on. So a send to a program that ends says that it has ended (#770).
 
-Measured with `tests/conpty_probe.rs`, twenty-one sequences in: Windows' own
-sends five on verbatim on Windows Server 2025 and seven on 2022, and the
-newer one all twenty-one on both. Windows 11 (build 26200) does what Server
-2025 does. What Windows' own does with the others:
+**Input is written in pieces, and a piece never ends inside a key.** A write that
+blocks does not say how much of it went in. So one large piece would make a
+program that reads slowly look like one that does not read (#907). And a program
+that gets an `ESC` as the last byte of a read takes it for the Escape key (#916).
+So a piece ends where a key, a report, an answer or a character ends. The first
+ones have 2 KiB and 1.5 KiB, so that a send arrives in the reads it would have
+without this, and the others 256 bytes.
 
-- **Eaten:** DA1, OSC 10/11, XTGETTCAP, DECRQM, mouse and focus mode sets,
-  kitty and sixel payloads, HTS/TBC. The responder never sees the question,
-  so the answers it is configured to give — `Graphics`, `background_rgb`,
-  `cell_size` — cannot reach the child. Server 2022 passes the OSC 11 query
-  and the focus mode sets on, the two it has more. Mouse mode sets do pass
-  while the child reads its input as escape sequences
-  (`ENABLE_VIRTUAL_TERMINAL_INPUT`), on either.
-- **Reordered:** a DEC 2026 update arrives as `?2026h ?2026l` *then* the
-  content. A frame is the bracket, so `wait_frame` sees frames that never
-  contain what was drawn. Screen assertions yes, frame assertions no.
-- **Rewritten but equivalent:** SGR split and reordered, OSC 2 as OSC 0, DEC
-  Special Graphics already translated to UTF-8, a tab as `CUF`, an OSC 8
-  link with an id of the console's own.
-- **Erased where the child wrote spaces**, with `CSI n X` and `CSI K`, and the
-  cells are to have the attributes in force. On Server 2022 that goes for
-  reverse and underline too, and a `CSI K` comes behind a row that is full.
-  xterm erases in colours only, and from the last column. So the emulator
-  leaves its two corrections for xterm out where a console draws.
+**Was the program reading?** That decides what a failed send says. It counts as
+reading from the last moment when input went in that a full queue could not have
+taken. What an empty queue takes in says nothing (#919).
 
-**What a console says for itself is kept apart from what the child says**
-(`console.rs`, #978). Both put questions to the terminal and do **not start
-the child until they are answered**, so what comes first is the console's:
+| System | How that is known |
+|---|---|
+| Linux | The thread asks the PTY for room, at most 50 ms apart, and writes only when there is some. A queue is full when a read would find 4,095 bytes, or when there was no room for 50 ms. Once full, it has room again after 300 bytes have been read, and then after every 512. |
+| other Unixes | A write blocks. One that was held up for 50 ms, or went past what a queue can hold (4 KB on macOS), went into a full one. |
+| Windows | Nobody can know: the console takes input whether it is read or not. The message says only how much went in. |
+
+After that moment the program counts as reading for half a second, for a quarter
+of the deadline, or for twice as long as the read took to make room, whichever is
+longest. A send that fails in this time says that the program reads more slowly
+than the deadline allows, and how many bytes went in.
+
+**How much the program left unread** is asked when a wait fails (#790). The master
+cannot see that queue, and the slave can. So the slave is opened by name, asked
+with `FIONREAD`, and closed again at once: kept open it would hide the end of the
+output. The number is what a read would return now. In raw mode that is every
+byte, and in line mode only whole lines. On Linux it ends at 4,095, so the message
+says "at least" there. Linux and macOS are measured, and on other systems the note
+is left out.
+
+**Answers can be lost in one case, and nobody can see it.** In raw mode a full
+queue blocks the writer, so the answers stay here, are counted, and the next error
+says how many. In line mode Linux throws away what comes after 4 KB, and the write
+still succeeds.
+
+**The writer has a duplicate of the master,** so that the PTY layer's own writer
+can stay with the terminal and be closed under the lifecycle lock
+([section 2](#the-instant-exit-caveat-macos-pty-teardown)). On Windows there is
+nothing to duplicate, and the thread has the writer itself (#771).
+
+**An error or a panic?** `send`, `paste`, `click` and the others return a `Result`.
+Whether the program is there to take the input is a fact about the run, and a test
+may want to handle it. `Key::F(13)` panics: no terminal has such a key, so the
+mistake is in the test itself.
+
+### On Unix termlens starts the program itself
+
+**In short:** portable-pty opens the PTY, and termlens starts the program in it. There
+are two reasons: a program that cannot be executed has to be an error of `spawn`, and a
+start must not copy the test process.
+
+**An error that got lost.** portable-pty closes every descriptor in the child, and with
+them the one through which Rust's standard library reports a failed start. `spawn` then
+said `Ok`, and the program was dead (#563). The usual causes are a script whose
+interpreter does not exist, with `\r` at the end of its first line for example, and
+arguments that are too long for the system.
+
+`src/spawn.rs` builds the command that portable-pty would build, and starts it in one of
+two ways:
+
+| | With `posix_spawn` | With `fork` and `execve` |
+|---|---|---|
+| Where | Linux with glibc 2.34 or newer | macOS, musl, an older glibc |
+| What runs in the child before the program | nothing of the test process | a few calls that take no memory and no lock |
+| How long it takes, in a test process with 1 GB | 1.4 ms | 29 ms |
+
+**Why `fork` is the second choice** (#1003). The child is a copy of the test process with
+a single thread in it. If another thread held a lock at that moment, it is held there for
+ever, also the one of the memory allocator. And the copy takes longer the more memory the
+test process has, while every other start and end waits for it.
+
+Both give the program the same start:
+
+- **The file.** `./x` and `../x` are looked up in the working directory, and a bare name
+  along the program's `PATH`. `sub/x` is looked up in the working directory first
+  (#592). `argv[0]` is the name as it was given.
+- **The folder** is that of the test process, unless the builder names another. If it is
+  not there, that is an error, and the program is not started in another one. The folder of
+  the test process can be deleted while it is in it. The program then gets it all the
+  same (#935).
+- **The environment** is the inherited one, without `COLUMNS` and `LINES`, unless
+  `env_clear` was called. Then come the values that termlens sets
+  ([section 5](#5-environment-policy)), and those of the test.
+- **A session of its own,** with the PTY as its controlling terminal, and with the usual
+  reaction to signals.
+- **No other open file** of the test process.
+- **A script without a `#!` line** is run by `/bin/sh`, as in every shell. An empty file or
+  a program for another processor is not (#1002). After a `fork` it is the same child that
+  tries the file and then the shell. macOS closes the terminal when the first child that had
+  it ends, so a second child would find it dead.
+
+A unit test starts one program in each way, and through portable-pty, and compares what it
+finds. So a portable-pty that changes its own start fails that test.
+
+**The error names what is wrong,** because the system's own answer often points at the
+wrong file. "No such file" for a script that is there means its interpreter, and for a
+program its loader. "Permission denied" can be the file, its interpreter, or a folder in
+the place of the file (#839).
+
+**`posix_spawn` is checked before it is used.** Two of the calls it needs are newer than
+the oldest glibc that Rust supports, so they are looked up while the program runs. Under
+qemu and valgrind it reports a start that has failed as a success. So a file that cannot be
+executed is tried once, and `fork` is used unless that gives the right error. On macOS
+`posix_spawn` cannot give the program a controlling terminal: without one there would be no
+Ctrl-C and no hang-up.
+
+Three cases are still portable-pty's: a bare name that is not in `PATH`, a PTY that cannot
+be opened by its name, and a start with `fork` in a test process that ignores `SIGCHLD`.
+
+**One gap is left.** `openpty` opens the PTY, and a moment later it is marked so that no
+other program inherits it. A program that another thread of the test starts by itself in
+this moment gets it too, and then the output does not end before that one does. That was
+measured in a few of a thousand starts at once.
+
+### Windows: a console stands between
+
+**In short:** On Windows the program does not write into the PTY. It writes to a console,
+a program of Windows, and that console writes to termlens. Which console it is decides what
+a test can see.
+
+| | Windows' own (`conhost.exe`) | Microsoft's newer one (`OpenConsole.exe`) |
+|---|---|---|
+| What it sends | a drawing of its own of the program's screen | the program's output as it is |
+| How one gets it | it is there | its folder is on PATH. The [`conpty` action](../.github/actions/conpty/README.md) does that |
+| Of 21 sequences, sent on as they came | 5 on Windows Server 2025 and Windows 11, 7 on Server 2022 | all 21 |
+| Lost | questions, pictures, some modes, tab stops | nothing |
+| Changed | the end of a frame comes before what was drawn in it. Colours are written in another order, and links get other ids | nothing |
+
+`tests/conpty_probe.rs` measured that, and the `windows` workflow does it again on demand.
+
+**What the console says for itself is kept apart from what the program says**
+(`console.rs`, #978). Both consoles ask the terminal something before they start the
+program, and do not start it without an answer. So what comes first is the console's:
 
 | | Windows' own | the newer one |
-| --- | --- | --- |
-| asks first | where the cursor is, `CSI 6 n` | that, and what the terminal is, `CSI c` |
-| says next | on Server 2025 `?9001h ?1004h`; then a title, the path of the executable, and `?25h` | `?1004h ?9001h` |
-| behind a hard reset | on Server 2025 `?9001h ?1004h`; then its screen again | `?1004h ?9001h` |
-| behind the child's `?1004l` | nothing | `?1004h` |
-| after a resize | its screen again | where its cursor is; and it asks `CSI 6 n` once the child asks it for the size or the cursor |
-| when the child asks for the mouse with `SetConsoleMode` | on Server 2025 `?1003;1006h`, and `?1003;1006l` once it gives it back | the same |
-| when it is closed | on Server 2025 `?9001l ?1004l` | `?1004l ?9001l` |
+|---|---|---|
+| asks first | where the cursor is, `CSI 6 n` | the same, and what the terminal is, `CSI c` |
+| says next | a title: the path of the program | that it wants focus reports and its own key format |
+| after a resize | its screen once more | where its cursor is |
+| when the program asks Windows for the mouse | on Server 2025 and Windows 11 `?1003;1006h`, on Server 2022 nothing | `?1003;1006h` |
 
-- **`CSI c` at the start tells the newer one.** Windows' own never asks it,
-  and never passes on a child's. termlens does not look for the files: a
-  later Windows may come with the newer console, and the first bytes say
-  what is there.
-- **Those questions are always answered**, with `answer_queries(false)` too,
-  and a timeout never names them. Left unanswered, Windows' own kept back
-  every byte the child wrote. The newer one's question after a resize is the
-  exception. Nothing tells it from one of the child's, so with
-  `answer_queries(false)` it goes unanswered too, and the console waits half
-  a second for it.
-- **The first title of Windows' own is dropped** if it is the path of a
-  program, so `Screen::title` is empty until the child sets one.
-- **The newer one asks for focus reports again** behind whatever ends them,
-  a hard reset or the child's `?1004l`. It writes its request together with
-  what that follows, so the child's own can only come after it, and
-  `SeqTracker` passes over the first one.
-- **Windows' own keeps the child's `?1004h` back on Server 2025** and asks for
-  itself. So there `focus_events()` is true from the first byte whatever the
-  child did, and it stays so: `focus_in` would refuse a child that did ask.
-- **The mouse of a program with crossterm is the console's word.** crossterm
-  writes no mode on Windows. It sets `ENABLE_MOUSE_INPUT`, and the console
-  turns that into `?1003;1006h`, except Windows' own on Server 2022. There
-  `click` refuses, as termlens cannot tell such a program from one without
-  the mouse.
+- **`CSI c` at the start tells the newer one.** Windows' own never asks that. termlens does
+  not look for the files, because a later Windows may come with the newer console.
+- **These questions are always answered,** also with `answer_queries(false)`.
+- **The title is dropped** if it is the path of a program. So `Screen::title` is empty until
+  the program sets one.
+- **The newer console asks for focus reports again** whenever the program ends them. The
+  first request after that is the console's, and is passed over.
 
-**Child exit is not EOF**, on either console. The output pipe stays open until
-the console is closed, whoever has exited. Every liveness decision reads EOF
-off the master on Unix, so on Windows the reaped child plus a grace is the
-signal instead, once the reader has caught up with the output
-(`EXIT_CLOSES_THE_TERMINAL`, `ExitWatch`).
+**The mouse of a program with crossterm is the console's word.** crossterm writes no mode
+on Windows. It asks Windows with a call, and the console turns that into the mode in the
+table. With Windows' own on Server 2022 nobody hears of it, so `click` refuses: termlens
+cannot tell such a program from one without the mouse. A program that writes the modes, and
+reads its input as escape sequences, has the mouse with every console.
 
-**Typed input goes through the console too.** Windows' own can hold the end of
-it back until more is typed. On Server 2025 it did so in 45 of 31,119 rounds
-of five inputs, a call for each, and on 2022 in none of 43,319. In one write
-it never did, nor where the child reads events (`ReadConsoleInput`, as
-crossterm does) and not text. termlens cannot see it, so the tests that send
-several inputs in a row and need the last one are skipped there. The newer
-one held back nothing in 341,249 rounds. A mouse report becomes an event in
-the console's input, which puts moves together that the child has not read:
-of a drag over three cells a program with crossterm read the last one. One
-that reads escape sequences gets a report for each cell.
+**An erase from Windows' own console does not mean what it means to xterm.** On Server
+2022 that console erases where the program wrote spaces:
 
-**Each console gets the time it needs, and no more.** Windows' own draws when
-it gets to it, so a pause is longer there, its last drawing comes after the
-child's exit, and a whole screen can be on its way. The newer one writes what
-the child wrote into the pipe before the child's own write returns, so it is
-as fast as a PTY. The times are the methods of `console::Kind`, each with what
-was measured, and the probe measures them again.
+| It sends | It means | xterm, for a program that writes the same |
+|---|---|---|
+| a row up to the edge, and then `CSI K` | nothing is left to erase, and the next character begins the next row | the cursor is still on the last column. So that cell is erased, and the next character goes there |
+| `CSI 43 X` while reverse is on | 43 cells in reverse, which is the rest of a highlighted row | 43 blanks. An erase has the colours in force, and no other attribute |
 
-Each test that Windows' own console makes impossible is
-`#[cfg_attr(all(windows, not(newer_conpty)), ignore)]` with the reason, and
-each that Windows does is `#[cfg_attr(windows, ignore)]` (CONTRIBUTING §3).
-`docs/LIMITATIONS.md` carries the user-facing list. CI runs the whole suite
-with each console, in the jobs `windows` and `windows-newer-console`, and the
-`windows-check` gate keeps the build compiling from a Linux runner. The
-`windows` workflow re-runs the probe and the suite on demand, and tries the
-skipped tests: one that passes has lost its reason.
+So termlens takes the erases of a console that draws as that console means them, and those of
+a program as xterm does.
+
+**Typed input goes through the console too.** With Windows' own, an input can wait for the
+next one, when it arrives just as a program begins to read text. That console notes who is
+waiting for input only after it has let go of its lock. An input that comes in between finds
+nobody to wake. Microsoft repaired this in April 2025, and the newer console has the repair:
+it held nothing back in 488,167 rounds.
+
+On a quiet machine the moment is over within 750 µs. So 45 of 31,119 rounds of five inputs in a
+row met it on Server 2025, and none of 167,975 lines that were typed at the sight of a prompt.
+With every processor busy, 52 of 238,887 such lines waited, whether text and Enter came in one
+write or in two. crossterm waits for the console's handle before it reads, and is not
+affected. termlens cannot see any of this. So a test that sends several inputs in a row waits
+for the effect of each, or is skipped there.
+
+**The end of the program is not the end of the output,** on either console. The pipe stays
+open until the console is closed. So there the end is the program's exit, and a time for what
+may still come.
+
+**Each console gets the time it needs.** Windows' own draws when it gets to it, some sixty
+times a second. So its pauses are longer, and its last drawing comes after the program's end.
+The newer one is as fast as a PTY. The times are in `console::Kind`, each with what was
+measured.
+
+A test that one console or Windows itself makes impossible is skipped there, and says why
+([CONTRIBUTING.md](../CONTRIBUTING.md#3-testing-policy) §3). CI runs the whole suite with each
+console.
 
 ## 2. Wait semantics
 
-Every wait runs under the terminal's **default deadline** (builder
-`timeout`, 5s default) or a per-call one: each `wait_*` has a `_for` twin
-(`wait_until_for`, `wait_frame_for`, `wait_idle_for`, `wait_stable_for`,
-`wait_exit_for`, and `wait_until_matches_for` with the `regex` feature), as
-do `snapshot_after` (`snapshot_after_for`) and `resize_and_wait`
-(`resize_and_wait_for`), so one known-slow step does not
-force its deadline on the whole suite. There
-is deliberately no unbounded wait: a hung TUI in CI must produce a readable
-failure, not a 6-hour job timeout. On expiry the error **embeds the full
-screen dump** — a CI log alone answers "what was the app showing?".
+**In short:** A wait looks at the screen each time the program has printed
+something, until the condition is true or the time is up. It can answer in the
+middle of a repaint, because nothing in the output says where a repaint ends. The
+three rules deal with that.
 
-A wait looks at its deadline under the state lock, the one the reader
-applies output under, and `screen()`, `resize` and a send take it too. The
-reader takes it again as soon as it has read more, and a `Mutex` is not
-fair: the thread that just let go of it wins against one asleep on it. An
-application that kept the reader busy, on a 300x100 grid in a debug build
-with a hundred small updates a second, kept a one-second wait for up to
-fourteen (#910). So the monitor (`wait.rs`) counts the threads that want the
-state, the ones a change has just woken included, and the reader lets them
-have it first. It stands back for 5 ms at first, since a machine too busy
-to run them by then still needs its PTY drained, and for longer, up to
-80 ms, each time it has passed them over. The hand-over costs a flood of
-output 3 to 7% in a release build.
-
-A predicate runs with that lock held, so nothing one can reach may take it.
-A `Recorder` can be reached, since a test may end the recording with the
-screen it waited for, and it took the lock to leave the terminal: such a
-wait hung past every deadline (#914). A recording has a lock of its own,
-which the reader takes with the state's held and never the other way
-round, and with the frames it keeps what `stop` says of a recording that
-has none. The terminal holds it weakly, so it is gone when the `Recorder`
-is.
-
-- `wait_until(pred)` — re-evaluates `pred` on a fresh snapshot whenever the
-  reader delivers bytes (condvar notification), with a 50ms poll cap as a
-  missed-wakeup backstop, and returns the snapshot it accepted (#982). An evaluation holds the state lock the reader
-  needs for every read, so once one costs 5 ms or more the next waits for
-  as long as the last took, then looks at the screen as it is by then
-  (#854): evaluating keeps to at most half the lock's time. At
-  1000x1000, when a snapshot took about 90 ms in release, that let one
-  full-screen paint be waited through in 1.7 s rather than 13, when the
-  reader got one 8 KiB read in per snapshot, on a machine where the paint
-  takes 0.95 s to arrive with no wait at all. So a wait costs under twice
-  what the application takes to write, and `tests/large_grid.rs` holds it
-  to a multiple of that, not to a time, since the writing is the
-  machine's. An ordinary screen is not spaced at all: below 5 ms the
-  reader still gets 8 KiB in every 5 ms, and spacing only moved when a
-  wait answers — on Windows, where a timed sleep can last a scheduler
-  tick, it made `resize_and_wait` answer on the repaint of the old screen by
-  Windows' own console in 9 runs of 200, against none in 240 without. The
-  wait still evaluates every screen it stops on, and the last before its
-  deadline.
-  Fails fast with `Error::Eof` the moment the PTY closes while `pred` is
-  false: more waiting can never succeed. When rows
-  have scrolled off the top, both errors say how many, and how many of them
-  the history kept (#955), and point at `full_text`, or at `scrollback(n)`
-  for the rest — a content predicate cannot see them and neither can the
-  embedded screen, so text printed and then scrolled away in one burst
-  otherwise reads as text the application never printed. The note is
-  conditional on purpose: the predicate is an arbitrary closure, so the
-  wait cannot know what it was looking for, only what is true.
-- `wait_frame(pred)` — evaluates `pred` **only on complete frames**. The
-  sequence tracker recognizes DEC private mode 2026 (`CSI ?2026 h/l`,
-  including multi-mode lists); the reader splits each chunk at every
-  frame end and snapshots the screen *at that instant*, so the predicate
-  sees exactly the frame as the app finished it — even when the same read
-  already carries the next frame's opening bytes. It **returns the frame
-  it matched**, so the assertion lands on the instant the predicate saw
-  rather than on a `screen()` taken afterwards, which can already be a
-  newer state.
-
-  The last **8** completed frames are retained, and each call scans —
-  oldest first — only those *newer than the frame it last returned*. That
-  one cursor gives both properties that matter: a burst arriving in one
-  read is assertable step by step in the order the application drew it
-  (asking backwards fails, so the sequence is enforced rather than
-  merely available), and a frame cannot satisfy two waits. A frame
-  completed before the call but never yet returned *is* still matched —
-  deliberately, so a fast application cannot slip one past you between
-  two waits — but a *superseded* frame no longer can, which is what makes
-  `send(key); wait_frame(old_state)` fail instead of passing on stale
-  content. A `resize` that changes a dimension advances the cursor too: a
-  frame drawn at the old size is not the repaint that answers the new one.
-  Nor is the frame of an update open when the resize lands: the
-  application finishes it before it handles `SIGWINCH`, so it was begun
-  at the old size however late it ends. The reader marks the frame that
-  ends it, and a `wait_frame` steps past that one; an update a hard reset
-  closes without a frame leaves the next frame offered (#836). An
-  application that repaints for the new size inside the update it had
-  already begun needs one more frame, since termlens cannot tell that
-  repaint from one drawn at the old size.
-  A resize to the size the grid already has is a no-op — no `SIGWINCH`, no
-  repaint — and leaves the cursor where it was.
-
-  Honest caveat: a burst longer than the retention bound drops its
-  oldest frames. A frame the ring drops before the read that completed it
-  ends is never offered, since waits look between reads, so its snapshot
-  is not built: the reader counts the frames still ahead in the read, and
-  a flood of updates on a large grid costs the newest eight snapshots a
-  read rather than one per frame, under the lock every wait needs (#900).
-  A recorder keeps every frame, so with one attached each is built. A
-  frame is one *completed* update — an End that closes a
-  Begin we saw, so the `?2026l` in a defensive mode-reset string is not a
-  repaint, and a Begin inside an open update is no new one, as kitty
-  takes it for a no-op, so a frame's span and count run from its first
-  Begin (#838) — and a Begin/End pair that changed nothing still counts,
-  since the count is of repaints rather than of changes. An app that never
-  emits a synchronized update makes the timeout error say so and point at
-  `wait_until`. An app that began one and has not ended it, stalled on a
-  read or on a query's reply, is named as that instead, as `wait_idle`
-  names it (#837); so is `Recorder::stop`'s refusal.
-- `wait_idle(quiet)` — resolves when **no bytes for `quiet`** AND the
-  stream does not end mid-escape-sequence (or mid-UTF-8-character) AND no
-  synchronized update is open (a begun-but-unfinished DEC 2026 repaint is
-  by definition mid-update), and returns the screen as it then is. What the
-  quiet time counts from is below. The sequence conditions come from a
-  minimal tracker (`emu/seq.rs`) — not a VT parser, just enough state to
-  answer "did the stream stop inside an update?". EOF counts as idle. An
-  application that opens an update and never closes it therefore times out
-  here, and the message says exactly that instead of "waiting for 100ms of
-  output silence", which reads as nonsense against a quiet terminal. A
-  stream that went silent inside an escape sequence or a UTF-8 character
-  is named the same way, the sequence as the tracker captured it, its
-  first 24 bytes (#772).
-  **This is a heuristic**: silence is evidence of a finished render, not
-  proof. Prefer `wait_until` on visible content, or `wait_frame` where the
-  app uses synchronized output.
-- `wait_stable(quiet)` — resolves when the **picture on display** has not
-  changed for `quiet`, no cell, cursor or size, and returns the screen that
-  held still. What resets the clock is the difference:
-  bytes for `wait_idle`, changes here. A bell, a cell rewritten with the
-  glyph already in it, a query answered — output that changes nothing —
-  keeps `wait_idle` from ever seeing silence and is invisible here. (Bytes
-  are the only thing that can change the grid, so the last byte before a
-  look bounds the last change.) EOF counts as
-  still, the screen returned is the newest observation of the picture so
-  its counters are current, and the heuristic caveat is the same. A
-  snapshot holds the lock the reader needs, so output can wait unread
-  while one runs: on a grid whose snapshot cost more than `quiet`, the
-  wait returned a screen still being painted, its own snapshot the only
-  quiet it saw (#893). So the bytes the reader holds when the picture is
-  found still are waited for, and the picture counts as still only if they
-  leave it so. Bytes taken in after that look are not waited for: output
-  that never pauses always has some held, and a bell rung in a loop must
-  still settle. `wait_idle` does not count as silent while the reader
-  holds any. Snapshots are spaced as `wait_until`'s evaluations are, once
-  one costs 5 ms or more, so a paint of a large grid can be waited
-  through.
-
-  What is on display is not always the grid. While a DEC 2026 update is
-  open a terminal shows the screen from before it began, and that is what
-  the wait looks at, compares and returns (#918). An application that
-  repaints without a pause is inside one at almost any moment, and where
-  an update is several reads long the grid is half painted at nearly every
-  look: judged by it, a 120x200 screen repainted sixty times a second never
-  settled. The emulator stops at each Begin, and while a wait watches, the
-  reader keeps the screen of that moment: the last frame, where nothing was
-  drawn since, or a snapshot, unless the same read ends the update too. The
-  bells rung inside it are counted on that screen, as no terminal holds
-  them back. To settle inside an update the wait must have seen the
-  application go on ending them, with a frame completed since the picture
-  was first found still for long enough, and no other seen since then, not
-  even in passing. One begun before that and never ended looks exactly like
-  the next of them until no frame follows, and is waited for until the
-  deadline. A timeout, here and in `wait_idle`, blames an open update only
-  if it may be such a one: open for `quiet`, or with no update ended since
-  the wait began.
-
-  Between two snapshots the reader watches for change (#899). Each look
-  leaves it a copy of the picture, every row as vt100 renders it and a few
-  rows cell by cell, and before it applies more output the reader compares
-  what has been on display until then with it. A picture that changes and
-  changes back between two looks is seen that way, while a repaint of the
-  same one compares equal. But most ends of a read are the middle of a
-  larger repaint, since one gives no more than the PTY holds, 4,095 bytes
-  on Linux, and a wait that took each for a change never settled on an
-  unchanging screen of 120x40 redrawn on a timer (#909). So there are two
-  kinds (`stillness.rs`). Where the application *paused*, nothing having
-  come for 2 ms, or for a moment behind a query whose reply it may be
-  waiting for, it has left on display what is there, and another picture is
-  a change. With Windows' own console that takes 25 ms, as it sleeps for
-  8 ms between two drawings, by a clock that may tick only every 15.6 ms:
-  the parts of one repaint came up to 26 ms apart, ten of 1,505 more than 25.
-  With Microsoft's newer one it takes the 2 ms (`Kind::pause`). Anywhere else
-  another may be the first part of a
-  repaint, or one of two pictures in turn, faster than there is ever a
-  pause. The pauses tell which. The picture has held still if no other was
-  there for `quiet`, or if its pauses make up seven tenths of the time from
-  the first of them, `quiet` or longer, to the end of the last. Two
-  pictures in equal turns never reach that, even if the reader misses every
-  pause of the other: two turns of one and one of the other between them
-  are two thirds, and more turns are less.
-
-  How long the application paused must not depend on the reader. So while
-  a wait watches, it takes in all there is, up to 16 KB, before it applies
-  any of it, and again (`poll`, with no time to wait) behind every 512
-  bytes it applies and every look that held it up (`intake.rs`). Each piece
-  of output is then known to have come after the last time there was none,
-  however long it lay there before it was applied. Asked for only once a
-  whole read was applied, a picture shown for 6 ms was missed in a debug
-  build at 120x40, and the wait settled on the one before it. What comes
-  without a pause in between is applied as one read, up to the 8 KB one can
-  bring: the reader takes the lock and compares for each, and with one for
-  every ten bytes written it fell behind a page that did not change, which
-  took half a second to settle. And a look ends with a read of less than
-  512 bytes, since an application that writes a byte at a time has always
-  written one more. Windows reads a pipe that cannot be asked, and there a
-  pause is a read that had to wait for as long. After a pause the whole
-  picture is compared. In the middle of output only the size, the cursor
-  and, cell by cell, the cursor's row and the last rows a change was found
-  in are, and the whole, up to the first row that differs, once three times
-  what the last whole comparison cost has passed. Compared at every read, a
-  300x300 grid in a debug build slowed the reader until its reads of output
-  that never pauses were all full, all one length, and all ended inside the
-  same escape sequence, so the wait never found the stream outside one. A
-  row renders from its own cells, without the wrap carried from the row
-  above, so an unchanged picture never compares different. A frame
-  completed and replaced within one read is not compared, whether or not a
-  recorder has it built (#926). What the watch does not see is in
-  LIMITATIONS.
-- `snapshot_after(pred)` — `wait_until(pred)`, then `wait_stable` with a
-  fixed 100ms window, returning the settled screen: the three rules below as
-  one call, for the common case of "wait for the app to show X, then snapshot
-  the whole screen". Both halves run under the deadline, each on its own.
-- **What the quiet time of these three counts from**: the last change (for
-  `wait_idle` the last byte) or the last input, whichever came later. Quiet
-  from before the call counts, so a screen that has held still for long is
-  taken at once. Quiet from before an input does not (#988): the three
-  returned at once after a key on a screen at rest, with the picture from
-  before it, and a snapshot of that was accepted once and then passed for
-  good. An input is whatever a test sends: a key, text, a paste, the mouse,
-  the focus, a signal. A resize starts the clock again too.
-- **And it does not begin before the program has drawn something** (#988).
-  The screen of a new terminal holds still as well, so a program that took
-  longer than `quiet` to its first text was recorded blank. Drawn means what
-  can be seen: a character other than a space printed or an image shown at
-  any time, a coloured cell, or the cursor away from the top left and not
-  hidden. A title, a mode, a clear or blanks are nothing drawn: the console
-  that is part of Windows carries a clear out by painting every row, and
-  leaves a hidden cursor on the last one. Once the program has ended the wait
-  does not ask, and EOF ends it as before. A timeout says "the program has
-  drawn nothing since it was started". Of the 38 places in 21 public projects
-  that settle (2026-12-22), none depended on ending before the first drawing,
-  and two asserted on a screen from before an input.
-- `wait_exit()` — asks `try_wait` after 1, 2, 4 and so on up to 20 ms.
-  The reader thread knows sooner: a program that ends closes its terminal. So
-  it wakes the wait as it meets the end of the output, and the questions then
-  come after 20 µs, 40 µs and so on (`ExitPoll`). The wait returns 0.1 to
-  0.3 ms after the program's end, where it took from 0.7 to 20 ms (#1008).
-  Two kinds of systems keep the old steps. On Windows the output does not end
-  with the program. And where a start is a `fork` (macOS, musl, glibc before
-  2.34), terminals that end sooner make more starts meet, which slows each of
-  them down. There 300 terminals on 12 threads, every third with 5,000 rows of
-  history, took 2.1 s before, and 1.6 s with the faster drop described below.
-  On a busy machine it was 3.8 s before and 4.3 s after. The wake-up gained
-  nothing in either case. With `posix_spawn` they take 0.7 s, and 1.3 s on the
-  busy machine.
-  Then it waits until the screen shows all that the child wrote. EOF says so,
-  right after the exit where nothing else has the PTY open. A descendant
-  that does holds it back, and gets 500ms (`Kind::grace`) for output of its
-  own. After that the wait lasts, up to its deadline, until the reader has
-  once caught up with the PTY: all the child wrote is in there by the time
-  it is reaped. The grace alone returned the screen of some moment before
-  the end where the reader was further behind, as it is by seconds with many
-  frames on a large grid in a debug build (#921). The reader says that it
-  takes bytes in before it does, so bytes that are neither in the PTY, which
-  `poll` tells, nor held are on the screen. On Windows nothing tells what is
-  in the PTY. There the reader has caught up once nothing has come for 50 ms,
-  or once two of its reads that far apart have come back with room to spare:
-  Windows' own console draws some sixty times a second, so by then it has
-  drawn what the child wrote last. Microsoft's newer one has nothing left to
-  send once the child has exited, so there the grace is 50ms, in which the
-  reader gets its turn. A machine can stand still for as long as that, and
-  then wakes the reader and the waiting thread at once, so two looks in a row
-  have to find nothing. That makes a tenth of a second, and a descendant gets
-  no more.
-  A descendant that writes on and on never lets it, so the wait also ends
-  once as much has been applied as can have been written by the reap: what
-  the reader had taken in, and what a PTY and one read hold
-  (`Kind::on_its_way`).
-  Where the deadline cuts it short, the next call goes on waiting. Idempotent
-  via a cached status.
-
-`Drop` kills + reaps the child unconditionally (unless already reaped):
-tests never leak zombies, including on panic. A child the kernel reaped,
-where the test process ignores SIGCHLD, counts as reaped: nothing is
-signalled, `wait_exit` says why there is no status, and `signal` refuses
-(#630).
-
-On Unix `Drop` stops the child's process group, not the child alone
-(#714). The child is a session and group leader (`setsid`), so its pid is
-the group's id, and a member that ignores SIGHUP, a `nohup`ed helper or a
-background job that traps it, ignores the kernel's hang-up as the session
-leader exits too and would run on, on a PTY nobody holds. The group is
-hung up; whatever is left of it once `HANGUP_GRACE` is over gets SIGKILL;
-then the child is reaped. `signal` still reaches the child alone.
-
-A group id is safe to signal only while nobody else can have it. Linux gives
-a number away once nothing uses it as a process, group or session id. The
-child holds its number until it is reaped, as a zombie too, so on Linux
-`Drop` reaps nothing before the last signal (it polls the exit with
-`waitid(WNOWAIT)`). It signals nothing if the child was reaped before: by
-`wait_exit`, or by the kernel where SIGCHLD is ignored. Where SIGCHLD is
-ignored and the hang-up itself ends the child, the kernel reaps it in the
-middle of the drop. What was there before the hang-up, and ignored it, is
-killed all the same (#774), because such a process holds the number. It is
-known by its pid and its start time, and nothing less proves that the number
-is still the terminal's (`Session::is_the_childs`). That no process has the
-number does not: in a sandbox with 700 process numbers, all in use, it went
-to a program that made a session of its own, started two helpers and ended,
-and 5 of 720 drops killed such helpers (#1008). So a helper that the program
-starts only as it is hung up is left alone in this one case.
-
-The number can also go to a later child of the test process itself, such as
-the program of another terminal. `waitid` answers for that one then. So the
-child too is known by its start time, which is read right after the start
-(`ChildId`). In the same sandbox, dropping a terminal whose program had ended
-killed the other terminal's program, 7 of 7 times, and `signal` reached it as
-well. Only Linux has this check.
-
-An error that says how the program ended looks at its status the same way,
-and leaves it where it is (#996). The first try took it with `try_wait`, and
-so the drop after a failed wait signalled nothing any more: a helper that
-ignores the hang-up, started by a program that then failed, stayed behind in
-5 of 5 runs, and no test noticed. A program that exits closes its terminal a
-moment before it is a zombie, so the first error gives it up to 100 ms; the
-ones after it look once. What can still be said of a program is one of four
-things, in the same words in every error: it has ended with an exit code, or
-by a signal, or something else took its status, or it closed its terminal and
-is still running. A wait that runs out of time says it only of a program that
-has ended. Its terminal is open then, so a helper must have it.
-
-The grace is for a program's SIGHUP handler, which may save its state, so
-it lasts until nothing in the group is left running, not until the child
-has exited (#920). Where a shell started the program (`sh -c 'app; true'`,
-a wrapper script), the shell is the child and dies of the hang-up at once,
-and the kill used to follow within milliseconds. On Linux the drop waits for
-the processes it found in the session before the hang-up, zombies left out.
-Once those are gone, it always looks at the session again. A handler can
-leave the saving to a helper and exit, and where the program had been alone
-in its session, the drop used to spare itself that look and killed the helper
-within a millisecond (#1009). Elsewhere there is no such list, so the child
-is reaped as soon as it has exited and the group asked for with signal 0
-until it is empty; from then on it is the other members that hold its id. A
-member that ignores the hang-up makes the drop take the whole grace.
-
-`SIGCONT` follows each SIGHUP, as the kernel has it when a terminal closes. A
-stopped program handles a signal only once it goes on. So its handler never
-ran, and it was killed when the grace was over (#1000). Between the two the
-drop asks whether the group still has its number, because the hang-up can have
-ended it.
-
-A program that the test process may not signal, such as one that `sudo`
-started, has to be hung up by its terminal (#1000). `kill` answers "not
-permitted" for it. The child is asked about alone as well, with signal 0,
-because a group takes a signal if anyone in it may get it. Nobody needs a
-permission to close the terminal, so the drop then closes it before it waits,
-and not after. Each such drop used to wait two seconds in vain and to leave a
-zombie. Three things have to come before that wait:
-
-- The lifecycle lock is given back. The reader thread takes it to close its
-  copy of the master, and the kernel hangs up only when the last copy closes.
-- The writer's queue is ended. The writer thread has a copy too, for as long
-  as anybody could send it something.
-- The other groups of the session are hung up, and killed after the grace like
-  any others.
-
-The reader looks for a drop every 50 ms, so this drop can take that much
-longer than others. A program that ignores the hang-up as well cannot be
-stopped by anybody here: the drop gives up after two seconds (LIMITATIONS).
-
-On Linux the other process groups of the child's session are hung up and
-killed with it (#835). A shell with job control, every interactive one
-and `sh` after `set -m`, starts each job in a group of its own, and the
-kernel's hang-up as the session leader exits reaches the foreground group
-only, so a job that ignores SIGHUP was never a member the group kill
-reached. The drop asks the kernel for the session of every process that
-`/proc` lists, with `getsid`, before the hang-up and again after it. That is
-one call for most processes, where their `/proc/<pid>/stat` takes three, and a
-text to write and to read: a drop with both looks takes 0.9 ms in a debug
-build on a machine with 540 processes, where one with a look at the files took
-4.3 (#1008). And the kernel answers for the numbers that `kill` takes. The files
-need not: in a sandbox with process ids of its own that shows the `/proc` of
-the system outside, they led the hang-up to a program that had nothing to do
-with the terminal (#1009). Three details:
-
-- `getsid` is asked again after `getpgid`. A helper that leaves the session
-  between the two, with `setsid`, has a group of its own that is not the
-  drop's to signal.
-- A sandbox can refuse `getsid`. If it does so for the child itself, the files
-  are read after all, provided that they are about the processes this one
-  sees.
-- A look can miss a helper that forks all the time: it is gone when it is
-  asked about, and its successor was not listed yet. So the child's group is
-  killed even if nobody was found in it. One that takes a new group each time
-  can still get away (LIMITATIONS).
-
-macOS would list the session through `sysctl` with `KERN_PROC_SESSION`;
-that is not done, and elsewhere such a job is neither waited for nor
-killed, and outlives the drop (LIMITATIONS).
-
-### `screen()` is the live grid, frames or no frames
-
-`wait_frame` is the only frame-gated observation in the crate. `screen()`
-returns the grid as it stands, and "as it stands" can be **inside** a
-repaint — for an application that brackets every repaint in DEC 2026
-exactly as intended, just as much as for one that never heard of
-synchronized output. Open an update, paint row 1, and a snapshot taken
-there has row 1 and nothing else. The application did everything right
-and still gets the pre-2026 failure mode.
-
-This is deliberate, and the alternative is worse. Serving the newest
-*complete* frame from `screen()` while an update is open would mean that
-a `wait_until` predicate could match content the following `screen()`
-does not show — the predicate reads the live grid, so it sees the
-half-painted row that the substituted frame lacks. Disagreeing with your
-own predicate is a nastier failure than tearing. And the torn read is
-positively wanted in one case: an application hung mid-repaint is
-diagnosed by seeing the half-painted grid, which is why timeout and
-`Error::Eof` screens keep showing it.
-
-So the honest answer is three routes to a frame-consistent screen, each
-matching a way of waiting:
-
-| you waited with | use |
-|---|---|
-| `wait_frame` | the `Screen` it returns — the matched frame, complete by construction |
-| `wait_until` | `wait_stable` after it, and the `Screen` it returns: inside an open update that is the screen from before it, as a terminal shows; or `wait_idle`, which does not return inside one, and the `Screen` it returns |
-| `snapshot_after` | the `Screen` it returns — predicate, then stillness, in one call |
-| neither | a predicate naming the last thing the app paints, so its truth implies the repaint finished |
-
-### The three rules for race-free waits
-
-`wait_until(pred)` guarantees exactly one thing: every byte up to and
-including the ones that made `pred` true has been processed. Nothing in
-the byte stream marks where a repaint ends, so the predicate can fire on
-a half-painted screen — **including half a row**. The first real user hit
-exactly that (the [termlens-demo coverage
-study](https://github.com/vyncint/termlens-demo/blob/main/docs/TERMLENS-COVERAGE.md),
-§2):
-
-```rust
-t.wait_until(|s| s.contains("NORMAL"))?;      // status bar, last row
-assert!(t.screen().contains("Tasks 1/10"));   // the SAME row — still in flight
+```mermaid
+stateDiagram-v2
+  state "look at the screen" as look
+  state "sleep until there is output, 50 ms at most" as sleep
+  [*] --> look
+  look --> sleep: not yet
+  sleep --> look
+  look --> [*]: true, the screen is returned
+  look --> Timeout: not yet, and the time is up
+  look --> Eof: not yet, and the program has closed its terminal
 ```
 
-This failed roughly 2 runs in 15 under parallel load: `NORMAL` had
-landed; ` Tasks 1/10 …`, the rest of the same row, was still crossing
-the PTY. Three rules make such waits deterministic:
+### What all waits have in common
 
-1. **Put everything you wait for into one predicate, and assert on the
-   screen that the wait returns.** A `Screen` is one consistent instant; two
-   waits are two instants with a race between them, and so are a wait and the
-   `screen()` after it. The fix for the failure above is race-free by
-   construction:
+**Every wait ends.** The builder's `timeout` says when, 5 s by default, and each
+wait has a twin ending in `_for` that takes a time of its own. There is no wait
+without an end, on purpose. A program that hangs has to give a failure that one can
+read, and not a job that is stopped after six hours. Every error has the whole
+screen in it.
 
-   ```rust
-   let s = t.wait_until(|s| s.contains("NORMAL") && s.contains("Tasks 1/10"))?;
-   assert!(!s.contains("Loading"));
-   ```
+**It ends early if it can.** A program that has closed its terminal prints nothing
+more. So a condition that is false then fails at once, with `Error::Eof`.
 
-   The returned screen is the one the predicate accepted, so it answers for
-   everything drawn up to there. What is drawn later belongs into the
-   predicate: on the screen that `NORMAL` alone accepts, `Tasks 1/10` is
-   still in flight.
+**The error says what the condition could not see.** If rows have left the window
+at the top, it says how many, and how many of them the history still has. A text
+that was printed and scrolled away at once otherwise looks like one that was never
+printed. The wait does not know what the condition was looking for, so the note
+says only what is true (#955).
 
-2. **Wait on the last thing painted.** Before snapshotting a whole
-   screen, wait on the **final** thing the app draws — the rightmost
-   text of the bottom row, or the cursor's resting position
-   (`s.cursor() == (row, 0, true)`) — never a line drawn midway. Which
-   text is "last" is a property of *your app's* render order; termlens
-   cannot tell you. Waiting on an early marker and snapshotting is a
-   race at chunk boundaries; the stress workflow found exactly that in
-   our own suite.
-3. **Let the screen come to rest before you compare all of it.** A snapshot
-   asserts on cells the test never named, so no targeted predicate can cover
-   it; take it with `snapshot_after(pred)` or `assert_screen_snapshot!`,
-   which wait for the predicate, then for 100 ms without a change, and use
-   the screen that held still (`wait_stable` is that settle on its own).
-   Stillness is a heuristic (silence ≠ proof of a finished render — see
-   above), and it is the honest tool for the job. `snapshot_after(pred)` is
-   all three rules as one call: the predicate, the settle, and the screen it
-   settled on.
+**Who wants the state gets it before the reader thread.** One mutex guards the
+emulator. The reader takes it to apply output, and every wait, `screen()`, `resize`
+and send takes it too. But a mutex is not fair: a thread that lets go of it has it
+again before one that sleeps wakes up. So the monitor (`wait.rs`) counts the
+threads that want it, and the reader stands back for them. Why: #910, a wait of one
+second that took fourteen.
 
-**A note on `wait_frame`: it removes the torn-frame race, and the predicate
-still has to say what you mean.**
-This is not a fourth rule, since it asks for nothing the three do not. An
-application that brackets its repaints in DEC 2026 synchronized updates
-lets `wait_frame` evaluate predicates only on complete frames, so half a
-row can never match — but a predicate true of frames you did not mean
-returns one of them. `send(key)` then `wait_frame(|s| s.contains("MENU"))`
-hands back the oldest not-yet-returned frame showing a menu, which can be
-the one painted *before* the key. Name what the key changes, in that one
-predicate. The frame you get carries its own `repaints()`, so how far
-behind the live screen it is can be checked rather than assumed.
+It stands back for 5 ms, and for up to 80 ms if they did not get their turn, because
+the PTY has to be drained on a busy machine too. That costs 3 to 7 % of the time of a
+flood of output.
+
+**A condition runs under that lock,** so nothing that it can reach may take it. A
+`Recorder` is within its reach, because a test may stop a recording in the
+condition. So a recording has a lock of its own. The reader takes it while it holds
+the state's, and nobody does it the other way round. The terminal holds the
+recording weakly, so it goes with the `Recorder` (#914).
+
+**Looks that take long are spaced out.** A look holds the lock that the reader
+needs. Once one takes 5 ms or more, as on a very large window, the next waits for
+as long as the last one took. So at most half of the time goes into looking, and a
+wait takes less than twice as long as the program needs to write. An ordinary
+screen is not spaced at all. The screen that the wait ends on is always looked at.
+`tests/large_grid.rs` holds that to a multiple of the time the writing takes, and
+not to a time (#854).
+
+### What each wait looks at
+
+| Wait | It looks at | It answers when |
+|---|---|---|
+| `wait_until` | the grid as it is | the condition is true |
+| `wait_frame` | whole frames only | the condition is true of one |
+| `wait_idle` | the output | none has come for a time |
+| `wait_stable` | the picture on display | it has not changed for a time |
+| `snapshot_after` | both | the condition is true, and then the picture has not changed for 100 ms |
+| `resize_and_wait` | the grid, once the program has drawn for the new size | the condition is true |
+| `wait_exit` | the program | it has ended, and all it wrote is on the screen |
+
+`wait_until` returns the screen that the condition accepted. It answers for
+everything that was drawn up to there.
+
+### `wait_frame`
+
+A program can mark where a repaint begins and where it ends, with the private mode
+2026 (synchronized updates). The reader thread stops at each end and takes the
+screen there, even if the same read has more. So the condition never sees half a
+frame, and the wait returns the frame that it matched.
+
+**The last 8 frames are kept, and each can answer once.** A call begins with the
+oldest frame after the one that was returned last. From that follow:
+
+- Several frames in one read can be tested one by one, in the order in which they
+  were drawn. Asking backwards fails.
+- A frame that was finished before the call and never returned still counts. So a
+  fast program cannot slip one past between two waits.
+- `send(key)` and then `wait_frame(the old state)` fails, and does not pass on the
+  old picture.
+
+**After a resize only a new frame counts.** A resize to another size steps past
+all the frames so far, and past the one that is open at this moment, because it was
+begun at the old size. A program that draws for the new size inside a frame it had
+begun before needs one more. A resize to the same size changes nothing (#836).
+
+**What a frame is.** An end that closes a beginning. An end alone, as programs send
+it to be sure, is none. A beginning inside an open frame does nothing, as in kitty.
+A frame that changed nothing counts, because the number counts repaints and not
+changes (#838).
+
+**Not every frame is built.** Of more than 8 in one read the first would be dropped
+before anybody can look, so only the last 8 become a `Screen` (#900). With a
+recorder every one does.
+
+A timeout says why there was no frame: the program marks none, and then it points
+at `wait_until`, or it has begun one and not ended it (#837).
+
+### `wait_idle`
+
+It answers when nothing has come for the given time, and the output has not stopped
+in the middle of something: a sequence, a character of several bytes, or an open
+frame. `emu/seq.rs` knows that. It is no parser for a terminal, and has just enough
+state for this question. Otherwise the timeout says in the middle of what the output
+stopped, with the first 24 bytes of a sequence (#772). The end of the output counts
+as quiet.
+
+**Quiet is a sign that the program has finished drawing, and no proof.** Use
+`wait_until` with something that the screen shows, or `wait_frame` where the program
+marks its frames.
+
+### `wait_stable`
+
+It answers when the picture on display has not changed for the given time: no cell,
+not the cursor, not the size. So a bell, a question of the program, or a repaint of
+the same picture do not hold it up, where `wait_idle` waits on. It returns the
+newest screen with this picture, so that its counters are right.
+
+**On display is not always what the grid holds.** While a frame is open, a terminal
+shows the picture from before it, and that is what the wait looks at and returns. A
+program that repaints without a pause is inside a frame at almost any moment (#918).
+So the emulator stops at the beginning of a frame too, and the reader keeps the
+screen of that moment for as long as a wait watches. Bells inside the frame count
+on it, because no terminal holds them back.
+
+To settle inside an open frame the wait has to see that the program goes on ending
+them: one must have been completed since the picture was first still for long
+enough, and no other picture shown. A frame that is never ended looks just like the
+next one until then. The wait goes on to its deadline, and the error names the open
+frame.
+
+### What counts as a change
+
+**In short:** A wait looks at the screen now and then, so a picture could come and go
+between two looks. The reader thread watches for that (#899). The difficult part is
+another picture that it sees: the program may have shown it, or it may be half a
+repaint.
+
+Each look leaves the reader a copy of the picture, and it compares the two before it
+applies more output. A row that nothing was written to is neither copied nor compared
+again (#1006).
+
+**A pause tells the two apart** (`stillness.rs`). The end of a read says nothing. One
+read brings no more than the PTY holds, 4,095 bytes on Linux, so most of them end in
+the middle of a repaint. A wait that took each for a change never settled on a
+screen that was drawn again and again and never changed (#909).
+
+| Before the reader compares | another picture is |
+|---|---|
+| nothing has come for 2 ms, or the program has asked something and may be waiting for the answer | a change: the program has left it on display |
+| output came without a pause | perhaps the first part of a repaint. It counts only as time in which the first picture was not there |
+
+With Windows' own console a pause takes 25 ms, because that console draws one repaint
+in several goes ([Windows](#windows-a-console-stands-between)).
+
+**The picture has held still** in one of two cases. No other one was there for the
+whole time. Or the pauses with this one on display make up seven tenths of the time,
+from the first of them to the end of the last. Two pictures that take turns never get
+there, even if the reader misses every pause of the second: two turns of one and one
+turn of the other are two thirds.
+
+**How long a pause was must not depend on the reader.** So while a wait watches, the
+reader takes in all there is, up to 16 KB, before it applies any of it, and it asks for
+more after every 512 bytes (`intake.rs`). Then it is known when each piece came, however
+long it lay here. Before that, a picture shown for 6 ms was missed in a debug build.
+
+**A comparison is not free.** After a pause all of the picture is compared. In the
+middle of output it is the size, the cursor, the cursor's row and the last rows in
+which a change was found. The rest follows once three times as long has passed as the
+last full comparison took.
+
+[LIMITATIONS.md](LIMITATIONS.md#waiting) says what this does not see.
+
+### When the quiet time begins
+
+`wait_idle`, `wait_stable` and `snapshot_after` have two rules in common (#988).
+
+**It counts from the last change or the last input, whichever came later.** For
+`wait_idle` it is the last output instead of the last change. Quiet before the call
+counts, so a screen that has been still for long is taken at once. Quiet before an
+input does not: otherwise a wait after a key returned the picture from before the
+key, and a saved screen of it passed for good. An input is a key, text, a paste, the
+mouse, the focus, a signal, and a resize too.
+
+**It does not begin before the program has drawn something.** The screen of a new
+terminal is still as well, so a program that starts slowly was recorded as an empty
+screen. Drawn is what can be seen: a character that is no space, a picture, a cell
+with a colour, or the cursor away from the top left and not hidden. A title, a mode
+or a cleared screen is nothing drawn. Once the program has ended, the wait does not
+ask for it.
+
+### `wait_exit`
+
+It answers when the program has ended and everything it wrote is on the screen. Those
+are two questions.
+
+**Has it ended?** The wait asks the system after 1, 2, 4 and so on up to 20 ms. The
+reader thread often knows sooner, because a program that ends closes its terminal. So
+it wakes the wait, which then asks again after 20 µs, 40 µs and so on. It returns 0.1
+to 0.3 ms after the end.
+
+Two kinds of systems keep to the slow steps. On Windows the output does not end with the
+program. And where a program is started with `fork`, terminals that end sooner make more
+starts meet, and each of them slows down the others (#1008).
+
+**Is everything on the screen?** What the program wrote is in the terminal by the time it
+has ended. What is missing is the reader:
+
+| The case | The wait goes on until |
+|---|---|
+| nobody else has the terminal open | the end of the output |
+| a helper still has it open | the helper has had half a second for output of its own. After that, until the reader has once found nothing left |
+| that helper writes on and on | as much was applied as can have been written by the end of the program |
+| Windows, where the output never ends | the console has had its time, half a second or a tenth, and nothing comes any more |
+
+If its time is up before that, the next call goes on waiting. Asking twice is allowed:
+the answer is kept.
+
+### `Drop`
+
+**In short:** When a `Terminal` goes, also because a test fails, termlens ends the program
+and what that has started in this terminal. It first asks, as a terminal window does when
+somebody closes it. Who is still there 200 ms later is killed.
+
+On Unix it does this in four steps:
+
+1. It sends `SIGHUP`, and `SIGCONT` right after it. A program that was stopped handles a
+   signal only once it goes on (#1000).
+2. It waits until nothing of it is running, 200 ms at most (`HANGUP_GRACE`).
+3. It sends `SIGKILL` to what is left.
+4. It fetches the status of the program, so no zombie stays behind.
+
+**Who gets the signals.** All of the program's process group, because a helper under
+`nohup` would otherwise run on, in a terminal that nobody holds (#714). On Linux also the
+other groups of its session: a shell with job control gives each job a group of its own
+(#835). `/proc` lists them there. Other systems have no such list, and such a job can
+outlive the drop. `Terminal::signal` reaches the program alone.
+
+**Why it waits for all of them.** The program may be a shell that ends at once, while the
+one that it has started still saves its state (#920). Or a handler starts a helper that
+saves, and ends (#1009).
+
+**A number is only signalled while it is the program's.** Linux gives the number of a
+process away again when nothing uses it any more. A program that has ended keeps it until
+somebody fetches its status. So nobody does that before the last signal, and a program is
+known by the time of its start as well. In a sandbox with 700 numbers a drop killed a
+stranger before that, 5 of 720 times (#1008).
+
+**A program that the test may not signal,** one that `sudo` has started, is hung up by its
+terminal. Nobody needs a permission to close that. So the drop closes it before it waits,
+and not after (#1000).
+
+**An error that says how the program ended** looks at its status and leaves it where it is
+(#996). Fetched there, it would be missing here, and the drop would signal nothing any
+more. What can be said is one of four things, in the same words everywhere: an exit code,
+a signal, that something else has fetched the status, or that the program has closed its
+terminal and still runs.
+
+### `screen()` is the grid as it is
+
+`wait_frame` is the only one that looks at whole frames. `screen()` returns the grid
+as it is, and that can be in the middle of a repaint, also for a program that marks
+its frames.
+
+This is on purpose. If `screen()` gave the last whole frame, a condition could match
+a text that the following `screen()` does not show, because the condition looks at
+the grid. That would be worse than half a repaint. And in one case half a repaint is
+what a test needs to see: when the program hangs in it. That is why the errors show
+the grid too.
+
+So this is how to get a whole picture:
+
+| You waited with | Use |
+|---|---|
+| `wait_frame` | the `Screen` that it returns |
+| `snapshot_after` | the `Screen` that it returns |
+| `wait_until` | `wait_stable` after it, and the `Screen` that this returns |
+| nothing of these | a condition that names what the program draws last |
+
+### The three rules for a wait without a race
+
+They are in the [README](../README.md#waiting-without-flakes) for users. Here is where they come
+from. `wait_until` promises one thing: all output up to the byte that made the
+condition true is on the screen. Nothing marks the end of a repaint, so that byte
+can be in the middle of one, and in the middle of a row:
+
+```rust
+t.wait_until(|s| s.contains("NORMAL"))?;      // the last row
+assert!(t.screen().contains("Tasks 1/10"));   // the same row, and still on its way
+```
+
+That failed in 2 of 15 runs on a busy machine. So:
+
+1. **One condition for everything, and then look at the screen that the wait
+   returns.** A `Screen` is one moment. Two waits are two, and so are a wait and a
+   `screen()` after it.
+2. **Name what the program draws last.** That is the right end of the last row in
+   many programs, or the place where the cursor comes to rest. Only you know it.
+3. **Let the screen come to rest before you compare all of it.** A saved screen has
+   cells that no condition names. `snapshot_after` and `assert_screen_snapshot!`
+   wait for the condition and then for 100 ms without a change.
+
+`wait_frame` is no fourth rule. It rules out half a frame, and the condition still
+has to say what you mean. After `send(key)`, `wait_frame(|s| s.contains("MENU"))` can
+return a frame from before the key that shows a menu too. So name what the key
+changes.
 
 ### The resize that nobody hears
 
-An application hears of a new size only once it has a handler for
-`SIGWINCH`. Before that the signal is ignored, which is its default, and
-nothing keeps it. crossterm installs the handler at the first `event::poll`
-or `event::read`, a moment after the first screen in most programs, and a
-test that waits for that screen and resizes at once can fall into the gap.
-The program then does not draw at the new size until something else makes it
-draw, and the wait fails after its full time: 40 of 5,133 runs of a ratatui
-program on a busy machine, and none of 5,959 where the test first pressed a
-key and waited for its effect (#1014). So do that before the first resize. A
-timeout with nothing read since the resize names this as a possible reason.
-The fixtures close the gap themselves (#292), as any such program can: one
-`event::poll(Duration::ZERO)?` before the first draw.
+A program hears of a new size through the signal `SIGWINCH`, and only once it has a
+handler. Before that the signal is ignored, and nothing keeps it. crossterm installs
+its handler at the first `event::poll` or `event::read`, a moment after most programs
+have drawn their first screen. So a test that waits for this screen and resizes at
+once can fall into the gap. It did in 40 of 5,133 runs of a ratatui program on a busy
+machine, and in none of 5,959 where the test first pressed a key and waited for its
+effect (#1014).
 
-### The resize stale-frame trap
+So press a key before the first resize. A program can close the gap itself with one
+`event::poll(Duration::ZERO)?` before its first picture, as the fixtures do. A timeout
+without any output since the resize names this as a possible reason.
 
-One predicate for everything has a non-obvious failure mode after `resize`.
-The emulated grid resizes immediately — but its *content* is still the old
-frame, merely clipped or padded to the new geometry (the backend reflows
-nothing), until the application handles SIGWINCH and repaints. Both halves
-of this predicate are true of the **stale** frame:
+### The trap after a resize
 
-```rust
-t.resize(50, 20)?;
-t.wait_until(|s| s.cols() == 50 && s.contains("tasks (10)"))?;   // ← matches old content
+`resize` changes the grid at once. But what is on it is the old picture, cut off or
+filled up, until the program has drawn again:
+
+```text
+before               right after resize(12, 4)      when the program has drawn
+┌──────────────────┐ ┌──────────┐                   ┌──────────┐
+│tasks 20x4        │ │tasks 20x4│ the old picture,  │tasks 12x4│
+│> milk            │ │> milk    │ cut off at the    │> milk    │
+└──────────────────┘ └──────────┘ new edge          └──────────┘
+size() = (20, 4)     size() = (12, 4) already       size() = (12, 4)
 ```
 
-`s.cols() == 50` holds from the moment `resize` returns, and the
-clipped old frame still says `tasks (10)` — the wait resolves before
-the app has repainted at all. Wait for something only the
-post-SIGWINCH frame can show — content that needs the new width, a
-complete status bar on the new bottom row — or use `wait_frame` where
-the app emits synchronized updates, which is safe here when the size
-actually changes: `resize` advances the frame cursor, so only a frame
-begun and completed *after* the resize can satisfy the wait. A resize to the size
-the grid already has is a no-op, and the frame the application last drew
-is still the current truth.
+So `wait_until(|s| s.cols() == 12 && s.contains("milk"))` is true at once, of the old
+picture. There are three ways out:
 
-`resize_and_wait(cols, rows, pred)` is the resize and the wait in one call,
-for any application: its predicate is asked only once the application has
-drawn on the grid after the resize — written a printable character or shown
-an image, a repaint of exactly what was there included, or changed a cell's
-text or style, a clear included — so on Linux and macOS the stale frame cannot
-satisfy it. A read is not enough. Output that draws nothing, a cursor hidden,
-a mode set, a query, the start of a synchronized update, leaves the stale
-frame on the grid: asked after any read, the predicate passed on that frame
-whenever an application hid its cursor or asked where it was before it
-repainted (#788). The counts it compares against, of reads and of printed
-characters, and the grid the resize left are taken under the lock that
-resizes, as the frame cursor is, so no read falls between them. After a
-no-op resize the screen as it is answers, as for `wait_frame`. It does not
-make the rule above optional. It returns the first screen the predicate holds
-on, and the rest of the repaint may still be on its way: with a program that
-draws its size first, `contains("60x15")` alone gave a complete screen 18
-times in 100, and with the text of the last row in the predicate too, or with
-`resize` and `snapshot_after`, 100 times (#1013). And what is drawn after the
-resize is not always drawn for it: an application that paints on its own can
-paint the old layout before it handles `SIGWINCH`.
+- **`resize_and_wait(cols, rows, condition)`.** It asks the condition only after the
+  program has drawn something since the resize: printed a character, shown a picture,
+  or changed a cell. Output alone is not enough. Hiding the cursor, setting a mode or
+  asking a question leaves the old picture as it is (#788).
+- **`wait_frame`,** where the program marks its frames. Only one that was begun after
+  the resize counts.
+- **`resize`, and then a condition that only the new picture fulfils:** a text that
+  needs the new width, or the last row at its new place.
 
-**What was written before the resize is applied before it (#989).** When the
-resize comes, the end of the application's output can still be in the PTY, or
-with the reader. It was applied afterwards, and so a frame that was complete
-before the resize passed for the answer to it, for `wait_frame` and for
-`resize_and_wait`: at 80x24 in 12 to 20 of 20 runs, and on larger screens in
-nearly all. A resize now waits until that output is on the grid. It knows by
-the rule that `wait_exit` has for the output of a program that has ended:
-nothing is left in the PTY and the reader holds nothing, or as many bytes are
-applied as can have been written by then. Where nothing is outstanding that is
-one look, and no wait.
+`resize_and_wait` does not replace the rules above. It returns the first screen that
+the condition accepts, and the rest of the repaint may still be on its way. And a
+program that draws by itself can draw once more at the old size before it hears of
+the new one.
 
-It waits for a second at most. A debug build took up to 46 ms for two frames
-at 300x100, and up to 360 ms on a busy machine. Beside an application that
-draws frame after frame without a pause it would take 1.7 seconds there, and a
-fifth of one at 80x24. Then the resize goes ahead, and an old frame can follow
-it.
-(To ask the PTY how many bytes it holds, with `FIONREAD`, is no help: Linux
-leaves out those that are still in its own buffers.)
+**Output from before the resize is applied before it** (#989). The end of the output
+can still be in the PTY when the resize comes. Applied after it, a frame from before
+would pass for the answer. So a resize waits until nothing is left in the PTY and the
+reader holds nothing, or until as much was applied as can have been written by then.
+In most cases that is one look. It waits for a second at most, because a program
+that draws without a pause never lets it finish, and then an old frame can follow.
+`FIONREAD` on the master does not help: Linux leaves out what is still in its own
+buffers.
 
-On Windows nothing says whether output is left. With the newer console a
-silence has to: a resize waits until the reader holds nothing and 2 ms have
-passed without output, from the call on. By then all is in, as the console has
-handed on what the application wrote before the write returns. With Windows'
-own console a resize does not wait at all, as that draws the old screen again
-in any case.
-
-With Windows' own console the stale frame comes back as output that draws. It
-repaints the screen itself after a resize, with the text from before it, so
-output arrives even when the application draws nothing, and a predicate the
-content from before the resize satisfies passes on that repaint. Measured on
-`windows-latest` (run 45393517904): a program that ignores the resize
-satisfied `contains("READY")` with the text it had drawn before it, where
-Linux and macOS time out. It also applies the resize on a thread of its own
-and lays out what it relays at the old width until it has (#499).
-Microsoft's newer console does neither. A predicate naming what only the new
-layout shows holds everywhere; one the stale frame also satisfies does not
-hold with Windows' own console, and elsewhere only where the application
-paints in answer to the resize.
+**With Windows' own console the old picture comes back as output.** That console draws
+its screen again after a resize, with the text from before it. So something is drawn
+even if the program draws nothing, and a condition that the old picture fulfils is
+true of it. There the condition has to name what only the new layout has. The console
+also applies the resize a little later, on a thread of its own, so the program's next
+lines can still be laid out for the old width (#499). Microsoft's newer console does
+neither.
 
 ### The instant-exit caveat (macOS PTY teardown)
 
-A child that **writes and exits within its first milliseconds** races the
-platform's PTY teardown: on macOS, bytes still buffered in the kernel when
-the slave side closes can be discarded, and teardown can even surface as a
-signal-death instead of the real exit code. Stress-testing found this at
-roughly 1 in 80 instant-exit spawns under load. termlens narrows the window
-as far as userspace allows — the reader thread is attached *before* the
-child is spawned — but cannot close it.
+**In short:** On macOS, output can be lost if a program writes it and ends within its
+first milliseconds. So let such a program read something before it ends.
 
-The deterministic pattern (used throughout our own suite): make the child's
-last action a `read` on stdin, assert on its output, then send Enter and
-`wait_exit`. Real TUI applications are unaffected — they live far longer
-than the window and exit on request.
+When a program ends, macOS throws away what is still in its terminal, and sometimes
+reports a signal instead of the exit code. That happened in about 1 of 80 starts on a
+busy machine. termlens makes it as rare as it can, because its reader runs before the
+program starts. It cannot rule it out.
 
-Related, and fixed inside the library: macOS tears PTYs down with
-`revoke()` and recycles PTY device numbers immediately, so with concurrent
-terminals one thread's teardown could revoke another thread's *freshly
-opened* PTY and kill its child at birth (~1/800 spawns under CI load; the
-same suite ran 100/100 on Linux). termlens therefore serializes every PTY
-lifecycle edge — open+spawn on one side, the close of each master
-descriptor on the other, the responder threads' duplicates included —
-behind a process-wide lock (`PTY_LIFECYCLE` in `terminal.rs`). The lock is
-held for an open and a spawn, or for a close; steady-state I/O never
-touches it. Stopping a child is not an edge: it happens before the lock is
-taken, while the terminal's master is still open and its device cannot be
-recycled. It used to be one, and portable-pty's kill sleeps in 50 ms steps,
-so every spawn in a test binary waited out every drop (#589).
+What always works, and what termlens's own tests do: the program's last act is to read
+a line. The test checks the output, sends Enter, and calls `wait_exit`. A real
+application lives much longer and ends when it is asked to, so it is not affected.
 
-### Scrollback
+**One lock for every start and every end.** macOS also gives the number of a closed
+terminal away at once. So one thread that closed a terminal could take a new one away
+from another thread, and its program died at birth, in about 1 of 800 starts. So
+opening a terminal and starting its program is one step under a lock for the whole
+process, and so is closing each descriptor of a master (`PTY_LIFECYCLE` in
+`terminal.rs`). Reading and writing never touch it. Ending a program does not either:
+the terminal is still open then, and while that took part in the lock every start
+waited for every drop (#589).
 
-A `Screen` carries the rows that have scrolled off the top, so content the
-application handed back to the terminal stays assertable:
-`scrollback_rows()`, `scrollback_text()`, and `full_text()` — history
-followed by the visible screen, which is the assertion an author actually
-writes when the application moves content between a live region and
-native scrollback as it runs. Every other query on `Screen` (`contains`,
-`find`, `cell`, `text`) is visible-screen only, unchanged.
+### The history
 
-A line deleted from the first row of the main screen (`CSI H`, `CSI M`)
-scrolls off like any other, as xterm's `DeleteLine` saves it (#952).
+**In short:** A `Screen` carries the rows that have scrolled off the top, as text.
+They are copied while the output is applied, and never read later. So a `Screen`
+stays what it was.
 
-Two design constraints shaped this. First, **a snapshot is a fixed
-observation**: history is copied inside `process`, while bytes are being
-consumed, and no `Screen` ever depends on parser state read later. Second,
-**snapshots are taken on every wait evaluation**, so history is materialized
-once per chunk that scrolled rather than per snapshot, and is kept as shared
-text rather than cells — a thousand rows of styled cells per snapshot would
-dominate the cost of every wait, and history is asserted on for its
-content.
+`scrollback_rows()`, `scrollback_text()` and `full_text()` have them, and every other
+question is about the window alone. A test needs `full_text()` for a program that
+prints its messages above a small live part, as an installer does.
 
-Below the retention length the history only grows, so a chunk that
-scrolled nothing costs one length check. A hard reset (`RIS`, `ESC c`) is
-the exception: it rebuilds the screen and empties the history, so the feed
-is split at the reset byte — the rows that scrolled before it are captured
-while vt100 still holds them, and the capture after it sees an empty
-history, which is what re-syncs the mark (#391). The history is the main
-screen's, whichever screen is up, so rows that scrolled off just before a
-switch are copied after it (#622), and a resize behind the alternate screen
-is captured as it is made: a row it pushes is read at its own width, and a
-row it pulls back and pushes again is read again (#678, #682).
-At the length, vt100
-evicts from the front and its length stops changing, so growth is no
-longer visible there — and the rows cannot say it either, since
-consecutive identical rows are ordinary output. vt100 reports each row it
-drops off the front through its `on_scroll` callback, though, so the
-emulator counts them (`emu/unhandled.rs`) and copies only the rows past
-the ones it already holds, at the bound as below it. It used to read the
-whole window again at the bound, on every chunk. That read was at the
-screen's width of the moment, so after a narrower resize it cut every
-retained row to the new width (#671). Now each row is read once, whole.
-Reading changes no row, either. The crate vt100 shows its history through a
-view that has to be moved there, which widens the rows in it and clears
-their wrap flags (#620); the copy gives the rows themselves. Measured
-on 50,000 lines through an 80x24 screen, release build, end to end: 40 ms
-with retention off and 84 ms with the default 1,000-row history, which
-re-reading the window had taken to 90 ms.
+**Two things shaped it.** A `Screen` is one moment, so the history is copied inside
+`process` and nothing depends on the emulator afterwards. And a wait takes a `Screen`
+at each look, so the history is made once for each piece of output that scrolled, and
+shared. It is text, because a thousand rows of cells would decide the cost of every
+wait. `scrollback_styles` keeps the cells too, and its documentation names the price.
 
-That count also says how many rows have scrolled off in all, which the note
-of a failed wait gives beside the number kept (#955). `RowLog` adds up the
-rows it drops at the bound and those vt100 had dropped before they could be
-copied, every one with `scrollback(0)`, and a `Screen` carries the sum with
-its history. A row that a taller screen pulls back leaves the count, being on
-the screen again. ED 3 and RIS take nothing from it, as they take nothing
-from the copy, and rows that scroll off the alternate screen are never in it,
-since no history is kept of that.
+**Where the rows come from.** The emulator keeps the rows that leave its main screen, and
+they can be read whichever screen is up. After each piece of output termlens copies the
+ones it does not have yet, each row once and whole. How many are new, the emulator's own
+count says, and not the length of its history: that no longer grows when it is full, and
+the rows cannot tell either, because equal lines are common.
 
-A recording is a snapshot for every frame, each with the history as it
-stood, so a row the terminal has dropped lasts for as long as a frame has
-it. The rows that only the frames still hold count against `record_budget`
-with the frames' cells, as the cells that take as much memory (#922): a row
-of 80 columns is 80 cells where styles are kept, 4 to 6 KB, and two or three
-as text, 0.1 KB. That is found at each frame without a look at the rest of
-the history: the log counts the rows it lets go of (`RowLog`), a row that has
-left never comes back, and so the rows let go of since the last frame are
-those that no later frame can have.
+Three things take rows out of that history again:
 
-History is text unless the builder asks for styles (`scrollback_styles`),
-in which case the scrolled rows are captured as cells too; the knob's
-rustdoc carries the measured cost. `Screen::locate` searches grid then
-history and names the region.
+| What | What becomes of the copy |
+|---|---|
+| a hard reset, `ESC c` | It stays. The output is cut in front of the reset, so the rows from before it are copied first (#391) |
+| `CSI 3 J`, from either screen | It stays too. A taller window finds no erased row to take back (#954) |
+| a taller window | It takes the newest rows back onto the screen, and they leave the copy. That is settled at each resize, also behind the alternate screen (#678, #682) |
 
-Two limits are documented rather than papered over: history is bounded, so
-a longer run drops its oldest rows; and resize does not reflow, so rows
-keep the width they were captured at — a decision, recorded on
-`Terminal::resize`, not an omission. The record needed to reflow exists —
-the backend reports which rows soft-wrapped, and `Screen::row_wrapped` and
-`Screen::logical_text` read it for the visible grid — but history is
-captured as text without it, and re-laying a thousand rows out on every
-resize is a cost no assertion has asked for; the other honest option,
-discarding history on resize, would cost a suite that exercises a
-responsive layout everything it had asserted on. Rows captured
-after a resize have the new width, so `full_text()` can hold both
-geometries, and says so where a caller meets it. A change of *height*
-moves the main screen's rows the way xterm does (vt100 0.18): a shorter
-screen with the cursor on its last row pushes its top rows into history,
-and a taller one pulls the newest back onto the grid — where they leave
-the history, so no row is on record twice. A taller screen moves down only
-by the rows the history holds, as xterm's `ScreenResize` does, and grows
-below for the rest (#684). The main screen behind the alternate one goes by
-its own cursor and its own history all the same, where xterm trims it by the
-cursor on display and saves nothing of it: following that would lose text a
-test may still ask for (#966). RIS and ED 3 (`CSI 3 J`, which `clear` sends) empty
-the terminal's own history; the rows already retained survive both, since
-a record that forgets what a test may still assert on is worse than one a
-real terminal would have cleared. ED 3 empties it from the alternate
-screen too, as in xterm, where the saved lines are the terminal's and not
-a screen's, and a taller resize finds no erased row to pull back (#954).
-The alternate screen accumulates no history at all (vt100 gives the alternate
-grid none), which is what makes retention safe to default on for full-screen
-TUIs.
+A line that `CSI M` deletes in the first row goes to the history as well, as in xterm
+(#952).
+
+On 50,000 lines through an 80x24 screen, the history takes about as much time as the
+rest: 84 ms instead of 40 in a release build.
+
+**A row keeps its width.** A resize wraps no row of the history again. To do that, the
+history would need to know which rows belong together, and a thousand of them would be
+laid out at each resize. Throwing the history away at a resize would take from a test
+what it wants to look at. So `full_text()` can hold rows of two widths.
+
+**A change of height moves rows between the window and the history,** as in xterm. A
+shorter window pushes its top rows out, if the cursor is on the last row, and a
+taller one brings the newest back. Those leave the history, so that no row is there
+twice. A taller window moves down only by as many rows as the history has, and grows
+at the bottom for the rest (#684). Two things differ from xterm on purpose, and
+[LIMITATIONS.md](LIMITATIONS.md#the-window-and-its-history) has both: the screen
+behind the alternate one goes by its own cursor (#966), and a reset or `CSI 3 J`
+leaves the rows that were kept.
+
+**The alternate screen has no history,** as in every terminal. That is why keeping one
+by default costs a full-screen program nothing.
+
+**How many rows have scrolled off in all** is counted too, for the note in an error.
+A row that a taller window brings back is taken off again (#955).
+
+**In a recording** each frame has the history of its moment. So a row lasts for as
+long as a frame has it, and what only the frames still hold counts against
+`record_budget` (#922).
 
 ## 3. What a `Screen` holds, and how it is saved
 
@@ -1503,310 +976,213 @@ one cell (#780).
 The feature `insta` re-exports the crate `insta`, so that the macro and the
 version in a test cannot differ.
 
-## 4. Emulator abstraction — why
+## 4. The emulator
 
-The emulator is `vt100`, by Jesse Luehrs: small, pure, battle-tested by its
-own suite. Until 0.11 it was a dependency. Since 0.12 its source is part of
-termlens, as the private module `src/vt`, and **`vt100` in these documents
-means that copy** unless they say "the crate". It is an implementation
-detail:
+**In short:** A terminal emulator turns what the program writes into a grid of cells.
+termlens uses the one of the Rust crate `vt100`, whose source is a private part of
+termlens (`src/vt`). What xterm does and `vt100` does not, termlens does around it or in
+its copy. None of its types is in the API, so it can be replaced without a break.
 
-- Public types (`Screen`, `Cell`, `Style`, `Color`, `MouseMode`) are
-  termlens's own. vt100 types never appear in the API, so swapping the
-  backend is a non-breaking change. The one piece of state vt100 does
-  not track — the window title — termlens tracks itself in the sequence
-  tracker, so it survives a backend swap too.
-- The `Emulator` trait (`emu/mod.rs`) is deliberately the *narrowest*
-  surface that the terminal loop needs: bytes in, a snapshot out, what is
-  still open, the modes in force, a resize. So candidate backends
-  (wezterm-term for wider escape coverage, alacritty_terminal for fidelity
-  to a real terminal's quirks) can be evaluated behind a feature flag
-  without touching layer 3+.
-- Known vt100 limits: no reflow of scrollback on resize, and cluster
-  handling for exotic emoji is whatever vt100 does (pinned by the
-  unicode-torture snapshot rather than promised).
-- vt100 has no character-set handling at all — `ESC ( 0` reaches
-  `unhandled_escape` and is dropped — so **DEC Special Graphics is
-  translated by termlens itself**. The sequence tracker holds the G0–G3
-  designations, the `SI`/`SO` locking shift, and a pending SS2/SS3, and the
-  emulator asks it, byte by byte and *before* stepping, whether the byte
-  draws as a glyph; if so the glyph is staged in place of the byte and the
-  staged stream is what the parser receives. The single shift is consumed
-  when that character is processed, not when it is looked up, so a second
-  reader (an open hyperlink label) still sees the same set. Scope is
-  deliberately narrow and listed in `docs/LIMITATIONS.md`: G0–G3
-  designation, locking shifts on G0/G1, SS2/SS3 for one character, two sets
-  translated — DEC Special Graphics and the UK set — and every other one that
-  xterm knows read as ASCII. `DECSC`/`DECRC` save and restore the charset
-  state with the cursor, in one slot per screen as xterm keeps it (#685) and
-  as the grid keeps the rest of a save (#819); `LS2`/`LS3` are not modelled.
-- vt100's tab stops are a hardcoded eight with no way to be told otherwise,
-  so **the stop set is termlens's too**, and for the same reason: `HTS`,
-  `TBC`, `CHT` and `CBT` reached `unhandled_escape`/`unhandled_csi` and were
-  dropped, while `hts`, `tbc` and `cbt` sit in the terminfo entry every
-  child is handed. The set is one flag per column in the sequence tracker;
-  the *cursor column* each operation is relative to is the grid's, so the
-  tracker classifies and the emulator resolves — feeding the bytes it still
-  owes the parser first, so the position it reads is current rather than
-  wherever the last feed stopped. It then puts the cursor on the stop.
-  The original escape is fed rather than dropped: vt100 ignores
-  all four, and dropping a final byte would leave its parser in a
-  half-consumed escape that swallows the next one. Plain `HT` goes the same
-  way — vt100 *does* act on it, and its eight and a custom stop would
-  disagree the moment an application set one; the cursor is placed after it,
-  which is sound because `HT` draws nothing and only moves the cursor.
-  Scope is in `docs/LIMITATIONS.md`: `TBC 0` and `TBC 3` only, back-tab to
-  the nearest stop strictly left of the cursor, and a resize that extends
-  into new columns with the default pattern while leaving existing stops
-  alone.
+### The parts
+
+```text
+what the program writes
+        │
+        ▼
+ seq.rs       follows the sequences: titles, modes, questions, links, pictures, frames
+ colors.rs    puts colours into the spelling that the emulator reads
+ vt100.rs     character sets, tab stops, the history
+        │
+        ▼
+ src/vt       the grid, from the source of vt100
+        │
+        ▼
+ a Screen     termlens's own types
+```
+
+The trait `Emulator` (`emu/mod.rs`) is as narrow as the reader thread allows: bytes in, a
+`Screen` out, what has not ended yet, the modes, a resize. [BACKENDS.md](BACKENDS.md)
+compares other emulators.
+
+**What termlens adds in front of the grid:**
+
+- **Line drawing and other character sets.** `ESC ( 0` and the shifts are followed here,
+  and the glyph goes on in place of the letter. `DECSC` and `DECRC` keep the sets, one
+  place for each screen, as in xterm (#685).
+- **Tab stops.** The grid has one at every eighth column and no way to change that. So the
+  stops are kept here, and a tab puts the cursor on the next one.
+- **What nobody carries out** is noted for `Screen::unsupported`. A sequence is listed when
+  it asks for something that termlens does not have. One that only switches off what was
+  never on changes nothing, and is not listed: every program made with `ratatui` sends
+  `CSI 59 m` in each frame. The lists of these are in `emu/unhandled.rs`.
 
 ### Why the source is copied
 
-A patched copy was considered for the three attributes below, and rejected:
-3,950 lines of someone else's code carried permanently, in a crate whose value
-is being reviewable, to hold an 80-line patch. What changed is that a
-dependency began to cost users something:
+It was a dependency until 0.11. Two things cost users something:
 
-- **It kept termlens out of projects** (#987). The crate asks for
-  `unicode-width` 0.2.2. `ratatui` 0.29 allows 0.2.0 only, and a lock file
-  holds one 0.2.x, so `cargo add --dev termlens` failed in every project on
-  that version of `ratatui`. termlens could not change what the crate asks
-  for. CI now adds termlens to a project with `ratatui` 0.28, 0.29 and 0.30,
-  and runs a test in each (`.github/scripts/check-beside-ratatui.sh`).
-- **Every byte was read twice.** The crate drops the three attributes, and a
-  published crate cannot patch one it depends on. So termlens had a second
-  parser for them, which kept a second copy of every row as well.
+- **termlens did not fit into some projects** (#987). The crate wants `unicode-width`
+  0.2.2, and `ratatui` 0.29 allows 0.2.0 only. Cargo takes one 0.2.x for a project, so
+  `cargo add --dev termlens` failed there.
+- **Every byte was read twice.** The crate has no blink, no conceal and no
+  strikethrough, and a published crate cannot carry a patch for another. So termlens had a
+  second parser for the three.
 
-What it costs: about 2,500 lines are termlens's to keep now, and a repair
-upstream no longer arrives by itself. Three things keep that small:
+The price: about 3,000 lines are termlens's to look after, and a repair of the crate does
+not arrive by itself. Three things keep that small:
 
-- The folder's first commit is the crate's source, byte for byte, and
-  `src/vt/README.md` lists what was changed since and how to see it.
-- The crate stays a dev-dependency. Dependabot proposes each new version, and
-  a test (`src/vt/upstream.rs`) feeds both the same bytes and compares all
-  that they show, so a new version says by itself what it changed.
-- What termlens never called was left out, so there is nothing to keep that
-  nothing uses.
+- The first commit of the folder is the source of the crate, byte for byte.
+  [`src/vt/README.md`](../crates/termlens/src/vt/README.md) lists what has changed since.
+- The crate is still there for the tests. One of them gives both the same bytes and
+  compares what they show (`src/vt/upstream.rs`). So a new version says by itself what it
+  has changed.
+- What termlens does not call was left out.
 
-The licence is upstream's, MIT. Its notice is in the folder and in the
-published crate, whose licence field names it.
+The licence is MIT. Its text is in the folder and in the published crate, and the licence
+field names it.
 
-### A snapshot reads the rows that have changed
+### A look at the screen costs what has changed
 
-A wait looks at the screen after each read, and most reads change a row or
-two. So a snapshot takes over every row of the last one that nothing was
-written to since (#1006). Each row of the grid holds what the last snapshot
-made of it. A row that moves, with a line feed or an `IL`, takes that along, so
-nothing has to be found again by its place or its text.
+**In short:** A new `Screen` takes over every row of the last one that nothing was written
+to (#1006).
 
-A row wrongly taken for unchanged would put an old line in a new screen, the
-worst mistake a snapshot can make. So no function that writes has to think of
-it. The cells of a row are private to `src/vt/cells.rs`, and the one way to
-change them drops what was made of them. In termlens's own unit tests each
-snapshot reads the whole grid again as well, and compares.
+A wait looks after each piece of output, and most of them change a row or two. So each row
+of the grid keeps what the last look made of it. A row that moves takes that along. And a
+row of a `Screen` keeps the text that the first search made of it. So the condition of a
+wait, too, reads only what has changed.
 
-A row of a `Screen` also keeps the text that the first search makes of it, for
-every screen that has the row. So the predicate of a wait reads the changed
-rows only, too. The history has a text of its own, and a row that goes there
-drops what a snapshot made of it.
+The worst mistake would be a row that counts as unchanged and is not: an old line in a new
+screen. So no function that writes has to think of it. The cells are private to
+`src/vt/cells.rs`, and the one way to change them drops what was made of them. In
+termlens's own unit tests each look also reads the whole grid again, and compares.
 
 ### Output is taken in runs
 
-Almost any byte may need something that the grid does not do by itself, so the
-emulator looks at every one with care. Most of what an application writes needs
-nothing: text in plain ASCII, and the digits and separators of a sequence. As
-many of these as follow each other are one step for the tracker (`step_run`,
-#1007), and the rewriter of colours copies them at once. The grid puts
-characters one column wide by, and draws them together as far as they fit into
-a row. Every other byte goes the long way, and so does a plain character where
-it may mean something else: in another character set or in a hyperlink.
+Any byte may need something special, so the emulator looks at each one with care. But most
+of them need nothing: plain text, and the digits inside a sequence. As many of those as
+follow each other are one step (#1007). A letter goes the long way where it may mean
+something else: in another character set, or in a link.
 
-A short way that does less than the long one shows only now and then, where a
-read happens to end. So one unit test takes random output both ways and compares
-all that the tracker holds after each piece, and others end a read at every
-place.
+A short way that forgets something shows only now and then, where a read happens to end.
+So one test takes random output both ways and compares everything after each piece, and
+others end a read at every place.
 
-### Blink, conceal and strikethrough
+### Where the grid is put right
 
-The crate keeps the colours of a cell and five attributes. Blink (`5`, `6`),
-conceal (`8`), strikethrough (`9`) and what ends them reach no cell there.
-That is not a missing nicety: **a test asserting that a password field is
-masked passes against an application that prints the secret in clear**, because
-the two renderings are identical in the grid and `with_styles()` cannot break
-the tie either.
+| What | In `vt100` | In termlens, as in xterm |
+|---|---|---|
+| Blink, conceal, strikethrough | dropped. A test that a password is hidden would pass while it is on the screen | attributes of a cell, in the copy |
+| The cursor after the last character of a row | one column past the end, where an erase finds nothing | on the last column, with a flag that the next character starts a new row (#814, #997) |
+| The cursor, the scroll region and origin mode | each screen has its own | there is one of each. The cursor that `ESC 7` saves is the screen's (#819, #820) |
+| The mark that a line goes on in the next row | set for fewer rows, and lost by a resize or an insertion | set wherever a character goes to the next row, and ended where xterm ends it (#994) |
+| Insert mode, new line mode, switched-off line wrap, every kind of underline, a cursor saved by `CSI s`, `CSI ? 1047 h`, `CSI a`, `CSI e`, `ESC # 8` | not there | carried out |
+| Bold and dim | each puts the other out | two attributes |
+| A colour in another spelling, `38:2:…` for example | read in two of several | put into the form that is read (`colors.rs`). What is no colour goes with its `38` or `48`, and the rest counts (#956) |
+| An erase | stores every attribute in the cells | the colour alone (#817) |
+| Half of a wide character, left by an edit | keeps its colours | erased in the colour in force (#822, #891, #930) |
+| A row that scrolls in | has no colour | has the colour in force (#818) |
+| A taller window | a blank row for each one that the history has dropped | only rows that there are (#684) |
 
-In the copy they are three more bits of `Attrs`, set and ended in `sgr` like
-the others. Before, a second parser read the same bytes with every SGR
-rewritten, and its bold, italic and underline stood for the three. A parameter
-written with a sub-parameter (`9:1`) sets nothing: xterm reads sub-parameters
-only on `38` and `48` (#688). An underline is the exception: `4:3` is a curly
-one in most other terminals, and programs write it (#997).
-
-`sgr` hands a sequence to `unhandled_csi` when something in it was not carried
-out, a colour cut short included. So `Screen::unsupported` needs no list of
-what vt100 reads.
-
-### Colours vt100 misreads
-
-xterm reads an extended colour in several spellings, and vt100 in two of them.
-`emu/colors.rs` therefore rewrites a plain SGR before the parser sees it, and
-passes everything else on byte for byte: a sequence with a private prefix or an
-intermediate byte, and one that is aborted. A form that is no colour goes with
-its `38` or `48`, as xterm drops it (`48;9;4` is an underline, #956). The one
-byte that moves is a control inside a sequence. vte carries out a C0 control
-where it stands and goes on with the sequence, so the rewriter sends it on at
-once, right behind the sequence's introducer, and goes on holding the rest,
-which it still rewrites. A DEL or a byte from 0x80, which vte ignores there, is
-left out (#755).
-
-### What an edit leaves behind
-
-The grid clears as xterm does. A cell that is erased, or that comes in with a
-scroll or an insert, is blank in the colours in force, without bold, reverse
-and the other attributes (`Cell::blank`, #817, #818). And no half of a wide
-character is left alone: before a write reaches one half, or an edit moves it
-away from the other, the whole character is cleared (`Row::clear_cut`, #822,
-#930).
-
-The crate does neither. It keeps all attributes in what it erases, and brings
-rows in without colours. Until 0.11 termlens put that right from outside, with
-sequences of its own behind the application's. Two cases had to stay wrong,
-because they would have meant a look at the cursor before every character: a
-row that comes in where text wraps, and a wide character with another one drawn
-over its first half.
-
-One scroll is not xterm's. kitty leaves the rows that an image of its protocol
-scrolls in without colours, so the emulator takes the colours away for it.
-
-### Insert mode
-
-The crate has none. In the copy a character makes room for itself where it is
-drawn (`IRM`, `CSI 4 h`), whether it was written, wrapped into the next row or
-was repeated by `REP`. Before, the emulator had to make room with an `ICH` in
-front of each run of text, which meant knowing beforehand where the text would
-land.
+`src/vt/rules.rs` has a test for each of these rules, with its place in xterm's source.
 
 ### Held against a real xterm
 
-Most of these rules are xterm's, and were taken from its source. A test of one
-repeats what its author understood there. `tools/xterm-compare` asks a terminal
-instead (#980): it writes the same output to a real xterm and to termlens, and
-compares the characters, their colours and attributes, the wraps, the rows that
-scrolled away, the cursor and the modes. CI does that for every pull request,
-with each sequence by itself, with what this repository's tests write, and with
-random output of fixed seeds.
+**In short:** `tools/xterm-compare` writes the same output to xterm and to termlens, and
+compares the two screens. CI does that for every pull request (#980).
 
-Where the two differ today, `tools/xterm-compare/known-differences.txt` has an
-entry: the shortest output that shows it, and the reason. The entries are in
-three chapters, by who would have to change something: termlens, nobody, or
-xterm. A difference without an entry fails the job, and so does an entry that
-is no longer true. So the list says at any time how far the two are apart.
+Most rules in this section are xterm's, and were read in its source. A test of such a rule
+repeats what its author understood there, right or wrong. xterm itself does not.
 
-`docs/LIMITATIONS.md` remains the place for whoever uses termlens. The tool's
-README names what is not compared, such as a change of the window's size.
+The output comes from four places:
+
+- each sequence by itself, from each kind of place on the screen;
+- what the tests of this repository write;
+- random output, of fixed seeds in a pull request and of new ones once a week;
+- the shortest output for each known difference.
+
+[`known-differences.txt`](../tools/xterm-compare/known-differences.txt) says how far the
+two are apart, each time with the reason: a limit of termlens, something that is meant, or
+a fault of xterm. The job fails for a difference that is not on the list, and for an entry
+that is no longer true. So the list cannot grow old.
+
+The tool's [README](../tools/xterm-compare/README.md) says how to read a failure, and what
+is not compared, such as a change of the window's size.
 
 ## 5. Environment policy
 
-Tests must be hermetic. `TERM=xterm-256color` is always set (unless the
-test overrides it) so escape output matches what the emulator speaks
-regardless of host. `env_clear()` blocks inheritance while keeping
-`env()`-set variables — order-independent, unlike `std::process::Command`,
-because a builder that silently drops your explicit `TERM` depending on
-call order is a trap. `env_clear()` also pins `SHELL=/bin/sh` unless the
-test sets `SHELL` itself: the PTY layer fills `SHELL` from the host's login
-shell when it is absent, which put one machine-shaped value inside an
-environment `env_clear` promises is hermetic (#221).
+**In short:** A test should give the same result on every machine. So termlens sets
+`TERM`, leaves out two variables that state a size, and can start the program with an
+empty environment.
 
-Without `env_clear` the child inherits the test process's environment, but
-never `COLUMNS` or `LINES`: curses and `tput` take them over the size the
-PTY reports, so a pair exported by the shell that ran the tests laid the
-program out at that shell's size and kept it there across a resize (#709).
-Set on the builder, either reaches the child like any other variable.
+- **`TERM=xterm-256color`** is always set, because that is what the emulator speaks.
+  `env("TERM", …)` sets another.
+- **`COLUMNS` and `LINES` are not inherited.** curses and `tput` believe them before
+  they ask the terminal. So a pair that the shell of the test run had exported laid the
+  program out at that shell's size, also after a resize (#709). On the builder they
+  can be set like any other.
+- **`env_clear()` keeps what `env()` sets, in either order.** In
+  `std::process::Command` the order counts, and a `TERM` that is lost by it is a trap.
+- **`env_clear()` sets `SHELL=/bin/sh`,** unless the test sets another. Otherwise the
+  PTY layer fills in the login shell of the machine (#221).
+- **termlens makes up no `HOME`.** Without one a program asks the system for the home
+  folder and finds that of whoever runs the test. An empty folder for each test would
+  hide it. But its name would be another one in every run, and it would stand in every
+  screen that shows a path. So the test decides, with `env("HOME", dir)`.
 
 ## 6. Input encoding
 
-Mouse input is **mode-aware**: the emulator knows which tracking mode and
-encoding the application enabled (`?9/?1000/?1002/?1003`; SGR `?1006`,
-urxvt `?1015`, UTF-8 `?1005`, the last one set winning as in xterm),
-`click`/`scroll` encode to match, and no tracking enabled is a typed
-error — never bytes the application would misparse as keys. X10 (`?9`)
-is xterm's too: a press carries the button alone, with no modifiers, and
-a wheel notch is a typed error, since that mode reports neither. Modifiers ride
-on the button code the same way for a button and a wheel notch (`+4` shift,
-`+8` alt, `+16` ctrl), so `MouseButton::Left.ctrl()` and `Scroll::Up.ctrl()`
-are one idiom; the wheel gets a chord type of its own (`ScrollChord`) so
-that a wheel direction cannot be handed to `click_with`, since a notch has
-no release and the two are different gestures on the wire. A button's
-release carries the modifiers as its press does: SGR repeats the button
-code with a final `m`, and the legacy, UTF-8 and urxvt forms send button
-`3` plus the modifier bits, as xterm's `BtnCode` does (#701).
+**In short:** A key has several forms, and which one is right depends on what the
+program has asked its terminal for. The emulator knows that, and every send looks it
+up. What the program did not ask for is an error, and never bytes that it would take
+for keys.
 
-A **drag reports one motion per cell crossed**, interpolated on a straight
-line and on both axes for a diagonal. A single report at the destination is
-invisible to an application that only asks where a gesture started and where
-it is now — which is why it went unnoticed — and wrong for every application
-that acts *along* the path: a drawing surface painting each crossed cell, a
-selection highlighting incrementally, a drag that must cross a pane edge to
-register. A real pointer's exact path is not reproducible and does not need
-to be; every intervening cell being reported is the property that matters.
+**Keys.** `Key::encode` gives the form of xterm in its default mode. `send` gives the
+arrow keys, Home and End as `ESC O …` while the program has the cursor keys in
+application mode (DECCKM). Text that is pasted is marked only where the program has
+switched that on (mode 2004).
 
-**A gesture can also be driven a step at a time.** `mouse_down` presses
-a button and holds it, `mouse_move` reports motion, and `mouse_up`
-releases the button: a hover, and a drag whose middle a test can see. The
-terminal keeps which buttons are held between the press and the release,
-because whether a motion is reported at all depends on it: any-event
-tracking (`?1003`) reports every motion, button-event tracking (`?1002`)
-only while a button is down, and `?1000` and X10 none. A move the mode
-cannot carry is a typed error, as a click without tracking is. A motion
-carries the code of the button held, with the modifiers it was pressed
-with, or `3` with none held, plus 32 — xterm's arithmetic — so a hover is
-SGR `35` and a step of a left drag `32`, and a press, a move per cell and a
-release send the bytes `drag` sends. With several buttons held, the code is
-the lowest-numbered one's, left before middle before right, as xterm picks
-it (`FirstBitN` over the buttons it holds, in `button.c`): reporting the
-one pressed last turned a left drag into a right drag the moment the right
-button went down as well. `drag` counts the buttons `mouse_down` holds in
-the same way (#963).
+**`Esc` and another key right after it are the same bytes as Alt with that key.** No
+encoding can change that. So wait for what `Esc` does. Where it does nothing that can
+be seen, `send_after(delay, key)` writes the key a moment later, and the program reads
+the two one by one, unless it reads rarely. `send(Key::Esc)` has no hidden pause:
+most tests send nothing after it, and the others should show what they rely on.
 
-**Focus events** (`ESC [ I` / `ESC [ O`) follow the same mode-aware contract
-as the mouse: sent only when the application enabled mode 1004, refused with
-a typed error when it did not. Without a way to deliver one, the unfocused
-branch of a UI is not merely unasserted — it is unreachable, since no input
-exists that can enter it.
+**A line prompt deletes characters, and not bytes** (#924). A program that reads whole
+lines leaves the editing to the terminal driver, and that takes one byte for a
+character, unless the PTY has the flag `IUTF8`. After Backspace half an `é` was left,
+and the program read a line that is no UTF-8. So termlens sets the flag on Linux and
+macOS before the program starts, as xterm, kitty and tmux do.
 
-`Key::encode` documents the xterm *default-mode* sequences (CSI arrows,
-SS3 F1–F4, CSI-tilde function keys, DEL for Backspace). `send` is
-mode-aware: cursor keys switch to their `ESC O _` application forms while
-DECCKM is set, Enter sends `\r\n` in new line mode, bracketed paste wraps
-only when mode 2004 is on, and mouse reports match the tracking
-mode/encoding the application enabled — the emulator knows every one of
-these modes, and the input path consults it, so the bytes always match
-what the application configured its "terminal" to send. The one thing no
-encoding can fix is the wire itself: `Esc` immediately followed by another
-key is byte-identical to an Alt chord. Where the `Esc` has a visible
-effect, waiting for it resolves the ambiguity. Where it has none — leaving a text field's insert mode often
-changes nothing — `send_after(delay, key)` puts the two writes in separate
-reads instead. The delay is a named argument rather than a hidden constant,
-and `send(Key::Esc)` carries no default separation: most suites send `Esc`
-with nothing behind it, and a hidden sleep would slow all of them for a
-hazard they do not have while making the tests that need it work for a
-reason invisible at the call site. It is a heuristic either way — it works
-by making the application's read boundary fall between two writes, and a
-slow enough poll loop can still merge them.
+### The mouse
 
-What termlens types by itself is another matter, as no test can see it
-coming. An answer to a query begins with an ESC too, and one right behind an
-`Esc` spoils the key: crossterm reads `ESC ESC [1;1R` as the Escape key and
-the text `[1;1R`, and Microsoft's newer Windows console drops the first ESC.
-So an answer waits until the `Esc` before it has been read. Linux tells when
-that is, and elsewhere the answer waits 50 ms (#978).
+**The form follows the mode:** which events the program wants (`?9`, `?1000`, `?1002`,
+`?1003`), and how they are written (`?1006`, `?1015`, `?1005`, the last one that was
+set). Ctrl, Alt and Shift are added to the number of the button, for a click and for
+the wheel alike. A release carries them as its press did, as in xterm (#701). X10
+mode (`?9`) has neither modifiers nor a wheel.
 
-A program that reads whole lines, a `[y/N]` prompt or a wizard, leaves
-their editing to the terminal driver, which takes a byte for a character
-unless the PTY has `IUTF8` set. Backspace after `é` then left the first of
-its two bytes, and the program read a line that is not UTF-8, while the
-screen looked right. So on Linux and macOS termlens sets the flag as it
-opens the PTY, before the child can read it, as xterm does in UTF-8 mode
-and kitty and tmux always do (#924); portable-pty does not. What termlens
-types is always UTF-8, so nothing about it is optional. `stty -a` in the
-child lists `iutf8`, and is otherwise what portable-pty gives.
+The wheel has a type of its own for its modifiers, `ScrollChord`. A step of the wheel
+has no release, so it must not be possible to hand one to `click_with`.
+
+**A drag reports every cell on its way,** on a straight line. One report at the end
+would do for a program that looks only where a drag began and ended. It would be wrong
+for one that paints along the way, selects step by step, or reacts when the edge of a
+pane is crossed.
+
+**`mouse_down`, `mouse_move` and `mouse_up` do it step by step.** So a test can see the
+middle of a drag, and the mouse over something without a button. The terminal remembers
+which buttons are held, because the modes differ:
+
+| Mode | A move is reported |
+|---|---|
+| `?1003` | always |
+| `?1002` | while a button is held |
+| `?1000`, `?9` | never, so `mouse_move` is an error |
+
+A move has the number of the button that is held, or 3 without one, plus 32. With
+several it is the lowest, left before middle before right, as xterm does it. To report
+the one pressed last would turn a drag with the left button into one with the right
+(#963).
+
+**The focus** works the same way: `focus_in` and `focus_out` send only what the program
+has asked for with mode 1004. Without them, no test could reach what a program does
+when its window is not in front.

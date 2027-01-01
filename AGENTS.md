@@ -10,7 +10,7 @@ is the full contributor document and wins wherever the two disagree.
 - `crates/termlens/` — the published library.
   - `terminal.rs` is the runtime. `wait.rs` and `stillness.rs` are under its
     waits, `intake.rs` and `output.rs` under its reader thread.
-  - `spawn.rs` starts the child, on Unix by itself (DESIGN §1).
+  - `spawn.rs` starts the child, on Unix by itself.
   - `screen.rs` has the snapshot types, `emu/` the VT emulation behind a small
     internal trait, `graphics.rs` the inline-image capture and decoder.
 - `crates/termlens-cli/` — the `termlens` command (`inspect`, `diff`,

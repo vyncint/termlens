@@ -11,21 +11,15 @@ use std::time::Duration;
 
 use crate::Screen;
 
-/// Convenience alias for `std::result::Result<T, termlens::Error>`.
+/// What a test returns, so that it can use `?`: `fn my_test() -> termlens::Result<()>`.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Errors returned by [`Terminal`](crate::Terminal) operations.
+/// What went wrong. The message says what the test waited for or sent, and shows the screen.
 ///
 /// # What a failed test prints
 ///
-/// The first line of an error from a [`Terminal`](crate::Terminal) ends with
-/// the file and line that called it: a wait, a key, a click or a resize, and
-/// all but an [`Io`](Error::Io) error. Mark a helper of your own
-/// `#[track_caller]` to name its caller there.
-///
-/// `Debug` writes the same text as `Display`: the message, and under it the
-/// screen. So a test that ends in `?`, or that calls `unwrap()`, shows this
-/// when it fails:
+/// Let the test return [`termlens::Result`](crate::Result) and use `?`. When it fails, it
+/// prints the message and, below it, the screen:
 ///
 /// ```text
 /// Error: timed out after 1s: the condition of `wait_until` never became true (tests/screen.rs:9)
@@ -35,44 +29,30 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 ///
 /// ```
 ///
-/// The lines from `size:` on are a saved screen. `termlens render` and
-/// `termlens diff` read them as they are.
+/// The first line ends with the file and the line of the call. Is the call in a function of
+/// your own? Mark that function `#[track_caller]`. Then it is the line that called it.
 ///
 /// ["When a test fails"](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md)
-/// says what each message means, and what to do.
+/// has every message, what it means and what to do. The lines from `size:` on are a
+/// [saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md).
 ///
 /// # `TERMLENS_ARTIFACT_DIR`
 ///
-/// Every variant that carries a [`Screen`] prints it, so a CI log shows
-/// what the application displayed. When the environment variable
-/// `TERMLENS_ARTIFACT_DIR` names a directory, the same screen is also
-/// written there as it is embedded: `<test>-<n>.screen.json` with the
-/// `serde` feature, `<test>-<n>.screen.txt` (the `with_styles` rendering,
-/// which [`Screen::parse`] reads back) without, where `<test>` is the
-/// current thread's name — under `cargo test`, the test's path — and `<n>`
-/// counts this process's screens from 1, stepping past any name already in
-/// the directory: a file there is never replaced, so two test binaries
-/// with a test of the same name each leave their own. A name is kept to
-/// ASCII letters, digits, `-` and `_`, and one past 222 bytes is cut to its
-/// first 200 and 16 hex digits of a hash of the whole, so the file name
-/// fits the 255 bytes a filesystem allows (#773). Give it an absolute
-/// path: a relative one is taken against the test process's working
-/// directory, and `cargo test` runs each test binary in its own package's
-/// directory, so in a workspace each crate's screens land in that crate's
-/// directory rather than in one place (#712). Every such
-/// error is recorded, an expected one included: a test that asserts a
-/// timeout or EOF leaves that screen in the directory too, so set the
-/// variable for the steps whose failures you want to see (#596). Unset, the
-/// hook is one environment read and nothing else; insta's `.snap.new`
-/// files stay where insta puts them. This repository's `report` action
-/// (`.github/actions/report`) renders that directory into a pull
-/// request's step summary.
+/// Set this environment variable to a folder, and each error that shows a screen also writes
+/// it there, as a file `<test>-<n>.screen.txt`. With the `serde` feature it is a
+/// `<test>-<n>.screen.json`. The
+/// [`report` action](https://github.com/vyncint/termlens/blob/v0.11.16/.github/actions/report/README.md)
+/// draws them on the page of a run on GitHub.
 ///
-/// # Matching a variant
+/// - Give the whole path. A relative one starts in the folder of each package, because that
+///   is where `cargo test` starts the tests.
+/// - An error that a test expects is written too. So set it only where you want to see the
+///   failures.
+/// - A file that is there is never replaced: `<n>` goes on counting.
 ///
-/// Each variant but [`Io`](Error::Io) is `#[non_exhaustive]`, like the enum:
-/// write `..` in the pattern, and a field that a later release adds does not
-/// stop the test from compiling.
+/// # Match an error
+///
+/// Write `..` in the pattern. A later version can add a field, and the test still compiles:
 ///
 /// ```
 /// use termlens::{Error, Screen};
@@ -88,9 +68,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// A `wait_*` call ran past its deadline. The screen at the moment of
-    /// the timeout is embedded and printed, so a CI log alone is enough to
-    /// see what the application was actually showing.
+    /// The time was up, and the condition was still not true. The screen shows what was there
+    /// instead.
     #[error(
         "{}\n--- screen at timeout ---\n{screen}",
         timed_out(.timeout, .waiting_for)
@@ -106,17 +85,12 @@ pub enum Error {
         screen: Screen,
     },
 
-    /// The PTY reached end-of-file (the child exited or closed its
-    /// terminal) while a wait's condition was still unmet. Waiting longer
-    /// can never succeed, so this fails fast instead of burning the full
-    /// timeout.
+    /// The program ended or closed its terminal, and the condition was still not true. Waiting
+    /// longer would not help, so the wait fails at once.
     ///
-    /// The first line says what became of the program: `the program has
-    /// ended: exit code 3`, `the program has ended: killed by signal:
-    /// Segmentation fault`, or that it closed its terminal and is still
-    /// running (#996).
-    /// [`wait_exit`](crate::Terminal::wait_exit) still returns the status
-    /// afterwards.
+    /// The first line says how the program ended, for example `exit code 3`, or that it is still
+    /// running without a terminal. [`wait_exit`](crate::Terminal::wait_exit) returns the status
+    /// afterwards too.
     #[error(
         "{}\n--- final screen ---\n{screen}",
         terminal_closed(.waiting_for)
@@ -130,7 +104,7 @@ pub enum Error {
         screen: Screen,
     },
 
-    /// Spawning the child process failed.
+    /// The program could not be started. Mostly it is not there, or its folder is missing.
     #[error("failed to spawn `{command}`: {reason}")]
     #[non_exhaustive]
     Spawn {
@@ -140,7 +114,7 @@ pub enum Error {
         reason: String,
     },
 
-    /// A PTY control operation (open, resize, reader/writer setup) failed.
+    /// The system refused to open a terminal, or to change its size.
     #[error("PTY error: {message}")]
     #[non_exhaustive]
     Pty {
@@ -148,12 +122,11 @@ pub enum Error {
         message: String,
     },
 
-    /// An OS-level I/O error (e.g. while waiting on the child process).
+    /// The system refused something else, for example to say how the program ended.
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// A terminal size argument is invalid and was rejected before anything
-    /// was spawned or sent to the child.
+    /// A size that is not between 2 and 1000. Nothing was started or changed.
     #[error("invalid terminal size: {message}")]
     #[non_exhaustive]
     Size {
@@ -161,19 +134,12 @@ pub enum Error {
         message: String,
     },
 
-    /// The VT emulator panicked while processing the child's output, so the
-    /// grid stopped advancing at the screen embedded here.
+    /// termlens itself failed while it read the output. That is a fault of termlens, so please
+    /// [report it](https://github.com/vyncint/termlens/issues/new/choose).
     ///
-    /// The emulation runs on the reader thread, where a panic propagates
-    /// nowhere: before this existed the drain simply died, every later
-    /// snapshot returned the same frozen screen, and each wait ran to its
-    /// deadline reporting a predicate that was never going to become true.
-    /// A wait now fails immediately and says why. The screen is the last one
-    /// taken before the failure, by a wait or by
-    /// [`Terminal::screen`](crate::Terminal::screen): what the test last
-    /// saw (#775). The emulator is not asked again, because its state after
-    /// a panic means nothing, so the screen may be older than the output
-    /// that reached it after that.
+    /// The screen stands still from then on, and every wait fails with this error. The screen
+    /// shown here is the last one that the test had looked at, so it can be a little older than
+    /// the output.
     #[error(
         "the terminal emulator failed and the screen stopped advancing: {detail}\n\
          --- last screen before the failure ---\n{screen}"
@@ -187,12 +153,9 @@ pub enum Error {
         screen: Screen,
     },
 
-    /// Typed input or control the child cannot receive — e.g. a mouse
-    /// click while the application never enabled mouse tracking (sending
-    /// it anyway would feed the app bytes it would misparse as garbage
-    /// keys), or a signal to a child that has already exited (it would do
-    /// nothing, and once the child is reaped its pid may belong to someone
-    /// else).
+    /// The program cannot take this: a click while it has not asked for the mouse, a position
+    /// outside the screen, a signal after it has ended. A real terminal would send nothing
+    /// either, so nothing was sent.
     #[error("input not receivable: {message}")]
     #[non_exhaustive]
     Input {
@@ -200,9 +163,9 @@ pub enum Error {
         message: String,
     },
 
-    /// A saved screen could not be read back by [`Screen::parse`]: the text
-    /// is not in the [format of a saved
-    /// screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md).
+    /// A text is not a [saved
+    /// screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md), so
+    /// [`Screen::parse`] cannot read it.
     #[error("could not parse a saved screen: {}", in_line(.line, .message))]
     #[non_exhaustive]
     Parse {
@@ -213,31 +176,11 @@ pub enum Error {
         line: Option<usize>,
     },
 
-    /// Typed input could not be delivered: the child is gone and the OS
-    /// tore the terminal down, or it stopped reading its input, or reads it
-    /// more slowly than the deadline allows, and the write gave up at the
-    /// terminal's deadline rather than blocking forever. On Windows the
-    /// last two cannot be told apart: ConPTY takes input in whether or not
-    /// the application reads it, and the message says only that the input
-    /// was still going in.
+    /// The program did not take what was sent. It has ended, or it does not read its input, or it
+    /// reads too slowly. The message says which. On Windows the last two look the same.
     ///
-    /// Distinct from [`Error::Input`] on purpose. `Input` means the
-    /// application cannot make sense of these bytes — a test bug. This
-    /// means the bytes could not be handed over at all, which is a fact
-    /// about the child rather than about the test, so the screen at the
-    /// moment of the failure is embedded the way a timeout's is.
-    ///
-    /// A write that gave up at the deadline is **not withdrawn**: the bytes
-    /// not yet written stay queued and reach the application, in order, if
-    /// it ever reads again, and input sent afterwards waits behind them —
-    /// failing the same way while the queue does not move. So a retry types
-    /// its input twice, and "the application never got these bytes" is not
-    /// what this error says (#590). A write the child released the terminal
-    /// under is the exception: it fails as the terminal closes, and nothing
-    /// can read what it had not written (#770).
-    ///
-    /// Of a program that has ended, the message says how it did, as
-    /// [`Error::Eof`] does.
+    /// Don't send it once more. What was not read stays in the queue, and the program gets it if
+    /// it reads again. Only after the program has ended nobody reads it.
     #[error("failed to send {what}\n--- screen at the failed write ---\n{screen}")]
     #[non_exhaustive]
     Write {
@@ -249,9 +192,8 @@ pub enum Error {
     },
 }
 
-/// The readable message, as [`Display`](std::fmt::Display) writes it. A
-/// failed test prints this form: one that ends in `?` does, and so do
-/// `unwrap()` and `expect()` (#1015).
+/// The same readable message as [`Display`](std::fmt::Display) writes. A test that fails prints
+/// this form: one that ends in `?`, and one that calls `unwrap()` or `expect()`.
 impl std::fmt::Debug for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self, f)
