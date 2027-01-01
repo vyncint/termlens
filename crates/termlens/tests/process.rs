@@ -884,14 +884,22 @@ fn drop_lets_a_hangup_handler_finish_after_the_shell_died() -> termlens::Result<
 
 /// Stop the process group that `pid` leads, as Ctrl-Z does, and wait until
 /// `pid` is stopped.
+///
+/// A shell that starts a program with `vfork` waits in the kernel until the
+/// new process runs it, and cannot stop before that. If the stop holds the new
+/// process up first, the shell waits for ever. So they go on then, and are
+/// stopped once more.
 #[cfg(unix)]
 fn stop_group(pid: &str) {
     let group: libc::pid_t = pid.parse().expect("a pid");
-    // SAFETY: kill touches no memory, and the group is led by a program of the
-    // calling test, which runs until its terminal is dropped.
-    #[allow(unsafe_code)]
-    let rc = unsafe { libc::kill(-group, libc::SIGSTOP) };
-    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    let tell = |signal| {
+        // SAFETY: kill touches no memory, and the group is led by a program of
+        // the calling test, which runs until its terminal is dropped.
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::kill(-group, signal) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    };
+    let mut told = false;
     let deadline = Instant::now() + GROUP_DEADLINE;
     loop {
         let out = std::process::Command::new("ps")
@@ -901,6 +909,15 @@ fn stop_group(pid: &str) {
         let stat = String::from_utf8_lossy(&out.stdout);
         if stat.trim_start().starts_with('T') {
             return;
+        }
+        // macOS says U of a process that waits in the kernel.
+        let waits = stat.trim_start().starts_with(['D', 'U']);
+        if !told && !waits {
+            tell(libc::SIGSTOP);
+            told = true;
+        } else if told && waits {
+            tell(libc::SIGCONT);
+            told = false;
         }
         assert!(Instant::now() < deadline, "{pid} did not stop: {stat:?}");
         std::thread::yield_now();
