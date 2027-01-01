@@ -4,6 +4,7 @@
 
 #![cfg(feature = "insta")]
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use termlens::{Screen, Terminal};
@@ -44,7 +45,9 @@ fn sh(script: &str) -> termlens::Result<Terminal> {
 fn row<T: std::fmt::Debug>(table: &mut Table, cell: &str, outcome: termlens::Result<T>) {
     let named = table.next();
     assert_eq!(named[0], cell, "{PAGE}: another row");
+    // macOS has the number of a signal behind its name.
     let error = outcome.expect_err(cell).to_string();
+    let error = error.replace("Terminated: 15", "Terminated");
     let cell = cell
         .replace("after 5s", "after 300ms")
         .replace("Segmentation fault", "Terminated")
@@ -378,7 +381,10 @@ fn a_failure_of_its_own() -> termlens::Result<()> {
 
 /// What a test that fails in this way prints, and the files it leaves.
 fn failure(way: &str, update: Option<&str>) -> std::io::Result<(String, Vec<String>)> {
-    let name = format!("termlens-fails-{way}-{}", std::process::id());
+    // Two of the tests here can ask for the same way at the same time.
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let name = format!("termlens-fails-{}-{call}", std::process::id());
     let dir = std::env::temp_dir().join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir)?;
