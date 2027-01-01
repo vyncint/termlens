@@ -44,9 +44,10 @@ pub enum Key {
     Enter,
     /// Escape (`0x1B`).
     ///
-    /// **Before the next key, wait for what Esc does.** If another key follows at once, a program
-    /// cannot tell the two from Alt and that key. Is there nothing to wait for? Then leave a moment
-    /// in between, with [`send_after`](crate::Terminal::send_after).
+    /// **Before the next key, wait for what Esc does.** Is there nothing to wait for? Then send the
+    /// key at once. termlens lets the program read the Esc first, for 50 ms at the most, so that
+    /// it does not take the two for Alt and that key. A program made with Node.js waits half a
+    /// second for more: see [`send_after`](crate::Terminal::send_after).
     #[doc(alias = "escape")]
     Esc,
     /// Tab (`0x09`).
@@ -507,9 +508,10 @@ mod tests {
         }
     }
 
-    /// The hazard `send_after` exists for, stated as the identity it is.
-    /// Nothing in an encoding can fix this — the two are the same bytes — so
-    /// the only remedy is to separate the writes in time.
+    /// Why the writer thread leaves a typed Esc alone, and what `send_after`
+    /// is for, stated as the identity it is. Nothing in an encoding can fix
+    /// this — the two are the same bytes — so the only remedy is to separate
+    /// the writes in time.
     #[test]
     fn esc_then_a_key_is_byte_identical_to_an_alt_chord() {
         let mut separate = Key::Esc.encode();

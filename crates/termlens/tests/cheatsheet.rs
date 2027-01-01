@@ -161,9 +161,10 @@ fn cheatsheet_keys_table() -> termlens::Result<()> {
 
     page.row(&[
         "a key right after Esc",
-        "wait for what Esc does first. Without a gap, the two arrive as Alt+key. \
-         If Esc changes nothing you can see: \
-         `t.send_after(Duration::from_millis(50), Key::Char('j'))?`",
+        "`t.send(Key::Esc)?`, then the key. termlens lets the program read the \
+         Esc first, so the two are not Alt+key. A program made with Node.js \
+         waits half a second for more: \
+         `t.send_after(Duration::from_millis(600), Key::Char('j'))?`",
     ]);
     assert_eq!(
         [Key::Esc.encode(), Key::Char('j').encode()].concat(),
@@ -172,8 +173,8 @@ fn cheatsheet_keys_table() -> termlens::Result<()> {
     let mut t = util::emit(&["ready", "NL", "--echo-line", "NL", "--wait"])?;
     t.wait_until(|s| s.contains("ready"))?;
     let asked = Instant::now();
-    t.send_after(Duration::from_millis(50), Key::Char('j'))?;
-    assert!(asked.elapsed() >= Duration::from_millis(50));
+    t.send_after(Duration::from_millis(600), Key::Char('j'))?;
+    assert!(asked.elapsed() >= Duration::from_millis(600));
     t.wait_until(|s| s.contains("j"))?;
     t.send(Key::Enter)?;
     t.wait_until(|s| s.find_all("j").len() == 2)?;

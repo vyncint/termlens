@@ -85,6 +85,10 @@ let screen = t.wait_until(|s| s.contains("Saved"))?;
 assert!(!screen.contains("modified"));
 ```
 
+A key right after `Esc` needs no pause any more, because termlens lets the program
+read the `Esc` first. So a `sleep` or a `send_after` there can go. Keep it for a
+program that itself waits for more, as one made with Node.js does for half a second.
+
 ## From 0.10 to 0.11
 
 `Screen::unsupported()` returns a view, `Unsupported`, in place of a slice, and

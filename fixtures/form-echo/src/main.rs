@@ -16,6 +16,9 @@
 //! lists every mouse event since the start. F3 switches the mouse off then,
 //! and F4 ends the program as a crash does: with the terminal as it is.
 //!
+//! With `--recent` it says below the form what the last two events were, and
+//! Esc is a key like any other. Ctrl-X ends it then.
+//!
 //! Fixture rules: deterministic — redraws only in response to input.
 
 use std::io::{self, Write};
@@ -42,6 +45,18 @@ struct App {
     focused: bool,
     /// With `--mouse` only.
     mouse: Option<Mouse>,
+    /// With `--recent` only: the event before `last`.
+    before: Option<String>,
+}
+
+impl App {
+    /// Takes note of an event, in the words that the form shows.
+    fn heard(&mut self, event: String) {
+        let last = std::mem::replace(&mut self.last, event);
+        if let Some(before) = &mut self.before {
+            *before = last;
+        }
+    }
 }
 
 struct Mouse {
@@ -58,6 +73,7 @@ impl Default for App {
             submitted: String::new(),
             focused: true,
             mouse: None,
+            before: None,
         }
     }
 }
@@ -171,6 +187,9 @@ fn draw(out: &mut impl Write, app: &App) -> io::Result<()> {
         lines.push(format!("mouse: {}", if mouse.on { "on" } else { "off" }));
         lines.push(format!("heard:{}", mouse.heard));
     }
+    if let Some(before) = &app.before {
+        lines.push(format!("recent: {before} {}", app.last));
+    }
     for (row, line) in lines.iter().enumerate() {
         queue!(
             out,
@@ -240,20 +259,23 @@ fn main() -> io::Result<()> {
             heard: String::new(),
         });
     }
+    if std::env::args().any(|arg| arg == "--recent") {
+        app.before = Some(String::new());
+    }
     draw(&mut out, &app)?;
 
     loop {
         let key = match event::read()? {
             Event::Key(key) => key,
             Event::Paste(text) => {
-                app.last = format!("paste:{}", text.chars().count());
+                app.heard(format!("paste:{}", text.chars().count()));
                 app.input.push_str(&text);
                 draw(&mut out, &app)?;
                 continue;
             }
             Event::Mouse(mouse) => {
                 if let Some(description) = describe_mouse(&mouse) {
-                    app.last = description;
+                    app.heard(description);
                     if let (Some(all), Some(one)) = (&mut app.mouse, heard(&mouse)) {
                         all.heard.push(' ');
                         all.heard.push_str(one.trim_start_matches("mouse:"));
@@ -268,13 +290,13 @@ fn main() -> io::Result<()> {
             // of the two is ever reachable.
             Event::FocusGained => {
                 app.focused = true;
-                app.last = "focus:gained".to_owned();
+                app.heard("focus:gained".to_owned());
                 draw(&mut out, &app)?;
                 continue;
             }
             Event::FocusLost => {
                 app.focused = false;
-                app.last = "focus:lost".to_owned();
+                app.heard("focus:lost".to_owned());
                 draw(&mut out, &app)?;
                 continue;
             }
@@ -285,7 +307,7 @@ fn main() -> io::Result<()> {
             // event reader (see `Terminal::resize`), so a test with nothing
             // to wait for between the two is a race.
             Event::Resize(cols, rows) => {
-                app.last = format!("resize:{cols}x{rows}");
+                app.heard(format!("resize:{cols}x{rows}"));
                 draw(&mut out, &app)?;
                 continue;
             }
@@ -316,7 +338,7 @@ fn main() -> io::Result<()> {
         }
 
         match key.code {
-            KeyCode::Esc => break,
+            KeyCode::Esc if app.before.is_none() => break,
             KeyCode::Enter => {
                 app.submitted = std::mem::take(&mut app.input);
             }
@@ -328,7 +350,7 @@ fn main() -> io::Result<()> {
             }
             _ => {}
         }
-        app.last = describe(&key);
+        app.heard(describe(&key));
         draw(&mut out, &app)?;
     }
 

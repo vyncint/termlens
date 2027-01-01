@@ -4291,22 +4291,26 @@ fn write_burst(
     Ok(())
 }
 
-/// How long an answer to a query waits behind an Esc the test has typed, at
+/// How long what comes next waits behind an Esc that the test has typed, at
 /// most.
 ///
-/// An answer begins with an ESC of its own, and whoever reads the two in one
-/// go does not see the Escape key. Microsoft's newer Windows console drops
-/// the first ESC: of 2,186 Esc typed right behind a resize, which makes that
-/// console ask a question, 103 never reached the program (#978). crossterm
-/// takes the two for one Esc on Unix, and the rest of the answer for text.
+/// Whoever reads the two in one go sees no Escape key, or not the one behind
+/// it. An Esc and a letter are Alt with that letter. Of an Esc and a key with
+/// a sequence of its own, or an answer to a query, crossterm makes an Esc and
+/// a text on Unix, such as `[B`. That happened to 4 to 18 of 100 pairs of
+/// keys. Microsoft's newer Windows console drops the first ESC: of 2,186 Esc
+/// typed right behind a resize, which makes that console ask a question, 103
+/// never reached the program (#978).
 ///
-/// Typed keys are not held: a test that wants them read apart says so with
-/// [`Terminal::send_after`].
+/// A person leaves more time between two keys. Alt with a key is one input
+/// ([`Key::Alt`]), so two inputs never have to be one. A program that itself
+/// waits for more after an Esc, as Node.js does for 500 ms, needs a longer
+/// pause: [`Terminal::send_after`].
 const ESC_ALONE: Duration = Duration::from_millis(50);
 
 /// Wait until an Esc that went out at `since` has been read, which only
 /// Linux tells, or until [`ESC_ALONE`] has passed. Most are read at once:
-/// on Linux half of the answers wait less than 20 µs.
+/// on Linux half of what follows waits less than 20 µs.
 fn leave_the_esc_alone(pty: &mut dyn PtyInput, since: Instant, closing: &AtomicBool) {
     while !closing.load(Ordering::Relaxed) {
         let left = ESC_ALONE.saturating_sub(since.elapsed());
@@ -4341,25 +4345,23 @@ fn writer_loop(
             let _ = ack.send(outcome);
         }
     };
-    // When an Esc was the last to go out, and an answer held back for it.
+    // When an Esc was the last to go out.
     let mut esc: Option<Instant> = None;
-    let mut held: Option<WriteRequest> = None;
-    while let Some(request) = held.take().or_else(|| requests.recv().ok()) {
-        if let Some(since) = esc.filter(|_| request.replies > 0) {
+    while let Ok(request) = requests.recv() {
+        if let Some(since) = esc {
             leave_the_esc_alone(pty, since, closing);
         }
-        // Take everything already queued behind this one and write it as
-        // one burst. A write per burst instead of one per entry is what
-        // keeps the writer from becoming the bottleneck the reader outruns;
-        // a long one goes in pieces.
+        // Take everything already queued behind this one, up to an Esc, and
+        // write it as one burst. A write per burst instead of one per entry
+        // is what keeps the writer from becoming the bottleneck the reader
+        // outruns; a long one goes in pieces.
         let mut burst = Burst::default();
         burst.push(request);
         let mut ends_in_esc = burst.bytes.ends_with(b"\x1b");
-        while let Ok(next) = requests.try_recv() {
-            if ends_in_esc && next.replies > 0 {
-                held = Some(next);
+        while !ends_in_esc {
+            let Ok(next) = requests.try_recv() else {
                 break;
-            }
+            };
             burst.push(next);
             ends_in_esc = burst.bytes.ends_with(b"\x1b");
         }
@@ -4372,7 +4374,7 @@ fn writer_loop(
         if let Err(e) = result {
             // Every sender left learns why, and nothing more can be written.
             let left = burst.requests.into_iter().map(|(_, request)| request);
-            for request in left.chain(held) {
+            for request in left.chain(requests.try_iter()) {
                 settle(request, Err(io::Error::new(e.kind(), e.to_string())));
             }
             break;
@@ -5461,7 +5463,7 @@ impl Terminal {
         }
     }
 
-    /// Waits a moment, then presses a key. Mostly for a key after Esc.
+    /// Waits a moment, then presses a key. For a program that goes by the time between two.
     ///
     /// ```no_run
     /// # use std::time::Duration;
@@ -5469,14 +5471,15 @@ impl Terminal {
     /// # fn main() -> termlens::Result<()> {
     /// # let mut t = termlens::Terminal::builder().spawn("true")?;
     /// t.send(Key::Esc)?;
-    /// t.send_after(Duration::from_millis(20), Key::Char('j'))?; // two keys, not Alt+j
+    /// t.send_after(Duration::from_millis(600), Key::Char('j'))?; // not Alt+j in Node.js either
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// On the wire, Esc followed at once by `j` is the same as Alt+j. A program tells them
-    /// apart by the time between them. So leave some, if there is nothing on the screen
-    /// that you could wait for after the Esc.
+    /// On the wire, Esc followed at once by `j` is the same as Alt+j. Most programs need no
+    /// pause there, because termlens lets them [read the Esc first](crate::Key::Esc). But one made
+    /// with Node.js waits half a second after an Esc, and takes what comes by then for Alt with
+    /// that key.
     ///
     /// It is a real pause, which the time limit does not cover. And it is a guess: a
     /// program that is slow to read may still see both keys together.
@@ -10915,12 +10918,11 @@ mod tests {
             .expect("the writer ends when its queue closes");
     }
 
-    /// An answer does not go out with an Esc typed just before it: read in
-    /// one go, `ESC ESC [1;1R` is no Escape key to anybody (#978). It waits
-    /// until the Esc has been read, and not for ever. Keys typed behind an
-    /// Esc still go out with it, as the test wrote them.
+    /// Nothing goes out with an Esc typed just before it: read in one go,
+    /// `ESC ESC [1;1R` is no Escape key to anybody (#978), and `ESC j` is
+    /// Alt with `j`. It waits until the Esc has been read, and not for ever.
     #[test]
-    fn an_answer_leaves_an_esc_typed_before_it_alone() {
+    fn what_comes_next_leaves_a_typed_esc_alone() {
         use std::io;
         use std::sync::atomic::AtomicBool;
         use std::sync::mpsc;
@@ -10933,12 +10935,17 @@ mod tests {
             looks: Option<usize>,
             asked: usize,
             writes: Vec<(Instant, Vec<u8>)>,
+            /// Typed once the first piece is out.
+            later: Option<(mpsc::Sender<WriteRequest>, WriteRequest)>,
         }
 
         impl io::Write for Reader {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 self.looks.ok_or(io::ErrorKind::BrokenPipe)?;
                 self.writes.push((Instant::now(), bytes.to_vec()));
+                if let Some((tx, request)) = self.later.take() {
+                    tx.send(request).expect("the writer takes more");
+                }
                 Ok(bytes.len())
             }
 
@@ -10967,18 +10974,18 @@ mod tests {
             ..typed(b"\x1b[1;1R")
         };
         // Write what is queued, and see what went out, and how far apart.
-        let write = |looks, queued: Vec<WriteRequest>| {
+        let write_then = |looks, queued: Vec<WriteRequest>, later: Option<WriteRequest>| {
             let (tx, rx) = mpsc::channel();
             let pending = AtomicUsize::new(queued.iter().map(|request| request.replies).sum());
             let bytes = AtomicUsize::new(queued.iter().map(|request| request.reply_bytes).sum());
             for request in queued {
                 tx.send(request).unwrap();
             }
-            drop(tx);
             let mut reader = Reader {
                 looks,
                 asked: 0,
                 writes: Vec::new(),
+                later: later.map(|request| (tx, request)),
             };
             let (flow, closing) = (InputFlow::default(), AtomicBool::new(false));
             writer_loop(&mut reader, &rx, &pending, &bytes, &flow, &closing);
@@ -10988,6 +10995,7 @@ mod tests {
             let writes = reader.writes.into_iter().map(|(_, bytes)| bytes);
             (writes.collect::<Vec<_>>(), gaps, reader.asked)
         };
+        let write = |looks, queued| write_then(looks, queued, None);
         const NEVER: Option<usize> = Some(usize::MAX);
 
         // Nobody reads the Esc, or nobody knows.
@@ -11003,29 +11011,40 @@ mod tests {
             assert_eq!(asked, 3);
         }
 
-        // Neither of these is an answer behind an Esc.
-        for queued in [
-            vec![typed(b"\x1b"), typed(b"j"), answer()],
-            vec![answer(), typed(b"\x1b")],
-        ] {
-            let one = queued.iter().flat_map(|request| request.bytes.clone());
-            let one: Vec<u8> = one.collect();
-            let (writes, _, asked) = write(NEVER, queued);
-            assert_eq!((writes, asked), (vec![one], 0));
-        }
+        // A key and a second Esc wait as an answer does, and what was typed
+        // behind the key goes with it.
+        let keys = vec![typed(b"\x1b"), typed(b"j"), typed(b"k"), typed(b"\x1b")];
+        let (writes, gaps, _) = write(NEVER, keys);
+        assert_eq!(writes, [&b"\x1b"[..], b"jk\x1b"]);
+        assert!(gaps[0] >= ESC_ALONE, "{gaps:?}");
+        let (writes, gaps, _) = write(NEVER, vec![typed(b"\x1b"), typed(b"\x1b")]);
+        assert_eq!(writes, [b"\x1b", b"\x1b"]);
+        assert!(gaps[0] >= ESC_ALONE, "{gaps:?}");
 
-        // The answer that was held back is given up with the Esc.
-        let (writes, ..) = write(None, vec![typed(b"\x1b"), answer()]);
+        // None of these has an Esc before it: an answer, a paste, and Alt
+        // with a key, which is one input.
+        let whole = [answer(), typed(b"\x1b[200~x\x1b[201~"), typed(b"\x1bj")];
+        let one: Vec<u8> = whole.iter().flat_map(|r| r.bytes.clone()).collect();
+        let (writes, _, asked) = write(NEVER, whole.into());
+        assert_eq!((writes, asked), (vec![one], 0));
+        // Nor does a key that comes later, when what was before it is out.
+        let (writes, _, asked) = write_then(NEVER, vec![typed(b"j")], Some(typed(b"k")));
+        assert_eq!(writes, [b"j", b"k"]);
+        assert_eq!(asked, 0, "a key waited, and nobody had typed an Esc");
+
+        // What waits behind an Esc that cannot be written is given up too.
+        let (writes, ..) = write(None, vec![typed(b"\x1b"), answer(), typed(b"j")]);
         assert!(writes.is_empty());
     }
 
-    /// The same on a real terminal: the program's read returns the Esc alone.
-    /// A kernel thread takes what is written to where a read finds it, and a
-    /// count taken before that said that the Esc had been read. Then 4 to 12
-    /// answers in 100 were read together with it (#978).
+    /// The same on a real terminal: the program's read returns the Esc alone,
+    /// before an answer and before a key. A kernel thread takes what is
+    /// written to where a read finds it, and a count taken before that said
+    /// that the Esc had been read. Then 4 to 12 answers in 100 were read
+    /// together with it (#978).
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_program_reads_an_esc_without_the_answer_behind_it() {
+    fn a_program_reads_an_esc_without_what_comes_next() {
         use std::io::Read;
         use std::os::fd::AsRawFd;
         use std::sync::atomic::AtomicBool;
@@ -11062,9 +11081,11 @@ mod tests {
             ask: Some((out.as_raw_fd(), Some(name))),
             out: MasterDup(Some(Box::new(out))),
         };
-        for round in 0..500 {
+        for round in 0..1000 {
             let (tx, rx) = mpsc::channel();
-            for (bytes, replies) in [(&b"\x1b"[..], 0), (b"\x1b[1;1R", 1)] {
+            // The same bytes as an answer and as something typed.
+            let answers = round % 2;
+            for (bytes, replies) in [(&b"\x1b"[..], 0), (b"\x1b[1;1R", answers)] {
                 let request = WriteRequest {
                     bytes: bytes.to_vec(),
                     ack: None,
@@ -11075,7 +11096,7 @@ mod tests {
                 tx.send(request).unwrap();
             }
             drop(tx);
-            let (pending, queued) = (AtomicUsize::new(1), AtomicUsize::new(6));
+            let (pending, queued) = (AtomicUsize::new(answers), AtomicUsize::new(answers * 6));
             let (flow, closing) = (InputFlow::default(), AtomicBool::new(false));
             writer_loop(&mut pty, &rx, &pending, &queued, &flow, &closing);
             let read = || reads.recv_timeout(Duration::from_secs(30)).expect("a read");

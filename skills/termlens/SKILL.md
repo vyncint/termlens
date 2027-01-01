@@ -100,9 +100,8 @@ enough that the program pauses after drawing it, even for a millisecond.
 ## Rules, and why
 
 1. **Never sleep.** A sleep is too short on a busy machine and too long
-   everywhere else. Every wait above returns as soon as it can. The one
-   exception is `send_after(delay, key)` for a key after `Esc`: without the
-   gap, both together are one `Alt` chord.
+   everywhere else. Every wait above returns as soon as it can. A key right
+   after `Esc` needs no pause either.
 2. **Look at the screen that the wait returns.** `t.screen()` after a wait is
    another moment. Does the program draw the second thing later than the
    first? Then ask for both in one wait:
