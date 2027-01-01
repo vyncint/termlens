@@ -152,6 +152,7 @@ fn what_a_program_switches_on_is_listed_and_off_is_not() {
         ("[?69;2l", "[?69;25l"),
         ("[?3;l", "[?3l"),
         ("[?l", "[?7;1046h"),
+        ("[?1070l", "[?1070h"),
         // Keys with their modifiers. The arrows have them, the others not.
         ("[>4;1m", "[>4m"),
         ("[>4;2m", "[>4;0m"),
@@ -209,29 +210,30 @@ fn what_a_program_switches_on_is_listed_and_off_is_not() {
     }
 }
 
-/// Of all private modes that xterm's `ctlseqs` has a reset for, these resets
-/// are on the list: each asks for something that termlens has not got. They
-/// are the VT52 mode, Alt without an ESC, no alternate screen, and two that
-/// are the whole of a switch and of a saved cursor.
+/// Of all private modes that xterm's `ctlseqs` has a set for, these resets are
+/// on the list: each asks for something that termlens has not got. They are the
+/// VT52 mode, Alt without an ESC, no alternate screen, colours that all sixel
+/// pictures share, and two that are the whole of a switch and of a saved
+/// cursor. Left out are 1020 to 1023, which a program can ask for and not set.
 #[test]
 fn few_resets_of_xterms_private_modes_are_listed() {
     let modes = (1..=10)
-        .chain([12, 13, 14, 18, 19, 25, 30, 35])
+        .chain([12, 13, 14, 18, 19, 25, 30, 35, 38])
         .chain(40..=47)
         .chain([66, 67, 69, 80, 95])
         .chain(1000..=1007)
         .chain([1010, 1011, 1014, 1015, 1016])
         .chain(1034..=1037)
-        .chain(1039..=1043)
-        .chain(1045..=1053)
-        .chain([1060, 1061])
-        .chain(2001..=2006);
+        .chain(1039..=1053)
+        .chain([1060, 1061, 1070])
+        .chain(2001..=2006)
+        .chain([8452]);
     let listed = |mode: &u16| {
         let reset = format!("\x1b[?{mode}l");
         !after(20, 2, &[reset.as_bytes()]).unsupported().is_empty()
     };
     let left: Vec<u16> = modes.filter(listed).collect();
-    assert_eq!(left, [2, 1036, 1039, 1046, 1047, 1048]);
+    assert_eq!(left, [2, 1036, 1039, 1046, 1047, 1048, 1070]);
 }
 
 /// Text is underlined with one line, with two, or with a curly, dotted or

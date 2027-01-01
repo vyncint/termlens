@@ -474,8 +474,9 @@ const HIGHLIGHT_TRACKING: u16 = 1001;
 /// xterm's `ctlseqs`; 2027, 2031 and 2048 are of other terminals.
 ///
 /// Not here are the modes whose reset asks for something else than what
-/// there is: 2 is the VT52 mode, with 1036 or 1039 off Alt sends no ESC, and
-/// with 1046 off there is no alternate screen.
+/// there is: 2 is the VT52 mode, with 1036 or 1039 off Alt sends no ESC, with
+/// 1046 off there is no alternate screen, and with 1070 off a sixel picture
+/// starts with the colours that an earlier one has set.
 const OFF_ANYWAY: &[u16] = &[
     // The window: 132 columns, smooth scrolling, swapped colours, a toolbar,
     // a cursor that blinks by the menu, a scroll bar, keys that change the
@@ -485,8 +486,9 @@ const OFF_ANYWAY: &[u16] = &[
     // margin, a Backspace that goes back over a wrap, left and right margins.
     41, 42, 44, 45, 69, 1045,
     // On paper: a form feed behind a page, all of the screen or a part, and in
-    // which form. A log of the output. Where pictures go, and their colours.
-    18, 19, 43, 46, 80, 1070, 8452,
+    // which form. A log of the output. Where a picture goes, and the cursor
+    // after it.
+    18, 19, 43, 46, 80, 8452,
     // Keys: a held key that repeats, the keypad's own codes, Backspace as
     // BS, an eighth bit for Alt, NumLock, Delete as DEL, other keyboards.
     8, 66, 67, 1034, 1035, 1037, 1050, 1051, 1052, 1053, 1060, 1061,
@@ -501,9 +503,10 @@ const OFF_ANYWAY: &[u16] = &[
 
 /// DEC private modes that are on in termlens whatever a program sends, so
 /// the set of one asks for what there is anyway: Alt sends an ESC and the
-/// key, and the alternate screen can be used. 8 is here and above, since no
-/// key is held down in a test.
-const ON_ANYWAY: &[u16] = &[8, 1036, 1039, 1046];
+/// key, the alternate screen can be used, and each sixel picture has colours
+/// of its own, as in xterm (charproc.c 757). 8 is here and above, since no key
+/// is held down in a test.
+const ON_ANYWAY: &[u16] = &[8, 1036, 1039, 1046, 1070];
 
 /// Whether a CSI other than a mode asks for what there is anyway, as
 /// [`OFF_ANYWAY`] has it for the modes: `marks` are its private marker and
