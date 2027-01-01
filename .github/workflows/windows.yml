@@ -110,7 +110,7 @@ jobs:
           LACKING: ${{ matrix.lacking }}
         run: |
           read -ra lacking <<< "$LACKING"
-          cargo test --workspace --all-features --no-fail-fast -- "${lacking[@]/#/--skip=}" 2>&1 | tee suite.log
+          cargo test --workspace --all-features --no-fail-fast -- --exact "${lacking[@]/#/--skip=}" 2>&1 | tee suite.log
       - name: Follow the Quick start
         id: quick-start
         if: inputs.probe == ''
