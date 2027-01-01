@@ -93,14 +93,22 @@ fn the_readmes_ways_to_test_a_resize_see_the_whole_new_screen() -> termlens::Res
 }
 
 /// The README's recipe for a screen that never stands still, with its own
-/// lines, against a clock that moves all the time (#1020). On Windows the
-/// console draws at most once in 8 ms, so there each picture stays longer.
+/// lines, against a clock that moves all the time (#1020). The clock goes on
+/// once its question behind a picture is answered, so termlens has each one in
+/// turn. A sleep of a millisecond takes more than 100 on a busy macOS machine,
+/// and there every picture did come to rest. A Windows console answers by
+/// itself and draws at most once in 8 ms, so there each stays for a while.
 #[test]
 fn the_readmes_way_with_a_moving_screen_masks_the_clock() -> termlens::Result<()> {
-    let pause = if cfg!(windows) { "30ms" } else { "1ms" };
-    let mut steps = vec!["q quits", "--loop"];
+    let mut steps = vec!["--raw-mode", "q quits", "--loop"];
     for clock in ["tick 00001", "tick 00002"] {
-        steps.extend(["--csi", "2;1H", clock, "--sleep", pause]);
+        steps.extend(["--csi", "2;1H", clock]);
+        steps.extend(if cfg!(windows) {
+            ["--sleep", "30ms"].as_slice()
+        } else {
+            // The answer is `ESC [ 2 ; 11 R`.
+            ["--csi", "6n", "--skip", "7"].as_slice()
+        });
     }
     let mut t = util::spawn_emit(
         Terminal::builder()
