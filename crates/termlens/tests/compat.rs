@@ -157,7 +157,7 @@ fn a_declared_size_past_the_terminal_limit_is_refused_before_allocating() {
     for size in ["65535x65535", "1001x1", "1x1001"] {
         let err = Screen::parse(&format!("size: {size}  cursor: 0,0\n")).unwrap_err();
         assert!(
-            matches!(&err, termlens::Error::Parse(m) if m.contains(size) && m.contains("1000")),
+            matches!(&err, termlens::Error::Parse { message, line: Some(1), .. } if message.contains(size) && message.contains("1000")),
             "{err}"
         );
     }

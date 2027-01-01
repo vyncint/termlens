@@ -88,10 +88,11 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
    paints, or use `snapshot_after`, which waits for the predicate and then
    for the picture to hold still for 100 ms before handing you the screen.
 
-3. **One predicate per instant.** Everything you assert about one moment
+3. **One predicate per instant.** Everything you wait for about one moment
    goes into one closure: `wait_until(|s| s.contains("NORMAL") &&
-   s.contains("Tasks 1/10"))`. `wait_until(a)` followed by
-   `assert!(screen().b)` is a race between two instants.
+   s.contains("Tasks 1/10"))`. Assert on the screen that the wait returns:
+   `t.wait_until(a)?` followed by `assert!(t.screen().b)` is a race between
+   two instants.
 
 4. **Spawn your own binary with `termlens::bin!("myapp")`.** It expands to
    the builder chain every test otherwise repeats — `size(80, 24)`,
@@ -520,10 +521,10 @@ environment variables and defaults, see
 
 | Method | Returns | Use for |
 |---|---|---|
-| `wait_until(\|s\| bool)` | `()` | a fact about the screen |
+| `wait_until(\|s\| bool)` | `Screen` | a fact about the screen; the one it holds on comes back |
 | `snapshot_after(\|s\| bool)` | `Screen` | a fact, then a settled whole-screen snapshot |
 | `wait_stable(quiet)` | `Screen` | the picture unchanged for `quiet`; bells and no-op repaints do not reset it |
-| `wait_idle(quiet)` | `()` | no *bytes* for `quiet` — a weaker, older sibling of `wait_stable` |
+| `wait_idle(quiet)` | `Screen` | no *bytes* for `quiet` — a weaker, older sibling of `wait_stable` |
 | `wait_frame(\|s\| bool)` | `Screen` | complete DEC 2026 frames only (rule 8) |
 | `resize_and_wait(cols, rows, \|s\| bool)` | `Screen` | a resize: the predicate is asked only once the app has drawn after it (a printable character, or a changed cell; a cursor hide, a mode or a query alone does not count), so on Linux and macOS the old screen at the new size cannot pass it. The first screen it holds on comes back, and the rest may still be on its way: name the text drawn last. On Windows ConPTY repaints the old screen after a resize, so there, and where the app paints on its own, name what only the new layout has |
 | `wait_exit()` | `ExitStatus` | the child's exit; `success()`, `code() -> Option<u32>`, `signal() -> Option<&str>` |
@@ -590,7 +591,7 @@ directory (see §9b).
 |---|---|
 | `std::thread::sleep(Duration::from_millis(500)); let s = t.screen();` | `let s = t.snapshot_after(\|s\| s.contains("…"))?;` |
 | `t.wait_until(\|s\| s.contains("title"))?; insta::assert_snapshot!(t.screen());` | `let s = t.snapshot_after(\|s\| s.contains("…last painted…"))?; insta::assert_snapshot!(s);` |
-| `t.wait_until(a)?; assert!(t.screen().b);` | `t.wait_until(\|s\| a(s) && b(s))?;` |
+| `t.wait_until(a)?; assert!(t.screen().b);` | `let s = t.wait_until(a)?; assert!(s.b);`, and where the app draws `b` after `a`: `t.wait_until(\|s\| a(s) && b(s))?;` |
 | `.size(0, 0)` / `.size(1, 1)` | leave the 80x24 default, or `.size(cols, rows)` with both in 2..=1000 |
 | `Terminal::builder().spawn("myapp")` | `termlens::bin!("myapp")?` — a name on `PATH` is not your binary, and under `env_clear` there is no `PATH` |
 | `t.click(row, col)` / passing `s.find("x")` coordinates to `t.drag(b, …)` unchanged | `t.click(col, row)`; destructure the `find` result and pass each coordinate in column-first order |

@@ -172,7 +172,7 @@ impl SnapshotSource for &mut Terminal {
 impl SnapshotSource for &Screen {
     fn screen_for_snapshot(self, after: Option<&mut dyn FnMut(&Screen) -> bool>) -> Result<Screen> {
         if after.is_some() {
-            return Err(Error::Input(
+            return Err(Error::input(
                 "assert_screen_snapshot!(screen, after = …): a Screen is already one instant, \
                  so there is nothing to wait for — pass the Terminal instead"
                     .to_owned(),

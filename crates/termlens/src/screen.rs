@@ -76,7 +76,15 @@ impl fmt::Display for Color {
 /// relevant to the assertion rather than using a struct literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+// An attribute that this build does not know is an error and not skipped, in
+// the JSON as in the text format: two screens that differ in nothing else
+// would be the same picture (#991). `docs/DESIGN.md` §3 has the rule for a
+// new one.
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct Style {
     /// Foreground color.
     pub fg: Color,
@@ -692,7 +700,12 @@ impl Default for TermState {
 
 /// One cell of the screen grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+// As for `Style`.
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct Cell {
     #[cfg_attr(feature = "serde", serde(deserialize_with = "serde_impl::contents"))]
     contents: String,
