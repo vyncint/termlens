@@ -1219,6 +1219,22 @@ fn what_becomes_of_a_highlighted_row() -> io::Result<()> {
         let drawing = |selected, end| list_rows(selected, border, spaces, on, end);
         cases.push((name, cols, drawing(1, "drawn"), drawing(2, "moved")));
     }
+    // As a library draws it that knows what is on the screen: the cells that
+    // change, and not the border.
+    for (name, spaces, (on, off)) in [
+        ("only what changes, in reverse", 43, REVERSE),
+        ("only what changes, underlined", 43, ("\x1b[4m", "\x1b[24m")),
+        ("only what changes, on red", 43, ("\x1b[41m", "\x1b[49m")),
+        ("only what changes, and half the row", 20, REVERSE),
+    ] {
+        let blank = " ".repeat(spaces);
+        cases.push((
+            name,
+            50,
+            list_rows(1, "|", 43, (on, off), "drawn"),
+            format!("\x1b[2;2H  one{blank}\x1b[3;2H{on}> two{blank}{off}\x1b[5;1Hmoved"),
+        ));
+    }
     let long = "a row with a lot of text, nearly to the edge";
     cases.push((
         "the text behind a highlight goes",
@@ -1247,6 +1263,7 @@ fn what_becomes_of_a_highlighted_row() -> io::Result<()> {
             .map_err(other)?;
         let mut cmd = CommandBuilder::new(common::fixture_bin("emit"));
         cmd.args(&program);
+        let mut asked = Instant::now();
         let run = Watched::sized(cmd, 64, cols, 6)?;
         for end in ["drawn", "moved"] {
             t.wait_until(|s| s.contains(end)).map_err(other)?;
@@ -1260,9 +1277,12 @@ fn what_becomes_of_a_highlighted_row() -> io::Result<()> {
             }
             run.until(end, 1)?;
             thread::sleep(SETTLED);
-            let sent: Vec<u8> = run.take().into_iter().flat_map(|read| read.1).collect();
-            println!("    wire: {}", escape(&sent));
+            for (at, read) in run.take() {
+                let ms = at.duration_since(asked).as_secs_f64() * 1e3;
+                println!("    after {ms:.1} ms: {}", escape(&read));
+            }
             t.send(termlens::Key::Enter).map_err(other)?;
+            asked = Instant::now();
             run.type_in(b"\r")?;
         }
         run.close()?;
