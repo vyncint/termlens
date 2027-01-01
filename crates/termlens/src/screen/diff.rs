@@ -111,8 +111,8 @@ impl Screen {
                 overlap_text(other, row, cols),
                 changed_cols,
             ));
-            let before = row_styles(self, row);
-            let after = row_styles(other, row);
+            let before = row_styles(self, row, cols);
+            let after = row_styles(other, row, cols);
             if before != after {
                 style_changes.push((row, before, after));
             }
@@ -201,9 +201,10 @@ fn draws_nothing(screen: &Screen, row: u16, col: u16) -> bool {
         .is_some_and(|lead| lead.is_wide() && whitespace(lead))
 }
 
-/// One row's `styles:` runs, `(none)` for an all-default row — the same
-/// tokens `with_styles` renders, so a diff and a snapshot agree.
-pub(super) fn row_styles(screen: &Screen, row: u16) -> String {
+/// The `styles:` runs in the first `cols` columns of a row, `(none)` where
+/// all are default — the same tokens `with_styles` renders, so a diff and a
+/// snapshot agree.
+pub(super) fn row_styles(screen: &Screen, row: u16, cols: u16) -> String {
     let mut spans: Vec<String> = Vec::new();
     let mut run: Option<(u16, u16, Style)> = None;
     let flush = |run: Option<(u16, u16, Style)>, spans: &mut Vec<String>| {
@@ -218,7 +219,7 @@ pub(super) fn row_styles(screen: &Screen, row: u16) -> String {
             }
         }
     };
-    for col in 0..screen.cols() {
+    for col in 0..cols {
         let style = screen
             .cell(row, col)
             .map_or_else(Style::default, |cell| *cell.style());
@@ -518,6 +519,25 @@ mod tests {
             separator_columns(text),
             separator_columns(marks),
             "{rendered}"
+        );
+    }
+
+    /// A bar over the whole width is the same bar on a wider screen.
+    #[test]
+    fn styles_past_the_overlap_are_no_change() {
+        let bar = |text: &str, width: u16, to: u16| {
+            let styles = format!("styles:\n0: 0-{to} reverse");
+            Screen::parse(&format!("size: {width}x1  cursor: 0,0\n{text}\n\n{styles}")).unwrap()
+        };
+        let diff = bar("A", 10, 9).diff(&bar("B", 12, 11));
+        assert_eq!(diff.changed_rows().collect::<Vec<_>>(), [0]);
+        assert_eq!(diff.style_changes().count(), 0, "{diff}");
+        assert!(!diff.to_string().contains("styles:"), "{diff}");
+        // One that ends inside the overlap is another bar.
+        let diff = bar("A", 10, 9).diff(&bar("A", 12, 7));
+        assert_eq!(
+            diff.style_changes().collect::<Vec<_>>(),
+            [(0, "0-9 reverse", "0-7 reverse")]
         );
     }
 
