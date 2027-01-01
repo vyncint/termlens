@@ -73,8 +73,7 @@ fresh random token for each run.
 - A `resize` that arrives while the alternate screen is up **and** a read
   has left an escape sequence open is applied to the main screen behind it
   as vt100 applies it, and settled when the main screen is back: a taller
-  screen there gains blank rows above the text, a row the resize pushed is
-  read at the width the screen has by then, and a row it pulled back and
+  screen there gains blank rows above the text, and a row it pulled back and
   pushed again keeps the text it was first copied with (#678, #684). A
   `RIS` before then leaves a row it pulled back in the history. A cursor
   the main screen saved at a pending wrap keeps its row through such a
@@ -198,9 +197,9 @@ fresh random token for each run.
   drawn past the right margin on the bottom margin scrolls a row in too,
   and there the backend leaves the rest of the row past the character in
   the default background, where xterm fills it; so does a line feed
-  written inside an escape sequence, which both parsers are still
-  reading. Telling the wrap that scrolls would mean reading the cursor
-  after every character drawn while a colour is in force.
+  written inside an escape sequence, which the parser is still reading.
+  Telling the wrap that scrolls would mean reading the cursor after every
+  character drawn while a colour is in force.
 - **A wide character's stranded half keeps the attributes in force.** A
   character drawn on a wide character's second half erases the whole
   character in the colours in force, as xterm does; only the first
@@ -295,13 +294,11 @@ fresh random token for each run.
   behind the returned picture can be, the repaints that may not settle,
   and the 20 ms between whole-picture comparisons at 300x300 — are
   reader speed, not rules, and a project need not run its tests with
-  `--release` to lift them. Cargo can optimize single dependencies: in
+  `--release` to lift them. Cargo can optimize a single dependency: in
   the `Cargo.toml` of the workspace root,
 
   ```toml
   [profile.dev.package.termlens]
-  opt-level = 3
-  [profile.dev.package.vt100]
   opt-level = 3
   ```
 
@@ -641,8 +638,15 @@ fresh random token for each run.
   jobs before the drop (`kill %1`, or `exit` twice at a bash prompt), or
   start the shell without job control. On Linux, a first job started
   while the drop is hanging the program up is missed too (#835).
-- Exotic grapheme clusters render as the vt100 crate renders them; the
-  unicode-torture fixture pins the current behaviour.
+- Exotic grapheme clusters render as the emulator renders them, whose source
+  is that of the crate `vt100`; the unicode-torture fixture pins the current
+  behaviour.
+- **How wide a character is depends on the `unicode-width` in your lock
+  file**, and termlens takes any 0.2. `ratatui` 0.29 allows 0.2.0 only, where
+  1,487 characters have another width than in 0.2.3: the trigrams ☰ to ☷
+  (U+2630 to U+2637), for example, take one column there and two since 0.2.2.
+  The program and termlens then use the same version and agree. A saved
+  screen with such a character can change when the version does (#987).
 - **A needle matches whole cells, which is not always what a reader calls
   one character.** `contains`, `find`, `locate` and `mask_matching` find no
   `e` in `é`, and no consonant under a Thai vowel sign (#983). But a cell

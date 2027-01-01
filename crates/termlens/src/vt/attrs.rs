@@ -1,6 +1,3 @@
-use crate::term::BufWrite as _;
-use alloc::string::String;
-
 /// Represents a foreground or background color for cells.
 #[derive(Eq, PartialEq, Debug, Copy, Clone, Default)]
 pub enum Color {
@@ -21,6 +18,9 @@ const TEXT_MODE_DIM: u8 = 0b0000_0010;
 const TEXT_MODE_ITALIC: u8 = 0b0000_0100;
 const TEXT_MODE_UNDERLINE: u8 = 0b0000_1000;
 const TEXT_MODE_INVERSE: u8 = 0b0001_0000;
+const TEXT_MODE_BLINK: u8 = 0b0010_0000;
+const TEXT_MODE_CONCEAL: u8 = 0b0100_0000;
+const TEXT_MODE_STRIKETHROUGH: u8 = 0b1000_0000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Attrs {
@@ -50,10 +50,6 @@ impl Attrs {
 
     pub fn dim(&self) -> bool {
         self.mode & TEXT_MODE_DIM != 0
-    }
-
-    fn intensity(&self) -> u8 {
-        self.mode & TEXT_MODE_INTENSITY
     }
 
     pub fn set_bold(&mut self) {
@@ -106,62 +102,44 @@ impl Attrs {
         }
     }
 
-    pub fn write_escape_code_diff(
-        &self,
-        contents: &mut String,
-        other: &Self,
-    ) {
-        self.write_escape_code_diff_fmt(contents, other)
-            .expect("writing to a String cannot fail");
+    pub fn blink(&self) -> bool {
+        self.mode & TEXT_MODE_BLINK != 0
     }
 
-    pub fn write_escape_code_diff_fmt(
-        &self,
-        writer: &mut impl alloc::fmt::Write,
-        other: &Self,
-    ) -> alloc::fmt::Result {
-        if self != other && self == &Self::default() {
-            return crate::term::ClearAttrs.write_fmt(writer);
+    pub fn set_blink(&mut self, blink: bool) {
+        if blink {
+            self.mode |= TEXT_MODE_BLINK;
+        } else {
+            self.mode &= !TEXT_MODE_BLINK;
         }
+    }
 
-        let attrs = crate::term::Attrs::default();
+    pub fn conceal(&self) -> bool {
+        self.mode & TEXT_MODE_CONCEAL != 0
+    }
 
-        let attrs = if self.fgcolor == other.fgcolor {
-            attrs
+    pub fn set_conceal(&mut self, conceal: bool) {
+        if conceal {
+            self.mode |= TEXT_MODE_CONCEAL;
         } else {
-            attrs.fgcolor(self.fgcolor)
-        };
-        let attrs = if self.bgcolor == other.bgcolor {
-            attrs
-        } else {
-            attrs.bgcolor(self.bgcolor)
-        };
-        let attrs = if self.intensity() == other.intensity() {
-            attrs
-        } else {
-            attrs.intensity(match self.intensity() {
-                0 => crate::term::Intensity::Normal,
-                TEXT_MODE_BOLD => crate::term::Intensity::Bold,
-                TEXT_MODE_DIM => crate::term::Intensity::Dim,
-                _ => unreachable!(),
-            })
-        };
-        let attrs = if self.italic() == other.italic() {
-            attrs
-        } else {
-            attrs.italic(self.italic())
-        };
-        let attrs = if self.underline() == other.underline() {
-            attrs
-        } else {
-            attrs.underline(self.underline())
-        };
-        let attrs = if self.inverse() == other.inverse() {
-            attrs
-        } else {
-            attrs.inverse(self.inverse())
-        };
+            self.mode &= !TEXT_MODE_CONCEAL;
+        }
+    }
 
-        attrs.write_fmt(writer)
+    pub fn strikethrough(&self) -> bool {
+        self.mode & TEXT_MODE_STRIKETHROUGH != 0
+    }
+
+    pub fn set_strikethrough(&mut self, strikethrough: bool) {
+        if strikethrough {
+            self.mode |= TEXT_MODE_STRIKETHROUGH;
+        } else {
+            self.mode &= !TEXT_MODE_STRIKETHROUGH;
+        }
+    }
+
+    /// The same colours with nothing else set.
+    pub fn colors_only(&self) -> Self {
+        Self { mode: 0, ..*self }
     }
 }

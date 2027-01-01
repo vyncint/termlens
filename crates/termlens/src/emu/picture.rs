@@ -4,31 +4,25 @@
 //! `wait_stable` judged stillness from its own snapshots alone, so a
 //! picture that changed and changed back between two of them read as
 //! still. A snapshot converts every cell, far too costly to take at every
-//! read, and so is reading the grid a cell at a time: vt100 finds each
-//! cell's row by walking its scrollback. What it reads fast is a whole
-//! row at a time, in its own rendering of the row. So the copy holds every
-//! row of the grid and of the shadow in that rendering, and comparing
-//! renders the live rows again, stopping at the first that differs. A row
-//! renders from its cells alone (wrapping is left out), so a picture that
-//! has not changed never compares different, and on a grid that holds
-//! still the comparison costs about what keeping it did.
+//! read. So the copy holds the emulator's own cells, row by row, and the
+//! comparison reads the live rows beside it, stopping at the first that
+//! differs. Wrapping is left out, so a picture that has not changed never
+//! compares different.
 //!
-//! That is still a sizeable part of a snapshot on a large grid, so where
+//! On a large grid that is still a sizeable part of a snapshot, so where
 //! output follows output the reader compares the whole picture only now and
 //! then (`WATCH_SPACING` in `terminal.rs`). At the end of every read it
-//! compares the size, the cursor and a few rows kept cell by cell, of the
-//! grid and of the shadow: the cursor's row, where an application that
-//! animates usually draws, and the last rows a change was found in.
+//! compares the size, the cursor and a few rows: the cursor's row, where an
+//! application that animates usually draws, and the last rows a change was
+//! found in.
 //!
 //! It reads what `Screen::same_picture` compares: the cells of the grid
 //! on display (text, width and style; the second column of a wide
-//! character goes with its first), the shadow's cells, whose three
-//! carriers are blink, conceal and strikethrough, the cursor, whose
-//! position counts only while it is shown, and the size.
-
-use ::vt100::{Cell, Screen};
+//! character goes with its first), the cursor, whose position counts only
+//! while it is shown, and the size.
 
 use crate::screen::same_cursor;
+use crate::vt::{Cell, Screen};
 
 /// How many rows a change was found in are watched at every read.
 pub(super) const HOT_ROWS: usize = 4;
@@ -36,114 +30,62 @@ pub(super) const HOT_ROWS: usize = 4;
 /// Where the picture on display was found to differ from the kept one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Change {
-    /// In this row of the grid or the shadow.
+    /// In this row of the grid.
     Row(u16),
     /// In the size or the cursor.
     Frame,
 }
 
-/// A copy of the picture on display, as vt100 and the shadow hold it.
+/// A copy of the picture on display.
 pub(super) struct Picture {
     /// `(rows, cols)`.
     size: (u16, u16),
     /// `(row, col, visible)`, as a snapshot reports it.
     cursor: (u16, u16, bool),
-    /// Each row of the grid, as [`rendered`] renders it.
-    grid: Vec<String>,
-    /// And of the shadow.
-    shadow: Vec<String>,
-    /// Rows kept cell by cell, to compare at every read.
-    rows: Vec<KeptRow>,
+    /// The cells of each row, from the top.
+    rows: Vec<Vec<Cell>>,
+    /// The rows compared at every read.
+    watched: Vec<u16>,
 }
 
-/// One row of the grid and of the shadow, cell by cell. Without the shadow's,
-/// a word that only began to blink, or was struck through or concealed, read
-/// as unchanged at most reads of a large grid (#943).
-struct KeptRow {
-    row: u16,
-    grid: Vec<Option<Cell>>,
-    shadow: Vec<Option<Cell>>,
-}
-
-/// Every row of `screen` in vt100's rendering, each from its own cells
-/// only: a width past the last column leaves out the wrap carried from the
-/// row above, which is no part of the picture.
-fn rendered(screen: &Screen) -> impl Iterator<Item = String> + '_ {
-    screen.rows_formatted(0, u16::MAX)
-}
-
-/// Row `row` of `screen`, cell by cell.
-fn row_cells(screen: &Screen, row: u16, cols: u16) -> Vec<Option<Cell>> {
-    (0..cols)
-        .map(|col| screen.cell(row, col).cloned())
-        .collect()
-}
-
-/// Whether row `row` of `screen` differs from `kept`. The second column of
-/// a wide character is skipped, as a snapshot reads it with the first.
-fn row_differs(screen: &Screen, row: u16, kept: &[Option<Cell>]) -> bool {
-    let mut after_wide = false;
-    for (col, kept) in (0..).zip(kept) {
-        let live = screen.cell(row, col);
-        if std::mem::take(&mut after_wide) {
-            continue;
-        }
-        if live != kept.as_ref() {
-            return true;
-        }
-        after_wide = live.is_some_and(Cell::is_wide);
-    }
-    false
-}
-
-/// The first row that `screen` renders other than `kept`.
-fn first_different(screen: &Screen, kept: &[String]) -> Option<u16> {
-    let row = rendered(screen)
-        .zip(kept)
-        .position(|(live, kept)| live != *kept)?;
-    Some(u16::try_from(row).unwrap_or(u16::MAX))
+/// Whether two states of a row differ. The second column of a wide
+/// character is skipped, as a snapshot reads it with the first.
+fn row_differs(live: &[Cell], kept: &[Cell]) -> bool {
+    live.len() != kept.len()
+        || live.iter().zip(kept).any(|(live, kept)| {
+            live != kept && !(live.is_wide_continuation() && kept.is_wide_continuation())
+        })
 }
 
 impl Picture {
-    /// Copy the picture on display, with `watched` rows, in-range ones, kept
-    /// cell by cell besides the cursor's.
+    /// Copy the picture on display, and watch the cursor's row and those of
+    /// `watched` that are on the screen.
     pub(super) fn keep(
-        primary: &Screen,
-        shadow: &Screen,
+        screen: &Screen,
         size: (u16, u16),
         cursor: (u16, u16, bool),
         watched: &[u16],
     ) -> Self {
-        let (rows, cols) = size;
-        let mut kept: Vec<u16> = Vec::with_capacity(watched.len() + 1);
+        let mut rows_watched: Vec<u16> = Vec::with_capacity(watched.len() + 1);
         for &row in std::iter::once(&cursor.0).chain(watched) {
-            if row < rows && !kept.contains(&row) {
-                kept.push(row);
+            if row < size.0 && !rows_watched.contains(&row) {
+                rows_watched.push(row);
             }
         }
         Self {
             size,
             cursor,
-            grid: rendered(primary).collect(),
-            shadow: rendered(shadow).collect(),
-            rows: kept
-                .into_iter()
-                .map(|row| KeptRow {
-                    row,
-                    grid: row_cells(primary, row, cols),
-                    shadow: row_cells(shadow, row, cols),
-                })
-                .collect(),
+            rows: screen.rows().map(|row| row.cells().to_vec()).collect(),
+            watched: rows_watched,
         }
     }
 
     /// Where the picture on display differs from this one, if it does:
-    /// the size, the cursor and the rows kept cell by cell, and with
-    /// `whole` every row, up to the first that differs.
+    /// the size, the cursor and the rows watched, and with `whole` every
+    /// row, up to the first that differs.
     pub(super) fn differs(
         &self,
-        primary: &Screen,
-        shadow: &Screen,
+        screen: &Screen,
         size: (u16, u16),
         cursor: (u16, u16, bool),
         whole: bool,
@@ -151,18 +93,24 @@ impl Picture {
         if size != self.size || !same_cursor(cursor, self.cursor) {
             return Some(Change::Frame);
         }
-        if let Some(kept) = self.rows.iter().find(|kept| {
-            row_differs(primary, kept.row, &kept.grid)
-                || row_differs(shadow, kept.row, &kept.shadow)
-        }) {
-            return Some(Change::Row(kept.row));
+        let differs = |row: u16| {
+            let row = usize::from(row);
+            match (screen.rows().nth(row), self.rows.get(row)) {
+                (Some(live), Some(kept)) => row_differs(live.cells(), kept),
+                _ => true,
+            }
+        };
+        if let Some(&row) = self.watched.iter().find(|&&row| differs(row)) {
+            return Some(Change::Row(row));
         }
         if !whole {
             return None;
         }
-        first_different(primary, &self.grid)
-            .or_else(|| first_different(shadow, &self.shadow))
-            .map(Change::Row)
+        let row = screen
+            .rows()
+            .zip(&self.rows)
+            .position(|(live, kept)| row_differs(live.cells(), kept))?;
+        Some(Change::Row(u16::try_from(row).unwrap_or(u16::MAX)))
     }
 }
 
@@ -207,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn a_style_or_a_carrier_alone_is_a_change() {
+    fn a_style_alone_is_a_change() {
         for change in [
             "\x1b[H\x1b[31mX\x1b[m",
             "\x1b[H\x1b[1mX\x1b[m",
@@ -262,10 +210,10 @@ mod tests {
         assert!(!emu.picture_changed(false), "forgotten with the copy");
     }
 
-    /// It sees every attribute there, those that only the shadow carries as
-    /// well: strikethrough, blink and conceal (#943). It compared the grid
-    /// alone, so on a large grid, where the whole picture is compared now
-    /// and then, a wait settled on a word that began and ceased to blink.
+    /// It sees every attribute there. It did not see strikethrough, blink
+    /// and conceal, so on a large grid, where the whole picture is compared
+    /// now and then, a wait settled on a word that began and ceased to
+    /// blink (#943).
     #[test]
     fn the_cheap_comparison_sees_every_attribute() {
         for sgr in ["31", "44", "1", "3", "4", "7", "5", "8", "9"] {
