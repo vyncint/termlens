@@ -1450,10 +1450,10 @@ detail:
   reader (an open hyperlink label) still sees the same set. Scope is
   deliberately narrow and listed in `docs/LIMITATIONS.md`: G0–G3
   designation, locking shifts on G0/G1, SS2/SS3 for one character, two sets
-  translated — DEC Special Graphics and the UK set — and everything else
-  read as ASCII. `DECSC`/`DECRC` save and restore the charset state with the
-  cursor, in one slot per screen as xterm keeps it (#685) and as the grid
-  keeps the rest of a save (#819); `LS2`/`LS3` are not modelled.
+  translated — DEC Special Graphics and the UK set — and every other one that
+  xterm knows read as ASCII. `DECSC`/`DECRC` save and restore the charset
+  state with the cursor, in one slot per screen as xterm keeps it (#685) and
+  as the grid keeps the rest of a save (#819); `LS2`/`LS3` are not modelled.
 - vt100's tab stops are a hardcoded eight with no way to be told otherwise,
   so **the stop set is termlens's too**, and for the same reason: `HTS`,
   `TBC`, `CHT` and `CBT` reached `unhandled_escape`/`unhandled_csi` and were
