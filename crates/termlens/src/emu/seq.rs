@@ -2958,6 +2958,7 @@ impl SeqTracker {
                             if let Some((payload, placement)) = &mut completed {
                                 self.counts.record(payload);
                                 placement.moves &= !nothing;
+                                placement.shows &= !nothing;
                             }
                             let unanswered = KittyAsk::of(&keys, self.seq_printable())
                                 .filter(|ask| {
@@ -3034,6 +3035,7 @@ impl SeqTracker {
                 let mut completed = self.finish_building();
                 if let Some((_, placement)) = &mut completed {
                     placement.moves &= !nothing;
+                    placement.shows &= !nothing;
                 }
                 return kitty_completed(completed, unanswered);
             }
@@ -6085,10 +6087,11 @@ mod tests {
         assert_eq!(t.take_frame_printable(), 2);
     }
 
-    /// The running count `resize_and_wait` reads (#788) counts what the
-    /// frame count counts, a character once however many bytes it takes,
-    /// and only grows: a reset does not take it back, so two readings
-    /// always say whether anything was printed between them.
+    /// The running count that `resize_and_wait` and the waits for quiet go
+    /// by (#788, #988) counts what the frame count counts, a character once
+    /// however many bytes it takes, and only grows: a reset does not take it
+    /// back, so two readings always say whether anything was printed between
+    /// them.
     #[test]
     fn the_printed_count_counts_characters_and_only_grows() {
         // A cursor hide, an update begun, a position query, a title: none

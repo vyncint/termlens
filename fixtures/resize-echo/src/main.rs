@@ -20,6 +20,9 @@
 //! - `same`: write `press q to quit` again where it already is, and nothing
 //!   else, so the repaint leaves every cell as it was;
 //! - `clear-only`: clear the screen and draw nothing else;
+//! - `image-only`: show a kitty image where the cursor is, and leave the
+//!   cursor there, so that no cell changes;
+//! - `upload-only`: send the same image without showing it;
 //! - `in-two-parts`: draw the size, ask where the cursor is and read the
 //!   answer, then draw `q quits`: a repaint that is half done for one round
 //!   trip, and for no time that a slow machine could stretch (#1013).
@@ -51,6 +54,8 @@ enum OnResize {
     HideOnly,
     Same,
     ClearOnly,
+    ImageOnly,
+    UploadOnly,
     InTwoParts,
 }
 
@@ -85,6 +90,14 @@ fn on_resize(out: &mut impl Write, what: OnResize, cols: u16, rows: u16) -> io::
             out.flush()
         }
         OnResize::ClearOnly => execute!(out, Clear(ClearType::All)),
+        OnResize::ImageOnly => {
+            out.write_all(b"\x1b_Ga=T,f=24,s=1,v=1,C=1;AAAA\x1b\\")?;
+            out.flush()
+        }
+        OnResize::UploadOnly => {
+            out.write_all(b"\x1b_Ga=t,i=1,f=24,s=1,v=1;AAAA\x1b\\")?;
+            out.flush()
+        }
         OnResize::InTwoParts => {
             queue!(
                 out,
@@ -113,6 +126,8 @@ fn parse_args() -> io::Result<OnResize> {
             Some("hide-only") => OnResize::HideOnly,
             Some("same") => OnResize::Same,
             Some("clear-only") => OnResize::ClearOnly,
+            Some("image-only") => OnResize::ImageOnly,
+            Some("upload-only") => OnResize::UploadOnly,
             Some("in-two-parts") => OnResize::InTwoParts,
             other => {
                 return Err(io::Error::other(format!("unknown --on-resize {other:?}")));

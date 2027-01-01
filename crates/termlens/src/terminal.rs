@@ -77,6 +77,9 @@ const DRAWN: Duration = Duration::from_millis(50);
 /// terminal closing.
 const EXIT_CLOSES_THE_TERMINAL: bool = cfg!(windows);
 
+/// Why a wait for quiet timed out on the screen of a new terminal (#988).
+const NOTHING_DRAWN: &str = "the program has drawn nothing since it was started";
+
 /// How long a wait for quiet sleeps at most while nothing changes. An EOF
 /// wakes it, as all output does. An exit wakes nobody: where that is what
 /// closes the terminal it has to be looked for, as every other wait does
@@ -1866,11 +1869,14 @@ struct EmuState {
     /// seen reaped, of what has been applied, where nothing but the reads
     /// says so ([`Piece::emptied`]).
     emptied: Option<(Instant, Instant)>,
-    /// The emulator's [`printed`](Emulator::printed) count as of the last
+    /// The emulator's [`drawn`](Emulator::drawn) count as of the last
     /// `process` call that returned, kept here as `last_input_modes` is, so
     /// that it can be read without calling into an emulator that may since
     /// have panicked.
-    printed: u64,
+    drawn: u64,
+    /// The generation in which [`has_drawn`](EmuState::has_drawn) last found
+    /// the screen of a new terminal.
+    untouched_in: Option<u64>,
     /// How many bytes have come since the newest frame in `frames`
     /// completed, or `None` where the grid may have changed besides.
     since_frame: Option<usize>,
@@ -1941,11 +1947,12 @@ impl EmuState {
         } = responder;
         let emu_snapshot = emu.snapshot();
         let last_input_modes = emu.input_modes();
-        let printed = emu.printed();
+        let drawn = emu.drawn();
         Self {
             emu,
             last_input_modes,
-            printed,
+            drawn,
+            untouched_in: None,
             last_activity: Instant::now(),
             eof: false,
             utf8_pending: false,
@@ -2327,6 +2334,22 @@ impl EmuState {
     /// anything this decides.
     fn in_open_update(&self) -> bool {
         self.emu_panic.is_none() && self.emu.in_sync_update()
+    }
+
+    /// Whether the application has drawn anything since it was started
+    /// (#988): written a printable character or shown an image, whatever
+    /// became of it since, or coloured a cell or moved the cursor away from
+    /// the top left, as they are now. A title, a mode or a clear draws
+    /// nothing.
+    fn has_drawn(&mut self) -> bool {
+        if self.drawn > 0 {
+            return true;
+        }
+        if self.untouched_in != Some(self.generation) {
+            let untouched = self.snapshot().is_untouched();
+            self.untouched_in = untouched.then_some(self.generation);
+        }
+        self.untouched_in.is_none()
     }
 
     /// Whether the DEC 2026 update the application is inside may be one it
@@ -3408,6 +3431,7 @@ impl TerminalBuilder {
             shared,
             dropped,
             default_timeout: self.timeout,
+            last_input: None,
             exit_status: None,
             reaped_elsewhere: false,
             drained: false,
@@ -4234,9 +4258,9 @@ fn reader_loop(
                     let processed = state.emu.process(next);
                     // Kept per call rather than per read, so a panic
                     // later in this chunk keeps the modes up to the
-                    // last call that returned. The printed count too.
+                    // last call that returned. The count of what it drew too.
                     state.last_input_modes = state.emu.input_modes();
-                    state.printed = state.emu.printed();
+                    state.drawn = state.emu.drawn();
                     offset += processed.consumed;
                     state.since_frame = state
                         .since_frame
@@ -4404,7 +4428,7 @@ fn queue_replies(
 #[derive(Debug, Clone)]
 struct Resized {
     reads: u64,
-    printed: u64,
+    drawn: u64,
     /// The grid as the resize left it, the old frame at the new size: kept
     /// for `resize_and_wait`, which compares against it, and not by
     /// `resize`, which would only have paid to build it.
@@ -4415,9 +4439,9 @@ struct Resized {
 
 impl Resized {
     /// Whether the application has drawn on the grid since the resize, as
-    /// `state` and its current `screen` show: a printable character, an
-    /// identical repaint included, or a cell whose text or style is no
-    /// longer what the resize left, a clear included.
+    /// `state` and its current `screen` show: a printable character or an
+    /// image, an identical repaint included, or a cell whose text or style is
+    /// no longer what the resize left, a clear included.
     ///
     /// A read is not enough. Output that draws nothing — a cursor hidden, a
     /// mode set, a query, the start of a synchronized update — leaves the
@@ -4426,7 +4450,7 @@ impl Resized {
     /// hid its cursor before repainting, or asked where its cursor was,
     /// passed every time on the screen from before the resize (#788).
     fn drawn_since(&self, state: &EmuState, screen: &Screen) -> bool {
-        state.printed > self.printed
+        state.drawn > self.drawn
             || self
                 .left
                 .as_ref()
@@ -4485,6 +4509,9 @@ pub struct Terminal {
     /// ends its last read.
     dropped: Arc<AtomicBool>,
     default_timeout: Duration,
+    /// When input or a signal was sent last. Quiet counts from there, where
+    /// the last output is older (#988).
+    last_input: Option<Instant>,
     exit_status: Option<ExitStatus>,
     /// The child was reaped by someone other than termlens, with its status
     /// lost: the kernel, where SIGCHLD is ignored (#630). Its pid may name
@@ -5357,7 +5384,10 @@ impl Terminal {
         // Build the message (which takes the state lock for the screen)
         // strictly after the write attempt finishes, so no two locks are
         // ever held together.
-        match self.write_within_deadline(bytes) {
+        let written = self.write_within_deadline(bytes);
+        // Also where it failed: part of it may have arrived.
+        self.last_input = Some(Instant::now());
+        match written {
             Ok(()) => Ok(()),
             Err(reason) => Err(Error::Write {
                 what: format!("{what} to `{}` ({reason})", self.command_desc).into(),
@@ -6257,8 +6287,25 @@ impl Terminal {
     /// inside an escape sequence or a UTF-8 character it never finishes,
     /// and the error names that too, with the sequence's first bytes.
     ///
-    /// This is a heuristic: "no output for N ms" is evidence, not proof,
-    /// that the application finished rendering. Prefer
+    /// # What the quiet time counts from
+    ///
+    /// The last output or the last input, whichever came later. An input is
+    /// a key, a text, a paste, the mouse, the focus, a signal or a resize, so
+    /// the screen from before a key is not taken for the answer to it. Quiet
+    /// from before the call counts: on a terminal left alone for longer than
+    /// `quiet`, the wait returns at once.
+    ///
+    /// And it does not begin before the program has drawn something: a
+    /// character, a colour, an image, or the cursor moved from the top left.
+    /// So a program that is slow to start is waited for, and not taken for
+    /// one with a blank screen. One that has ended without drawing is not
+    /// waited for.
+    ///
+    /// # A heuristic
+    ///
+    /// "No output for N ms" is evidence, not proof, that the application
+    /// finished rendering. One that needs longer than `quiet` to answer a
+    /// key still gives the screen from before it. Prefer
     /// [`wait_until`](Self::wait_until) on visible content where possible,
     /// or [`wait_frame`](Self::wait_frame) where the application emits
     /// DEC 2026 synchronized updates. `docs/DESIGN.md` §2 discusses the
@@ -6267,8 +6314,9 @@ impl Terminal {
     /// # Errors
     ///
     /// [`Error::Timeout`] when the overall deadline (builder `timeout`)
-    /// expires first — e.g. when `quiet` exceeds the timeout, or the child
-    /// keeps chattering.
+    /// expires first — e.g. when `quiet` exceeds the timeout, the child
+    /// keeps chattering, or it has drawn nothing since it was started, which
+    /// the message says.
     #[track_caller]
     pub fn wait_idle(&mut self, quiet: Duration) -> Result<Screen> {
         placed(
@@ -6317,14 +6365,16 @@ impl Terminal {
             if guard.eof {
                 return Ok(guard.snapshot());
             }
-            let elapsed = guard.last_activity.elapsed();
+            let elapsed = self.quiet_since(guard.last_activity).elapsed();
             // Bytes the reader holds, kept out while this wait or anything
-            // else held the lock, arrived: not silence (#893).
+            // else held the lock, arrived: not silence (#893). Asked last,
+            // whether anything was drawn can take a look at the whole grid.
             if elapsed >= quiet
                 && !self.shared.input_held()
                 && !guard.emu.mid_sequence()
                 && !guard.utf8_pending
                 && !guard.emu.in_sync_update()
+                && (guard.has_drawn() || self.program_ended())
             {
                 return Ok(guard.snapshot());
             }
@@ -6343,6 +6393,7 @@ impl Terminal {
                 } else {
                     None
                 };
+                let undrawn = !guard.has_drawn();
                 let screen = guard.snapshot();
                 let query = guard.query_note();
                 drop(guard);
@@ -6359,6 +6410,8 @@ impl Terminal {
                          long, but it stopped inside {unfinished}, and the terminal is \
                          still waiting for the rest of it{note}"
                     )
+                } else if undrawn {
+                    format!("{quiet:?} of output silence — {NOTHING_DRAWN}{note}")
                 } else {
                     format!("{quiet:?} of output silence{note}")
                 };
@@ -6414,6 +6467,12 @@ impl Terminal {
     /// Assert on the returned `Screen` rather than on a later
     /// [`screen`](Self::screen): the live grid may already have moved on,
     /// and the returned one is the instant that was seen to hold still.
+    /// The 100ms count from the last change or the last input, whichever
+    /// came later, and not before the program has drawn something
+    /// ([`wait_stable`](Self::wait_stable) says more). So with a predicate
+    /// that the screen from before a key satisfies too, the answer to the
+    /// key is still waited for, if it comes within that time.
+    ///
     /// The settle is a heuristic — stillness is evidence a render
     /// finished, not proof — so an application that emits DEC 2026
     /// synchronized updates should prefer [`wait_frame`](Self::wait_frame),
@@ -6487,13 +6546,30 @@ impl Terminal {
     /// the bell, rewrites a cell with the glyph already in it, or answers
     /// a query produces output that changes nothing, and `wait_idle` never
     /// sees silence through it; this does not care, because the grid is
-    /// what a snapshot asserts on. Stillness before the call counts — a
-    /// grid that has been quiet longer than `quiet` returns at once — and
-    /// the screen returned is the newest observation of that picture, so
-    /// its counters ([`Screen::bells`], [`Screen::repaints`]) are current.
+    /// what a snapshot asserts on. The screen returned is the newest
+    /// observation of that picture, so its counters ([`Screen::bells`],
+    /// [`Screen::repaints`]) are current.
+    ///
+    /// # What the quiet time counts from
+    ///
+    /// The last change or the last input, whichever came later. An input is
+    /// a key, a text, a paste, the mouse, the focus, a signal or a resize, so
+    /// the screen from before a key is not taken for the answer to it. Quiet
+    /// from before the call counts: on a screen that has held still for
+    /// longer than `quiet`, the wait returns at once.
+    ///
+    /// And it does not begin before the program has drawn something: a
+    /// character, a colour, an image, or the cursor moved from the top left.
+    /// So a program that is slow to start is waited for, and not taken for
+    /// one with a blank screen. One that has ended without drawing is not
+    /// waited for.
+    ///
+    /// # A heuristic
     ///
     /// The same honest caveat as `wait_idle`: a picture that stopped
     /// changing is evidence the application finished rendering, not proof.
+    /// One that needs longer than `quiet` to answer a key still gives the
+    /// screen from before it.
     /// Prefer [`wait_until`](Self::wait_until) on visible content where
     /// possible, [`wait_frame`](Self::wait_frame) where the application
     /// emits DEC 2026 synchronized updates, and
@@ -6525,9 +6601,10 @@ impl Terminal {
     /// # Errors
     ///
     /// [`Error::Timeout`] when the deadline (builder `timeout`) expires
-    /// first — the picture kept changing, `quiet` exceeds the timeout, or
-    /// the application is inside an unfinished synchronized update, escape
-    /// sequence or UTF-8 character, which the message names.
+    /// first — the picture kept changing, `quiet` exceeds the timeout, or,
+    /// as the message then says, the program has drawn nothing since it was
+    /// started, or the application is inside an unfinished synchronized
+    /// update, escape sequence or UTF-8 character.
     /// [`Error::Emulator`] if the emulation failed.
     #[track_caller]
     pub fn wait_stable(&mut self, quiet: Duration) -> Result<Screen> {
@@ -6669,7 +6746,7 @@ impl Terminal {
                         owed.clear();
                         repainted = None;
                         moved_since = None;
-                        looked = Some((shown, guard.last_activity));
+                        looked = Some((shown, self.quiet_since(guard.last_activity)));
                         seen_generation = guard.generation;
                         unwatched = true;
                     }
@@ -6701,6 +6778,7 @@ impl Terminal {
             // look can settle on both.
             let still = left == Some(Duration::ZERO) && guard.generation == seen_generation;
             let settled = still
+                && (guard.has_drawn() || self.program_ended())
                 && if guard.in_open_update() {
                     let frames = guard.frames_seen;
                     let strayed = guard.watch.as_ref().and_then(|watch| watch.strayed);
@@ -6731,6 +6809,7 @@ impl Terminal {
                 } else {
                     None
                 };
+                let undrawn = !guard.has_drawn();
                 // The half-painted frame only where the message says so.
                 let shown = guard.on_display().filter(|_| !stuck_mid_frame);
                 let screen = shown.unwrap_or_else(|| guard.snapshot());
@@ -6750,6 +6829,8 @@ impl Terminal {
                          long, but the output is inside {unfinished}, and the terminal is \
                          still waiting for the rest of it{note}"
                     )
+                } else if undrawn {
+                    format!("the screen to hold still for {quiet:?} — {NOTHING_DRAWN}{note}")
                 } else {
                     format!("the screen to hold still for {quiet:?}{note}")
                 };
@@ -6872,7 +6953,33 @@ impl Terminal {
         let pid = libc::pid_t::try_from(pid)
             .map_err(|_| Error::input(format!("pid {pid} exceeds the platform's pid range")))?;
         // Our own un-reaped child, guarded above.
-        send_signal(pid, signal.raw()).map_err(Error::Io)
+        send_signal(pid, signal.raw()).map_err(Error::Io)?;
+        self.last_input = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Whether the program has ended, whoever else has its terminal open. It
+    /// is not reaped here: its status is [`wait_exit`](Self::wait_exit)'s to
+    /// report.
+    fn program_ended(&self) -> bool {
+        if self.exit_status.is_some() || self.reaped_elsewhere {
+            return true;
+        }
+        // Elsewhere the exit watch of each wait fills in the status.
+        #[cfg(unix)]
+        if let Some(pid) = self.child.process_id() {
+            return child_state(pid) != ChildState::Running;
+        }
+        false
+    }
+
+    /// Since when the terminal has been left alone: the last output, or the
+    /// last input where that is later. Quiet from before an input is no
+    /// answer to it (#988). A resize counts as output: see
+    /// [`EmuState::touch`].
+    fn quiet_since(&self, last_output: Instant) -> Instant {
+        self.last_input
+            .map_or(last_output, |input| input.max(last_output))
     }
 
     /// Block until the child exits, then return its status. Idempotent:
@@ -7163,8 +7270,8 @@ impl Terminal {
         // hold for `wait_frame`: a frame drawn at the old size cannot be the
         // repaint that answers this resize, so it stops being offered.
         //
-        // The read and printed counts, and the grid as the resize left it,
-        // are taken under the same lock for the same reason:
+        // The counts of what was read and drawn, and the grid as the resize
+        // left it, are taken under the same lock for the same reason:
         // `resize_and_wait` asks its predicate only once the application has
         // drawn past them, and no read can be processed between the resize
         // and the counts.
@@ -7215,7 +7322,7 @@ impl Terminal {
                 state.frames_seen,
                 Resized {
                     reads: state.reads,
-                    printed: state.printed,
+                    drawn: state.drawn,
                     left,
                     cols,
                     rows,
@@ -7247,12 +7354,12 @@ impl Terminal {
     /// `wait_until(|s| s.contains("ready"))` returns at once on a screen
     /// still reading `size 80x24 ready`. Here the predicate is not asked
     /// about that screen at all. It is asked only once the application has
-    /// drawn on the grid since the resize: written a printable character, a
-    /// repaint of exactly what was there included, or changed a cell's text
-    /// or style, a clear included. Output that draws nothing — a cursor
-    /// hidden, a mode set, a query, the start of a synchronized update —
-    /// leaves the old frame on the grid, and does not count, so it cannot
-    /// answer the wait with that frame:
+    /// drawn on the grid since the resize: written a printable character or
+    /// shown an image, a repaint of exactly what was there included, or
+    /// changed a cell's text or style, a clear included. Output that draws
+    /// nothing — a cursor hidden, a mode set, a query, the start of a
+    /// synchronized update — leaves the old frame on the grid, and does not
+    /// count, so it cannot answer the wait with that frame:
     ///
     /// ```
     /// # fn main() -> termlens::Result<()> {
@@ -7347,7 +7454,7 @@ impl Terminal {
         predicate: impl FnMut(&Screen) -> bool,
         timeout: Duration,
     ) -> Result<Screen> {
-        let resized = self.resize_counted(cols, rows, true)?;
+        let resized = self.resize_counted(cols, rows, true, timeout)?;
         placed(
             self.wait_screen_deadline(predicate, timeout, resized, "resize_and_wait"),
             Location::caller(),
@@ -8249,7 +8356,7 @@ mod tests {
         fn bells(&self) -> (u64, u64) {
             (0, 0)
         }
-        fn printed(&self) -> u64 {
+        fn drawn(&self) -> u64 {
             0
         }
         fn input_modes(&self) -> InputModes {
@@ -8349,9 +8456,9 @@ mod tests {
             self.called();
             self.inner.bells()
         }
-        fn printed(&self) -> u64 {
+        fn drawn(&self) -> u64 {
             self.called();
-            self.inner.printed()
+            self.inner.drawn()
         }
         fn input_modes(&self) -> InputModes {
             self.called();
@@ -8644,8 +8751,8 @@ mod tests {
         fn bells(&self) -> (u64, u64) {
             self.inner.bells()
         }
-        fn printed(&self) -> u64 {
-            self.inner.printed()
+        fn drawn(&self) -> u64 {
+            self.inner.drawn()
         }
         fn input_modes(&self) -> InputModes {
             self.inner.input_modes()

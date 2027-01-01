@@ -78,6 +78,21 @@ reads that marker.
   | the line number cut out of the text of `Error::Parse(text)` | `Error::Parse { line, .. }`, an `Option<usize>` |
   | a test that builds such a variant itself | not possible outside of termlens; call something that fails that way |
 
+- **Breaking:** the quiet time of `wait_idle`, `wait_stable`, `snapshot_after`
+  and `assert_screen_snapshot!` counts from the last output or the last input,
+  whichever came later, and it does not begin before the program has drawn
+  something. On a screen at rest the four returned at once after a key, with
+  the picture from before it. So a test could record that picture as the
+  answer to the key, and pass for good. And a program that took longer than
+  the quiet time to its first text was recorded as a blank screen. A timeout
+  now says so where the program has drawn nothing since it was started.
+  (#988)
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `t.send(key)?; t.wait_stable(q)?;` could return at once, with the screen from before the key | takes `q` at least, and returns the screen with the answer if that begins within `q`. A snapshot that was recorded too early fails: look at the difference, and accept the new one |
+  | `t.wait_idle(q)?;` as a pause before the first input to a program that draws nothing, such as `cat` | times out. Send at once: the terminal keeps the input until the program reads it |
+
 - A saved screen in JSON is refused over a key that termlens does not know in
   a cell or a style. The message names the key and says that a newer termlens
   may have written the file, and so does the one for an unknown token in the
@@ -156,6 +171,9 @@ reads that marker.
   and builder defaults in `STABILITY.md`, `unsupported()` with `ratatui`
   0.30, trailing spaces in `contains`, `HPR`/`VPR`/`DECALN` in
   `LIMITATIONS.md`, and the `ratatui` 0.29 workaround). (#998)
+- `resize_and_wait` takes an image for the answer to a resize. It timed out
+  on a program that draws its new layout as one sixel or kitty image, without
+  a character. (#988)
 - A panic over a wrong argument names the line that made the call, not a
   line inside termlens: `send` and `send_after` with a key that has no
   encoding, `Screen::row_text` with a row off the screen, `rect_text` and

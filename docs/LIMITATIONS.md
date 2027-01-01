@@ -240,6 +240,13 @@ fresh random token for each run.
   synchronized updates, and only the last 8 completed frames are retained;
   everything else waits with `wait_until`, under the three rules in
   [DESIGN.md](DESIGN.md) §2.
+- **A wait for a screen at rest does not know that an answer is still to
+  come.** `wait_idle`, `wait_stable`, `snapshot_after` and
+  `assert_screen_snapshot!` count their quiet time from the last output or
+  the last input (#988). An application that takes longer than that to
+  *begin* its answer to a key gives the screen from before it. Name what the
+  key changes, in the predicate of `snapshot_after` or in the macro's
+  `after =`.
 - **`wait_stable` judges by what the application leaves on display**, and
   so do `snapshot_after` and `assert_screen_snapshot!`. While one waits, the
   reader compares the picture with the one the wait last looked at whenever

@@ -226,12 +226,13 @@ pub(crate) trait Emulator: Send {
     /// (`ESC g`), so far: the counts a snapshot carries, without one.
     fn bells(&self) -> (u64, u64);
 
-    /// How many printable characters the stream has written to the grid,
-    /// ever: never reset, so two readings tell whether anything was drawn
-    /// between them. Escape sequences and controls are not counted, so a
-    /// cursor hidden or a mode set draws nothing, and a repaint of exactly
-    /// what was there already does count (#788).
-    fn printed(&self) -> u64;
+    /// How many printable characters the stream has written to the grid and
+    /// how many images it has shown there, ever: never reset, so two readings
+    /// tell whether anything was drawn between them. Other sequences and the
+    /// controls are not counted, so a cursor hidden or a mode set draws
+    /// nothing, and a repaint of exactly what was there already does count
+    /// (#788).
+    fn drawn(&self) -> u64;
 
     /// The input-affecting modes the application has currently set.
     fn input_modes(&self) -> InputModes;

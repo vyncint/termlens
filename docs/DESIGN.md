@@ -587,9 +587,10 @@ is.
 - `wait_idle(quiet)` — resolves when **no bytes for `quiet`** AND the
   stream does not end mid-escape-sequence (or mid-UTF-8-character) AND no
   synchronized update is open (a begun-but-unfinished DEC 2026 repaint is
-  by definition mid-update), and returns the screen as it then is. The sequence conditions come from a minimal
-  tracker (`emu/seq.rs`) — not a VT parser, just enough state to answer
-  "did the stream stop inside an update?". EOF counts as idle. An
+  by definition mid-update), and returns the screen as it then is. What the
+  quiet time counts from is below. The sequence conditions come from a
+  minimal tracker (`emu/seq.rs`) — not a VT parser, just enough state to
+  answer "did the stream stop inside an update?". EOF counts as idle. An
   application that opens an update and never closes it therefore times out
   here, and the message says exactly that instead of "waiting for 100ms of
   output silence", which reads as nonsense against a quiet terminal. A
@@ -604,9 +605,9 @@ is.
   held still. What resets the clock is the difference:
   bytes for `wait_idle`, changes here. A bell, a cell rewritten with the
   glyph already in it, a query answered — output that changes nothing —
-  keeps `wait_idle` from ever seeing silence and is invisible here.
-  Stillness before the call counts (bytes are the only thing that can
-  change the grid, so the last byte bounds the last change), EOF counts as
+  keeps `wait_idle` from ever seeing silence and is invisible here. (Bytes
+  are the only thing that can change the grid, so the last byte before a
+  look bounds the last change.) EOF counts as
   still, the screen returned is the newest observation of the picture so
   its counters are current, and the heuristic caveat is the same. A
   snapshot holds the lock the reader needs, so output can wait unread
@@ -695,6 +696,24 @@ is.
   fixed 100ms window, returning the settled screen: the three rules below as
   one call, for the common case of "wait for the app to show X, then snapshot
   the whole screen". Both halves run under the deadline, each on its own.
+- **What the quiet time of these three counts from**: the last change (for
+  `wait_idle` the last byte) or the last input, whichever came later. Quiet
+  from before the call counts, so a screen that has held still for long is
+  taken at once. Quiet from before an input does not (#988): the three
+  returned at once after a key on a screen at rest, with the picture from
+  before it, and a snapshot of that was accepted once and then passed for
+  good. An input is whatever a test sends: a key, text, a paste, the mouse,
+  the focus, a signal. A resize starts the clock again too.
+- **And it does not begin before the program has drawn something** (#988).
+  The screen of a new terminal holds still as well, so a program that took
+  longer than `quiet` to its first text was recorded blank. Drawn means what
+  can be seen: a character printed or an image shown at any time, a coloured
+  cell, or the cursor away from the top left. A title, a mode or a clear is
+  nothing drawn. Once the program has ended the wait does not ask, and EOF
+  ends it as before. A timeout says "the program has drawn nothing since it
+  was started". Of the 38 places in 21 public projects that settle
+  (2026-12-22), none depended on ending before the first drawing, and two
+  asserted on a screen from before an input.
 - `wait_exit()` — polls `try_wait` on a capped backoff ladder (1→20ms),
   then waits until the screen shows all that the child wrote. EOF says so,
   right after the exit where nothing else has the PTY open. A descendant
@@ -903,9 +922,9 @@ is still the current truth.
 
 `resize_and_wait(cols, rows, pred)` is the resize and the wait in one call,
 for any application: its predicate is asked only once the application has
-drawn on the grid after the resize — written a printable character, a
-repaint of exactly what was there included, or changed a cell's text or
-style, a clear included — so on Linux and macOS the stale frame cannot
+drawn on the grid after the resize — written a printable character or shown
+an image, a repaint of exactly what was there included, or changed a cell's
+text or style, a clear included — so on Linux and macOS the stale frame cannot
 satisfy it. A read is not enough. Output that draws nothing, a cursor hidden,
 a mode set, a query, the start of a synchronized update, leaves the stale
 frame on the grid: asked after any read, the predicate passed on that frame
