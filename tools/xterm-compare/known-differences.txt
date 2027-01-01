@@ -256,16 +256,6 @@ with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
 why: Between a wide character and a narrow one, xterm prints the first character
   of its last text once more, since it has not yet forgotten that.
 
-[the-first-request-for-utf-8]
-size: 20x6
-stream: \033(0\033%%Gq
-parts: text history
-needs: \033%%G \033(0|\033(A|\033)0|\033)A <letter>
-with: \016 <letter> <move> <edit>
-shows: row * reads "*" in xterm, "*" in termlens* | the history prints as *
-why: In a terminal that reads UTF-8 already this asks for nothing. xterm goes
-  back to ASCII the first time it is asked, and not the second.
-
 [a-soft-reset-leaves-dim-on]
 size: 20x6
 stream: \033[2m\033[!pa
