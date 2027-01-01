@@ -715,6 +715,34 @@ fn drop_stops_a_hangup_ignoring_job_of_a_job_control_shell() -> termlens::Result
     Ok(())
 }
 
+/// The same where the kernel does not say which session or group a process is
+/// in, as the filter of a sandbox can have it: the files under `/proc` say it
+/// too (#1008).
+#[cfg(target_os = "linux")]
+#[test]
+fn drop_stops_a_job_where_the_kernel_does_not_say_whose_it_is() -> termlens::Result<()> {
+    for (call, number) in [("getsid", libc::SYS_getsid), ("getpgid", libc::SYS_getpgid)] {
+        let dir = helper_dir(&format!("session-no-{call}"))?;
+        std::fs::write(dir.join("job.sh"), HUP_PROOF_JOB)?;
+        let mut t = sh_in(&dir, "set -m; sh job.sh & read _")?;
+        let helper = Helper::armed(&mut t, &dir)?;
+        let refused = std::thread::spawn(move || {
+            let refused = common::refuse(number, libc::EPERM);
+            drop(t);
+            refused
+        });
+        if !refused.join().expect("the drop does not panic") {
+            return Ok(()); // no filter allowed here, so nothing to see
+        }
+        assert!(
+            helper.gone(),
+            "job {} outlived a drop that may not call {call}",
+            helper.pid
+        );
+    }
+    Ok(())
+}
+
 /// The same with an interactive `bash`, the shell a suite most often
 /// drives with job control: the job is typed at its prompt (#835).
 #[cfg(unix)]
@@ -760,18 +788,19 @@ fn drop_stops_a_hangup_ignoring_job_an_interactive_shell_started() -> termlens::
 const SAVES_ON_HUP: &str = "trap 'trap \"\" HUP; sleep 0.02; echo state > saved; exit 0' HUP; \
      echo up; while :; do sleep 5 & wait; done\n";
 
-/// Whether the program saves its state after `hang_up`: once in 25 tries,
+/// Whether `program` saves its state after `hang_up`: once in 25 tries,
 /// since on a machine too busy to run it the handler can need more than the
 /// 200 ms a drop gives it. Five in a row did on a macOS runner; so many
 /// outlast the tests beside this one.
 #[cfg(unix)]
 fn saves_on(
     dir: &std::path::Path,
+    program: &str,
     start: &str,
     hang_up: impl Fn(Terminal) -> termlens::Result<()>,
 ) -> termlens::Result<bool> {
     let saved = dir.join("saved");
-    std::fs::write(dir.join("app.sh"), SAVES_ON_HUP)?;
+    std::fs::write(dir.join("app.sh"), program)?;
     for _ in 0..25 {
         let mut t = sh_in(dir, start)?;
         t.wait_until(|s| s.contains("up"))?;
@@ -806,7 +835,7 @@ fn drop_lets_a_hangup_handler_finish_however_the_program_was_started() -> termle
         "set -m; sh app.sh; true",
     ] {
         assert!(
-            saves_on(&dir, start, |t| {
+            saves_on(&dir, SAVES_ON_HUP, start, |t| {
                 drop(t);
                 Ok(())
             })?,
@@ -824,7 +853,7 @@ fn drop_lets_a_hangup_handler_finish_however_the_program_was_started() -> termle
 #[test]
 fn drop_lets_a_hangup_handler_finish_after_the_shell_died() -> termlens::Result<()> {
     let dir = helper_dir("hup-handler-orphan")?;
-    let saved = saves_on(&dir, "sh app.sh; true", |mut t| {
+    let saved = saves_on(&dir, SAVES_ON_HUP, "sh app.sh; true", |mut t| {
         let pid = t.pid().expect("a pid");
         t.signal(Signal::Hup)?;
         let deadline = Instant::now() + GROUP_DEADLINE;
@@ -836,6 +865,146 @@ fn drop_lets_a_hangup_handler_finish_after_the_shell_died() -> termlens::Result<
         Ok(())
     })?;
     assert!(saved, "the program was killed in its hang-up handler");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// How a program that is alone in its session waits for the hang-up. On Linux
+/// by reading, so that it has no process beside it: the end of one made the
+/// drop look at the session again. Elsewhere `sh` can be a bash 3.2, which
+/// runs no trap before the `read` is over.
+#[cfg(unix)]
+const WAITS_ALONE: &str = if cfg!(target_os = "linux") {
+    "read _"
+} else {
+    "while :; do sleep 5 & wait; done"
+};
+
+/// The same when the handler leaves the saving to a helper and the program
+/// exits at once (#1009). The drop looked for the members of the session
+/// before the hang-up only. A program that was alone then was taken to be
+/// still alone as it went, and the helper was killed within a millisecond.
+#[cfg(unix)]
+#[test]
+fn drop_lets_a_helper_the_hangup_handler_started_finish() -> termlens::Result<()> {
+    let dir = helper_dir("hup-helper")?;
+    let program = format!(
+        "trap 'trap \"\" HUP; (sleep 0.02; echo state > saved) & exit 0' HUP; \
+         echo up; {WAITS_ALONE}\n"
+    );
+    let saved = saves_on(&dir, &program, "exec sh app.sh", |t| {
+        drop(t);
+        Ok(())
+    })?;
+    assert!(saved, "the helper was killed before it had saved");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The reverse: helpers that the handler starts in process groups of their
+/// own, and that ignore the hang-up, were never found, and ran on (#1009).
+#[cfg(target_os = "linux")]
+#[test]
+fn drop_stops_a_job_the_hangup_handler_started() -> termlens::Result<()> {
+    let dir = helper_dir("hup-job")?;
+    std::fs::write(
+        dir.join("job.sh"),
+        "echo \"helper:$$;\" > new; mv new pid; exec sleep 120\n",
+    )?;
+    // Once in 25 tries, as in `saves_on`: a handler that the machine has no
+    // time for is killed before it has started anything.
+    for _ in 0..25 {
+        let mut t = sh_in(
+            &dir,
+            "set -m; trap 'trap \"\" HUP; sh job.sh & exit 0' HUP; echo up; read _",
+        )?;
+        t.wait_until(|s| s.contains("up"))?;
+        drop(t);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if let Ok(pid) = std::fs::read_to_string(dir.join("pid")) {
+                let helper = Helper {
+                    pid: helper_pid(&pid).expect("the job wrote its pid").to_owned(),
+                    dir,
+                };
+                assert!(
+                    helper.gone(),
+                    "job {}, started by the handler, outlived the drop",
+                    helper.pid
+                );
+                return Ok(());
+            }
+            std::thread::yield_now();
+        }
+    }
+    panic!("the handler never started its job");
+}
+
+/// Set where this binary is itself the program in a terminal: the file that
+/// it locks.
+#[cfg(target_os = "linux")]
+const MOVES_ON: &str = "TERMLENS_TEST_MOVES_ON";
+
+/// No test, but the program of the one below. Its helper ignores the hang-up,
+/// and forks and exits again and again, for a minute at most: so it is a new
+/// process each time, in the same group. All of them hold the lock.
+#[cfg(target_os = "linux")]
+#[test]
+fn moves_on_by_fork() {
+    let Some(path) = std::env::var_os(MOVES_ON) else {
+        return;
+    };
+    let file = std::fs::File::create(path).expect("the file to lock");
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+    // SAFETY: after the `fork` in this process, which has other threads, the
+    // child calls nothing but signal, time, usleep, fork and _exit, none of
+    // which can wait for a lock that one of those held.
+    #[allow(unsafe_code)]
+    unsafe {
+        assert_eq!(libc::flock(fd, libc::LOCK_EX), 0);
+        if libc::fork() == 0 {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            let end = libc::time(std::ptr::null_mut()) + 60;
+            while libc::time(std::ptr::null_mut()) < end {
+                libc::usleep(100);
+                if libc::fork() != 0 {
+                    libc::_exit(0);
+                }
+            }
+            libc::_exit(0);
+        }
+    }
+    println!("up");
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// A look at the session can miss a helper that moves on by `fork`: it is gone
+/// when it is asked about, and its successor was not listed yet. The group is
+/// killed even if nobody was found in it, and the kernel misses nobody (#1008).
+#[cfg(target_os = "linux")]
+#[test]
+fn drop_stops_a_helper_that_moves_on_by_fork() -> termlens::Result<()> {
+    let dir = helper_dir("moves-on")?;
+    let lock = dir.join("lock");
+    for _ in 0..5 {
+        let mut t = Terminal::builder()
+            .timeout(Duration::from_secs(10))
+            .env(MOVES_ON, &lock)
+            .args(["--exact", "moves_on_by_fork", "--nocapture"])
+            .spawn(std::env::current_exe()?)?;
+        t.wait_until(|s| s.contains("up"))?;
+        drop(t);
+        let file = std::fs::File::open(&lock)?;
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let deadline = Instant::now() + GROUP_DEADLINE;
+        // SAFETY: `file` is open for the whole loop, and flock touches no
+        // memory.
+        #[allow(unsafe_code)]
+        while unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            assert!(Instant::now() < deadline, "the helper outlived the drop");
+            std::thread::yield_now();
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

@@ -10,7 +10,7 @@ issues in escape-sequence handling) are treated as security issues.
 
 What the project does continuously, enforced by required CI on every change:
 
-- **`unsafe` is confined to sixteen audited blocks, all Unix-only.** Each
+- **`unsafe` is confined to seventeen audited blocks, all Unix-only.** Each
   one calls the C library, sits under its own `SAFETY` comment and carries
   its own `#[allow(unsafe_code)]`. None touches memory the child can
   influence.
@@ -36,7 +36,7 @@ What the project does continuously, enforced by required CI on every change:
   8. `opendir(3)`, `readdir(3)` and `fcntl(2)` do it where the kernel has no
      such call.
 
-  Seven ask or end a terminal (`src/terminal.rs`):
+  Eight ask or end a terminal (`src/terminal.rs`):
   1. `BorrowedFd::borrow_raw` borrows the PTY master's descriptor, which std
      then duplicates, close-on-exec, for the reader and the writer thread.
   2. `tcgetattr(3)` and `tcsetattr(3)`, on Linux and macOS, add `IUTF8` to a
@@ -48,13 +48,16 @@ What the project does continuously, enforced by required CI on every change:
   4. `waitid(2)` with `WNOWAIT` asks whether a child has exited, or has
      already been reaped (#630), without reaping it.
   5. `kill(2)` sits behind `Terminal::signal` and `Drop`'s teardown, which
-     signals the child and the process group it leads, and only while the
-     child is unreaped (#714), or just after the kernel reaped it during the
-     stop, while a member of the group still holds the group's id (#774). On
-     Linux, `Drop` also signals other process groups it finds in the child's
-     session (#835).
-  6. `fcntl(2)` sets the master descriptor non-blocking, and
-  7. `tcflush(2)` flushes unread slave input, so that the teardown cannot be
+     signals the child, the process group it leads (#714) and, on Linux, the
+     other groups of its session (#835). It does so only while their numbers
+     cannot be another program's: while the child is unreaped, or after that
+     while something that the terminal left behind still holds its number
+     (#774).
+  6. `getsid(2)` and `getpgid(2)` tell `Drop` on Linux which session and
+     group a process is in, for the numbers that `kill(2)` takes. So it finds
+     the terminal's own processes and no others (#1009).
+  7. `fcntl(2)` sets the master descriptor non-blocking, and
+  8. `tcflush(2)` flushes unread slave input, so that the teardown cannot be
      held up (#628).
 
   One is in the `termlens` command: `pthread_sigmask(2)` holds back the

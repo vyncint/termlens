@@ -54,6 +54,13 @@ reads that marker.
   to `fork`, which copies the memory tables of the test process. It now lets
   the C library do the whole start, with `posix_spawn`. macOS, musl and older
   systems still `fork`. (#1003)
+- A terminal ends faster too. `wait_exit` returns 0.1 to 0.2 ms after the
+  program's end, where that could take 20 ms, because the thread that reads
+  the output notices the end first and now wakes the wait. Windows, macOS,
+  musl and a glibc before 2.34 keep the old intervals. On Linux, dropping a
+  `Terminal` whose program still waits for input takes 1.6 ms instead of 6, in
+  a debug build on a machine with 570 processes. 300 terminals on 12 threads
+  take 1.3 s instead of 3.9 with this and the faster start. (#1008)
 
 ### Added
 
@@ -111,6 +118,18 @@ reads that marker.
 - In a test process that ignores `SIGCHLD`, a program that cannot be executed
   is an error of `spawn` on Linux with glibc 2.34 or newer. It looked like a
   program that had started and died. (#1003)
+- On Linux, a helper that a program's `SIGHUP` handler starts to save the state
+  has the same 200 ms at the drop of the `Terminal` as the handler itself. If
+  the program had no other process, the helper was killed at once, and the
+  state was lost. And helpers that the handler starts in process groups of
+  their own are stopped now, where they ran on. (#1009)
+- On Linux, dropping a `Terminal` no longer signals a program that has nothing
+  to do with it. That could happen in two cases. One is a sandbox with process
+  numbers of its own that shows the `/proc` of the system outside. The other is
+  a test process that ignores `SIGCHLD`, once the number of the program that
+  had just ended belonged to another. For that reason a helper that the program
+  starts only as it is hung up is left alone in such a test process. (#1009,
+  #1008)
 
 ## [0.11.16] - 2026-12-23
 

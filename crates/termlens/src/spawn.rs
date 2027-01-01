@@ -87,6 +87,16 @@ pub(crate) fn spawn_child(
         .map_err(|error| error.to_string())
 }
 
+/// Whether a start leaves this process alone, and copies nothing of it with a
+/// `fork`. Not so on macOS, with musl, and with a glibc before 2.34.
+#[cfg(unix)]
+pub(crate) fn starts_without_fork() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    return without_fork::usable().is_some();
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    false
+}
+
 /// Whether this process's children are reaped by the kernel the moment they
 /// exit, so that no wait of ours can ever see their status.
 #[cfg(unix)]
@@ -685,7 +695,7 @@ mod without_fork {
 
     /// The two steps that came to glibc later than what Rust itself asks for
     /// (2.17).
-    struct Newer {
+    pub(super) struct Newer {
         /// `posix_spawn_file_actions_addchdir_np`, since 2.29.
         chdir: Chdir,
         /// `posix_spawn_file_actions_addclosefrom_np`, since 2.34.
@@ -696,12 +706,18 @@ mod without_fork {
     /// to be used. glibc returns once the exec has been carried out or has
     /// failed, so an error means that nothing runs.
     pub(super) fn spawn(start: &Start, tty: &Path) -> Option<io::Result<Spawned>> {
-        static NEWER: OnceLock<Option<Newer>> = OnceLock::new();
-        let newer = NEWER
-            .get_or_init(|| newer().filter(|newer| fails_as_it_should(Path::new(TRIAL), newer)))
-            .as_ref()?;
+        let newer = usable()?;
         let tty = CString::new(tty.as_os_str().as_bytes()).ok()?;
         Some(posix_spawn(start, &tty, newer))
+    }
+
+    /// What this way needs, where it can be used. Found out once in a
+    /// process.
+    pub(super) fn usable() -> Option<&'static Newer> {
+        static NEWER: OnceLock<Option<Newer>> = OnceLock::new();
+        NEWER
+            .get_or_init(|| newer().filter(|newer| fails_as_it_should(Path::new(TRIAL), newer)))
+            .as_ref()
     }
 
     /// Looked up at run time, because a binary that names the two does not

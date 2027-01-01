@@ -170,8 +170,53 @@ fn the_cases() -> termlens::Result<()> {
         "helper {} outlived the drop of a child the kernel reaped during it",
         helper.0
     );
+
+    // The same with a job in a process group of its own, where the drop finds
+    // those (#835): the child is gone, its group is empty, and the job is what
+    // keeps the session's id.
+    if cfg!(target_os = "linux") {
+        let job = "sh -c 'trap \"\" HUP; echo \"helper:$$;\"; exec sleep 30'";
+        let mut t = sh(&format!("set -m; {job} & read _"))?;
+        t.wait_until(|s| helper_pid(&s.text()).is_some())?;
+        let helper = Helper(helper_pid(&t.screen().text()).expect("the job printed its pid"));
+        drop(t);
+        assert!(helper.gone(), "job {} outlived the drop", helper.0);
+    }
+
+    // A helper that the program starts only as it is hung up, before it goes:
+    // nothing tells the drop that the group it is in is not another's by now.
+    // So it is left alone, and can finish (#1009).
+    let saved = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("saved-sigchld-ignored-{}", std::process::id()));
+    let _ = std::fs::remove_file(&saved);
+    // Once in 10 tries: a handler that the machine has no time for is killed
+    // before it has started the helper.
+    let finishes = |_| -> termlens::Result<bool> {
+        let mut t = Terminal::builder()
+            .timeout(Duration::from_secs(10))
+            .args(["-c", SAVES_BY_A_HELPER, "sh"])
+            .arg(&saved)
+            .spawn("sh")?;
+        t.wait_until(|s| s.contains("up"))?;
+        drop(t);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !saved.exists() && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        Ok(saved.exists())
+    };
+    if cfg!(target_os = "linux") {
+        let mut tries = (0..10).map(finishes);
+        assert!(tries.any(|saved| saved.is_ok_and(|saved| saved)));
+    }
+    let _ = std::fs::remove_file(&saved);
     Ok(())
 }
+
+/// A program whose hang-up handler leaves the saving to a helper, which takes
+/// longer than the 200 ms of a drop, and exits.
+const SAVES_BY_A_HELPER: &str =
+    "trap 'trap \"\" HUP; (sleep 0.4; : > \"$1\") & exit 0' HUP; echo up; read _";
 
 /// Whether `posix_spawn` can do all of a start here: with glibc since 2.34.
 fn starts_without_a_fork() -> bool {

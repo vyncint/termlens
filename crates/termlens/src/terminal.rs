@@ -17,7 +17,7 @@ use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe, Location};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, PoisonError, Weak};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -3380,6 +3380,8 @@ impl TerminalBuilder {
         let reader_tx = write_tx.clone();
         let reader_pending = Arc::clone(&replies_pending);
         let reader_queued = Arc::clone(&queued_bytes);
+        let output_end = Arc::new(OutputEnd::new());
+        let reader_end = Arc::clone(&output_end);
         thread::Builder::new()
             .name("termlens-pty-reader".into())
             .spawn(move || {
@@ -3389,6 +3391,7 @@ impl TerminalBuilder {
                     &reader_tx,
                     &reader_pending,
                     &reader_queued,
+                    &reader_end,
                 )
             })
             .map_err(Error::Io)?;
@@ -3407,6 +3410,7 @@ impl TerminalBuilder {
             write_tx,
             flow,
             exit_watch: ExitWatch::new(Arc::clone(&shared)),
+            output_end,
             shared,
             dropped,
             default_timeout: self.timeout,
@@ -4175,6 +4179,7 @@ fn reader_loop(
     replies_to: &mpsc::Sender<WriteRequest>,
     pending: &AtomicUsize,
     queued_bytes: &AtomicUsize,
+    ended: &OutputEnd,
 ) {
     let (bytes_taken, watching) = {
         let state = shared.lock();
@@ -4341,6 +4346,7 @@ fn reader_loop(
             state.silence = intake.silence(asked);
         });
     }
+    ended.announce();
     shared.mutate(|state| {
         state.eof = true;
         state.touch();
@@ -4495,6 +4501,8 @@ pub struct Terminal {
     /// Where nothing else says the child is gone, when it was first seen
     /// reaped — across waits, not per wait (#593).
     exit_watch: ExitWatch,
+    /// Announced by the reader thread once the output has ended.
+    output_end: Arc<OutputEnd>,
     /// The child was reaped, and what it wrote is on the screen
     /// ([`drain`](Self::drain)).
     drained: bool,
@@ -6877,6 +6885,9 @@ impl Terminal {
     /// Block until the child exits, then return its status. Idempotent:
     /// after the first success the cached status is returned.
     ///
+    /// On Linux with glibc 2.34 or newer it notices the exit at once.
+    /// Elsewhere it asks for it again and again, at most 20 ms apart.
+    ///
     /// It returns once the screen shows all that the child wrote. The end of
     /// the output says so, right after the exit where nothing else has the
     /// terminal open. A descendant that keeps it open holds that back: then
@@ -6923,7 +6934,8 @@ impl Terminal {
             self.drain(deadline);
             return Ok(status);
         }
-        let mut backoff = INITIAL_BACKOFF;
+        let output_end = Arc::clone(&self.output_end);
+        let mut poll = output_end.poll();
         loop {
             let polled = match self.child.try_wait() {
                 Err(error) if self.reaped_elsewhere || is_reaped_elsewhere(&error) => {
@@ -6961,8 +6973,7 @@ impl Terminal {
                 }
                 .recorded());
             }
-            thread::sleep(backoff.min(deadline - now));
-            backoff = next_backoff(backoff);
+            poll.sleep(deadline);
         }
     }
 
@@ -7524,17 +7535,17 @@ const HANGUP_GRACE: Duration = Duration::from_millis(200);
 /// Gives up at `deadline`, as `Drop` must terminate. Off Unix, and where
 /// the platform reports no pid, the PTY layer's own `kill` stops the child
 /// alone.
-fn stop_child(child: &mut PtyChild, deadline: Instant) {
+fn stop_child(child: &mut PtyChild, deadline: Instant, ended: &OutputEnd) {
     #[cfg(unix)]
     if let Some(id) = child.process_id() {
         if let Ok(pid) = libc::pid_t::try_from(id) {
-            stop_group(child, id, pid, deadline);
+            stop_group(child, id, pid, deadline, ended);
             return;
         }
     }
     if !reaped_now(child) {
         let _ = child.kill();
-        reaped_by(child, deadline);
+        reaped_by(child, deadline, ended);
     }
 }
 
@@ -7553,96 +7564,88 @@ fn stop_child(child: &mut PtyChild, deadline: Instant) {
 /// and dies of the hang-up at once: the kill that followed cut the program
 /// off in the middle of its `SIGHUP` handler, its state unsaved. A child
 /// that had exited before the stop is the same case, since the kernel hung
-/// the rest up only then.
+/// the rest up only then. And a handler can leave the saving to a helper it
+/// starts, and exit: so the session is always looked at again once the child
+/// has gone (#1009).
 ///
-/// The group id is safe to signal while the child is unreaped, or while
-/// anything else is in the group: POSIX reuses no process group id while a
-/// member of the group exists. So on Linux the child is not reaped before
-/// the last signal: its exit is polled with `WNOWAIT`, and an exited child
-/// is a zombie that holds the id. A child found reaped elsewhere before the
-/// stop began, where the kernel reaps children itself, ends it: nothing is
-/// signalled, since the group may have emptied long ago and its id gone to
-/// another (#630). One the kernel reaps during the stop, as the hang-up
-/// ends it, does not: what is left of the group is killed all the same
-/// (#774).
+/// The child is not reaped before the last signal on Linux: its exit is
+/// polled with `WNOWAIT`, and the zombie holds its number, which is the
+/// group's and the session's too. A child that the kernel reaped before the
+/// stop began (SIGCHLD ignored) ends it: nothing is signalled, since its
+/// number may have gone to another long ago (#630). One that the kernel reaps
+/// during the stop, as the hang-up ends it, does not: what was there before
+/// the hang-up is killed all the same (#774), with whatever is found while it
+/// is there ([`Session::is_the_childs`]).
 ///
 /// This is portable-pty's `kill` sequence, aimed at the group, with the
-/// exit polled from 1 ms where portable-pty slept in fixed 50 ms steps, so a
-/// child that dies on SIGHUP at once is dealt with in about a millisecond
-/// rather than fifty (#589).
+/// exit looked for as soon as the output ends ([`OutputEnd`]), where
+/// portable-pty slept in fixed 50 ms steps (#589, #1008).
 #[cfg(unix)]
-fn stop_group(child: &mut PtyChild, id: u32, pid: libc::pid_t, deadline: Instant) {
+fn stop_group(
+    child: &mut PtyChild,
+    id: u32,
+    pid: libc::pid_t,
+    deadline: Instant,
+    ended: &OutputEnd,
+) {
+    let mut session = Session::of(id, pid);
+    session.look();
+    // Asked after the look, which then found nobody else's processes either.
     // `Drop` has not reaped the child, and only this thread reaps it.
     if child_state(id) == ChildState::Gone {
         return;
     }
     let group = -pid;
-    // Found while the child holds the session's id.
-    let members = session_members(pid);
-    let others = other_groups(pid, &members);
     let _ = send_signal(group, libc::SIGHUP);
-    for &other in &others {
+    for other in session.other_groups() {
         let _ = send_signal(-other, libc::SIGHUP);
     }
     let grace = (Instant::now() + HANGUP_GRACE).min(deadline);
-    if settled_by(id, grace) != ChildState::Running && rest_gone_by(child, pid, &members, grace) {
-        // Nothing is left to kill, and nothing but the child's zombie, if
-        // the kernel left one, holds the group's id.
-        reaped_by(child, deadline);
-        return;
-    }
+    let empty = settled_by(id, grace, ended) != ChildState::Running
+        && rest_gone_by(child, &mut session, grace, ended);
     // Whatever is left ignored the hang-up, the drop's or the kernel's, or
-    // took too long. It holds the group's id, or the child does, running or
-    // unreaped. Where the kernel has reaped the child (SIGCHLD ignored) and
-    // no other member was known of, neither may: an emptied group's id is
-    // taken again only once the pid space has wrapped, and this comes a poll
-    // step after the reap, the window `send_signal` accepts. Stopping there
-    // left a member running where the default disposition killed it (#774).
-    let _ = send_signal(group, libc::SIGKILL);
-    kill_session_groups(pid, &others);
-    reaped_by(child, deadline);
+    // took too long. Off Linux an empty group was found by its id, which is
+    // free by now. On Linux the look at the session can miss a helper that
+    // moves on by `fork`: it is gone when it is asked about, and its
+    // successor is not listed yet. The kernel's own walk of the group misses
+    // none, so the group is killed even when nothing was found in it.
+    if (cfg!(target_os = "linux") || !empty) && session.is_the_childs() {
+        let _ = send_signal(group, libc::SIGKILL);
+        if !empty {
+            kill_session_groups(&mut session);
+        }
+    }
+    reaped_by(child, deadline, ended);
 }
 
 /// Wait until nothing in the session of the child, which is no longer
-/// running itself, runs any more, or `deadline` passes; whether the session
-/// is known to be empty then, the child aside.
+/// running itself, runs any more, or `deadline` passes; whether nothing of
+/// the child's is left in it then.
 ///
-/// `members` are those found before the hang-up. When none was running,
-/// nothing is waited for and nothing known, and the scan that would tell is
-/// spared: it reads every process's `stat`, about 2 ms with 500 processes,
-/// and most drops have a child alone. Otherwise the session is scanned again
-/// once those are gone, for what they started meanwhile.
+/// Those found before the hang-up come first. Once they are gone the session
+/// is looked at again, for what they and the child started meanwhile.
 ///
-/// A zombie found by that scan is not waited for, but the session is not
+/// A zombie found by that look is not waited for, but the session is not
 /// called empty either: `stat` reports a process as one when its main thread
 /// has ended and others run on, and such a process still has to be killed.
 #[cfg(target_os = "linux")]
 fn rest_gone_by(
     _child: &mut PtyChild,
-    sid: libc::pid_t,
-    members: &[Member],
+    session: &mut Session,
     deadline: Instant,
+    ended: &OutputEnd,
 ) -> bool {
-    let mut running: Vec<Member> = members.iter().copied().filter(|m| m.running).collect();
-    if running.is_empty() {
-        return false;
-    }
-    let mut backoff = INITIAL_BACKOFF;
+    let mut poll = ended.poll();
     loop {
-        running.retain(|m| session_member(m.pid, sid).is_some_and(|now| now.running));
-        if running.is_empty() {
-            let left = session_members(sid);
-            running = left.iter().copied().filter(|m| m.running).collect();
-            if running.is_empty() {
-                return left.is_empty();
+        if !session.runs() {
+            session.look();
+            if !session.members.iter().any(|found| found.running) {
+                return session.members.is_empty();
             }
         }
-        let now = Instant::now();
-        if now >= deadline {
+        if !poll.sleep(deadline) {
             return false;
         }
-        thread::sleep(backoff.min(deadline - now));
-        backoff = next_backoff(backoff);
     }
 }
 
@@ -7656,20 +7659,17 @@ fn rest_gone_by(
 #[cfg(all(unix, not(target_os = "linux")))]
 fn rest_gone_by(
     child: &mut PtyChild,
-    pid: libc::pid_t,
-    _members: &[Member],
+    session: &mut Session,
     deadline: Instant,
+    ended: &OutputEnd,
 ) -> bool {
-    reaped_by(child, deadline);
-    let mut backoff = INITIAL_BACKOFF;
+    reaped_by(child, deadline, ended);
+    let mut poll = ended.poll();
     // Signal 0 asks whether there is anything to signal, and sends nothing.
-    while send_signal(-pid, 0).is_ok() {
-        let now = Instant::now();
-        if now >= deadline {
+    while send_signal(-session.leader, 0).is_ok() {
+        if !poll.sleep(deadline) {
             return false;
         }
-        thread::sleep(backoff.min(deadline - now));
-        backoff = next_backoff(backoff);
     }
     true
 }
@@ -7682,38 +7682,19 @@ fn rest_gone_by(
 /// group only, and a job that ignores `SIGHUP` ran on, on a PTY nobody
 /// held: #714's group kill never reached it (#835).
 ///
-/// The session is scanned again first, so a group that emptied during the
-/// hang-up grace is not signalled by a stale id, and a job started during
-/// it is not missed. When `first`, the scan before the hang-up, found none,
-/// the second is skipped: a scan reads every process's `stat`, about 2 ms
-/// with 500 processes, and most drops have no job to find. What that skips
-/// is a first job started by the child's own group during the grace, while
-/// it is being hung up, which then outlives the drop.
+/// The session is looked at again first, so a group that emptied during the
+/// hang-up grace is not signalled by a stale id, and a job started during it
+/// is not missed.
 #[cfg(unix)]
-fn kill_session_groups(sid: libc::pid_t, first: &[libc::pid_t]) {
-    if first.is_empty() {
-        return;
-    }
-    for group in other_groups(sid, &session_members(sid)) {
+fn kill_session_groups(session: &mut Session) {
+    session.look();
+    for group in session.other_groups() {
         // A group id read from the session a moment ago: it names a group
         // while a member lives, and POSIX reuses no group id until then. One
-        // that emptied between the scan and this call frees its id in a
+        // that emptied between the look and this call frees its id in a
         // window no portable call closes, the window `send_signal` accepts.
         let _ = send_signal(-group, libc::SIGKILL);
     }
-}
-
-/// The process groups `members`, of session `sid`, are in, other than the
-/// one the session's leader leads.
-#[cfg(unix)]
-fn other_groups(sid: libc::pid_t, members: &[Member]) -> Vec<libc::pid_t> {
-    let mut groups = Vec::new();
-    for member in members {
-        if member.group != sid && !groups.contains(&member.group) {
-            groups.push(member.group);
-        }
-    }
-    groups
 }
 
 /// A process in the child's session, other than the child.
@@ -7726,98 +7707,329 @@ struct Member {
     /// Whether it still runs, as far as `stat` tells. A zombie does not: it
     /// waits for its own parent, and has nothing left to save.
     running: bool,
+    /// When it was started, in the kernel's clock ticks: what tells it from a
+    /// later process with the same pid. `None` where its `stat` cannot be
+    /// read.
+    started: Option<u64>,
 }
 
-/// The processes in session `sid` other than its leader, read from
-/// `/proc/<pid>/stat`. The session's id is the child's pid, which no other
-/// process can take while the child is unreaped or a member of the session
-/// lives: Linux frees a pid only once nothing uses it as a process, group or
-/// session id.
-///
-/// Elsewhere it is empty: macOS lists a session's processes through
-/// `sysctl` with `KERN_PROC_SESSION`, which is not done yet, and a job in a
-/// group of its own outlives the drop there (docs/LIMITATIONS.md).
-#[cfg(target_os = "linux")]
-fn session_members(sid: libc::pid_t) -> Vec<Member> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-        .filter_map(|pid| session_member(pid, sid))
-        .collect()
+/// The session the child leads. Its id is the child's pid.
+#[cfg(unix)]
+#[derive(Debug)]
+struct Session {
+    id: u32,
+    leader: libc::pid_t,
+    /// The others in it, as of the last look. Always empty off Linux. macOS
+    /// lists a session's processes through `sysctl` with
+    /// `KERN_PROC_SESSION`, which is not done yet, and a job in a group of
+    /// its own outlives the drop there (docs/LIMITATIONS.md).
+    members: Vec<Member>,
+    /// The kernel does not say which session a process is in, and the files
+    /// under `/proc` have to.
+    #[cfg(target_os = "linux")]
+    by_files: bool,
+    /// `/proc` tells of the processes that this one sees. A sandbox with
+    /// process ids of its own can still show that of the system outside,
+    /// where the same pids are other processes.
+    #[cfg(target_os = "linux")]
+    own_files: bool,
+}
+
+#[cfg(unix)]
+impl Session {
+    /// The process groups in it other than the one its leader leads.
+    fn other_groups(&self) -> Vec<libc::pid_t> {
+        let mut groups = Vec::new();
+        for member in &self.members {
+            if member.group != self.leader && !groups.contains(&member.group) {
+                groups.push(member.group);
+            }
+        }
+        groups
+    }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn session_members(_sid: libc::pid_t) -> Vec<Member> {
-    Vec::new()
+impl Session {
+    fn of(id: u32, leader: libc::pid_t) -> Self {
+        Self {
+            id,
+            leader,
+            members: Vec::new(),
+        }
+    }
+
+    fn look(&mut self) {}
+
+    /// Whether the child's number still stands for the session and the group
+    /// that it led.
+    ///
+    /// It does while the child runs or is a zombie. After that, what is left
+    /// of them holds it, and no process has it: a process that does got it
+    /// after they had emptied, and is another's.
+    fn is_the_childs(&self) -> bool {
+        // Signal 0 asks whether there is anything to signal, and sends
+        // nothing.
+        child_state(self.id) != ChildState::Gone
+            || send_signal(self.leader, 0).is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
+    }
 }
 
-/// `pid`, if it is in session `sid` and does not lead it.
 #[cfg(target_os = "linux")]
-fn session_member(pid: libc::pid_t, sid: libc::pid_t) -> Option<Member> {
-    // Gone since it was listed, or another user's under hidepid: neither is
-    // a member this process could signal.
-    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let (group, running) = group_in_session(&stat, sid)?;
-    (pid != sid).then_some(Member {
-        pid,
-        group,
-        running,
-    })
+impl Session {
+    fn of(id: u32, leader: libc::pid_t) -> Self {
+        Self {
+            id,
+            leader,
+            members: Vec::new(),
+            by_files: group_in(leader, leader)
+                .is_err_and(|e| e.raw_os_error() != Some(libc::ESRCH)),
+            own_files: std::fs::read_link("/proc/self")
+                .is_ok_and(|id| id == Path::new(&std::process::id().to_string())),
+        }
+    }
+
+    /// Whether the child's number still stands for the session and the group
+    /// that it led.
+    ///
+    /// Linux gives a number away only once nothing uses it as a process,
+    /// group or session id. So it does while the child runs or is a zombie.
+    /// Once the kernel has reaped the child (SIGCHLD ignored), it does while
+    /// a member that was known before is there. Nothing less will do: that no
+    /// process has the number proves nothing, because one that got it can
+    /// have made a session of its own, and gone (#1008).
+    fn is_the_childs(&self) -> bool {
+        child_state(self.id) != ChildState::Gone
+            || self.members.iter().any(|known| self.still(known).is_some())
+    }
+
+    /// Look for its members, among the processes that `/proc` lists.
+    fn look(&mut self) {
+        let mut found = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            found.extend(
+                entries
+                    .flatten()
+                    .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+                    .filter_map(|pid| self.member(pid)),
+            );
+        }
+        // Asked after the look: all that it found was in the child's session
+        // then, and not in another's with the same number.
+        if !self.is_the_childs() {
+            found.clear();
+        }
+        self.members = found;
+    }
+
+    /// Whether one of the known members still runs.
+    fn runs(&self) -> bool {
+        let running = |known| self.still(known).is_some_and(|now| now.running);
+        self.members.iter().any(running)
+    }
+
+    /// `known` as it is now, unless it has gone. Another process that got its
+    /// pid was started later.
+    fn still(&self, known: &Member) -> Option<Member> {
+        self.member(known.pid)
+            .filter(|now| now.started.is_some() && now.started == known.started)
+    }
+
+    /// `pid`, if it is in the session and does not lead it.
+    fn member(&self, pid: libc::pid_t) -> Option<Member> {
+        if pid == self.leader {
+            return None;
+        }
+        let (group, stat) = if self.by_files {
+            let stat = self.stat(pid)?;
+            if stat.session != self.leader {
+                return None;
+            }
+            (stat.group, Some(stat))
+        } else {
+            (group_in(self.leader, pid).ok()??, self.stat(pid))
+        };
+        (group > 0).then(|| Member {
+            pid,
+            group,
+            // One whose file cannot be read is taken to run: the kernel is
+            // asked for it again before anything waits for it.
+            running: stat.as_ref().is_none_or(|stat| stat.running),
+            started: stat.map(|stat| stat.started),
+        })
+    }
+
+    /// What `/proc/<pid>/stat` says of `pid`. `None` if it is gone, or hidden,
+    /// or if the file is about another process.
+    fn stat(&self, pid: libc::pid_t) -> Option<Stat> {
+        let own = self.own_files.then(|| format!("/proc/{pid}/stat"))?;
+        read_stat(&std::fs::read(own).ok()?)
+    }
 }
 
-/// The process group of the process `stat` tells of, and whether it still
-/// runs, if it is in session `sid`. The fields after the command name are
-/// state, ppid, pgrp and session (proc(5)).
+/// The process group of `pid`, if it is in `session`.
+///
+/// The kernel is asked, which takes one call for most processes where their
+/// `stat` takes three, and a text to write and to read: a drop asks it of
+/// every process on the machine (#1008). It also answers for the numbers that
+/// `kill` takes, which the files need not do (#1009).
 #[cfg(target_os = "linux")]
-fn group_in_session(stat: &[u8], sid: libc::pid_t) -> Option<(libc::pid_t, bool)> {
+fn group_in(session: libc::pid_t, pid: libc::pid_t) -> io::Result<Option<libc::pid_t>> {
+    let told = |answer: libc::pid_t| match answer {
+        -1 => Err(io::Error::last_os_error()),
+        answer => Ok(answer),
+    };
+    // SAFETY: getsid and getpgid take a pid by value and touch no memory of
+    // this process. For a process that is gone they fail with ESRCH.
+    #[allow(unsafe_code)]
+    unsafe {
+        if told(libc::getsid(pid))? != session {
+            return Ok(None);
+        }
+        let group = told(libc::getpgid(pid))?;
+        // Asked again: a helper that left with `setsid` between the two calls
+        // has a group of its own, which is not the drop's to signal. None can
+        // come back, so one that is still here was here for both.
+        Ok((told(libc::getsid(pid))? == session).then_some(group))
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+struct Stat {
+    running: bool,
+    group: libc::pid_t,
+    session: libc::pid_t,
+    started: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn read_stat(stat: &[u8]) -> Option<Stat> {
     // The command name is parenthesised and may itself hold `)`, so the
-    // fields start after the last one.
+    // fields start after the last one. They are numbered from 3 on, the
+    // state, in proc(5).
     let close = stat.iter().rposition(|&b| b == b')')?;
-    let mut fields = std::str::from_utf8(&stat[close + 1..])
+    let fields: Vec<&str> = std::str::from_utf8(&stat[close + 1..])
         .ok()?
-        .split_ascii_whitespace();
-    // A zombie, or a process being taken away: X, and x before Linux 3.13.
-    let running = !matches!(fields.next()?, "Z" | "X" | "x");
-    let group = fields.nth(1)?.parse().ok()?;
-    let session: libc::pid_t = fields.next()?.parse().ok()?;
-    (session == sid && group > 0).then_some((group, running))
+        .split_ascii_whitespace()
+        .collect();
+    let field = |number: usize| fields.get(number - 3).copied();
+    Some(Stat {
+        // A zombie, or a process being taken away: X, and x before Linux
+        // 3.13.
+        running: !matches!(field(3)?, "Z" | "X" | "x"),
+        group: field(5)?.parse().ok()?,
+        session: field(6)?.parse().ok()?,
+        started: field(22)?.parse().ok()?,
+    })
 }
 
 /// Poll `id`, our own unreaped child, until it is no longer running or
 /// `deadline` passes, reaping nothing; where it stands then.
 #[cfg(unix)]
-fn settled_by(id: u32, deadline: Instant) -> ChildState {
-    let mut backoff = INITIAL_BACKOFF;
+fn settled_by(id: u32, deadline: Instant, ended: &OutputEnd) -> ChildState {
+    let mut poll = ended.poll();
     loop {
         let state = child_state(id);
-        if state != ChildState::Running {
+        if state != ChildState::Running || !poll.sleep(deadline) {
             return state;
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return state;
-        }
-        thread::sleep(backoff.min(deadline - now));
-        backoff = next_backoff(backoff);
     }
 }
 
 /// Poll for the child's exit until `deadline`; whether it was reaped.
-fn reaped_by(child: &mut PtyChild, deadline: Instant) -> bool {
-    let mut backoff = INITIAL_BACKOFF;
+fn reaped_by(child: &mut PtyChild, deadline: Instant, ended: &OutputEnd) -> bool {
+    let mut poll = ended.poll();
     loop {
         if reaped_now(child) {
             return true;
         }
+        if !poll.sleep(deadline) {
+            return false;
+        }
+    }
+}
+
+/// When the reader thread met the end of the output.
+///
+/// The terminal closes as the program ends, a moment before a wait can see
+/// that it has. So whoever waits for the exit is woken by that, and does not
+/// find out at its next look, 20 ms later at worst (#1008). It has a lock of
+/// its own, because the state's can be held for as long as a read takes to
+/// apply.
+#[derive(Debug, Default)]
+struct OutputEnd {
+    met: Mutex<Option<Instant>>,
+    changed: Condvar,
+    /// Whether it wakes those who wait for the exit.
+    wakes: bool,
+}
+
+impl OutputEnd {
+    fn new() -> Self {
+        Self {
+            // Not on Windows, where the output does not end with the
+            // program, and a wait on a condition is rounded up to whole
+            // milliseconds, which a sleep is not. And not where a start is a
+            // `fork`, which copies the page tables of this process while
+            // others wait to start. The sooner terminals end, the more of
+            // those meet, and many terminals on many threads take longer for
+            // it, not less (docs/DESIGN.md).
+            #[cfg(unix)]
+            wakes: crate::spawn::starts_without_fork(),
+            ..Self::default()
+        }
+    }
+
+    fn announce(&self) {
+        *self.met.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        self.changed.notify_all();
+    }
+
+    fn poll(&self) -> ExitPoll<'_> {
+        ExitPoll {
+            end: self,
+            step: INITIAL_BACKOFF,
+        }
+    }
+}
+
+/// The steps in which an exit is polled for.
+struct ExitPoll<'a> {
+    end: &'a OutputEnd,
+    step: Duration,
+}
+
+impl ExitPoll<'_> {
+    /// The first step once the output has ended: the exit is a few
+    /// microseconds away then.
+    const NEARLY: Duration = Duration::from_micros(20);
+
+    /// Wait for the next look at the child; false once `deadline` has passed.
+    fn sleep(&mut self, deadline: Instant) -> bool {
         let now = Instant::now();
         if now >= deadline {
             return false;
         }
-        thread::sleep(backoff.min(deadline - now));
-        backoff = next_backoff(backoff);
+        let step = self.step.min(deadline - now);
+        self.step = next_backoff(self.step);
+        if !self.end.wakes {
+            thread::sleep(step);
+            return true;
+        }
+        let met = self.end.met.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(at) = *met else {
+            let changed = &self.end.changed;
+            drop(changed.wait_timeout_while(met, step, |met| met.is_none()));
+            return true;
+        };
+        drop(met);
+        // No longer than it has been since, which doubles a step from look to
+        // look. So a program that closed its terminal long ago is asked about
+        // no more often than one that still has it.
+        let since = now.saturating_duration_since(at);
+        thread::sleep(step.min(since.max(Self::NEARLY)));
+        true
     }
 }
 
@@ -7997,16 +8209,21 @@ impl Drop for Terminal {
     ///
     /// On Unix the whole process group the child leads is stopped: it is
     /// hung up, and whatever in it still runs 200 ms later is killed, a
-    /// helper that ignores `SIGHUP` included (#714). So a program's `SIGHUP`
-    /// handler has that long to save its state, whether the program is the
-    /// child or a shell started it (#920). Stopping the group takes the
-    /// child unreaped, so after `wait_exit`, or where the kernel reaped the
-    /// child itself (SIGCHLD ignored) before the drop, nothing is signalled:
-    /// the group's id may be another process's by then. Where SIGCHLD is
-    /// ignored and the hangup itself ends the child, the kernel reaps it at
-    /// once, and the group is killed all the same: a member still running
-    /// keeps its id from being reused (#774). A helper meant to outlive the
-    /// terminal has to leave the group, with `setsid`.
+    /// helper that ignores `SIGHUP` included (#714). On Linux so are the
+    /// other groups of its session, such as the jobs of a shell (#835). So a
+    /// program's `SIGHUP` handler has that long to save its state, whether
+    /// the program is the child or a shell started it (#920), and so has a
+    /// helper that the handler leaves the saving to (#1009). A helper meant
+    /// to outlive the terminal has to leave the session, with `setsid`.
+    ///
+    /// Stopping the group takes the child unreaped, so after `wait_exit`, or
+    /// where the kernel reaped the child itself (SIGCHLD ignored) before the
+    /// drop, nothing is signalled: the group's id may be another process's by
+    /// then. Where SIGCHLD is ignored and the hang-up itself ends the child,
+    /// the kernel reaps it at once. What was there before the hang-up is
+    /// killed all the same, because it keeps the id from being reused (#774).
+    /// On Linux a helper that the program starts only as it is hung up is
+    /// left alone then.
     ///
     /// Closing the master and writer descriptors runs under the
     /// process-wide PTY lifecycle lock: on macOS, letting a master close
@@ -8028,7 +8245,8 @@ impl Drop for Terminal {
         // Not reaped first, even when the child has exited: on Unix its
         // zombie is what keeps its process group's id safe to signal.
         if self.exit_status.is_none() && !self.reaped_elsewhere {
-            stop_child(&mut self.child, Instant::now() + DROP_REAP_GRACE);
+            let deadline = Instant::now() + DROP_REAP_GRACE;
+            stop_child(&mut self.child, deadline, &self.output_end);
         }
         // Not before the child has been stopped: on macOS its exit waits
         // for the reader to take in what it wrote. But before the queue is
@@ -8080,8 +8298,8 @@ mod tests {
 
     use super::{
         cells_between, check_mouse_in_grid, check_size, history_note, paced_until, panic_detail,
-        reader_loop, EmuState, Graphics, Monitor, ReadOnly, RecordingState, Responder, Scroll,
-        ScrollChord, TerminalBuilder, Vt100Emulator, PACE_FROM,
+        reader_loop, EmuState, Graphics, Monitor, OutputEnd, ReadOnly, RecordingState, Responder,
+        Scroll, ScrollChord, TerminalBuilder, Vt100Emulator, PACE_FROM,
     };
     use crate::emu::{Emulator, InputModes, KittyLoad, ModeState, MouseEncoding, Processed, Query};
     use crate::screen::{Cell, RowLog, Style, TermState};
@@ -9283,6 +9501,7 @@ mod tests {
                 &tx,
                 &AtomicUsize::new(0),
                 &AtomicUsize::new(0),
+                &OutputEnd::default(),
             );
         });
         let mut state = shared.lock();
@@ -10086,44 +10305,207 @@ mod tests {
         );
     }
 
-    /// What a drop reads of `/proc/<pid>/stat`: the process's group, if it
-    /// is in the child's session, and whether it still runs. The command
-    /// name before those fields is the process's own to choose.
+    /// What a drop reads of `/proc/<pid>/stat`. The command name before the
+    /// fields is the process's own to choose.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_stat_line_tells_the_group_and_whether_the_process_runs() {
-        use super::group_in_session;
+    fn a_stat_line_tells_whether_the_process_runs_and_whose_it_is() {
+        use super::{read_stat, Stat};
 
-        for (stat, expected) in [
-            (
-                &b"77 (app) S 42 77 42 34816 77 4194304\n"[..],
-                Some((77, true)),
-            ),
-            (b"77 (app) R 42 42 42 34816 77 4194304\n", Some((42, true))),
+        let rest = "34816 77 4194304 490 0 1 0 5 3 0 0 20 0 1 0 631121 18214912 1923\n";
+        let line = |start: &[u8]| [start, b" ", rest.as_bytes()].concat();
+        for (start, running, group, session) in [
+            (&b"77 (app) S 42 77 42"[..], true, 77, 42),
+            (b"77 (app) R 42 42 42", true, 42, 42),
             // Stopped is not over: a stopped job goes on when continued.
-            (b"77 (app) T 42 77 42 34816 77 4194304\n", Some((77, true))),
-            (b"77 (app) Z 42 77 42 0 -1 4228108\n", Some((77, false))),
-            (b"77 (app) X 42 77 42 0 -1 4228108\n", Some((77, false))),
+            (b"77 (app) T 42 77 42", true, 77, 42),
+            (b"77 (app) Z 42 77 42", false, 77, 42),
+            (b"77 (app) X 42 77 42", false, 77, 42),
             // A name with spaces, parentheses, a line break, and a byte
             // that is not UTF-8.
-            (b"77 (a) Z 1 (b) S 42 77 42 0\n", Some((77, true))),
-            (b"77 (\xff\n)) S 42 77 42 0\n", Some((77, true))),
-            // Another session, and a kernel thread's.
-            (b"77 (app) S 42 77 43 34816 77 4194304\n", None),
-            (b"2 (kthreadd) S 0 0 0 0 -1 2129984\n", None),
-            // Cut short.
-            (b"77 (app) S 42 77\n", None),
-            (b"77 (app", None),
-            (b"", None),
+            (b"77 (a) Z 1 (b) S 42 77 42", true, 77, 42),
+            (b"77 (a) S 1 (b) Z 42 77 42", false, 77, 42),
+            (b"77 (\xff\n)) S 42 77 42", true, 77, 42),
+            (b"2 (kthreadd) S 0 0 0", true, 0, 0),
         ] {
-            assert_eq!(
-                group_in_session(stat, 42),
-                expected,
-                "{}",
-                stat.escape_ascii()
-            );
+            let stat = Stat {
+                running,
+                group,
+                session,
+                started: 631_121,
+            };
+            let line = line(start);
+            assert_eq!(read_stat(&line), Some(stat), "{}", line.escape_ascii());
         }
-        assert_eq!(group_in_session(b"2 (kthreadd) S 0 0 0 0 -1\n", 0), None);
+        for cut in [
+            &b"77 (app) S 42 77 42 34816 77 4194304\n"[..],
+            b"77 (app",
+            b"",
+        ] {
+            assert_eq!(read_stat(cut), None, "{}", cut.escape_ascii());
+        }
+    }
+
+    /// A program with a job in a process group of its own, and the job's pid.
+    #[cfg(target_os = "linux")]
+    fn program_with_a_job() -> (crate::Terminal, libc::pid_t) {
+        let mut t = TerminalBuilder::default()
+            .args(["-c", "set -m; sleep 60 & echo job=$!.; read _"])
+            .spawn("bash")
+            .expect("bash starts");
+        t.wait_until(|s| s.contains(".")).expect("bash says it");
+        let screen = t.screen().text();
+        let job = screen.split(['=', '.']).nth(1).expect("the job's pid");
+        let job = job.parse().expect("a number");
+        (t, job)
+    }
+
+    /// A drop finds the same processes either way, whether the kernel tells it
+    /// whose they are or the files under `/proc` do: the job in a group of its
+    /// own, and neither the program that leads the session nor a process of
+    /// another one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kernel_and_the_files_tell_the_same_members_of_a_session() {
+        use super::Session;
+
+        let (t, job) = program_with_a_job();
+        let id = t.pid().expect("a pid");
+        let leader = libc::pid_t::try_from(id).expect("a pid");
+        let mut session = Session::of(id, leader);
+        assert!(!session.by_files, "nothing refuses to tell here");
+        assert!(session.own_files, "this is the system outside");
+        for by_files in [false, true] {
+            session.by_files = by_files;
+            session.look();
+            let found: Vec<_> = session
+                .members
+                .iter()
+                .map(|m| (m.pid, m.group, m.running))
+                .collect();
+            assert_eq!(found, [(job, job, true)], "by files: {by_files}");
+            assert_eq!(session.other_groups(), [job]);
+            assert_eq!(session.still(&session.members[0]), session.member(job));
+            assert!(session.member(job).is_some_and(|m| m.started.is_some()));
+            assert_eq!(session.member(leader), None);
+            assert_eq!(session.member(1), None);
+        }
+
+        // Where the files are about other processes, none is believed: a
+        // member is what the kernel says, and no more is known of it.
+        session.own_files = false;
+        session.look();
+        assert_eq!(session.members, [], "by the files alone");
+        session.by_files = false;
+        session.look();
+        let job = [super::Member {
+            pid: job,
+            group: job,
+            running: true,
+            started: None,
+        }];
+        assert_eq!(session.members, job);
+        assert!(!session.runs(), "not known to be the same one later");
+    }
+
+    /// Once the program has been reaped, its number may be another's. Then a
+    /// look at the session counts only while a process that was known before
+    /// is there, and a later process with the same pid is not that one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_whose_leader_was_reaped_is_known_by_its_members() {
+        use super::Session;
+
+        let (mut t, job) = program_with_a_job();
+        let id = t.pid().expect("a pid");
+        let mut session = Session::of(id, libc::pid_t::try_from(id).expect("a pid"));
+        session.look();
+        t.signal(crate::Signal::Kill).expect("bash takes it");
+        t.wait_exit().expect("bash is reaped, and the job lives on");
+
+        session.look();
+        assert_eq!(session.other_groups(), [job], "the job was known before");
+        let known = session.members[0];
+        session.members[0].started = known.started.map(|started| started + 1);
+        assert!(!session.is_the_childs(), "the job's pid, started later");
+        session.look();
+        assert_eq!(session.members, [], "so that look found another's job");
+        session.look();
+        assert_eq!(session.members, [], "and nothing was known before this one");
+
+        // And the job, which nothing else ends, goes now.
+        session.members = vec![known];
+        super::kill_session_groups(&mut session);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while session.still(&known).is_some_and(|now| now.running) {
+            assert!(Instant::now() < deadline, "the job is still there");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Whoever waits for the program's exit is woken when its output ends
+    /// (#1008), and does not sleep to the end of its step.
+    #[test]
+    fn the_end_of_the_output_ends_a_wait_for_the_exit() {
+        let ended = Arc::new(OutputEnd {
+            wakes: true,
+            ..OutputEnd::default()
+        });
+        let far = Instant::now() + Duration::from_secs(600);
+        let mut poll = ended.poll();
+        poll.step = Duration::from_secs(60);
+        let before = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| ended.announce());
+            assert!(poll.sleep(far));
+        });
+        // The exit is near then, and the next look comes soon, in a wait that
+        // begins only now as well.
+        assert!(poll.sleep(far));
+        let mut late = ended.poll();
+        late.step = Duration::from_secs(60);
+        assert!(late.sleep(far));
+        assert!(before.elapsed() < Duration::from_secs(50));
+        assert!(!late.sleep(Instant::now()), "the deadline has passed");
+    }
+
+    /// The end of the output changes nothing where a program closed its
+    /// terminal long before it ends, and where being woken would cost more
+    /// than it gains: the looks are as far apart as in any other wait.
+    #[test]
+    fn a_wait_that_is_not_hurried_keeps_its_steps() {
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(1));
+        let long_ago = OutputEnd {
+            met: std::sync::Mutex::new(Some(long_ago.expect("the clock is further on"))),
+            wakes: true,
+            ..OutputEnd::default()
+        };
+        let far = Instant::now() + Duration::from_secs(600);
+        for ended in [long_ago, OutputEnd::default()] {
+            if !ended.wakes {
+                ended.announce(); // just now
+            }
+            let mut poll = ended.poll();
+            for step in [1, 2, 4, 8, 16, 20, 20] {
+                let before = Instant::now();
+                assert!(poll.sleep(far));
+                assert!(before.elapsed() >= Duration::from_millis(step));
+            }
+        }
+    }
+
+    /// The reader thread is who tells them, and it wakes them wherever a start
+    /// is no `fork`.
+    #[cfg(unix)]
+    #[test]
+    fn the_reader_announces_the_end_of_the_output() {
+        let mut t = TerminalBuilder::default()
+            .args(["-c", "echo done"])
+            .spawn("sh")
+            .expect("sh starts");
+        t.wait_exit().expect("sh exits");
+        assert!(t.output_end.met.lock().unwrap().is_some());
+        assert_eq!(t.output_end.wakes, crate::spawn::starts_without_fork());
     }
 
     /// A reply to a cursor or size query costs the same on any grid. Each
@@ -10244,7 +10626,7 @@ mod tests {
         use std::time::Instant;
 
         use super::super::{
-            on_its_way, reader_loop, EmuState, ExitWatch, Graphics, Monitor, Output,
+            on_its_way, reader_loop, EmuState, ExitWatch, Graphics, Monitor, Output, OutputEnd,
             RecordingState, Responder, Vt100Emulator, WriteRequest, DRAWN, READ_AT_ONCE,
         };
         use super::CountingEmulator;
@@ -10355,6 +10737,7 @@ mod tests {
                 &replies,
                 &AtomicUsize::new(0),
                 &AtomicUsize::new(0),
+                &OutputEnd::default(),
             );
         }
 
@@ -10995,6 +11378,7 @@ mod tests {
             &replies,
             &pending,
             &queued,
+            &OutputEnd::default(),
         );
 
         let guard = shared.lock();
@@ -11240,7 +11624,7 @@ mod tests {
 
         use portable_pty::{CommandBuilder, MasterPty, PtyPair, PtySize, SlavePty};
 
-        use super::super::{pty_lifecycle_guard, MasterDup, Opening, HOLDS_LIFECYCLE};
+        use super::super::{pty_lifecycle_guard, MasterDup, Opening, OutputEnd, HOLDS_LIFECYCLE};
 
         type Log = Arc<Mutex<Vec<(&'static str, bool)>>>;
 
@@ -11418,6 +11802,7 @@ mod tests {
                 &replies,
                 &AtomicUsize::new(0),
                 &AtomicUsize::new(0),
+                &OutputEnd::default(),
             );
             assert_eq!(
                 *log.lock().unwrap(),

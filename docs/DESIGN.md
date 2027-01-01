@@ -761,8 +761,18 @@ is.
   fixed 100ms window, returning the settled screen: the three rules below as
   one call, for the common case of "wait for the app to show X, then snapshot
   the whole screen". Both halves run under the deadline, each on its own.
-- `wait_exit()` — polls `try_wait` on a capped backoff ladder (1→20ms),
-  then waits until the screen shows all that the child wrote. EOF says so,
+- `wait_exit()` — asks `try_wait` after 1, 2, 4 and so on up to 20 ms.
+  The reader thread knows sooner: a program that ends closes its terminal. So
+  it wakes the wait as it meets the end of the output, and the questions then
+  come after 20 µs, 40 µs and so on (`ExitPoll`). The wait returns 0.1 to
+  0.2 ms after the program's end, where it took from 0.7 to 20 ms (#1008).
+  Two kinds of systems keep the old steps. On Windows the output does not end
+  with the program. And where a start is a `fork` (macOS, musl, glibc before
+  2.34), terminals that end sooner make more starts meet, which slows each of
+  them down. There 300 terminals on 12 threads, every third with 5,000 rows of
+  history, took 3.8 s before, 4.3 s with the faster drop described below, and
+  no less with the wake-up. With `posix_spawn` they take 1.3 s.
+  Then it waits until the screen shows all that the child wrote. EOF says so,
   right after the exit where nothing else has the PTY open. A descendant
   that does holds it back, and gets 500ms (`DRAIN_GRACE`) for output of its
   own. After that the wait lasts, up to its deadline, until the reader has
@@ -794,41 +804,64 @@ the group's id, and a member that ignores SIGHUP, a `nohup`ed helper or a
 background job that traps it, ignores the kernel's hang-up as the session
 leader exits too and would run on, on a PTY nobody holds. The group is
 hung up; whatever is left of it once `HANGUP_GRACE` is over gets SIGKILL;
-then the child is reaped. A group id is safe to signal only while the
-child is unreaped, since its zombie holds the id, so `Drop` reaps nothing
-before the last signal (it polls the exit with `waitid(WNOWAIT)`), and
-signals nothing once the child is reaped: after `wait_exit`, or where the
-kernel reaped it before the drop. One the kernel reaps during it, where
-SIGCHLD is ignored and the hang-up ends the child, is the exception: the
-group is killed all the same, since POSIX reuses no process group id while
-a member of the group exists, and a member that ignored the hang-up is
-what the kill is for (#774). `signal` still reaches the child alone.
+then the child is reaped. `signal` still reaches the child alone.
+
+A group id is safe to signal only while nobody else can have it. Linux gives
+a number away once nothing uses it as a process, group or session id. The
+child holds its number until it is reaped, as a zombie too, so on Linux
+`Drop` reaps nothing before the last signal (it polls the exit with
+`waitid(WNOWAIT)`). It signals nothing if the child was reaped before: by
+`wait_exit`, or by the kernel where SIGCHLD is ignored. Where SIGCHLD is
+ignored and the hang-up itself ends the child, the kernel reaps it in the
+middle of the drop. What was there before the hang-up, and ignored it, is
+killed all the same (#774), because such a process holds the number. It is
+known by its pid and its start time, and nothing less proves that the number
+is still the terminal's (`Session::is_the_childs`). That no process has the
+number does not: in a sandbox with 700 process numbers, all in use, it went
+to a program that made a session of its own, started two helpers and ended,
+and 5 of 720 drops killed such helpers (#1008). So a helper that the program
+starts only as it is hung up is left alone in this one case.
 
 The grace is for a program's SIGHUP handler, which may save its state, so
 it lasts until nothing in the group is left running, not until the child
 has exited (#920). Where a shell started the program (`sh -c 'app; true'`,
 a wrapper script), the shell is the child and dies of the hang-up at once,
-and the kill used to follow within milliseconds. On Linux the drop polls
-the state in `/proc/<pid>/stat` of the processes it found in the session
-before the hang-up, zombies left out, and once those are gone it scans
-again for what they started meanwhile. When it found the child alone there
-is nothing to wait for, and the second scan is spared. Elsewhere there is
-no such list, so the child is reaped as soon as it has exited and the
-group asked for with signal 0 until it is empty; from then on it is the
-other members that hold its id. A member that ignores the hang-up makes
-the drop take the whole grace.
+and the kill used to follow within milliseconds. On Linux the drop waits for
+the processes it found in the session before the hang-up, zombies left out.
+Once those are gone, it always looks at the session again. A handler can
+leave the saving to a helper and exit, and where the program had been alone
+in its session, the drop used to spare itself that look and killed the helper
+within a millisecond (#1009). Elsewhere there is no such list, so the child
+is reaped as soon as it has exited and the group asked for with signal 0
+until it is empty; from then on it is the other members that hold its id. A
+member that ignores the hang-up makes the drop take the whole grace.
 
 On Linux the other process groups of the child's session are hung up and
 killed with it (#835). A shell with job control, every interactive one
 and `sh` after `set -m`, starts each job in a group of its own, and the
 kernel's hang-up as the session leader exits reaches the foreground group
 only, so a job that ignores SIGHUP was never a member the group kill
-reached. The session's groups are read from `/proc/<pid>/stat` before the
-hang-up and again before the kill, the session's id being the child's
-pid, which no other process takes while the child is unreaped or a member
-lives. The scan reads every process's `stat`, about 2 ms with 500
-processes, so the second is skipped when the first found no other group:
-a first job started during the hang-up grace then outlives the drop.
+reached. The drop asks the kernel for the session of every process that
+`/proc` lists, with `getsid`, before the hang-up and again after it. That is
+one call for most processes, where their `/proc/<pid>/stat` takes three, and a
+text to write and to read: a drop with both looks takes 1.6 ms in a debug
+build on a machine with 570 processes, where one look at the files took 6
+(#1008). And the kernel answers for the numbers that `kill` takes. The files
+need not: in a sandbox with process ids of its own that shows the `/proc` of
+the system outside, they led the hang-up to a program that had nothing to do
+with the terminal (#1009). Three details:
+
+- `getsid` is asked again after `getpgid`. A helper that leaves the session
+  between the two, with `setsid`, has a group of its own that is not the
+  drop's to signal.
+- A sandbox can refuse `getsid`. If it does so for the child itself, the files
+  are read after all, provided that they are about the processes this one
+  sees.
+- A look can miss a helper that forks all the time: it is gone when it is
+  asked about, and its successor was not listed yet. So the child's group is
+  killed even if nobody was found in it. One that takes a new group each time
+  can still get away (LIMITATIONS).
+
 macOS would list the session through `sysctl` with `KERN_PROC_SESSION`;
 that is not done, and elsewhere such a job is neither waited for nor
 killed, and outlives the drop (LIMITATIONS).
