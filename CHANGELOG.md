@@ -198,7 +198,9 @@ error of `spawn`. Before, a test could pass with it.
   call, as the failed waits do: a key, a paste, the mouse, the focus, a signal
   and a resize, and so does `Recorder::stop`. In the message of a failed send
   the reason follows a colon: ``failed to send Char('x') to `app`: the program
-  has ended: exit code 7 (tests/app.rs:12)``. (#996)
+  has ended: exit code 7 (tests/app.rs:12)``. A command or a pattern of several
+  lines is named on one, with `\n` for each break, so that the first line says it
+  all. (#996)
 - The `report` action heads each screen with the name of its test and what
   happened, such as `main_screen`: changed, where it showed the path of the
   file; the path now stands below. The first screen is open, and a `styles:`

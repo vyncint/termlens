@@ -3335,7 +3335,7 @@ impl TerminalBuilder {
         let program = program.as_ref();
         let command_desc = std::iter::once(program)
             .chain(self.args.iter().map(OsString::as_os_str))
-            .map(|s| s.to_string_lossy().into_owned())
+            .map(|s| on_one_line(&s.to_string_lossy()))
             .collect::<Vec<_>>()
             .join(" ");
 
@@ -3878,6 +3878,22 @@ fn paced_until(
     let (ended, cost) = last?;
     let by = ended + cost;
     (cost >= PACE_FROM && now < by && now + cost < deadline).then_some(by)
+}
+
+/// `text` without a line break, for the first line of a message: that line has
+/// the place of the call at its end, and a CI log may show no other. A control
+/// character is written as an escape, which also keeps the message from
+/// steering the terminal that shows it.
+fn on_one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// One-line note for a content wait that failed while history exists.
@@ -4725,9 +4741,10 @@ pub struct Terminal {
     /// The child was reaped, and what it wrote is on the screen
     /// ([`drain`](Self::drain)).
     drained: bool,
-    /// Until when the program has to end after its terminal closed:
-    /// [`EXIT_GRACE`] from the first error that was about to say how it did.
-    /// The ones after it look once.
+    /// Until when the program has to end after its terminal closed, or the
+    /// terminal to close after the program ended: [`EXIT_GRACE`] from the
+    /// first error that was about to say how it is. The ones after it look
+    /// once.
     ends_by: Option<Instant>,
     command_desc: String,
     /// Index of the newest frame [`wait_frame`](Terminal::wait_frame) has
@@ -5677,10 +5694,15 @@ impl Terminal {
 
     /// What became of the program, now that its terminal has closed (#996).
     fn fate(&mut self) -> Fate {
-        let by = *self
-            .ends_by
-            .get_or_insert_with(|| Instant::now() + EXIT_GRACE);
+        let by = self.ends_by();
         self.fate_by(by)
+    }
+
+    /// See the field of this name.
+    fn ends_by(&mut self) -> Instant {
+        *self
+            .ends_by
+            .get_or_insert_with(|| Instant::now() + EXIT_GRACE)
     }
 
     /// What has become of the program by `by`, or as soon as it has ended.
@@ -5750,9 +5772,8 @@ impl Terminal {
             Fate::Running => return String::new(),
             fate => fate,
         };
-        let closed = self
-            .shared
-            .wait_until(Instant::now() + EXIT_GRACE, |state| state.eof.then_some(()));
+        let by = self.ends_by();
+        let closed = self.shared.wait_until(by, |state| state.eof.then_some(()));
         let open = match closed {
             Ok(()) => "",
             Err(Expired) => ", and something it started still has the terminal open",
@@ -7907,7 +7928,7 @@ impl Terminal {
         // The timeout names the pattern: a closure cannot be described,
         // but a pattern can, and a CI log of a failed regex wait should
         // say which one it was (#840).
-        let what = format!("a row matching `{}`", re.as_str());
+        let what = format!("a row matching `{}`", on_one_line(re.as_str()));
         placed(
             self.wait_screen_described(|screen| screen.matches(re), timeout, what),
             Location::caller(),
