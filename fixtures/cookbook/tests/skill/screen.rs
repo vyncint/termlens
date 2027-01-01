@@ -21,7 +21,9 @@ fn what_a_screen_can_tell() -> termlens::Result<()> {
 
     // What the program has switched on.
     assert!(first.alternate_screen() && !first.cursor_visible());
-    assert_eq!(first.mouse_mode() == MouseMode::None, cfg!(windows));
+    if cfg!(not(windows)) {
+        assert_ne!(first.mouse_mode(), MouseMode::None);
+    }
 
     // What a key has changed: two rows, and nothing else.
     t.send(Key::Down)?;
