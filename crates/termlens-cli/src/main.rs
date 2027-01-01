@@ -1957,16 +1957,17 @@ fn take_steps(
         let (option, sent) = match step {
             Step::Wait(text) => match t.wait_until(|screen| screen.contains(text)) {
                 Ok(_) => continue,
-                Err(termlens::Error::Timeout { screen, .. }) => {
+                Err(e @ termlens::Error::Timeout { .. }) => {
                     return Err(format!(
-                        "--wait {text:?}: the text did not appear within {timeout:?}\n\
-                         --- screen at timeout ---\n{screen}"
+                        "--wait {text:?}: the text did not appear within {timeout:?}\n{}",
+                        below_the_first_line(&e)
                     ))
                 }
-                Err(termlens::Error::Eof { screen, .. }) => {
+                Err(e @ termlens::Error::Eof { .. }) => {
                     return Err(format!(
                         "--wait {text:?}: the program closed the terminal before the text \
-                         appeared\n--- final screen ---\n{screen}"
+                         appeared\n{}",
+                        below_the_first_line(&e)
                     ))
                 }
                 Err(e) => return Err(format!("--wait {text:?}: {}", said(&e))),
@@ -1987,6 +1988,14 @@ fn take_steps(
         sent.map_err(|e| format!("{option}: {}", said(&e)))?;
     }
     Ok(())
+}
+
+/// The screen that an error of the library shows, and the line above it: all
+/// but the first line of its message.
+fn below_the_first_line(error: &termlens::Error) -> String {
+    let text = error.to_string();
+    let end = text.find('\n').map_or(text.len(), |end| end + 1);
+    text[end..].to_owned()
 }
 
 /// What an error of the library says, without the file and line it ends the

@@ -184,6 +184,14 @@ It works beside `ratatui` 0.29 again.
   stops helpers that were left behind, as before. An exit code of Windows with
   the first bit set, its way to report a crash, is written as `0xc0000005`.
   (#996)
+- An error shows the colours and styles of its screen too, listed below the text
+  as in a saved screen. In many programs the selected row differs by its colour
+  alone, and the message did not say which one it was. `Debug` of a `Screen` has
+  them as well: two screens that differ in a colour looked the same in a failed
+  `assert_eq!`. A picture with more than 500 stretches of colour is shown without
+  the list, and the line above it says so. And `wait_until` says when the program
+  has drawn nothing since it was started, as the waits for a quiet time do.
+  (#1083)
 - All errors of a `Terminal` but `Error::Io` name the file and line of the
   call, as the failed waits do: a key, a paste, the mouse, the focus, a signal
   and a resize, and so does `Recorder::stop`. In the message of a failed send

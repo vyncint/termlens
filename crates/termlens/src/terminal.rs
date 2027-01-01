@@ -74,7 +74,7 @@ const DRAWN: Duration = Duration::from_millis(50);
 /// terminal closing.
 const EXIT_CLOSES_THE_TERMINAL: bool = cfg!(windows);
 
-/// Why a wait for quiet timed out on the screen of a new terminal (#988).
+/// Why a wait timed out on the screen of a new terminal (#988).
 const NOTHING_DRAWN: &str = "the program has drawn nothing since it was started";
 
 /// How long a wait for quiet sleeps at most while nothing changes. An EOF
@@ -6151,7 +6151,19 @@ impl Terminal {
     /// ```
     ///
     /// Use it to look at each step of an animation, or to have a recording for a README or a
-    /// bug report.
+    /// bug report. To have one of a test that fails, put the steps into a function. Then stop,
+    /// write the file, and only then look at what the function returned:
+    ///
+    /// ```no_run
+    /// # fn steps(t: &mut termlens::Terminal) -> termlens::Result<()> { Ok(()) }
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// let recorder = t.record();
+    /// let result = steps(&mut t); // no `?` here
+    /// recorder.stop()?.write_asciicast("failed.cast")?;
+    /// result
+    /// # }
+    /// ```
     ///
     /// Only programs that mark their complete pictures can be recorded, as for
     /// [`wait_frame`](Self::wait_frame). Two limits say how much is kept,
@@ -6689,8 +6701,8 @@ impl Terminal {
             Ok(Err(stopped)) => Err(self.stopped(stopped, &what)),
             Err(Expired) => {
                 let screen = self.screen();
-                let (note, undrawn, unheard) = {
-                    let state = self.shared.lock();
+                let (note, undrawn, unheard, never_drawn) = {
+                    let mut state = self.shared.lock();
                     // Asked again here: a read can have come in after the
                     // wait last looked.
                     let undrawn = resized.as_ref().filter(|_| !drawn).and_then(|resized| {
@@ -6707,7 +6719,7 @@ impl Terminal {
                     let unheard = self
                         .last_resize
                         .filter(|last| resized.is_none() && state.reads == last.reads);
-                    (state.asked_note(), undrawn, unheard)
+                    (state.asked_note(), undrawn, unheard, !state.has_drawn())
                 };
                 // Nothing at all since the resize, or nothing that drew, is a
                 // different failure from a predicate that held on none of it,
@@ -6731,6 +6743,7 @@ impl Terminal {
                          application has not repainted; if it does when resized, \
                          {RESIZED_TOO_EARLY}"
                     ),
+                    (None, None) if never_drawn => format!(" — {NOTHING_DRAWN}"),
                     (None, None) => String::new(),
                 };
                 Err(Error::Timeout {

@@ -9,6 +9,7 @@
 use std::panic::Location;
 use std::time::Duration;
 
+use crate::screen::Printed;
 use crate::Screen;
 
 /// What a test returns, so that it can use `?`: `fn my_test() -> termlens::Result<()>`.
@@ -31,6 +32,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 ///
 /// The first line ends with the file and the line of the call. Is the call in a function of
 /// your own? Mark that function `#[track_caller]`. Then it is the line that called it.
+///
+/// Has the screen colours or a highlighted row? They are listed below its text, as
+/// [`with_styles`](Screen::with_styles) writes them.
 ///
 /// ["When a test fails"](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md)
 /// has every message, what it means and what to do. The lines from `size:` on are a
@@ -70,10 +74,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub enum Error {
     /// The time was up, and the condition was still not true. The screen shows what was there
     /// instead.
-    #[error(
-        "{}\n--- screen at timeout ---\n{screen}",
-        timed_out(.timeout, .waiting_for)
-    )]
+    #[error("{}\n{}", timed_out(.timeout, .waiting_for), under("screen at timeout", .screen))]
     #[non_exhaustive]
     Timeout {
         /// Human description of what was awaited, and on its first line the
@@ -91,10 +92,7 @@ pub enum Error {
     /// The first line says how the program ended, for example `exit code 3`, or that it is still
     /// running without a terminal. [`wait_exit`](crate::Terminal::wait_exit) returns the status
     /// afterwards too.
-    #[error(
-        "{}\n--- final screen ---\n{screen}",
-        terminal_closed(.waiting_for)
-    )]
+    #[error("{}\n{}", terminal_closed(.waiting_for), under("final screen", .screen))]
     #[non_exhaustive]
     Eof {
         /// Human description of what was awaited, and on its first line what
@@ -141,8 +139,8 @@ pub enum Error {
     /// shown here is the last one that the test had looked at, so it can be a little older than
     /// the output.
     #[error(
-        "the terminal emulator failed and the screen stopped advancing: {detail}\n\
-         --- last screen before the failure ---\n{screen}"
+        "the terminal emulator failed and the screen stopped advancing: {detail}\n{}",
+        under("last screen before the failure", .screen)
     )]
     #[non_exhaustive]
     Emulator {
@@ -181,7 +179,7 @@ pub enum Error {
     ///
     /// Don't send it once more. What was not read stays in the queue, and the program gets it if
     /// it reads again. Only after the program has ended nobody reads it.
-    #[error("failed to send {what}\n--- screen at the failed write ---\n{screen}")]
+    #[error("failed to send {what}\n{}", under("screen at the failed write", .screen))]
     #[non_exhaustive]
     Write {
         /// What was being sent, which command it was going to, why the write
@@ -228,6 +226,15 @@ fn terminal_closed(waiting_for: &str) -> String {
         }
         None => format!("terminal closed (EOF) while waiting for {waiting_for}"),
     }
+}
+
+/// What stands below the first line: the screen, and above it which one it is.
+fn under(which: &str, screen: &Screen) -> String {
+    let printed = Printed::new(screen);
+    let left_out = printed.left_out().map_or_else(String::new, |stretches| {
+        format!(", without its {stretches} stretches of colours and styles")
+    });
+    format!("--- {which}{left_out} ---\n{printed}")
 }
 
 /// The text of [`Error::Parse`], behind the number of its line.

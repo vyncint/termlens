@@ -2996,49 +2996,75 @@ impl fmt::Display for ScreenWithStyles<'_> {
         let screen = self.screen;
         write!(f, "{screen}\n\nstyles:")?;
         let mut any = false;
-        for row in 0..screen.rows() {
-            let mut spans: Vec<String> = Vec::new();
-            let mut run: Option<(u16, u16, Style)> = None;
-            for col in 0..screen.cols() {
-                let style = screen
-                    .cell(row, col)
-                    .map_or_else(Style::default, |cell| *cell.style());
-                match &mut run {
-                    Some((_, end, current)) if *current == style => *end = col,
-                    _ => {
-                        if let Some(span) = flush(run.take()) {
-                            spans.push(span);
-                        }
-                        run = Some((col, col, style));
-                    }
-                }
-            }
-            if let Some(span) = flush(run) {
-                spans.push(span);
-            }
-            if !spans.is_empty() {
+        for (row, cells) in screen.cells.iter().enumerate() {
+            for (nth, (start, end, style)) in stretches(cells).enumerate() {
                 any = true;
-                write!(f, "\n{row}: {}", spans.join("; "))?;
+                match nth {
+                    0 => write!(f, "\n{row}: {start}")?,
+                    _ => write!(f, "; {start}")?,
+                }
+                if end > start {
+                    write!(f, "-{end}")?;
+                }
+                write!(f, " {}", style.tokens())?;
             }
         }
         if !any {
             write!(f, "\n(none)")?;
         }
-        return Ok(());
+        Ok(())
+    }
+}
 
-        /// Render one run, or `None` for default-styled runs (absence
-        /// means default).
-        fn flush(run: Option<(u16, u16, Style)>) -> Option<String> {
-            let (start, end, style) = run?;
-            if style.is_default() {
-                return None;
-            }
-            let range = if start == end {
-                format!("{start}")
-            } else {
-                format!("{start}-{end}")
-            };
-            Some(format!("{range} {}", style.tokens()))
+/// The stretches of a row whose cells look the same and not plain: the first
+/// and the last column of each, and the style.
+fn stretches(row: &[Cell]) -> impl Iterator<Item = (usize, usize, Style)> + '_ {
+    let mut col = 0;
+    std::iter::from_fn(move || loop {
+        let start = col;
+        let style = *row.get(start)?.style();
+        let alike = row[start..]
+            .iter()
+            .take_while(|cell| *cell.style() == style);
+        col += alike.count();
+        if !style.is_default() {
+            return Some((start, col - 1, style));
+        }
+    })
+}
+
+/// A screen as a failed test prints it: with its styles, for a highlighted row
+/// can be all that the test waited for, and the text does not show it.
+pub(crate) struct Printed<'a> {
+    screen: &'a Screen,
+    stretches: usize,
+}
+
+impl<'a> Printed<'a> {
+    /// How many stretches are listed at most. On 100x30, the screens of 24
+    /// programs of every kind had up to 100, and those of `top` 354. A picture
+    /// in many colours has thousands, and their list would bury its text.
+    const LISTED: usize = 500;
+
+    pub(crate) fn new(screen: &'a Screen) -> Self {
+        let stretches = screen.cells.iter().map(|row| stretches(row).count());
+        Self {
+            screen,
+            stretches: stretches.sum(),
+        }
+    }
+
+    /// How many stretches are not listed, where there are too many.
+    pub(crate) fn left_out(&self) -> Option<usize> {
+        (self.stretches > Self::LISTED).then_some(self.stretches)
+    }
+}
+
+impl fmt::Display for Printed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.stretches {
+            1..=Self::LISTED => self.screen.with_styles().fmt(f),
+            _ => self.screen.fmt(f),
         }
     }
 }
@@ -3046,9 +3072,15 @@ impl fmt::Display for ScreenWithStyles<'_> {
 impl fmt::Debug for Screen {
     /// Writes the screen as text, in lines of its own inside `Screen(…)`, and not each cell by
     /// itself. So a failed assertion stays readable, and its screen can be copied into a file for
-    /// `termlens render`.
+    /// `termlens render`. Its colours and styles come below the text, if it has up to 500
+    /// stretches of them.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Screen(\n{self}\n)")
+        let printed = Printed::new(self);
+        write!(f, "Screen(")?;
+        if let Some(stretches) = printed.left_out() {
+            write!(f, "without its {stretches} stretches of colours and styles")?;
+        }
+        write!(f, "\n{printed}\n)")
     }
 }
 

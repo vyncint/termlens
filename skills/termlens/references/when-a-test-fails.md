@@ -2,8 +2,8 @@
 
 <!-- A copy of docs/WHEN-A-TEST-FAILS.md, made by tools/skill.sh: change it there. -->
 
-A wait that fails says what it waited for, and shows the screen that was there
-instead:
+A wait that fails names its line in your test, and shows the screen that was
+there instead:
 
 ```text
 Error: timed out after 5s: the condition of `wait_until` never became true (tests/tasks.rs:9)
@@ -17,6 +17,10 @@ Tasks                                       3 open
 │                                                │
 └────────────────────────────────────────────────┘
 Up/Down move   a add   d done   q quit
+
+styles:
+0: 0-49 fg=6 bold
+3: 1-48 fg=2 reverse
 ```
 
 Read it in this order:
@@ -25,8 +29,17 @@ Read it in this order:
    tables below say what it means.
 2. **The screen** shows what was there. Here the test waited for `2 open`, and
    the program still shows `3 open`.
-3. **A note** at the end of the first line, where there is one, names the most
+3. **The list of styles** says what is not plain text. Here row 3 has swapped
+   colours, so `Call Ada` is the selected entry. [More on
+   it](#how-to-read-a-saved-screen) is below.
+4. **A note** at the end of the first line, where there is one, names the most
    likely reason.
+
+On GitHub you find all of it in the log of the step that failed.
+
+**Is the line in a function of your own,** which several tests call? Write
+`#[track_caller]` above that function. Then the message names the line that
+called it.
 
 On this page:
 [what the first line means](#what-the-first-line-means) ·
@@ -42,7 +55,7 @@ On this page:
 
 | You see | What happened | What to do |
 | --- | --- | --- |
-| ``timed out after 5s: the condition of `wait_until` never became true`` | What the test waited for did not come. | Compare your text with the screen, letter by letter. Is it cut off at the edge, or does it go on in the next row? `logical_text()` joins such rows. |
+| ``timed out after 5s: the condition of `wait_until` never became true`` | What the test waited for did not come. | Compare your text with the screen, letter by letter. Is it cut off at the edge, or does it go on in the next row? `logical_text()` joins such rows. Was there a click before it? `find` gives the row first, and `click` takes the column first. |
 | ``timed out after 5s while waiting for `myapp` to exit`` | `wait_exit` waited for the program to end, and it goes on. | Look at the screen. Has the key that ends it arrived, and does the program ask anything before it ends? |
 | `… — note: 12 rows have scrolled off the top …` | The text may have been there, and has moved out of the window. | Look for it with `full_text()`. That has the rows above the window too. |
 | `… — note: the application queried the terminal (^[[?u) and received no answer …` | The program asked the terminal something, and may be waiting for the answer. | See [the questions that termlens leaves unanswered](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#questions-that-stay-unanswered). |
@@ -168,7 +181,9 @@ Swapped colours are usually the selected entry. `fg` is the colour of the text
 and `bg` the one behind it. The
 [cheat sheet](cheatsheet.md#colours-in-a-saved-screen) says which number is
 which colour, and [The format of a saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md) has all
-the rules.
+the rules. A message leaves the list out if it has more than 500 parts, as for a
+picture in many colours. The line above the screen says so then, and
+[the file](#which-failures-leave-a-file) has the list.
 
 To see such a screen in colour, copy it from `size:` on into a file:
 

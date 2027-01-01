@@ -156,7 +156,7 @@ termlens cannot do at all is in
 
 ## When a test fails
 
-Read the first line of the message, then the screen below it. All messages,
+Read the first line of the message, then the screen and its styles below it. All messages,
 with reason and remedy, are in
 [references/when-a-test-fails.md](references/when-a-test-fails.md). The usual ones:
 
