@@ -116,7 +116,7 @@ tools/xterm-compare/run.sh                              # a real xterm shows wha
 tools/reference-gate-selftest/run.sh                    # …and the reference gate fails a method without an example, and an issue number
 tools/prose-gate-selftest/run.sh                        # …and the prose gate counts as a reader does, and fails one word past each limit
 tools/skill-selftest/run.sh                             # …and the check of the agent skill fails an old copy, a long SKILL.md and a method left out
-.github/scripts/check-semver.sh 0.11.16                 # …and the public API is compatible with the last published release
+.github/scripts/check-semver.sh 0.12.0                  # …and the public API is compatible with the last published release
 ```
 
 The list is written out here rather than left as a pointer because a first
@@ -211,7 +211,7 @@ cargo insta review            # inspect and accept/reject each diff
   locally and went red only under stress. A stress run on `main` then told
   one author's flake apart from an inherited one.
 - **A change to the emulator, the reader or a snapshot is measured.**
-  `tools/speed/run.sh 0.11.16 .` takes the time of one step of a test, one
+  `tools/speed/run.sh 0.12.0 .` takes the time of one step of a test, one
   look at the screen, one large paint and output taken in, for that release
   and for your checkout, and prints them side by side. No gate does that: a
   shared runner's clock says too little. Put the table into the pull request
