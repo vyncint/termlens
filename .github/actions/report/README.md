@@ -102,7 +102,7 @@ jobs:
         env:
           TERMLENS_ARTIFACT_DIR: ${{ runner.temp }}/termlens   # where failed waits leave their screen
           INSTA_UPDATE: new                                    # makes insta write `.snap.new` on CI
-      - uses: vyncint/termlens/.github/actions/report@v0.11.16
+      - uses: vyncint/termlens/.github/actions/report@v0.12.0
         if: failure()
         with:
           artifact-dir: ${{ runner.temp }}/termlens            # the same directory
@@ -125,7 +125,7 @@ jobs:
         env:
           TERMLENS_ARTIFACT_DIR: ${{ runner.temp }}/termlens
           INSTA_UPDATE: new
-      - uses: vyncint/termlens/.github/actions/report@v0.11.16
+      - uses: vyncint/termlens/.github/actions/report@v0.12.0
         if: failure()
         with:
           artifact-dir: ${{ runner.temp }}/termlens

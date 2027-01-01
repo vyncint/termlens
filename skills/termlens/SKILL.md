@@ -5,7 +5,7 @@ description: Write, repair or review end-to-end tests of a terminal program with
 
 # Testing terminal programs with termlens
 
-Written against **termlens 0.11.16**. What differs in an older version is in
+Written against **termlens 0.12.0**. What differs in an older version is in
 [UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md).
 
 ```text
@@ -35,7 +35,7 @@ in-process tests (`ratatui::backend::TestBackend`, plain unit tests).
 
 ```toml
 [dev-dependencies]
-termlens = "0.11"
+termlens = "0.12"
 ```
 
 Put the test in `tests/` of the package that owns the program. Cargo sets
@@ -151,7 +151,7 @@ on Windows Server 2022 the mouse does too:
 Signals do not exist there. Mark a test that cannot run
 `#[cfg_attr(windows, ignore = "…")]` with the reason, not the whole file. What
 termlens cannot do at all is in
-[LIMITATIONS.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md).
+[LIMITATIONS.md](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md).
 
 ## When a test fails
 

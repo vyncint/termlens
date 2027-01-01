@@ -28,7 +28,7 @@ wrote it. This action puts it on PATH, and termlens uses it from then on.
 Put it before the step that runs the tests:
 
 ```yaml
-- uses: vyncint/termlens/.github/actions/conpty@main
+- uses: vyncint/termlens/.github/actions/conpty@v0.12.0
 ```
 
 On Linux and macOS the step does nothing and says so. It can stay in a matrix
@@ -55,7 +55,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: vyncint/termlens/.github/actions/conpty@main
+      - uses: vyncint/termlens/.github/actions/conpty@v0.12.0
       - run: cargo test
 ```
 

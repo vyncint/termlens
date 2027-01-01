@@ -28,7 +28,7 @@
 /// [`ctrl`](Key::ctrl), [`alt`](Key::alt) and [`shift`](Key::shift).
 ///
 /// Each key sends what xterm sends. The
-/// [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) has all of
+/// [cheat sheet](https://github.com/vyncint/termlens/blob/v0.12.0/docs/CHEATSHEET.md) has all of
 /// them in a table.
 ///
 /// A later version can add keys. So a `match` needs an arm `_ => …`.

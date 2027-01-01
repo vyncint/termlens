@@ -3437,7 +3437,7 @@ impl TerminalBuilder {
     ///
     /// The question is `OSC 11 ; ?`. It changes nothing in the screen that you test.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows).
     #[doc(alias("dark mode", "light mode", "theme"))]
     #[must_use]
     pub fn background_rgb(mut self, r: u8, g: u8, b: u8) -> Self {
@@ -3449,7 +3449,7 @@ impl TerminalBuilder {
     /// default is white. [`background_rgb`](Self::background_rgb) has
     /// [an example](Self::background_rgb) with both: some programs compare the two.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows).
     #[doc(alias("dark mode", "light mode", "theme"))]
     #[must_use]
     pub fn foreground_rgb(mut self, r: u8, g: u8, b: u8) -> Self {
@@ -3475,9 +3475,9 @@ impl TerminalBuilder {
     /// drawn into the screen. But the cursor moves past them as on such a terminal, so
     /// that the text after a picture is in the right place. That needs
     /// [`cell_size`](Self::cell_size) too. What the move cannot know is in the
-    /// [list of limitations](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md).
+    /// [list of limitations](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md).
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows).
     #[doc(alias("sixel", "kitty", "image", "picture"))]
     #[must_use]
     pub fn graphics(mut self, graphics: Graphics) -> Self {
@@ -3519,7 +3519,7 @@ impl TerminalBuilder {
     /// The limit is also that for the pictures in all frames of a
     /// [`record`](Terminal::record)ing together.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows).
     #[doc(alias("image", "picture"))]
     #[must_use]
     pub fn capture_graphics(mut self, bytes: usize) -> Self {
@@ -3545,7 +3545,7 @@ impl TerminalBuilder {
     /// questions.
     ///
     /// **Windows:** the console of Windows answers most questions itself, whatever you say
-    /// here. [Microsoft's newer one](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) leaves them to termlens.
+    /// here. [Microsoft's newer one](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) leaves them to termlens.
     #[doc(alias = "queries")]
     #[must_use]
     pub fn answer_queries(mut self, answer: bool) -> Self {
@@ -3574,7 +3574,7 @@ impl TerminalBuilder {
     /// only old frames still hold counts as well. Pictures have a limit of their own,
     /// [`capture_graphics`](Self::capture_graphics).
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows).
     #[doc(alias("recording", "memory"))]
     #[must_use]
     pub fn record_budget(mut self, cells: usize) -> Self {
@@ -4972,7 +4972,7 @@ impl Terminal {
     ///
     /// The screen then has all that the program wrote. Only one that ends within its first
     /// milliseconds can [lose its
-    /// output](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#the-start-and-the-end-of-a-program),
+    /// output](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#the-start-and-the-end-of-a-program),
     /// above all on macOS. If a helper of the program still
     /// uses the terminal, the wait goes on for half a second, for what the helper
     /// writes. On Windows it always goes on for a moment, because nothing says there that
@@ -5014,7 +5014,7 @@ impl Terminal {
     /// picture. If a program sends no marks, this wait cannot succeed, and its message
     /// says so. Use [`wait_until`](Self::wait_until) then.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows).
     ///
     /// # Which picture you get
     ///
@@ -5242,7 +5242,7 @@ impl Terminal {
     ///
     /// With [`Duration::ZERO`] it looks once at the pictures that are there already.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows).
     ///
     /// # Errors
     ///
@@ -5513,7 +5513,7 @@ impl Terminal {
     ///
     /// Some programs then stop an animation or draw in grey.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
@@ -5529,7 +5529,7 @@ impl Terminal {
     /// Tells the program that its window is active again. [`focus_out`](Self::focus_out)
     /// has [an example](Self::focus_out) with both.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
@@ -5561,7 +5561,7 @@ impl Terminal {
     ///
     /// The program gets a press and a release, in the code that it has asked for.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
@@ -5588,7 +5588,7 @@ impl Terminal {
     ///
     /// In the old X10 mode (`CSI ? 9 h`) the keys are left out, as in xterm.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
@@ -5632,7 +5632,7 @@ impl Terminal {
     /// # }
     /// ```
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
@@ -5656,7 +5656,7 @@ impl Terminal {
     /// # }
     /// ```
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
@@ -5711,7 +5711,7 @@ impl Terminal {
     /// To look at the screen in the middle of it, use [`mouse_down`](Self::mouse_down),
     /// [`mouse_move`](Self::mouse_move) and [`mouse_up`](Self::mouse_up).
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
@@ -5789,7 +5789,7 @@ impl Terminal {
     /// several held, the program hears of the left one before the middle one before the
     /// right one, as in xterm.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
@@ -5860,7 +5860,7 @@ impl Terminal {
     ///
     /// For a drag without a look in between, [`drag`](Self::drag) is shorter.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
@@ -5892,7 +5892,7 @@ impl Terminal {
     ///
     /// Say the same Ctrl, Alt or Shift as for the press, if they are still held.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
@@ -5958,7 +5958,7 @@ impl Terminal {
     /// **Name what only the new layout has,** if the program also draws by itself, such as a
     /// clock. It may draw the old layout once more before it hears of the new size. On
     /// Windows always do so, unless the tests have
-    /// [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows). The one that Windows has draws the old text
+    /// [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows). The one that Windows has draws the old text
     /// again after a resize, all by itself.
     ///
     /// To the size that the window already has, nothing is sent, and the condition is asked
@@ -6196,7 +6196,7 @@ impl Terminal {
     /// [`record_budget`](TerminalBuilder::record_budget) and, for pictures inside the
     /// terminal, [`capture_graphics`](TerminalBuilder::capture_graphics).
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows).
     #[doc(alias("recording", "asciinema", "asciicast", "video", "gif"))]
     pub fn record(&mut self) -> Recorder {
         let mut state = RecordingState::new(self.record_budget, self.capture_graphics);
@@ -6241,7 +6241,7 @@ impl Terminal {
     /// [`wait_frame`](Self::wait_frame). The last 512 are kept. [`FrameTiming`] says what
     /// the time includes: it is good for a trend and not for an exact measurement.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows).
     #[doc(alias("performance", "fps", "frame time", "speed"))]
     #[must_use]
     pub fn frame_timings(&self) -> Vec<FrameTiming> {
@@ -8638,7 +8638,7 @@ impl Drop for Terminal {
     ///   that its terminal is closed. The drop gives up after two seconds;
     /// - what the program has left behind when it ended by itself and `wait_exit` has returned.
     ///
-    /// The [list of limitations](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#the-start-and-the-end-of-a-program)
+    /// The [list of limitations](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#the-start-and-the-end-of-a-program)
     /// says what to do about each.
     fn drop(&mut self) {
         // Not reaped first, even when the child has exited: on Unix its

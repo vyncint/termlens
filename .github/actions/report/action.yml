@@ -44,7 +44,7 @@ inputs:
       this action was released with, so an action pinned to a commit or a tag
       runs the same program every day. "latest" installs the newest release.
     required: false
-    default: "0.11.16"
+    default: "0.12.0"
   name:
     description: The name of the uploaded artifact.
     required: false

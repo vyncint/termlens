@@ -58,7 +58,7 @@ On this page:
 | ``timed out after 5s: the condition of `wait_until` never became true`` | What the test waited for did not come. | Compare your text with the screen, letter by letter. Is it cut off at the edge, or does it go on in the next row? `logical_text()` joins such rows. Was there a click before it? `find` gives the row first, and `click` takes the column first. |
 | ``timed out after 5s while waiting for `myapp` to exit`` | `wait_exit` waited for the program to end, and it goes on. | Look at the screen. Has the key that ends it arrived, and does the program ask anything before it ends? |
 | `… — note: 12 rows have scrolled off the top …` | The text may have been there, and has moved out of the window. | Look for it with `full_text()`. That has the rows above the window too. |
-| `… — note: the application queried the terminal (^[[?u) and received no answer …` | The program asked the terminal something, and may be waiting for the answer. | See [the questions that termlens leaves unanswered](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#questions-that-stay-unanswered). |
+| `… — note: the application queried the terminal (^[[?u) and received no answer …` | The program asked the terminal something, and may be waiting for the answer. | See [the questions that termlens leaves unanswered](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#questions-that-stay-unanswered). |
 | ``… — note: the last thing the application wrote was `^[[?4m`, which termlens does not carry out …`` | This may be a question that termlens does not know. Often it is a harmless setting. | Look at the condition first. If the program does stand still there, it needs a way on without an answer. |
 | `… — note: the application left 3 bytes of input unread` | Your key has not been read. The program is busy with something else, or waits for something else. | Find out what keeps it busy. A longer timeout helps only if it does come back. |
 | `… — the program has drawn nothing since it was started` | The program has not begun to draw. | Does it wait for input before it draws anything? Then send that first. |
@@ -181,7 +181,7 @@ styles:                                              ← what is not plain text
 Swapped colours are usually the selected entry. `fg` is the colour of the text
 and `bg` the one behind it. The
 [cheat sheet](cheatsheet.md#colours-in-a-saved-screen) says which number is
-which colour, and [The format of a saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md) has all
+which colour, and [The format of a saved screen](https://github.com/vyncint/termlens/blob/v0.12.0/docs/SNAPSHOT-FORMAT.md) has all
 the rules. A message leaves the list out if it has more than 500 parts, as for a
 picture in many colours. The line above the screen says so then, and
 [the file](#which-failures-leave-a-file) has the list.
@@ -215,7 +215,7 @@ that and does not remove it. Look for one of these:
 6. **The console that ships with Windows.** There a key can wait until the next
    one is typed, if it arrives just as the program begins to read text.
    Microsoft's newer console does not do that, and
-   [the limits](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) say how to get it.
+   [the limits](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) say how to get it.
 7. **A program that prints something and ends at once.** macOS can throw away
    what it printed, though it rarely does. Let a shell hold it until you have
    looked, as with `sh -c 'myapp list; read line'`, and press Enter then.
@@ -230,7 +230,7 @@ for i in $(seq 50); do cargo test --test tasks -- --test-threads=16 || break; do
 
 In CI you want to see the screen, and not only read about it. Set
 `TERMLENS_ARTIFACT_DIR` to a folder, and the
-[report action](https://github.com/vyncint/termlens/blob/v0.11.16/.github/actions/report/README.md) shows what was written
+[report action](https://github.com/vyncint/termlens/blob/v0.12.0/.github/actions/report/README.md) shows what was written
 there:
 
 | | Prints the screen | Leaves a file |
@@ -242,4 +242,4 @@ there:
 Each of these files has the last screen. To see how the program got there, record
 the run: [`record`](https://docs.rs/termlens/latest/termlens/struct.Terminal.html#method.record)
 has an example for a test that fails. It needs a program that
-[marks its frames](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#waiting).
+[marks its frames](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#waiting).

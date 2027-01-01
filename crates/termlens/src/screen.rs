@@ -39,7 +39,7 @@ use search::Line;
 /// # }
 /// ```
 ///
-/// The [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) has the
+/// The [cheat sheet](https://github.com/vyncint/termlens/blob/v0.12.0/docs/CHEATSHEET.md) has the
 /// numbers of the colours, and the names that ratatui and crossterm give them. Take care with
 /// the first eight: "red" is 1 in one library and 9 in another.
 ///
@@ -62,7 +62,7 @@ pub enum Color {
 }
 
 impl fmt::Display for Color {
-    /// The word for it in a [saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md):
+    /// The word for it in a [saved screen](https://github.com/vyncint/termlens/blob/v0.12.0/docs/SNAPSHOT-FORMAT.md):
     /// a palette index as decimal (`4`), an RGB colour as `#rrggbb`
     /// (`#1e1e2e`). [`Color::Default`] renders as
     /// `default`, which the block itself never writes — a default-styled
@@ -844,7 +844,7 @@ pub struct Run {
 /// [`TerminalBuilder::size`](crate::TerminalBuilder::size).
 ///
 /// The [`Display`](fmt::Display) rendering is the text format of a
-/// [saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md):
+/// [saved screen](https://github.com/vyncint/termlens/blob/v0.12.0/docs/SNAPSHOT-FORMAT.md):
 /// a header line, then the grid with trailing
 /// whitespace stripped per line. Trailing blanks are *preserved* inside the
 /// grid itself, so coordinate queries like [`Screen::cell`] and
@@ -1387,7 +1387,7 @@ impl Screen {
     /// With insta it is `insta::assert_snapshot!(s.with_styles())`. A plain snapshot has the
     /// text alone, so it does not notice when the highlight moves to another row. The
     /// [format of a saved
-    /// screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md)
+    /// screen](https://github.com/vyncint/termlens/blob/v0.12.0/docs/SNAPSHOT-FORMAT.md)
     /// explains each line.
     #[doc(alias("snapshot", "colours", "colors"))]
     #[must_use]
@@ -1577,7 +1577,7 @@ impl Screen {
     /// Use it to compare with a file, or to try a check without a program. The size, the
     /// text, the styles and the cursor come back. The title, the modes and the history are not
     /// in the file. The [format of a saved
-    /// screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md) has the
+    /// screen](https://github.com/vyncint/termlens/blob/v0.12.0/docs/SNAPSHOT-FORMAT.md) has the
     /// rules, also for files of older versions.
     ///
     /// # Errors
@@ -1911,7 +1911,7 @@ impl Screen {
     /// # }
     /// ```
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     #[doc(alias("fullscreen", "full screen", "smcup", "1049"))]
     #[must_use]
     pub fn alternate_screen(&self) -> bool {
@@ -1950,7 +1950,7 @@ impl Screen {
     ///
     /// A terminal knows one such mode at a time, and the last one counts.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     #[doc(alias("mouse tracking", "mouse capture"))]
     #[must_use]
     pub fn mouse_mode(&self) -> MouseMode {
@@ -1964,7 +1964,7 @@ impl Screen {
     /// Use the set to test that a program asks for no more than it needs. Switching off one
     /// of them switches off all, as in xterm.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     #[doc(alias("mouse tracking", "mouse capture"))]
     #[must_use]
     pub fn mouse_modes(&self) -> MouseModes {
@@ -1975,7 +1975,7 @@ impl Screen {
     /// 1004). [`Terminal::focus_out`](crate::Terminal::focus_out) has
     /// [an example](crate::Terminal::focus_out).
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows).
     #[doc(alias("mode 1004", "blur"))]
     #[must_use]
     pub fn focus_events(&self) -> bool {
@@ -1997,7 +1997,7 @@ impl Screen {
     ///
     /// This is a mode of the terminal, and not the one of an editor such as vim.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows).
     #[doc(alias = "IRM")]
     #[must_use]
     pub fn insert_mode(&self) -> bool {
@@ -2024,7 +2024,7 @@ impl Screen {
     /// # }
     /// ```
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows).
     #[doc(alias("autowrap", "DECAWM", "long line", "overflow"))]
     #[must_use]
     pub fn line_wrap(&self) -> bool {
@@ -2159,7 +2159,7 @@ impl Screen {
     /// may: [`TerminalBuilder::graphics`](crate::TerminalBuilder::graphics).
     /// [`GraphicsSeen`](crate::GraphicsSeen) has the place, the size and the data of each.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows).
     #[doc(alias("sixel", "kitty", "image", "picture"))]
     #[must_use]
     pub fn graphics(&self) -> GraphicsSeen {
@@ -2215,7 +2215,7 @@ impl Screen {
     /// another window size is, because the test decides the size. So is a title, a link or a
     /// copied text that is too long to be kept.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.12.0/docs/LIMITATIONS.md#windows).
     #[doc(alias("unknown sequence", "escape sequence", "ignored"))]
     // `no_run` for that reason: the doctest suite also runs on Windows. The
     // behaviour is pinned in `tests/unsupported.rs`, which is `ignore`d there.
@@ -3092,7 +3092,7 @@ impl fmt::Debug for Screen {
 
 impl fmt::Display for Screen {
     /// Writes the screen in the format of a [saved
-    /// screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md), without its
+    /// screen](https://github.com/vyncint/termlens/blob/v0.12.0/docs/SNAPSHOT-FORMAT.md), without its
     /// styles: a line with the size and the cursor, and then the rows.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "size: {}x{}  cursor: ", self.cols, self.rows)?;
