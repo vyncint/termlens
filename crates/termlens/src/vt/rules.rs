@@ -1023,6 +1023,75 @@ fn a_resize_treats_the_cursor_alike_on_either_screen() {
     );
 }
 
+/// The margins end before a shorter window lets rows go, so those go from the
+/// top of the screen and into the history, and not from the top of the region.
+#[test]
+fn a_shorter_window_lets_rows_go_from_the_top_whatever_the_margins() {
+    for margins in [
+        "\x1b[1;2r",
+        "\x1b[2;3r",
+        "\x1b[3;4r",
+        "\x1b[4;5r",
+        "\x1b[2;4r",
+    ] {
+        let steps = [
+            Feed("1\r\n2\r\n3\r\n4\r\n5"),
+            Feed(margins),
+            Feed("\x1b[5H"),
+            Resize(3, 5),
+        ];
+        let parser = after(5, 5, &steps);
+        let screen = parser.screen();
+        let now = (history(screen), text(screen));
+        assert_eq!(now, ("1|2".to_owned(), "3|4|5".to_owned()), "{margins:?}");
+    }
+}
+
+/// A Windows console sends an erase where a program wrote spaces. What that
+/// leaves has every attribute in force then, and not the colors alone. Behind a
+/// full row there is nothing left to erase, so the next character still starts
+/// the row below. A full reset does not change who draws.
+///
+/// `tests/styles.rs` holds the same against a real console.
+#[test]
+fn a_console_erases_where_a_program_wrote_spaces() {
+    let show = |console: bool, bytes: &str| {
+        let nz = |n| NonZeroU16::new(n).expect("a size above 0");
+        let mut parser = Parser::new_with_callbacks(nz(2), nz(5), 0, Silent);
+        parser.screen_mut().set_drawn_by_a_console(console);
+        parser.process(bytes.as_bytes());
+        let screen = parser.screen();
+        let first = screen.rows().next().expect("a row");
+        let reversed = first.cells().iter().map(|cell| cell.inverse());
+        let reversed: String = reversed.map(|is| if is { 'r' } else { '.' }).collect();
+        (text(screen), reversed)
+    };
+    for (bytes, from_a_program, from_a_console) in [
+        ("\x1b[7mab\x1b[K", ("ab|", "rr..."), ("ab|", "rrrrr")),
+        ("\x1b[7mab\x1b[2X", ("ab|", "rr..."), ("ab|", "rrrr.")),
+        (
+            "\x1b[7mabcde\x1b[K\x1b[mf",
+            ("abcdf|", "rrrr."),
+            ("abcde|f", "rrrrr"),
+        ),
+        (
+            "\x1b[7mabcde\x1b[X\x1b[mf",
+            ("abcdf|", "rrrr."),
+            ("abcde|f", "rrrrr"),
+        ),
+        (
+            "\x1bc\x1b[7mabcde\x1b[K\x1b[mf",
+            ("abcdf|", "rrrr."),
+            ("abcde|f", "rrrrr"),
+        ),
+    ] {
+        for (console, (text, reversed)) in [(false, from_a_program), (true, from_a_console)] {
+            let expected = (text.to_owned(), reversed.to_owned());
+            assert_eq!(show(console, bytes), expected, "{console}: {bytes:?}");
+        }
+    }
+}
+
 /// A window that is shorter for a while leaves the saved cursor at its text,
 /// also where that was in the history meanwhile. Until it is back, the top row
 /// is the nearest one. A program that has saved nothing goes to the corner,
