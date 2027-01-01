@@ -1704,8 +1704,10 @@ fn an_esc_and_the_key_behind_it_are_two_keys() -> termlens::Result<()> {
     all(windows, not(newer_conpty)),
     ignore = "the console that ships with Windows Server 2022 passes on neither the mouse nor the focus"
 )]
-fn a_paste_a_click_or_the_focus_behind_an_esc_leaves_it_alone() -> termlens::Result<()> {
+fn a_paste_the_mouse_or_the_focus_behind_an_esc_leaves_it_alone() -> termlens::Result<()> {
     follows_an_esc(&[
+        // Crossterm reports no paste as one event on Windows (#978).
+        #[cfg(not(windows))]
         ("paste:4", |t| t.paste("four")),
         ("focus:lost", |t| t.focus_out()),
         ("mouse:moved:3,2", |t| t.mouse_move(3, 2)),
