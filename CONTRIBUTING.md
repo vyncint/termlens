@@ -174,8 +174,8 @@ cargo insta review            # inspect and accept/reject each diff
   says so where it sits: a sleep that is the *subject* of the assertion
   (`stable.rs` lets stillness elapse to prove `wait_stable` returns at once
   on a grid already still — remove the sleep and you remove the test), and
-  the drain window in `conpty_probe.rs`, a diagnostic on a raw PTY with no
-  condition to wait on.
+  those in `conpty_probe.rs`, a diagnostic on a raw PTY with no wait of the
+  crate to use.
   A sleep inside the *program under inspection* — a child that must outlive
   a wait — is the program's behaviour, not the test's, and is fine.
 - **A short deadline belongs on the wait that must expire, and nowhere
@@ -188,6 +188,24 @@ cargo insta review            # inspect and accept/reject each diff
   query the test expects to be blamed: output after an unanswered probe
   turns the diagnosis from cause into context. `queries.rs`'s
   `alive_then_blocked` is the shape.
+- **Windows has two consoles, and the suite runs on either** (#978). A plain
+  `cargo test` there uses the one that ships with Windows. For Microsoft's
+  newer one, put its folder on PATH, as
+  [the `conpty` action's page](.github/actions/conpty/README.md) shows, and
+  say so to the build:
+
+  ```powershell
+  $env:RUSTFLAGS = '--cfg newer_conpty'
+  cargo test --workspace --all-features
+  ```
+
+  A test that only Windows' own console cannot honour is skipped with
+  `#[cfg_attr(all(windows, not(newer_conpty)), ignore = "…")]`, and one that
+  Windows itself cannot with `#[cfg_attr(windows, ignore = "…")]`. Either way
+  the reason says what is missing. A test fails when the setting and the
+  console do not match. Without a Windows machine, start `windows.yml` on
+  your branch: it runs both, tries the skipped tests too, and prints what
+  each console does with the output.
 - Snapshot updates must be **reviewed diffs**: run `cargo insta review` and
   look at every change. Never blind-accept with `cargo insta accept` or
   `INSTA_UPDATE=always`. A snapshot diff you can't explain is a bug report.

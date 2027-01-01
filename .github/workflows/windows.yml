@@ -1,15 +1,23 @@
 name: windows
 
-# The Windows report (#149), on demand against any ref.
+# The Windows report (#149), on demand against any ref, with both consoles:
+# the one that ships with Windows, and Microsoft's newer one (#978).
 #
 # ci.yml's `windows` job is the gate: the whole suite on windows-latest,
-# required since #280. This workflow is for reading rather than gating —
-# the suite with nothing stopping early, then the ConPTY probe
-# (`tests/conpty_probe.rs`), which prints per escape sequence whether the
-# master read what the child wrote. Both logs are the artifact; the pass
-# count and the probe table go to the job summary so no download is needed.
-# Run it when a ConPTY claim in docs/STABILITY.md §1 needs re-measuring, or
-# to see the ignored-test count for a branch before opening the PR.
+# required since #280. This workflow is for reading rather than gating:
+#
+# - the suite with nothing stopping early;
+# - the tests that are skipped there, each of which names what this console
+#   or Windows cannot do. One that passes needs its skip no longer;
+# - the probe (`tests/conpty_probe.rs`): per escape sequence whether the
+#   master read what the child wrote, what the console says for itself, and
+#   how long it takes, on a quiet machine and on a busy one.
+#
+# The logs are the artifact; the pass count and the probe's figures go to the
+# job summary so no download is needed. Run it when a claim about Windows in
+# docs/STABILITY.md §1 or a pause in `console.rs` needs re-measuring, when the
+# version in .github/actions/conpty changes, or to see the ignored-test count
+# for a branch before opening the PR.
 
 on:
   workflow_dispatch:
@@ -23,9 +31,19 @@ concurrency:
 
 jobs:
   suite:
-    name: suite (windows-latest)
-    runs-on: windows-latest
-    timeout-minutes: 45
+    name: suite (${{ matrix.os }}, ${{ matrix.console }} console)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        console: [own, newer]
+        include:
+          - { os: windows-11-arm, console: newer }
+    env:
+      # Which console the tests are built for (CONTRIBUTING §3).
+      RUSTFLAGS: ${{ matrix.console == 'newer' && '--cfg newer_conpty' || '' }}
     defaults:
       run:
         shell: bash
@@ -36,41 +54,92 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
+      - uses: ./.github/actions/conpty
+        if: matrix.console == 'newer'
+      - name: Say which console hosts there are
+        run: |
+          { cmd //c ver
+            where.exe conpty.dll OpenConsole.exe || true
+            powershell -NoProfile -Command "'conhost.exe ' + (Get-Item C:/Windows/System32/conhost.exe).VersionInfo.ProductVersion"
+            nproc
+          } 2>&1 | tee hosts.log
       - name: Build everything first, so a compile error is not read as a test failure
-        run: cargo build --workspace --all-targets --all-features
+        run: |
+          cargo build --workspace --all-targets --all-features
+          cargo test --workspace --all-features --no-run
       - name: Run the whole suite without stopping
         # The log is the deliverable, so a failure must not end the job
         # before the probe and the summary run.
         continue-on-error: true
+        timeout-minutes: 25
         run: cargo test --workspace --all-features --no-fail-fast 2>&1 | tee suite.log
-      - name: Ask ConPTY what it forwards
+      - name: Ask the console what it forwards, says for itself, and how long it takes
         continue-on-error: true
-        run: cargo test -p termlens --all-features --test conpty_probe -- --ignored --nocapture 2>&1 | tee probe.log
-      - name: Summarize
+        timeout-minutes: 15
+        run: cargo test -p termlens --all-features --test conpty_probe -- --ignored --nocapture --test-threads=1 2>&1 | tee probe.log
+      - name: Try the tests that are skipped for what the console or Windows does
+        continue-on-error: true
+        timeout-minutes: 30
         run: |
+          tr -d '\r' < suite.log \
+            | sed -nE '/ignored, diagnostic/d; s/^test ([^ ]+) \.\.\. ignored, .*(Windows|ConPTY|conhost|console|Unix|POSIX).*$/\1/p' \
+            | sort -u > skipped.txt
+          mapfile -t skipped < skipped.txt
+          echo "${#skipped[@]} tests"
+          if [ "${#skipped[@]}" -gt 0 ]; then
+            cargo test --workspace --all-features --no-fail-fast -- --ignored --exact "${skipped[@]}" 2>&1 | tee skipped.log
+          fi
+      - name: Summarize
+        if: always()
+        run: |
+          touch suite.log skipped.log probe.log
+          lines() { tr -d '\r' < "$2" | grep -E "$1" | sort -u || echo "(none)"; }
           {
             echo "## Suite"
             echo
             echo '```'
-            grep -E '^test result:|Running (unittests|tests/)|Doc-tests' suite.log || true
+            tr -d '\r' < hosts.log
+            tr -d '\r' < suite.log | grep -E '^test result:|Running (unittests|tests/)|Doc-tests' || true
             echo '```'
             echo
             echo "### Failed tests"
             echo
             echo '```'
-            grep -E '^test .* \.\.\. FAILED$' suite.log | sort || echo "(none)"
+            lines '^test .* \.\.\. FAILED$' suite.log
             echo '```'
             echo
-            echo "## ConPTY probe"
+            echo "### Skipped tests that pass here"
             echo
             echo '```'
-            sed -n '/^conpty probe on/,$p' probe.log
+            lines '^test .* \.\.\. ok$' skipped.log
+            echo '```'
+            echo
+            echo "## Probe"
+            echo
+            echo '```'
+            tr -d '\r' < probe.log | sed -nE '/^(how long the console|what the console|conpty probe on)/,/^test result/p'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
-          name: windows-report
-          path: |
-            suite.log
-            probe.log
+          name: windows-report-${{ matrix.os }}-${{ matrix.console }}
+          path: "*.log"
           if-no-files-found: error
+      # Last, as it takes the good folder away: the hash is what stands
+      # between a changed package and a runner, so it has to be able to say no.
+      - name: Give the action a package that is not the one named
+        id: wrong
+        if: matrix.console == 'newer'
+        continue-on-error: true
+        uses: ./.github/actions/conpty
+        with:
+          version: 1.25.261109001
+          sha256: 86e2d70f26646b6d717471d31d3c66651de9c2d96fd3e893a798e1682c9054ed
+      - name: See that it was refused
+        if: matrix.console == 'newer'
+        env:
+          OUTCOME: ${{ steps.wrong.outcome }}
+        run: |
+          test "$OUTCOME" = failure
+          test ! -e "$(cygpath "$RUNNER_TEMP")/termlens-conpty/host/conpty.dll"
