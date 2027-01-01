@@ -162,7 +162,7 @@ why: A soft reset saves the cursor in the corner together with its pending
 [a-list-with-origin-mode-and-a-switch]
 size: 20x6
 stream: \033[?1049ha\033[?47;6l
-parts: text look cursor history
+parts: text look cursor wrap history
 needs: \033[?6;47*|\033[?47;6*|\033[?6;1049*|\033[?1049;6*
 with: <letter> <wide> <move> <edit> <switch> \033[*m
 why: In one list with a switch of screens, origin mode does not home the cursor
@@ -203,7 +203,7 @@ why: xterm reads a character from U+00A0 to U+00FF inside a sequence as the
 size: 20x6
 stream: a\033[\314\210m
 parts: text history
-needs: \033*\314*|\033*\342\200*|\033*\357\270*
+needs: \033*\314*|\033*\342\200*|\033*\357\270*|\033*\343\202\231*
 with: <letter> <wide> <mark> <move> <edit> <switch> \033[*m
 why: xterm puts a mark inside a sequence on the character before it, in
   passing, as it carries out a control character there. termlens leaves it out.
@@ -269,7 +269,7 @@ size: 8x3
 stream: abcdefghi\033[H\033[X
 parts: wrap history
 needs: \033[*X <letter>|<wide>
-with: <letter> <wide> <move> <edit> <switch>
+with: <letter> <wide> <move> <edit> <switch> \033[*b
 shows: row * goes on in the next row in termlens, and ends there in xterm |
   the history has other row ends: *
 why: xterm ends the wrap of a row with any ECH in it, as with an erase to the
@@ -290,7 +290,7 @@ why: In the last row below the margins a wrap starts over in the same row.
 size: 11x5
 stream: \033[4;11Hab\033[H\033M\033[5H\n
 parts: wrap history
-needs: \033M|\033[*T|\033[*L <letter>|<wide> <letter>|<wide>
+needs: \033M|\033[*T|\033[*L <letter>|<wide> <letter>|<wide>|\033[*b
 with: <letter> <wide> <move> <edit> \033[*b
 shows: row * goes on in the next row in xterm, and ends there in termlens |
   the history has other row ends: *
@@ -405,14 +405,14 @@ with: <letter>
 why: Only SGR has such numbers. xterm means to leave out any other sequence
   that has them, and carries it out as if it had no numbers at all.
 
-[a-single-shift-after-a-wide-character]
+[a-single-shift-beside-a-wide-character]
 size: 20x6
 stream: 漢\033N
 parts: text look cursor wrap history
 needs: \033N <wide>
-with: <letter> <wide> <move> <edit> <switch> \033[*m
-why: xterm prints the wide character once more, since it has not yet forgotten
-  what it printed last.
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
+why: Between a wide character and a narrow one, xterm prints the first character
+  of its last text once more, since it has not yet forgotten that.
 
 [a-soft-reset-leaves-dim-on]
 size: 20x6
