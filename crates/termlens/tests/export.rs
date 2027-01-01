@@ -566,8 +566,8 @@ fn a_character_xml_forbids_in_a_cell_is_replaced() -> termlens::Result<()> {
 /// the SVG's `<title>` as itself (#586).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY rewrites the stream before termlens sees it, so the title under test is its rendering (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console rewrites the stream before termlens sees it, so the title under test is its rendering (#149)"
 )]
 fn a_control_character_in_the_title_is_replaced() -> termlens::Result<()> {
     let mut t = emit(&["--raw", r"\e]0;a\x01b\aREADY", "--wait"])?;
@@ -588,8 +588,8 @@ mod json {
 
     #[test]
     #[cfg_attr(
-        windows,
-        ignore = "the JSON snapshot carries the out-of-band state, and ConPTY sets some of it itself — focus reporting on, the console's title — so it differs from the Unix recording (#149)"
+        all(windows, not(newer_conpty)),
+        ignore = "Windows' own console asks for focus reports itself, and the JSON snapshot says so (#149)"
     )]
     fn a_screen_round_trips_through_json_as_an_equal_screen() -> termlens::Result<()> {
         let mut t = styled()?;
@@ -683,19 +683,19 @@ mod json {
     /// reader's bound moved with it.
     #[test]
     #[cfg_attr(
-        windows,
-        ignore = "ConPTY drops unsupported sequences and gives links ids of its own before termlens sees them (#149)"
+        all(windows, not(newer_conpty)),
+        ignore = "Windows' own console drops unsupported sequences and gives links ids of its own before termlens sees them (#149)"
     )]
     fn a_screen_filled_to_every_bound_the_reader_holds_round_trips() -> termlens::Result<()> {
         let cell = format!("e{}", "\u{e0100}".repeat(5));
-        let line = format!("e{}", "\u{e0100}".repeat(7)).repeat(1000);
+        let line = format!(r"\{{1000 e{}}}\n", "\u{e0100}".repeat(7));
         let unsupported: String = (20..60u16).map(|mode| format!(r"\e[{mode}h")).collect();
         let links: String = (0..70)
             .map(|i| format!(r"\e]8;;https://example.com/{i}\e\\L\e]8;;\e\\"))
             .collect();
         let mut steps = vec!["--raw", &unsupported, "--raw", &links, "NL"];
         for _ in 0..6 {
-            steps.extend([line.as_str(), "NL"]);
+            steps.extend(["--raw", &line]);
         }
         steps.extend(["DONE", "--wait"]);
         let mut t = common::spawn_emit(
@@ -1020,10 +1020,6 @@ mod json {
     /// ASCII digit — the space vt100 puts under a mark that lands on an
     /// empty cell, and whatever a resize through a wide character leaves.
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "ConPTY re-renders wide characters into columns of its own choosing (#149)"
-    )]
     fn every_cell_a_live_terminal_writes_reads_back() -> termlens::Result<()> {
         // Eighteen columns: `e\u{301}`, `漢`, `☺️`, `👨\u{200d}` and `👩`, then
         // the keycap `1️⃣` in 13 and 14 and `#️` in 16 and 17; then a mark on
@@ -1063,10 +1059,6 @@ mod json {
 /// metadata deleted them, and a snapshot that silently loses a visible row
 /// is worse than one that fails to parse (#296).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY rewrites the stream before termlens sees it, so the grid under test is its rendering (#149)"
-)]
 fn a_grid_holding_the_words_of_a_styles_block_round_trips() -> termlens::Result<()> {
     let mut t = emit(&["--raw", r"\r\nstyles:\r\n(none)\r\nREADY", "--wait"])?;
     t.wait_until(|s| s.contains("READY"))?;
@@ -1094,10 +1086,6 @@ fn a_grid_holding_the_words_of_a_styles_block_round_trips() -> termlens::Result<
 /// the parser walked back onto the continuation half, which holds no text,
 /// and refused its own format (#297).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY re-renders wide characters into columns of its own choosing (#149)"
-)]
 fn a_wide_character_with_a_combining_mark_round_trips() -> termlens::Result<()> {
     // A wide+mark cell mid-row, and another ending exactly at the right
     // margin of the 30-column grid.
@@ -1129,8 +1117,8 @@ fn a_wide_character_with_a_combining_mark_round_trips() -> termlens::Result<()> 
 /// difference no reader could see (#298).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY drives the cursor itself, so its position and visibility are not the child's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console drives the cursor itself, so its position and visibility are not the child's (#149)"
 )]
 fn a_hidden_cursor_round_trips_as_the_same_picture() -> termlens::Result<()> {
     let mut t = emit(&["--raw", r"hello\e[2;3H\e[?25l", "--wait"])?;
@@ -1171,10 +1159,6 @@ fn a_hidden_cursor_round_trips_as_the_same_picture() -> termlens::Result<()> {
 /// that screen's JSON all diff empty, where the diff used to mark a blank
 /// against a blank (#724).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY re-renders wide characters into columns of its own choosing (#149)"
-)]
 fn a_row_ending_in_drawn_whitespace_round_trips_as_the_same_picture() -> termlens::Result<()> {
     let mut t = emit(&[
         "--raw",

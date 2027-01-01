@@ -168,7 +168,6 @@ fn a_hard_reset_restores_the_default_stops() -> termlens::Result<()> {
 /// and teardown keeps the stops the application set, as xterm's does — it
 /// resets them only on `RIS` (#687).
 #[test]
-#[cfg_attr(windows, ignore = "ConPTY does not forward DECSTR (#149)")]
 fn a_soft_reset_keeps_the_stops_the_application_set() -> termlens::Result<()> {
     let mut t = emit(&[
         "--csi", "3g", "--csi", "4G", "--esc", "H", "--csi", "!p", "--csi", "1G", "\tx", " DONE",
@@ -194,7 +193,7 @@ fn a_soft_reset_keeps_the_stops_the_application_set() -> termlens::Result<()> {
 /// nothing else pins end to end — a set rebuilt from scratch on resize would
 /// lose the custom stop and pass every other test in this file.
 ///
-/// Unix-only: ConPTY applies `ResizePseudoConsole` on its own thread, so
+/// Not with Windows' own console: it applies a resize on its own thread, so
 /// what the program prints right after the resize can be laid out at the
 /// old width — the 0.11.3 release stress run saw `b` on the last column of
 /// the 24-wide grid, once in 300 Windows iterations — and its re-render
@@ -202,8 +201,8 @@ fn a_soft_reset_keeps_the_stops_the_application_set() -> termlens::Result<()> {
 /// there in the first place (LIMITATIONS.md, "Windows").
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY applies a resize on its own thread, so output written right after one can be laid out at the old width, and its re-render never forwards HT (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console applies a resize on its own thread, so output written right after one can be laid out at the old width, and its re-render never forwards HT (#149)"
 )]
 fn a_resize_extends_the_stops_and_keeps_the_ones_it_had() -> termlens::Result<()> {
     // The stop at column 4 is set before the resize; `READY` parks the

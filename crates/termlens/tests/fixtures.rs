@@ -118,16 +118,16 @@ fn resize_reaches_the_child_as_sigwinch() -> termlens::Result<()> {
 /// screen part way through the repaint holds it either: only the old
 /// screen and the whole repaint do.
 ///
-/// Not on Windows: ConPTY repaints the screen itself after a resize, with
-/// the text from before it, so the old `press q to quit` can arrive as
-/// output drawn after the resize, ahead of the program's own repaint
-/// (runs 47640938956 and 48938044664: a 100x30 screen still reading
+/// Not with Windows' own console: it repaints the screen itself after a
+/// resize, with the text from before it, so the old `press q to quit` can
+/// arrive as output drawn after the resize, ahead of the program's own
+/// repaint (runs 47640938956 and 48938044664: a 100x30 screen still reading
 /// `size: 80x24`). This predicate names text the old layout has too, which
-/// LIMITATIONS tells a Windows test not to do.
+/// LIMITATIONS tells a test on that console not to do.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY repaints the screen itself after a resize, so the old text can arrive as drawn output ahead of the program's repaint and satisfy the predicate (runs 47640938956, 48938044664)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console repaints the screen itself after a resize, so the old text can arrive as drawn output ahead of the program's repaint and satisfy the predicate (runs 47640938956, 48938044664)"
 )]
 fn resize_and_wait_passes_on_the_repaint_not_on_the_old_screen() -> termlens::Result<()> {
     let mut t = spawn_fixture("resize-echo")?;
@@ -167,14 +167,14 @@ fn resize_and_wait_to_the_size_it_has_answers_from_the_screen() -> termlens::Res
 /// timeout says that nothing was read after the resize rather than
 /// blaming the predicate. `emit` leaves SIGWINCH at its default, ignored.
 ///
-/// Not on Windows: ConPTY repaints the screen itself after a resize, so
-/// output arrives though the program draws nothing, and the old `READY`
-/// satisfies the predicate (run 45393517904). That is why the rustdoc tells
-/// a Windows test to name something only the new layout has.
+/// Not with Windows' own console: it repaints the screen itself after a
+/// resize, so output arrives though the program draws nothing, and the old
+/// `READY` satisfies the predicate (run 45393517904). That is why the
+/// rustdoc tells a test there to name something only the new layout has.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY repaints the screen itself after a resize, so output arrives though the program draws nothing and the old text satisfies the predicate (run 45393517904)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console repaints the screen itself after a resize, so output arrives though the program draws nothing and the old text satisfies the predicate (run 45393517904)"
 )]
 fn resize_and_wait_times_out_naming_the_resize_when_nothing_repaints() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
@@ -282,13 +282,13 @@ fn spawn_resize_echo(on_resize: &str) -> termlens::Result<Terminal> {
 /// which still says `press q to quit`. So the wait returned it, with row 0
 /// reading `size: 80x24`, every time.
 ///
-/// Not on Windows: ConPTY repaints the screen itself after a resize, with
-/// the text from before it, so there the old frame arrives as output that
-/// draws (run 45393517904).
+/// Not with Windows' own console: it repaints the screen itself after a
+/// resize, with the text from before it, so there the old frame arrives as
+/// output that draws (run 45393517904).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY repaints the screen itself after a resize, so the old text arrives as drawn output and satisfies the predicate (run 45393517904)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console repaints the screen itself after a resize, so the old text arrives as drawn output and satisfies the predicate (run 45393517904)"
 )]
 fn resize_and_wait_is_not_answered_by_output_that_draws_nothing() -> termlens::Result<()> {
     for first in ["hide-first", "query-first"] {
@@ -312,8 +312,8 @@ fn resize_and_wait_is_not_answered_by_output_that_draws_nothing() -> termlens::R
 /// the cursor hide to be read before it on a loaded machine.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY repaints the screen itself after a resize, so the old text arrives as drawn output and satisfies the predicate (run 45393517904)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console repaints the screen itself after a resize, so the old text arrives as drawn output and satisfies the predicate (run 45393517904)"
 )]
 fn resize_and_wait_times_out_naming_output_that_drew_nothing() -> termlens::Result<()> {
     let mut t = spawn_resize_echo("hide-only")?;
@@ -418,10 +418,6 @@ fn a_needle_finds_text_in_the_other_normalization_form() -> termlens::Result<()>
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Rust's console stdio refuses to write bytes that are not UTF-8, so the fixture cannot send them on Windows (#149)"
-)]
 fn unicode_torture_renders_with_correct_widths() -> termlens::Result<()> {
     let mut t = spawn_fixture("unicode-torture")?;
     // Wait on the cursor, not on contains("done"): the predicate would turn

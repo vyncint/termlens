@@ -127,10 +127,6 @@ fn undelivered_replies_are_named_where_the_kernel_makes_them_visible() {
 /// The ordinary case must be untouched: an application that reads its
 /// replies still gets every one of them.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
-)]
 fn replies_still_reach_an_application_that_reads_them() -> termlens::Result<()> {
     let mut t = common::spawn_emit(
         Terminal::builder().timeout(Duration::from_secs(10)),
@@ -159,7 +155,7 @@ fn replies_still_reach_an_application_that_reads_them() -> termlens::Result<()> 
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "ConPTY buffers typed input on its own side, so a full queue is not reached the same way (#149)"
+    ignore = "a Windows console takes typed input whether or not the program reads it, so no send waits for it (#978)"
 )]
 fn a_send_that_gives_up_at_the_deadline_is_still_delivered() -> termlens::Result<()> {
     const N: usize = 200_000;
@@ -215,7 +211,7 @@ fn a_send_that_gives_up_at_the_deadline_is_still_delivered() -> termlens::Result
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "ConPTY buffers typed input on its own side, so a full queue is not reached the same way (#149)"
+    ignore = "a Windows console takes typed input whether or not the program reads it, so no send waits for it (#978)"
 )]
 fn a_send_to_an_application_reading_slowly_says_how_far_it_got() -> termlens::Result<()> {
     const N: usize = 200_000;
@@ -338,27 +334,25 @@ fn a_send_to_an_application_reading_a_byte_at_a_time_says_it_is_reading() -> ter
 /// ran out its deadline, and failed, with its key on the screen.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn a_send_does_not_wait_for_the_replies_behind_it() -> termlens::Result<()> {
     const DEADLINE: Duration = Duration::from_secs(10);
-    let first = r"\e[6n".repeat(4_000);
-    let more = r"\e[6n".repeat(10_000);
     let mut t = common::spawn_emit(
         Terminal::builder().timeout(DEADLINE),
         &[
             "--raw-mode",
             "--raw",
-            &first,
+            r"\{4000 \e[6n}",
             "ready ",
             // The key is typed in here, and waits behind the first answers.
             "--sleep",
             "1s",
             "--raw",
-            &more,
+            r"\{10000 \e[6n}",
             "--raw",
-            &more,
+            r"\{10000 \e[6n}",
             "--skip",
             // ESC [ 1 ; 1 R, 4,000 times.
             "24000",
@@ -420,7 +414,7 @@ fn a_send_behind_another_says_how_much_is_ahead_of_it() -> termlens::Result<()> 
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    ignore = "a Windows console takes typed input whether or not the program reads it, so no reply waits for it (#978)"
 )]
 fn a_reply_behind_a_slow_send_does_not_say_the_application_stopped_reading() -> termlens::Result<()>
 {
@@ -471,7 +465,7 @@ fn a_reply_behind_a_slow_send_does_not_say_the_application_stopped_reading() -> 
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    ignore = "a Windows console takes typed input whether or not the program reads it, so no reply waits for it (#978)"
 )]
 fn replies_nobody_reads_say_the_application_is_not_reading() -> termlens::Result<()> {
     let mut t = common::spawn_emit(
@@ -511,7 +505,7 @@ fn replies_nobody_reads_say_the_application_is_not_reading() -> termlens::Result
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "ConPTY buffers typed input on its own side, so a full queue is not reached the same way (#149)"
+    ignore = "a Windows console takes typed input whether or not the program reads it, so no send waits for it (#978)"
 )]
 fn a_send_blocked_on_a_full_queue_ends_when_the_application_exits() -> termlens::Result<()> {
     const N: usize = 1 << 20;
@@ -666,7 +660,7 @@ fn a_send_to_an_application_that_never_reads_returns_by_its_deadline() -> termle
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "ConPTY keeps typed input on its own side of the pipe, so there is no queue to count (#790)"
+    ignore = "a Windows console takes typed input whether or not the program reads it, so nothing counts what is unread (#978)"
 )]
 fn a_timeout_names_the_input_the_application_left_unread() -> termlens::Result<()> {
     // Each wait below must expire, so each names its own short deadline;
@@ -727,7 +721,7 @@ fn a_timeout_names_the_input_the_application_left_unread() -> termlens::Result<(
 #[test]
 #[cfg_attr(
     not(target_os = "linux"),
-    ignore = "the 4,095-byte read buffer counted here is Linux's n_tty, and only Linux is measured past it; ConPTY keeps no queue to count (#790)"
+    ignore = "the 4,095-byte read buffer counted here is Linux's n_tty, and only Linux is measured past it; a Windows console takes typed input whether or not the program reads it (#790)"
 )]
 fn input_past_the_line_discipline_s_buffer_is_noted_as_at_least() -> termlens::Result<()> {
     let mut t = common::spawn_emit(

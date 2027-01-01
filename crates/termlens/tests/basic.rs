@@ -126,6 +126,8 @@ fn env_clear_hands_the_child_exactly_the_builder_environment() -> termlens::Resu
         .text()
         .lines()
         .filter(|line| line.contains('='))
+        // Windows on ARM puts this one into every process itself.
+        .filter(|line| !(cfg!(windows) && line.starts_with("PROCESSOR_ARCHITECTURE=")))
         .map(str::to_owned)
         .collect();
     vars.sort();

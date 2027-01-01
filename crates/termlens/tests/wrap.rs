@@ -120,8 +120,8 @@ fn logical_text_differs_from_text_only_by_the_joined_wrap() -> termlens::Result<
 /// reader thread, so the screen stopped advancing (#619).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY lays out the emoji and re-renders the screen itself, so the bytes termlens reads are conhost's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console lays out the emoji and re-renders the screen itself, so the bytes termlens reads are conhost's (#149)"
 )]
 fn a_selector_widened_emoji_in_the_bottom_right_cell_survives_a_redraw() -> termlens::Result<()> {
     let mut t = emit(&[

@@ -17,8 +17,8 @@ fn emit(steps: &[&str]) -> termlens::Result<Terminal> {
 /// unwind everything and assert the way back.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
 )]
 fn screen_reports_title_alternate_screen_and_input_modes() -> termlens::Result<()> {
     let mut t = emit(&[
@@ -184,8 +184,8 @@ fn screen_reports_the_cursor_shape_the_application_asked_for() -> termlens::Resu
 /// emitted nothing.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY forwards an OSC 8 link with an id of its own choosing (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console forwards an OSC 8 link with an id of its own choosing (#149)"
 )]
 fn an_osc8_hyperlink_is_observable_and_a_missing_one_is_not() -> termlens::Result<()> {
     fn run(steps: &[&str]) -> termlens::Result<Screen> {
@@ -228,8 +228,8 @@ fn an_osc8_hyperlink_is_observable_and_a_missing_one_is_not() -> termlens::Resul
 /// run of one character that way (#825).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY forwards an OSC 8 link with an id of its own choosing (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console forwards an OSC 8 link with an id of its own choosing (#149)"
 )]
 fn rep_inside_a_link_is_part_of_its_label() -> termlens::Result<()> {
     let mut t = emit(&[
@@ -302,7 +302,10 @@ fn a_snapshot_keeps_its_own_view_of_the_links() -> termlens::Result<()> {
 /// keeps: bracketed paste, mouse tracking and focus reporting, which xterm
 /// resets only on `RIS`, and the alternate screen.
 #[test]
-#[cfg_attr(windows, ignore = "ConPTY does not forward DECSTR (#149)")]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward DECSTR (#149)"
+)]
 fn a_soft_reset_returns_the_modes_xterm_resets() -> termlens::Result<()> {
     let mut t = emit(&[
         "--raw",
@@ -357,8 +360,8 @@ fn a_soft_reset_returns_the_modes_xterm_resets() -> termlens::Result<()> {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
 )]
 fn mouse_mode_reports_the_exact_tracking_mode() -> termlens::Result<()> {
     let mut t = emit(&[
@@ -391,8 +394,8 @@ fn mouse_mode_reports_the_exact_tracking_mode() -> termlens::Result<()> {
 /// input path keeps the collapsed value; the set is reported beside it.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
 )]
 fn mouse_modes_reports_the_set_the_application_asked_for() -> termlens::Result<()> {
     let mut t = emit(&[
@@ -525,8 +528,8 @@ fn an_unreadable_clipboard_payload_is_reported_as_such() -> termlens::Result<()>
 /// the new region's top row (#826).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY applies a resize on its own thread and re-renders the screen itself, so the rows termlens holds after it are conhost's layout (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console applies a resize on its own thread and re-renders the screen itself, so the rows termlens holds after it are conhost's layout (#149)"
 )]
 fn a_resize_ends_origin_mode() -> termlens::Result<()> {
     let mut t = common::spawn_emit(

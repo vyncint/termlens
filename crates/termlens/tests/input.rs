@@ -23,8 +23,8 @@ fn spawn_form_echo() -> termlens::Result<Terminal> {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn clicks_round_trip_through_the_apps_tracking_mode() -> termlens::Result<()> {
     let mut t = spawn_form_echo()?;
@@ -56,8 +56,8 @@ fn clicks_round_trip_through_the_apps_tracking_mode() -> termlens::Result<()> {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn modifier_chords_round_trip_through_crossterms_parser() -> termlens::Result<()> {
     let mut t = spawn_form_echo()?;
@@ -83,7 +83,7 @@ fn modifier_chords_round_trip_through_crossterms_parser() -> termlens::Result<()
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    ignore = "crossterm reports no paste as one event on Windows (#978)"
 )]
 fn paste_is_one_event_under_bracketed_paste() -> termlens::Result<()> {
     let mut t = spawn_form_echo()?;
@@ -118,7 +118,7 @@ fn paste_falls_back_to_plain_bytes_without_the_mode() -> termlens::Result<()> {
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    ignore = "crossterm reports no paste as one event on Windows (#978)"
 )]
 fn an_embedded_paste_marker_cannot_end_the_paste() -> termlens::Result<()> {
     let mut t = spawn_form_echo()?;
@@ -138,10 +138,6 @@ fn an_embedded_paste_marker_cannot_end_the_paste() -> termlens::Result<()> {
 /// key produces — every real terminal converts, and raw mode (which
 /// clears ICRNL) means nothing downstream will.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
-)]
 fn a_pasted_line_break_arrives_as_carriage_return() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
         Terminal::builder().timeout(Duration::from_secs(10)),
@@ -183,8 +179,8 @@ fn a_pasted_line_break_arrives_as_carriage_return() -> termlens::Result<()> {
 /// past a position boundary.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not pass on the request for the UTF-8 mouse encoding, mode 1005 (#978)"
 )]
 fn mouse_reports_follow_the_utf8_encoding() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
@@ -233,10 +229,6 @@ fn mouse_reports_follow_the_utf8_encoding() -> termlens::Result<()> {
 /// UTF-8 mouse mode exists so coordinates beyond the legacy 222-cell cap
 /// remain representable. Pin a real wide-terminal click on the wire.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
-)]
 fn utf8_mouse_reaches_past_the_legacy_limit() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
         Terminal::builder()
@@ -301,10 +293,6 @@ fn utf8_mouse_reaches_past_the_legacy_limit() -> termlens::Result<()> {
 /// Everything the mouse API can express, captured off the wire under
 /// SGR encoding with full (any-event) tracking.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
-)]
 fn buttons_modifiers_drag_and_horizontal_wheel_reach_the_wire() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
         // Wide enough that the captured wire stays on one row.
@@ -387,10 +375,6 @@ fn buttons_modifiers_drag_and_horizontal_wheel_reach_the_wire() -> termlens::Res
 /// did it start, where is it now", and wrong for every application that does
 /// something *along* the path.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
-)]
 fn a_drag_reports_one_motion_per_cell_crossed() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
         Terminal::builder()
@@ -438,10 +422,6 @@ fn a_drag_reports_one_motion_per_cell_crossed() -> termlens::Result<()> {
 /// cell (#834). An application that tells a click from a drag by a motion
 /// between press and release sees a click.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
-)]
 fn a_drag_that_stays_in_its_cell_reports_no_motion() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
         Terminal::builder()
@@ -472,10 +452,6 @@ fn a_drag_that_stays_in_its_cell_reports_no_motion() -> termlens::Result<()> {
 /// The mode-aware refusals are untouched: under plain `?1000` the
 /// application asked not to hear about motion, so it hears none.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
-)]
 fn press_release_tracking_still_gets_no_motion_at_all() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
         Terminal::builder()
@@ -511,10 +487,6 @@ fn press_release_tracking_still_gets_no_motion_at_all() -> termlens::Result<()> 
 /// refused with an error blaming a legacy encoding the application had not
 /// chosen (#640).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
-)]
 fn mouse_reports_follow_the_urxvt_encoding() -> termlens::Result<()> {
     let press_release_near = b"\x1b[32;5;3M\x1b[35;5;3M";
     let press_release_far = b"\x1b[32;230;3M\x1b[35;230;3M";
@@ -574,8 +546,8 @@ fn mouse_reports_follow_the_urxvt_encoding() -> termlens::Result<()> {
 /// waiting for both.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not pass on the request for the UTF-8 mouse encoding, mode 1005 (#978)"
 )]
 fn a_release_keeps_the_modifier_keys_in_every_encoding() -> termlens::Result<()> {
     use termlens::MouseButton;
@@ -654,8 +626,8 @@ fn a_release_keeps_the_modifier_keys_in_every_encoding() -> termlens::Result<()>
 /// was enabled — not that the application selected it (#640).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
 )]
 fn the_legacy_limit_names_the_encodings_that_would_reach_past_it() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
@@ -680,10 +652,6 @@ fn the_legacy_limit_names_the_encodings_that_would_reach_past_it() -> termlens::
 /// and reports no wheel at all — xterm's `EmitButtonCode` and
 /// `EditorButton`. termlens sent the modifier bits and the wheel (#642).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
-)]
 fn x10_reports_the_button_alone_and_never_the_wheel() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
         Terminal::builder().timeout(Duration::from_secs(10)),
@@ -753,8 +721,8 @@ fn drag_is_refused_when_the_mode_cannot_express_it() -> termlens::Result<()> {
 /// modifier bits outside SGR and the button with a final `m` in it.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not pass on the request for the UTF-8 mouse encoding, mode 1005 (#978)"
 )]
 fn mouse_moves_presses_and_releases_in_every_encoding() -> termlens::Result<()> {
     use termlens::{MouseButton, MouseChord};
@@ -841,10 +809,6 @@ fn mouse_moves_presses_and_releases_in_every_encoding() -> termlens::Result<()> 
 /// program's read: past it, the program moves on to the next mode, and a
 /// refusal made then would meet that mode instead.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
-)]
 fn each_tracking_mode_carries_only_the_mouse_events_it_reports() -> termlens::Result<()> {
     use termlens::MouseButton;
 
@@ -942,10 +906,6 @@ fn each_tracking_mode_carries_only_the_mouse_events_it_reports() -> termlens::Re
 /// while the left was held went out as `34`, a right-button drag. Once the
 /// left is released, the right is the one held, and the motion says so.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
-)]
 fn a_motion_with_two_buttons_held_reports_the_lower_one() -> termlens::Result<()> {
     use termlens::MouseButton::{Left, Right};
 
@@ -1003,10 +963,6 @@ fn a_motion_with_two_buttons_held_reports_the_lower_one() -> termlens::Result<()
 /// reported `34`, a right-button motion, where xterm and the separate calls
 /// report the lower-numbered button that is down (#963).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
-)]
 fn a_drag_sends_what_its_separate_calls_send() -> termlens::Result<()> {
     use termlens::MouseButton::{Left, Middle, Right};
     use termlens::MouseChord;
@@ -1125,8 +1081,8 @@ fn mouse_moves_presses_and_releases_need_mouse_tracking() -> termlens::Result<()
 /// hand-written SGR bytes (#789).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn crossterm_reads_a_hover_and_a_drag_driven_by_hand() -> termlens::Result<()> {
     use termlens::MouseButton;
@@ -1148,10 +1104,6 @@ fn crossterm_reads_a_hover_and_a_drag_driven_by_hand() -> termlens::Result<()> {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
-)]
 fn arrows_follow_the_apps_cursor_key_mode() -> termlens::Result<()> {
     // The program enables DECCKM (CSI ?1 h), reads 3 bytes, reports them,
     // then disables it and reads again — one terminal, both modes.
@@ -1216,8 +1168,8 @@ fn clicking_without_mouse_tracking_is_a_typed_error() -> termlens::Result<()> {
 /// does the same, though termlens implements no more of that mode (#962).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
 )]
 fn a_reset_of_another_tracking_mode_turns_reporting_off() -> termlens::Result<()> {
     use termlens::MouseMode;
@@ -1264,8 +1216,8 @@ fn a_reset_of_another_tracking_mode_turns_reporting_off() -> termlens::Result<()
 /// at the time of the call — including after a shrink `resize`.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn mouse_events_outside_the_grid_are_refused() -> termlens::Result<()> {
     let mut t = Terminal::builder()
@@ -1328,8 +1280,8 @@ fn mouse_events_outside_the_grid_are_refused() -> termlens::Result<()> {
 /// — no input existed that could enter it, so the code never ran.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn focus_events_reach_the_application_in_both_directions() -> termlens::Result<()> {
     let mut t = spawn_form_echo()?;
@@ -1360,8 +1312,8 @@ fn focus_events_reach_the_application_in_both_directions() -> termlens::Result<(
 /// would be misparsed as keys.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY turns focus reporting on for itself, so focus_events() is true from the first byte (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console turns focus reporting on for itself, so focus_events() is true from the first byte (#149)"
 )]
 fn focus_events_are_refused_without_mode_1004() -> termlens::Result<()> {
     // hello-tui enables the alternate screen and nothing else.
@@ -1482,8 +1434,8 @@ fn typed_input_to_a_live_child_that_has_not_read_yet_succeeds() -> termlens::Res
 /// separate reads.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn send_after_delays_then_delivers() -> termlens::Result<()> {
     let mut t = spawn_form_echo()?;
@@ -1513,8 +1465,8 @@ fn send_after_delays_then_delivers() -> termlens::Result<()> {
 /// `keys.rs`; the merge itself is a race, so nothing here asserts on it.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_separated_esc_is_decoded_as_an_esc() -> termlens::Result<()> {
     let mut t = spawn_form_echo()?;
@@ -1546,10 +1498,6 @@ fn a_separated_esc_is_decoded_as_an_esc() -> termlens::Result<()> {
 /// This pins the byte on the wire, where a changed encoding shows up as
 /// something other than `09` rather than as a timeout.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "the wire is read in raw mode, a tcsetattr, and ConPTY turns typed bytes into console events rather than forwarding them (#149)"
-)]
 fn tab_arrives_as_the_ht_byte() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
         Terminal::builder().timeout(Duration::from_secs(10)),
@@ -1589,8 +1537,8 @@ fn tab_arrives_as_the_ht_byte() -> termlens::Result<()> {
 /// a byte (#456).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn tab_is_decoded_as_tab() -> termlens::Result<()> {
     let mut t = spawn_form_echo()?;
@@ -1617,7 +1565,7 @@ fn tab_is_decoded_as_tab() -> termlens::Result<()> {
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "ConPTY re-renders console input rather than forwarding a cooked echo, so the typed HT never reaches the grid as HT (#149)"
+    ignore = "a Windows console echoes a typed tab as spaces (#978)"
 )]
 fn a_typed_tab_is_echoed_onto_the_next_tab_stop() -> termlens::Result<()> {
     let mut t = util::spawn_emit(

@@ -77,10 +77,6 @@ fn expire_until_named(needles: &[&str], mut expire: impl FnMut() -> String) -> S
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
-)]
 fn cursor_position_reports_the_position_at_the_query() -> termlens::Result<()> {
     // After printing "abc" the cursor sits at row 1, col 4 (1-based on the
     // wire); the CPR reply is exactly 6 bytes: ESC [ 1 ; 4 R.
@@ -101,10 +97,6 @@ fn cursor_position_reports_the_position_at_the_query() -> termlens::Result<()> {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
-)]
 fn cursor_position_at_the_right_margin_reports_the_last_column() -> termlens::Result<()> {
     let mut t = common::spawn_emit(
         Terminal::builder()
@@ -129,8 +121,8 @@ fn cursor_position_at_the_right_margin_reports_the_last_column() -> termlens::Re
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn device_attribute_probes_are_unblocked() -> termlens::Result<()> {
     // DA1 reply is ESC [ ? 6 2 ; 2 2 c = 9 bytes. This is also the exact
@@ -159,8 +151,8 @@ fn device_attribute_probes_are_unblocked() -> termlens::Result<()> {
 /// with no diagnosis (#833). The replies come in the order asked.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn colour_lists_and_decid_are_answered() -> termlens::Result<()> {
     // Three OSC replies of 24 bytes each, and DA1's 10: 82 bytes.
@@ -197,8 +189,8 @@ fn colour_lists_and_decid_are_answered() -> termlens::Result<()> {
 /// `OSC 12 ; ?` was named before and still is.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn colour_queries_termlens_cannot_answer_are_named() {
     for (query, shape) in [
@@ -222,8 +214,8 @@ fn colour_queries_termlens_cannot_answer_are_named() {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn background_color_query_gets_the_configured_answer() -> termlens::Result<()> {
     // OSC 11 reply: ESC ] 1 1 ; rgb:1e1e/1e1e/2e2e BEL = 24 bytes.
@@ -249,8 +241,8 @@ fn background_color_query_gets_the_configured_answer() -> termlens::Result<()> {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn foreground_color_query_gets_the_configured_answer() -> termlens::Result<()> {
     // OSC 10 reply: ESC ] 1 0 ; rgb:cdcd/d6d6/f4f4 BEL = 24 bytes.
@@ -275,10 +267,6 @@ fn foreground_color_query_gets_the_configured_answer() -> termlens::Result<()> {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
-)]
 fn text_area_size_reports_the_real_grid() -> termlens::Result<()> {
     // XTWINOPS 18 reply: ESC [ 8 ; 24 ; 80 t = 10 bytes.
     let mut t = probe(&[
@@ -300,8 +288,8 @@ fn text_area_size_reports_the_real_grid() -> termlens::Result<()> {
 /// so does the responder: each of these got no reply (#957).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn a_request_with_a_parameter_too_many_is_answered() -> termlens::Result<()> {
     let mut t = probe(&[
@@ -434,8 +422,8 @@ fn a_query_the_app_moved_past_is_context_not_a_cause() {
 /// read with `CSI > q`, all nine are the cause, and `^[[>q` is still named.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn the_query_after_the_last_output_is_named_as_the_cause() {
     let mut steps = Vec::new();
@@ -470,10 +458,6 @@ fn the_query_after_the_last_output_is_named_as_the_cause() {
 /// on its answer must be named, as LIMITATIONS promises. It was not
 /// recognised, and the timeout said only that time ran out (#641).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
-)]
 fn a_sixel_geometry_query_is_named_when_it_goes_unanswered() {
     let mut t = alive_then_blocked(
         Terminal::builder()
@@ -501,8 +485,8 @@ fn a_sixel_geometry_query_is_named_when_it_goes_unanswered() {
 /// that asked for quiet is not: kitty would have sent it nothing either.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn a_kitty_transmission_waiting_for_its_reply_is_named() {
     let mut t = alive_then_blocked(
@@ -538,8 +522,8 @@ fn a_kitty_transmission_waiting_for_its_reply_is_named() {
 /// named, so the note is known to have been written after all three.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn a_chunked_upload_quieted_in_its_middle_chunk_is_not_named() {
     let mut t = alive_then_blocked(
@@ -622,8 +606,8 @@ fn wait_frame_timeouts_carry_the_query_note() {
 /// `wait_frame` works against a program nobody modified for us.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn an_app_that_probes_for_synchronized_output_gets_it() -> termlens::Result<()> {
     let mut t = probe(&[
@@ -654,8 +638,8 @@ fn an_app_that_probes_for_synchronized_output_gets_it() -> termlens::Result<()> 
 /// track exactly is reported as "not recognized" rather than guessed.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn mode_reports_are_truthful() -> termlens::Result<()> {
     let mut t = probe(&[
@@ -701,8 +685,8 @@ fn mode_reports_are_truthful() -> termlens::Result<()> {
 /// reported from that, where it was "not recognized" (#830).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn ansi_decrqm_and_origin_mode_are_answered() -> termlens::Result<()> {
     let mut t = probe(&[
@@ -733,8 +717,8 @@ fn ansi_decrqm_and_origin_mode_are_answered() -> termlens::Result<()> {
 /// of an X resource, was named nowhere (#934).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn decrqss_and_palette_queries_are_named() {
     for (label, query, shape) in [
@@ -757,10 +741,6 @@ fn decrqss_and_palette_queries_are_named() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
-)]
 fn replies_are_not_echoed_into_the_screen() -> termlens::Result<()> {
     // The reply travels the input path; unless the app prints it, it must
     // never appear in the grid. Raw mode keeps the line discipline from
@@ -788,10 +768,6 @@ fn replies_are_not_echoed_into_the_screen() -> termlens::Result<()> {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
-)]
 fn a_probe_then_enable_application_gets_its_mouse() -> termlens::Result<()> {
     // The loop this closes on itself: the application probes `?1000$p`, is
     // told "not recognized", concludes the terminal has no mouse and never
@@ -842,8 +818,8 @@ fn a_probe_then_enable_application_gets_its_mouse() -> termlens::Result<()> {
 /// after crossterm's three-at-once enable — was answered "not recognized".
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn decrqm_answers_each_mouse_tracking_mode_on_its_own() -> termlens::Result<()> {
     // Reply values: 1 = set, 2 = reset, 0 = not recognized. The reply is
@@ -913,10 +889,6 @@ fn decrqm_answers_each_mouse_tracking_mode_on_its_own() -> termlens::Result<()> 
 /// honesty rule's precondition. Before, an application probing for focus
 /// support was told "not recognized" even right after enabling it.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
-)]
 fn decrqm_answers_for_focus_reporting() -> termlens::Result<()> {
     // Reply values: 1 = set, 2 = reset, 0 = not recognized.
     for (sequence, expect, label) in [
@@ -958,10 +930,6 @@ fn decrqm_answers_for_focus_reporting() -> termlens::Result<()> {
 /// Pixel geometry: unset it stays unanswered and named, set it makes the
 /// two escape replies and `TIOCGWINSZ` agree instead of contradicting.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
-)]
 fn cell_size_answers_the_pixel_reports_and_the_ioctl() -> termlens::Result<()> {
     // Unset: no reply, and the query is named in the next timeout.
     let mut mute = common::spawn_emit(
@@ -1014,7 +982,10 @@ fn cell_size_answers_the_pixel_reports_and_the_ioctl() -> termlens::Result<()> {
 /// both — otherwise an application gets two different answers to the same
 /// question depending on how it asks.
 #[test]
-#[cfg_attr(windows, ignore = "TIOCGWINSZ is a Unix ioctl")]
+#[cfg_attr(
+    windows,
+    ignore = "a Windows console says its size in cells only, and TIOCGWINSZ is a Unix call"
+)]
 fn tiocgwinsz_agrees_with_the_declared_cell_size() -> termlens::Result<()> {
     let mut t = common::spawn_emit(
         Terminal::builder()
@@ -1054,8 +1025,8 @@ fn tiocgwinsz_agrees_with_the_declared_cell_size() -> termlens::Result<()> {
 /// makes the declaration meaningful.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn declared_graphics_support_reaches_the_probe() -> termlens::Result<()> {
     // Default: DA1 has no `4`, and the kitty probe goes unanswered.
@@ -1130,8 +1101,8 @@ fn declared_graphics_support_reaches_the_probe() -> termlens::Result<()> {
 /// one is *explicitly* declined — which is what turns a hang into a decision.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn xtgettcap_answers_what_it_knows_and_declines_the_rest() -> termlens::Result<()> {
     // TN=544e, colors=636f6c6f7273, and a made-up name that must be refused.
@@ -1180,8 +1151,8 @@ fn xtgettcap_answers_what_it_knows_and_declines_the_rest() -> termlens::Result<(
 /// and the timeout said nothing of it (#932).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn xtgettcap_answers_every_name_of_a_long_request() -> termlens::Result<()> {
     let names: Vec<String> = std::iter::once("Co".to_owned())
@@ -1224,8 +1195,8 @@ fn xtgettcap_answers_every_name_of_a_long_request() -> termlens::Result<()> {
 /// about by the timeout, which names the request as cut (#932).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn a_cut_xtgettcap_request_is_named_in_the_timeout() {
     // `Co` and one name of 5,000 digits. The reply to `Co` is 18 bytes, and
@@ -1256,8 +1227,8 @@ fn a_cut_xtgettcap_request_is_named_in_the_timeout() {
 /// reports: it used to report the first.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn xtgettcap_tn_follows_the_configured_term() -> termlens::Result<()> {
     let mut t = common::spawn_emit(
@@ -1294,8 +1265,8 @@ fn xtgettcap_tn_follows_the_configured_term() -> termlens::Result<()> {
 /// match what arrives.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn xtgettcap_key_capabilities_match_what_send_emits() -> termlens::Result<()> {
     // kcuu1 = 6b63757531; the value must be ESC [ A = 1b5b41.
@@ -1330,8 +1301,8 @@ fn xtgettcap_key_capabilities_match_what_send_emits() -> termlens::Result<()> {
 /// through its own key input (#831).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn xtgettcap_key_answers_follow_cursor_key_mode() -> termlens::Result<()> {
     // kcuu1, khome, kend; each reply is 4 + 10 + 1 + 6 + 2 = about 30 bytes.
@@ -1393,8 +1364,8 @@ fn xtgettcap_key_answers_follow_cursor_key_mode() -> termlens::Result<()> {
 /// and Vim asks by the termcap names (`ku`, `kd`, `kr`, `kl`, …) (#831).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY answers or eats the child's queries itself, so they never reach the responder (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
 )]
 fn xtgettcap_answers_the_termcap_names_of_keys() -> termlens::Result<()> {
     // termcap name, then the bytes `Key::encode` gives that key.

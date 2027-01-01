@@ -204,10 +204,11 @@ fn the_history_note_counts_the_rows_the_history_did_not_keep() -> termlens::Resu
             .wait_until(|s| s.contains("line-1\n"))
             .expect_err("the child has exited");
         assert!(matches!(eof, Error::Eof { .. }), "got: {eof}");
-        // On Windows conhost paints the lines, as it finds best, so how many
-        // rows scroll is not the application's to say; and the Enter's echo
-        // may be one more line.
-        let count = if cfg!(unix) { "note: 496" } else { "" };
+        // Windows' own console paints the lines, as it finds best, so how
+        // many rows scroll is not the application's to say; and the Enter's
+        // echo may be one more line.
+        let as_written = cfg!(any(unix, newer_conpty));
+        let count = if as_written { "note: 496" } else { "" };
         for (err, count) in [(err, count), (eof, "")] {
             let kept = err.screen().unwrap().full_text().contains("line-1\n");
             assert_eq!(kept, keep == 1000, "scrollback({keep}): {err}");
@@ -317,10 +318,6 @@ fn a_hard_reset_neither_drops_the_history_before_it_nor_the_rows_after_it() -> t
 /// in a write of its own are the control: history must not depend on where
 /// the PTY split the output.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY carries out the alternate-screen switch and re-renders the screen itself, so the bytes termlens reads are not the ones the child wrote (#149)"
-)]
 fn rows_that_scroll_in_the_write_that_enters_the_alternate_screen_stay_in_history(
 ) -> termlens::Result<()> {
     let shapes: [(&str, &[&str]); 3] = [
@@ -375,8 +372,8 @@ fn rows_that_scroll_in_the_write_that_enters_the_alternate_screen_stay_in_histor
 /// to split the read right after the exit (#682).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY carries out the alternate-screen switch and re-renders the screen itself, so the bytes termlens reads are not the ones the child wrote (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console carries out the alternate-screen switch and re-renders the screen itself, so the bytes termlens reads are not the ones the child wrote (#149)"
 )]
 fn leaving_the_alternate_screen_after_a_taller_resize_keeps_the_row_that_scrolled(
 ) -> termlens::Result<()> {
@@ -413,10 +410,6 @@ fn leaving_the_alternate_screen_after_a_taller_resize_keeps_the_row_that_scrolle
 /// pulled different rows back into it and into the attribute shadow, and a
 /// debug build panicked on the next snapshot (#620).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY applies a resize on its own thread and re-renders the screen itself, so the rows termlens holds after it are conhost's layout (#149)"
-)]
 fn a_resize_round_trip_keeps_a_soft_wrapped_line_wrapped() -> termlens::Result<()> {
     for styled in [false, true] {
         let mut t = common::spawn_emit(

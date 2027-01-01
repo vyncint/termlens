@@ -282,8 +282,8 @@ fn assert_page(screen: &termlens::Screen, how: &str) {
 /// tries on a screen of this size, where 0.11.12 did in nearly all. So does
 /// a repaint with a question in the middle that the application never reads
 /// the answer to: behind one it waits on, what is on display counts. On
-/// Windows it is conhost that draws a repaint in two goes, up to 24 ms
-/// apart, and such a screen hardly ever settled.
+/// Windows its own console draws a repaint in two goes, up to 24 ms apart,
+/// and such a screen hardly ever settled.
 #[test]
 fn wait_stable_settles_on_a_screen_repainted_in_several_reads() -> termlens::Result<()> {
     let (top, bottom) = (page(200, 0..25), page(200, 25..50));
@@ -312,8 +312,8 @@ fn wait_stable_settles_on_a_screen_repainted_in_several_reads() -> termlens::Res
 /// before an update until it ends.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY ends a DEC 2026 update ahead of what was drawn in it, so none holds the screen back (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console ends a DEC 2026 update ahead of what was drawn in it, so none holds the screen back (#149)"
 )]
 fn wait_stable_settles_on_a_large_screen_repainted_in_updates() -> termlens::Result<()> {
     let page = page(60, 0..200);
@@ -342,7 +342,7 @@ fn wait_stable_settles_on_a_large_screen_repainted_in_updates() -> termlens::Res
 /// cell different, every five. A machine that runs the application late can
 /// leave one picture there for that long, or give the reader the same one
 /// at the end of every read, so each has a few tries, and one of them must
-/// time out. On Windows conhost draws at most once in 8 ms, and of two
+/// time out. Windows' own console draws at most once in 8 ms, and of two
 /// faster ones it shows either, by chance the same for a while: there each
 /// is on display for 30 ms.
 #[test]
@@ -356,7 +356,8 @@ fn two_pictures_in_turn_do_not_settle_however_they_are_drawn() -> termlens::Resu
         ("a screen", [&first, &one, &other], "5ms"),
     ];
     for (what, [first, one, other], pause) in cases {
-        let pause = if cfg!(windows) { "30ms" } else { pause };
+        let drawn = cfg!(all(windows, not(newer_conpty)));
+        let pause = if drawn { "30ms" } else { pause };
         let steps = [
             "--raw-mode",
             "--raw",
@@ -417,8 +418,8 @@ fn a_frame_replaced_within_a_read_is_not_seen_with_a_recorder_or_without() -> te
 /// is left open after as many is blamed, and shown half painted.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY keeps DEC 2026 to itself, so no update reaches the emulator (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console keeps DEC 2026 to itself, so no update reaches the emulator (#149)"
 )]
 fn only_an_update_that_is_never_ended_is_blamed_for_a_timeout() -> termlens::Result<()> {
     let page = page(60, 0..200);
@@ -472,13 +473,12 @@ fn only_an_update_that_is_never_ended_is_blamed_for_a_timeout() -> termlens::Res
 /// inside such an update, which is never ended.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY keeps DEC 2026 to itself, so no update reaches the emulator (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console keeps DEC 2026 to itself, so no update reaches the emulator (#149)"
 )]
 fn an_update_ended_before_another_picture_does_not_settle_the_wait() -> termlens::Result<()> {
     // More than is applied at once, so that `two` is on display in between.
-    let bells = r"\x07".repeat(12_000);
-    let rest = format!(r"\e[?2026l\e[Htwo{bells}\e[Hone\e[?2026h\e[2J\e[Hhalf");
+    let rest = r"\e[?2026l\e[Htwo\{12000 \a}\e[Hone\e[?2026h\e[2J\e[Hhalf";
     let mut t = emit(&[
         "--raw-mode",
         "--raw",
@@ -491,7 +491,7 @@ fn an_update_ended_before_another_picture_does_not_settle_the_wait() -> termlens
         "--sleep",
         "800ms",
         "--raw",
-        &rest,
+        rest,
         "--wait",
     ])?;
     t.wait_until(|s| s.contains("one"))?;
@@ -514,8 +514,8 @@ fn an_update_ended_before_another_picture_does_not_settle_the_wait() -> termlens
 /// shown cut, and says so.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY re-renders the program's output, so a sequence or character the program leaves unfinished never reaches the emulator (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console re-renders the program's output, so a sequence or character the program leaves unfinished never reaches the emulator (#149)"
 )]
 fn a_quiet_terminal_inside_an_unfinished_sequence_says_so() -> termlens::Result<()> {
     let quiet = Duration::from_millis(50);
@@ -531,6 +531,10 @@ fn a_quiet_terminal_inside_an_unfinished_sequence_says_so() -> termlens::Result<
         ),
         (r"ready \xe6\xbc", "an incomplete UTF-8 character"),
     ] {
+        // Rust's standard output keeps half a character back on Windows.
+        if cfg!(windows) && inside.contains("UTF-8") {
+            continue;
+        }
         // One write, so the bytes after the marker are read with it.
         let mut t = emit(&["--raw", spec, "--wait"])?;
         t.wait_until(|s| s.contains("ready"))?;
@@ -566,8 +570,8 @@ fn a_quiet_terminal_inside_an_unfinished_sequence_says_so() -> termlens::Result<
 /// reset.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY turns focus reporting on for itself, so focus_events() is true from the first byte (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console turns focus reporting on for itself, so focus_events() is true from the first byte (#149)"
 )]
 fn a_hard_reset_ends_an_open_synchronized_update() -> termlens::Result<()> {
     let mut t = emit(&[

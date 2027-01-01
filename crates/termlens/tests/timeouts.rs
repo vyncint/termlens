@@ -23,8 +23,8 @@ fn slow_app(steps: &[&str]) -> Terminal {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn wait_frame_for_overrides_the_builder_default() -> termlens::Result<()> {
     let mut t = slow_app(&[
@@ -178,8 +178,9 @@ fn every_wait_takes_duration_max_as_no_deadline() -> termlens::Result<()> {
     bounded(|| {
         let mut t = ready_frame(Duration::from_secs(10))?;
         t.wait_until_for(|s| s.contains("ready"), Duration::MAX)?;
-        // ConPTY closes the bracket before what it wrapped (#149).
-        #[cfg(not(windows))]
+        // Windows' own console ends an update before what was drawn in it
+        // (#149).
+        #[cfg(any(not(windows), newer_conpty))]
         t.wait_frame_for(|s| s.contains("ready"), Duration::MAX)?;
         t.wait_idle_for(Duration::from_millis(50), Duration::MAX)?;
         t.wait_stable_for(Duration::from_millis(50), Duration::MAX)?;
@@ -200,7 +201,7 @@ fn a_builder_timeout_of_duration_max_reaches_every_wait() -> termlens::Result<()
     bounded(|| {
         let mut t = ready_frame(Duration::MAX)?;
         t.wait_until(|s| s.contains("ready"))?;
-        #[cfg(not(windows))]
+        #[cfg(any(not(windows), newer_conpty))]
         t.wait_frame(|s| s.contains("ready"))?;
         t.wait_idle(Duration::from_millis(50))?;
         t.wait_stable(Duration::from_millis(50))?;

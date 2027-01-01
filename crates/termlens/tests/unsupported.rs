@@ -24,8 +24,8 @@ fn shapes(t: &Terminal) -> Vec<String> {
 /// use, once however often it is sent.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn an_unimplemented_sequence_is_listed_once() -> termlens::Result<()> {
     let mut t = emit(&[
@@ -55,10 +55,6 @@ fn an_unimplemented_sequence_is_listed_once() -> termlens::Result<()> {
 /// Everything termlens renders or answers itself is not "unsupported",
 /// even though the backend declines it: the list means what its name says.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
-)]
 fn an_application_using_only_what_is_implemented_reports_nothing() -> termlens::Result<()> {
     let mut t = emit(&[
         "--raw",
@@ -85,8 +81,8 @@ fn an_application_using_only_what_is_implemented_reports_nothing() -> termlens::
 /// nobody models, so it is listed as `CSI 20;4 h` always was.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn a_semicolon_title_is_honoured_and_a_mode_list_is_judged_whole() -> termlens::Result<()> {
     let mut t = emit(&["--raw", r"\e]2;make; test\aok", " DONE", "--wait"])?;
@@ -109,8 +105,8 @@ fn a_semicolon_title_is_honoured_and_a_mode_list_is_judged_whole() -> termlens::
 /// nobody honours still puts its list on record.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn a_list_of_honoured_modes_is_not_listed() -> termlens::Result<()> {
     let mut t = emit(&[
@@ -142,8 +138,8 @@ fn a_list_of_honoured_modes_is_not_listed() -> termlens::Result<()> {
 /// (#933).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn the_cursor_strings_of_terminfo_are_not_listed() -> termlens::Result<()> {
     let mut t = emit(&[
@@ -175,8 +171,8 @@ fn the_cursor_strings_of_terminfo_are_not_listed() -> termlens::Result<()> {
 /// tmux that is not there, had an empty list (#934).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn a_string_nothing_carried_out_is_listed() -> termlens::Result<()> {
     let mut t = emit(&[
@@ -203,8 +199,8 @@ fn a_string_nothing_carried_out_is_listed() -> termlens::Result<()> {
 /// models, which vt100 reports once for each (#828).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn the_overflow_counts_distinct_shapes() -> termlens::Result<()> {
     let mut stream: String = (20..52u16).map(|mode| format!(r"\e[{mode}h")).collect();
@@ -223,8 +219,8 @@ fn the_overflow_counts_distinct_shapes() -> termlens::Result<()> {
 /// resize the window is recorded rather than honoured.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn a_visual_bell_and_a_resize_request_are_observable() -> termlens::Result<()> {
     let mut t = emit(&["--esc", "g", "--csi", "8;10;60t", "DONE", "--wait"])?;
@@ -243,8 +239,8 @@ fn a_visual_bell_and_a_resize_request_are_observable() -> termlens::Result<()> {
 /// that invents thousands cannot grow a snapshot.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn the_record_is_bounded() -> termlens::Result<()> {
     let mut stream = String::new();
@@ -283,10 +279,6 @@ fn the_record_is_bounded() -> termlens::Result<()> {
 /// Measured against 0.10.1 by `termlens-demo` driving a real ratatui
 /// application, which is where the defect was found.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
-)]
 fn the_sgrs_the_shadow_recovers_are_not_named_as_unimplemented() -> termlens::Result<()> {
     // Every parameter `shadow::sgr_substitute` carries, on and off.
     for param in [5u16, 6, 8, 9, 25, 28, 29] {
@@ -320,10 +312,6 @@ fn the_sgrs_the_shadow_recovers_are_not_named_as_unimplemented() -> termlens::Re
 /// number alone used to hide it, while the `?` forms still do not appear:
 /// `10;?` and `11;?` are answered and `4;n;?` is named in a timeout.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
-)]
 fn a_colour_set_is_named_but_its_query_is_not() -> termlens::Result<()> {
     let mut t = emit(&[
         "--raw",
@@ -359,8 +347,8 @@ fn a_colour_set_is_named_but_its_query_is_not() -> termlens::Result<()> {
 /// and it appeared in the original report alongside the four false ones.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn an_sgr_nobody_models_is_still_named() -> termlens::Result<()> {
     let mut t = emit(&["--csi", "59m", "text", "--wait"])?;
@@ -386,8 +374,8 @@ fn an_sgr_nobody_models_is_still_named() -> termlens::Result<()> {
 /// the record now knows vt100's own SGR surface too (#754).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn a_mixed_sgr_is_named_by_the_parameter_nobody_models() -> termlens::Result<()> {
     let mut t = emit(&["--csi", "5;59m", "text", "--wait"])?;
@@ -422,10 +410,6 @@ fn a_mixed_sgr_is_named_by_the_parameter_nobody_models() -> termlens::Result<()>
 /// is listed empty, not as the 0 vte reads it as (#827), and a 0 it wrote
 /// is listed as one.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
-)]
 fn an_empty_parameter_is_listed_as_written() -> termlens::Result<()> {
     let mut t = emit(&[
         "--csi", "22;t", "--csi", ";5h", "--csi", "20;h", "--csi", "22;0t", "done", "--wait",

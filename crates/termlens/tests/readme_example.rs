@@ -93,11 +93,12 @@ fn the_readmes_ways_to_test_a_resize_see_the_whole_new_screen() -> termlens::Res
 }
 
 /// The README's recipe for a screen that never stands still, with its own
-/// lines, against a clock that moves all the time (#1020). On Windows the
+/// lines, against a clock that moves all the time (#1020). Windows' own
 /// console draws at most once in 8 ms, so there each picture stays longer.
 #[test]
 fn the_readmes_way_with_a_moving_screen_masks_the_clock() -> termlens::Result<()> {
-    let pause = if cfg!(windows) { "30ms" } else { "1ms" };
+    let drawn = cfg!(all(windows, not(newer_conpty)));
+    let pause = if drawn { "30ms" } else { "1ms" };
     let mut steps = vec!["q quits", "--loop"];
     for clock in ["tick 00001", "tick 00002"] {
         steps.extend(["--csi", "2;1H", clock, "--sleep", pause]);
