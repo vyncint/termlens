@@ -262,40 +262,19 @@ impl Xterm {
             .collect::<Option<Vec<Cell>>>()
             .ok_or("a cell without its sum")?;
 
-        let (_, printed) = printed
-            .rsplit_once(PRINT_START)
-            .ok_or("nothing was printed")?;
-        let mut parts = printed.split(ROW_END);
-        let mut lines = Vec::new();
-        let mut wrapped = Vec::new();
-        let mut screen = String::new();
-        for _ in 0..rows {
-            let row = parts.next().ok_or("a row that was not printed")?;
-            screen.push_str(row);
-            let text = row.strip_suffix('\n');
-            wrapped.push(text.is_none());
-            let text = as_drawn(text.unwrap_or(row));
-            lines.push(text.trim_end_matches(' ').to_owned());
-        }
-        let all = parts.next().ok_or("no pages were printed")?;
+        let printed = Printed::read(printed, rows)?;
         let modes = ask::modes(&answers);
         let history = if modes.get("?1049").copied().unwrap_or(false) {
             History::Unknown
         } else {
-            // All pages end with the screen, and that without its last line
-            // end.
-            let screen = screen.strip_suffix('\n').unwrap_or(&screen);
-            let history = all
-                .strip_suffix(screen)
-                .ok_or("the pages do not end with the screen's rows")?;
-            History::Printed(as_drawn(history))
+            History::Printed(as_drawn(printed.history()?))
         };
         Ok(Picture {
             cols,
             rows,
             cells,
-            lines,
-            wrapped,
+            lines: printed.lines,
+            wrapped: printed.wrapped,
             history,
             cursor: cursor.ok_or("no answer to the cursor report")?,
             reported: ask::position(&answers)?,
@@ -304,6 +283,49 @@ impl Xterm {
             title,
             panicked: None,
         })
+    }
+}
+
+/// What xterm printed: each row of the screen, and then all pages, which are
+/// the history and the screen once more.
+struct Printed<'a> {
+    lines: Vec<String>,
+    /// Whether a row goes on in the next one. Such a row has no line end.
+    wrapped: Vec<bool>,
+    /// The rows of the screen as the pages end with them.
+    screen: String,
+    pages: &'a str,
+}
+
+impl<'a> Printed<'a> {
+    fn read(all: &'a str, rows: u16) -> Result<Self, &'static str> {
+        let (_, all) = all.rsplit_once(PRINT_START).ok_or("nothing was printed")?;
+        let mut parts = all.split(ROW_END);
+        let mut out = Self {
+            lines: Vec::new(),
+            wrapped: Vec::new(),
+            screen: String::new(),
+            pages: "",
+        };
+        for row in 1..=rows {
+            let printed = parts.next().ok_or("a row that was not printed")?;
+            let text = printed.strip_suffix('\n');
+            out.wrapped.push(text.is_none());
+            let text = text.unwrap_or(printed);
+            out.lines
+                .push(as_drawn(text).trim_end_matches(' ').to_owned());
+            // The pages have no line end after their last row.
+            out.screen
+                .push_str(if row == rows { text } else { printed });
+        }
+        out.pages = parts.next().ok_or("no pages were printed")?;
+        Ok(out)
+    }
+
+    fn history(&self) -> Result<&'a str, &'static str> {
+        self.pages
+            .strip_suffix(self.screen.as_str())
+            .ok_or("the pages do not end with the screen's rows")
     }
 }
 
@@ -358,9 +380,37 @@ mod tests {
         assert_eq!(quoted(r"ab\n\033[La漢"), r"ab|\n|\033[L|a漢");
         assert_eq!(quoted(r"a\033[3bb"), r"a\033[3b|b");
         assert_eq!(quoted(r"\033Nqq\016"), r"\033Nqq|\016");
-        // A bare escape and a control: still one sequence for a terminal.
-        assert_eq!(quoted(r"\033\rM"), r"\033\r|M");
+        // A control inside a sequence does not end it.
+        assert_eq!(quoted(r"\033\rMa"), r"\033\rM|a");
         assert_eq!(quoted(r"\033[3\033[K"), r"\033[3|\033[K");
         assert_eq!(quoted("a"), "a");
+    }
+    #[test]
+    fn the_rows_and_the_history_are_read_from_what_xterm_prints() {
+        let read = |all: &str| {
+            let all = all.replace('{', "\x1d").replace('|', "\x1e");
+            let printed = Printed::read(&all, 2).map_err(str::to_owned)?;
+            let history = printed.history()?.to_owned();
+            Ok::<_, String>((printed.lines, printed.wrapped, history))
+        };
+        let (lines, wrapped, history) = read("junk{ab |c\n|old\nab c").unwrap();
+        assert_eq!(lines, ["ab", "c"]);
+        assert_eq!(wrapped, [true, false]);
+        assert_eq!(history, "old\n");
+        // Nothing is drawn in the last row, and it is flagged as wrapped: the
+        // line end before it belongs to the row above.
+        let (lines, wrapped, history) = read("{Y\n||old\nY\n").unwrap();
+        assert_eq!(lines, ["Y", ""]);
+        assert_eq!(wrapped, [false, true]);
+        assert_eq!(history, "old\n");
+        for (wrong, says) in [
+            ("ab\n|c\n|abc", "nothing was printed"),
+            ("{ab\n", "a row that was not printed"),
+            ("{ab\n|c\n", "no pages were printed"),
+            ("{ab\n|c\n|abd", "do not end with"),
+        ] {
+            let error = read(wrong).unwrap_err();
+            assert!(error.contains(says), "{error}");
+        }
     }
 }

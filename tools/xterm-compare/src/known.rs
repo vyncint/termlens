@@ -34,7 +34,7 @@ enum Pattern {
     Wide,
     /// `<mark>`: a character without a column of its own.
     Mark,
-    /// `<move>`: what puts the cursor somewhere else. A line feed is one.
+    /// `<move>`: what puts the cursor somewhere, or decides where it can go.
     Move,
     /// The piece itself, with `*` for any bytes.
     Like(Vec<Vec<u8>>),
@@ -96,16 +96,15 @@ fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
     bytes.windows(what.len()).position(|w| w == what)
 }
 
-/// See [`Pattern::Move`].
+/// See [`Pattern::Move`]. Besides the motions these are the saved cursor, the
+/// tab stops, the margins and origin mode.
 fn moves(piece: &[u8]) -> bool {
     match piece {
-        [0x08..=0x0d] | [0x1b, b'8' | b'D' | b'E' | b'M'] => true,
+        [0x08..=0x0d] | [0x1b, b'7' | b'8' | b'D' | b'E' | b'H' | b'M'] => true,
         [0x1b, b'[', numbers @ .., last] => {
-            b"ABCDEFGHIZ`df".contains(last)
-                // A terminal carries out a control inside a sequence at once.
-                && numbers
-                    .iter()
-                    .all(|b| matches!(b, b'0'..=b'9' | b';' | 0x08..=0x0d))
+            b"ABCDEFGHIZ`dfgr".contains(last)
+                && numbers.iter().all(|b| matches!(b, b'0'..=b'9' | b';'))
+                || matches!(piece, b"\x1b[?6h" | b"\x1b[?6l")
         }
         _ => false,
     }
@@ -126,17 +125,22 @@ fn each_finds_one(needs: &[Pattern], pieces: &[&[u8]]) -> bool {
 }
 
 impl Known {
-    /// Whether this is why `shortest`, which cannot be made shorter, differs
-    /// in these `parts`.
-    pub(crate) fn explains(&self, parts: &[Part], shortest: &Stream) -> bool {
-        let named = |piece: &Vec<u8>| {
-            let mut all = self.needs.iter().chain(&self.with);
-            all.any(|pattern| pattern.matches(piece))
-        };
-        parts.iter().all(|part| self.parts.contains(part)) && shortest.0.iter().all(named) && {
-            let pieces: Vec<&[u8]> = shortest.0.iter().map(Vec::as_slice).collect();
+    /// Whether `stream` can differ in `part` by this.
+    fn can_change(&self, part: Part, stream: &Stream) -> bool {
+        self.parts.contains(&part) && {
+            let pieces: Vec<&[u8]> = stream.0.iter().map(Vec::as_slice).collect();
             each_finds_one(&self.needs, &pieces)
         }
+    }
+
+    /// Whether this is why `shortest` differs in `part`. It was made as short
+    /// as it can be for that part, so every piece of it must be named here.
+    fn explains(&self, part: Part, shortest: &Stream) -> bool {
+        self.can_change(part, shortest)
+            && shortest.0.iter().all(|piece| {
+                let mut named = self.needs.iter().chain(&self.with);
+                named.any(|pattern| pattern.matches(piece))
+            })
     }
 
     /// `stream` without the pieces that bring this difference about, so that
@@ -146,6 +150,22 @@ impl Known {
         out.0.retain(|piece| !self.needs[0].matches(piece));
         out
     }
+}
+
+/// Which entry of `list` is why `shortest` differs in `part`, for which it
+/// was made as short as it can be. What `others` differ in it besides must
+/// each be what an entry says too. They need not be the same one: a wrap
+/// that a wide character makes at the last row shows two differences.
+pub(crate) fn cause(
+    list: &[Known],
+    shortest: &Stream,
+    part: Part,
+    mut others: impl Iterator<Item = Part>,
+) -> Option<usize> {
+    let cause = list.iter().position(|k| k.explains(part, shortest))?;
+    others
+        .all(|other| list.iter().any(|k| k.can_change(other, shortest)))
+        .then_some(cause)
 }
 
 /// Reads the list. Each entry begins with its name in brackets and goes on
@@ -224,7 +244,7 @@ fn entry(name: &str, fields: &[(String, String)]) -> Result<Known, String> {
         with: patterns(field("with").unwrap_or_default())?,
         why: field("why")?.to_owned(),
     };
-    if !known.explains(&known.parts, &known.stream) {
+    if !known.explains(known.parts[0], &known.stream) {
         return Err("`needs` and `with` do not fit its own stream".to_owned());
     }
     Ok(known)
@@ -255,30 +275,48 @@ mod tests {
     #[test]
     fn an_entry_explains_what_has_its_part_and_all_it_needs() {
         let one = &read(ENTRY).unwrap()[0];
-        assert!(one.explains(&[Part::Text], &stream(r"a\033[H")));
-        assert!(one.explains(&[Part::Look], &stream(r"\033[17Hab\n\r")));
-        assert!(!one.explains(&[Part::Cursor], &stream(r"a\033[H")));
-        assert!(!one.explains(&[Part::Text, Part::Cursor], &stream(r"a\033[H")));
-        assert!(!one.explains(&[Part::Text], &stream(r"a\033[K")));
-        assert!(!one.explains(&[Part::Text], &stream(r"b\033[H")));
+        assert!(one.explains(Part::Text, &stream(r"a\033[H")));
+        assert!(one.explains(Part::Look, &stream(r"\033[17Hab\n\r")));
+        assert!(!one.explains(Part::Cursor, &stream(r"a\033[H")));
+        assert!(!one.explains(Part::Text, &stream(r"a\033[K")));
+        assert!(!one.explains(Part::Text, &stream(r"b\033[H")));
         let rest = one.taken_out_of(&stream(r"a\033[3Hb\033[H\033[K"));
         assert_eq!(rest, stream(r"ab\033[K"));
+    }
+
+    /// The entry changes text and look. Another one brings a wrap about.
+    #[test]
+    fn what_differs_besides_must_be_known_as_well() {
+        let wraps = ENTRY
+            .replace("[one]", "[another]")
+            .replace("parts: text look", "parts: wrap")
+            .replace(r"needs: \033[*H a", "needs: a")
+            .replace("with: ", r"with: \033[*H ");
+        let list = read(&format!("{ENTRY}\n{wraps}")).unwrap();
+        let shortest = stream(r"a\033[H");
+        let asked = |others: &[Part]| cause(&list, &shortest, Part::Text, others.iter().copied());
+        assert_eq!(asked(&[]), Some(0));
+        assert_eq!(asked(&[Part::Look, Part::Wrap]), Some(0));
+        assert_eq!(asked(&[Part::Cursor]), None);
+        // Its own part is explained by every piece of it, or not at all.
+        let more = stream(r"a\033[H\033[K");
+        assert_eq!(cause(&list, &more, Part::Text, [].into_iter()), None);
     }
 
     #[test]
     fn a_piece_that_is_named_nowhere_is_another_difference() {
         let one = &read(ENTRY).unwrap()[0];
-        assert!(!one.explains(&[Part::Text], &stream(r"a\033[H\033[K")));
-        assert!(!one.explains(&[Part::Text], &stream(r"xa\033[H")));
+        assert!(!one.explains(Part::Text, &stream(r"a\033[H\033[K")));
+        assert!(!one.explains(Part::Text, &stream(r"xa\033[H")));
     }
 
     #[test]
     fn each_need_takes_a_piece_of_its_own() {
         let two = ENTRY.replace(r"needs: \033[*H a", "needs: <letter> a \\033[*H");
         let two = &read(&two).unwrap()[0];
-        assert!(two.explains(&[Part::Text], &stream(r"a\033[Hb")));
-        assert!(two.explains(&[Part::Text], &stream(r"b\033[Ha")));
-        assert!(!two.explains(&[Part::Text], &stream(r"a\033[H")));
+        assert!(two.explains(Part::Text, &stream(r"a\033[Hb")));
+        assert!(two.explains(Part::Text, &stream(r"b\033[Ha")));
+        assert!(!two.explains(Part::Text, &stream(r"a\033[H")));
     }
 
     #[test]
@@ -306,7 +344,11 @@ mod tests {
             ("<move>", r"\033[H", true),
             ("<move>", r"\n", true),
             ("<move>", r"\0338", true),
-            ("<move>", r"\033[3\n4C", true),
+            ("<move>", r"\0337", true),
+            ("<move>", r"\033[2;3r", true),
+            ("<move>", r"\033[3g", true),
+            ("<move>", r"\033[?6h", true),
+            ("<move>", r"\033[?7h", false),
             ("<move>", r"\033[3:4C", false),
             ("<move>", r"\033[2J", false),
             ("<move>", "A", false),

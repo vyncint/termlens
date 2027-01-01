@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::stream::Stream;
+use crate::stream::{controls_apart, Stream};
 
 /// After this many tries the best so far is good enough.
 const MOST_TRIES: usize = 2000;
@@ -27,6 +27,7 @@ pub(crate) fn shrink<E>(
     loop {
         let before = best.clone();
         leave_out(&mut best, &mut fails)?;
+        part_controls(&mut best, &mut fails)?;
         simplify(&mut best, &mut fails)?;
         if best == before {
             return Ok(best);
@@ -59,6 +60,25 @@ fn leave_out<E>(
             length = length.div_ceil(2);
         } else if !went {
             break;
+        }
+    }
+    Ok(())
+}
+
+/// Writes a control that is inside a sequence in front of it, where the next
+/// round can leave one of the two out.
+fn part_controls<E>(
+    best: &mut Stream,
+    fails: &mut impl FnMut(&Stream) -> Result<bool, E>,
+) -> Result<(), E> {
+    for at in (0..best.0.len()).rev() {
+        if let Some((mut inside, without)) = controls_apart(&best.0[at]) {
+            inside.push(without);
+            let mut candidate = best.clone();
+            candidate.0.splice(at..=at, inside);
+            if fails(&candidate)? {
+                *best = candidate;
+            }
         }
     }
     Ok(())
@@ -196,6 +216,19 @@ mod tests {
         assert_eq!(
             shortest("\x1b[?12;25;1049h", |s| s.contains("25")),
             "\\033[?25h"
+        );
+    }
+
+    #[test]
+    fn a_control_goes_out_of_the_sequence_it_is_in_unless_it_matters_there() {
+        assert_eq!(
+            shortest("\x1b[2\rm\x1b\n[5H", |s| s.contains('m')
+                && s.contains('\n')),
+            "\\033[m\\n"
+        );
+        assert_eq!(
+            shortest("a\x1b[2\rm", |s| s.contains("2\rm")),
+            "\\033[2\\rm"
         );
     }
 

@@ -174,16 +174,25 @@ fn first_piece(bytes: &[u8]) -> usize {
     }
 }
 
-/// How many bytes the escape sequence at the start of `bytes` has. One that
-/// is cut off, by the end or by a byte that ends it, goes up to there.
+/// Whether a terminal carries this out inside a sequence, and then goes on
+/// with the sequence. ESC, CAN and SUB end it instead.
+fn goes_inside(byte: u8) -> bool {
+    matches!(byte, 0..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f)
+}
+
+/// How many bytes the escape sequence at the start of `bytes` has, with the
+/// controls inside it. One that is cut off, by the end or by a byte that ends
+/// it, goes up to there.
 fn escape(bytes: &[u8]) -> usize {
-    let Some(&kind) = bytes.get(1) else {
-        return 1;
-    };
     let ends_early = |b: u8| matches!(b, ESC | 0x18 | 0x1a);
+    let inside = bytes[1..].iter().take_while(|b| goes_inside(**b)).count();
+    let Some(&kind) = bytes.get(1 + inside) else {
+        return bytes.len();
+    };
+    let rest = || bytes.iter().enumerate().skip(2 + inside);
     match kind {
         b'[' => {
-            for (i, &b) in bytes.iter().enumerate().skip(2) {
+            for (i, &b) in rest() {
                 if ends_early(b) {
                     return i;
                 }
@@ -195,7 +204,7 @@ fn escape(bytes: &[u8]) -> usize {
         }
         // A string, which BEL ends for an OSC and `ESC \` for all of them.
         b']' | b'P' | b'_' | b'^' | b'X' => {
-            for (i, &b) in bytes.iter().enumerate().skip(2) {
+            for (i, &b) in rest() {
                 match b {
                     0x07 if kind == b']' => return i + 1,
                     ESC if bytes.get(i + 1) == Some(&b'\\') => return i + 2,
@@ -207,20 +216,32 @@ fn escape(bytes: &[u8]) -> usize {
         }
         _ => {
             for (i, &b) in bytes.iter().enumerate().skip(1) {
-                if ends_early(b) {
-                    return i;
-                }
                 if (0x30..=0x7e).contains(&b) {
                     return i + 1;
                 }
-                if !(0x20..0x30).contains(&b) {
-                    // A control, or a character, inside the sequence.
+                if !(0x20..0x30).contains(&b) && !goes_inside(b) {
+                    // What ends it, or a character of more than one byte.
                     return i;
                 }
             }
             bytes.len()
         }
     }
+}
+
+/// The controls inside a sequence, and the sequence without them. `None` for
+/// one that has none, and for a string, where they are part of the text.
+pub(crate) fn controls_apart(piece: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<u8>)> {
+    let (first, rest) = piece.split_first()?;
+    let (inside, without): (Vec<u8>, Vec<u8>) = rest.iter().partition(|b| goes_inside(**b));
+    if *first != ESC
+        || inside.is_empty()
+        || matches!(without.first(), Some(b']' | b'P' | b'_' | b'^' | b'X'))
+    {
+        return None;
+    }
+    let inside = inside.into_iter().map(|b| vec![b]).collect();
+    Some((inside, [&[ESC], without.as_slice()].concat()))
 }
 
 #[cfg(test)]
@@ -259,9 +280,40 @@ mod tests {
         assert_eq!(pieces(b"\xe6\x9da\xff"), ["\\346", "\\235", "a", "\\377"]);
     }
 
+    /// A terminal carries such a control out and goes on with the sequence, so
+    /// the two cannot be parted without changing what they mean.
+    #[test]
+    fn a_control_inside_a_sequence_is_no_end_of_it() {
+        assert_eq!(pieces(b"\x1b\rcx"), ["\\033\\rc", "x"]);
+        assert_eq!(pieces(b"\x1b(\r0x"), ["\\033(\\r0", "x"]);
+        assert_eq!(pieces(b"\x1b\x7f[5\nHx"), ["\\033\\177[5\\nH", "x"]);
+        assert_eq!(pieces(b"\x1b\r\x1b[mx"), ["\\033\\r", "\\033[m", "x"]);
+        assert_eq!(pieces("\x1bé".as_bytes()), ["\\033", "é"]);
+        let apart = |piece: &[u8]| {
+            controls_apart(piece).map(|(inside, without)| {
+                let mut all: Vec<String> = inside.iter().map(|p| quoted(p)).collect();
+                all.push(quoted(&without));
+                all.join(" ")
+            })
+        };
+        assert_eq!(apart(b"\x1b\x7f[5\nH").unwrap(), "\\177 \\n \\033[5H");
+        // None inside; the end of a string; the text of one; no sequence.
+        for whole in [&b"\x1b[5H"[..], b"\x1b]2;a\x07", b"\x1b]2;a\nb\x07", b"\n"] {
+            assert_eq!(apart(whole), None, "{whole:?}");
+        }
+    }
+
     #[test]
     fn a_sequence_is_open_until_its_last_byte() {
-        for open in ["\x1b", "\x1b[", "\x1b[5;", "\x1b(", "\x1b]2;a", "\x1bPq"] {
+        for open in [
+            "\x1b",
+            "\x1b\r",
+            "\x1b[",
+            "\x1b[5;\n",
+            "\x1b(",
+            "\x1b]2;a",
+            "\x1bPq",
+        ] {
             assert!(is_open(open.as_bytes()), "{open:?}");
         }
         for done in [

@@ -3,7 +3,7 @@
 use std::io;
 
 use crate::generate::Size;
-use crate::known::Known;
+use crate::known::{self, Known};
 use crate::picture::{Difference, Part, Picture};
 use crate::shrink::shrink;
 use crate::stream::Stream;
@@ -98,13 +98,10 @@ pub(crate) fn examine(
                     .is_some_and(|all| all.iter().any(|d| d.part == part)),
             )
         })?;
-        let parts: Vec<Part> = differences(terminals, &shortest, size)?
-            .unwrap_or_default()
-            .iter()
-            .map(|d| d.part)
-            .collect();
-        let cause = known.iter().position(|k| k.explains(&parts, &shortest));
-        let Some(cause) = cause.filter(|_| !parts.is_empty()) else {
+        let all = differences(terminals, &shortest, size)?.unwrap_or_default();
+        let cause = known::cause(known, &shortest, part, all.iter().map(|d| d.part));
+        // It differs in nothing when it did so only once.
+        let Some(cause) = cause.filter(|_| !all.is_empty()) else {
             return confirmed(terminals, shortest, size, part);
         };
         if !causes.contains(&cause) {

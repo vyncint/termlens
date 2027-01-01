@@ -466,20 +466,30 @@ pub(crate) fn printed_as(printed: &str, rows: &[String], cols: usize) -> bool {
     let mut starts = vec![printed];
     for row in rows {
         let row = row.trim_end();
+        // A row ends at the last column or before it. One that wrapped was
+        // full, but for a last column that a wide character did not fit in.
+        // So a history of blank rows alone leaves two places for each row,
+        // and not one for every blank in it.
+        let most = cols.saturating_sub(width(row));
+        let least = most.saturating_sub(1);
         let mut next = Vec::new();
         for start in starts {
-            let Some(after) = start.strip_prefix(row) else {
+            let Some(mut rest) = start.strip_prefix(row) else {
                 continue;
             };
-            let blanks = after.find(|c: char| c == '\n' || !c.is_whitespace());
-            let blanks = blanks.unwrap_or(after.len());
-            if let Some(line) = after[blanks..].strip_prefix('\n') {
-                next.push(line);
+            for blanks in 0..=most {
+                if let Some(line) = rest.strip_prefix('\n') {
+                    next.push(line);
+                }
+                if blanks >= least {
+                    next.push(rest);
+                }
+                let mut left = rest.chars();
+                if !left.next().is_some_and(|c| c != '\n' && c.is_whitespace()) {
+                    break;
+                }
+                rest = left.as_str();
             }
-            // A row that wrapped was full, but for a last column that a wide
-            // character did not fit in.
-            let least = (cols - 1).saturating_sub(width(row));
-            next.extend((least..=blanks).filter_map(|at| after.get(at..)));
         }
         next.sort_by_key(|rest| rest.len());
         next.dedup_by_key(|rest| rest.len());
@@ -632,11 +642,23 @@ mod tests {
     #[test]
     fn blanks_at_the_end_of_a_row_do_not_count() {
         assert!(prints("ab  \ncd\n\n", &["ab", "cd", ""]));
-        assert!(prints("ab\u{a0}\n  x  \n", &["ab", "  x"]));
+        assert!(prints("ab\u{a0}\n  x \n", &["ab", "  x"]));
         // A wrapped row with blanks at its end, and one before the next.
         assert!(prints("ab   cd\n", &["ab", " cd"]));
         assert!(prints("ab  cd\n", &["ab", "cd"]));
         assert!(prints("    cd\n", &["", "cd"]));
+    }
+
+    /// So much that the next row can begin in two places at most, where every
+    /// blank was one once. The list of them took gigabytes for a history of
+    /// blank rows that wrapped.
+    #[test]
+    fn a_row_ends_at_the_last_column() {
+        assert!(!prints("ab   \ncd\n", &["ab", "cd"]));
+        assert!(!prints("ab   cd\n", &["ab", "cd"]));
+        let blank = vec![String::new(); 300];
+        assert!(printed_as(&" ".repeat(300 * 80), &blank, 80));
+        assert!(!printed_as(&" ".repeat(300 * 80 + 1), &blank, 80));
     }
 
     #[test]

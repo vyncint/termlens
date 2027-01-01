@@ -15,9 +15,10 @@
 #   why:     a sentence. A line that begins with a blank goes on with it.
 #
 # A piece is one character, one control or one sequence. In a pattern `*` is
-# any bytes, and `a|b` is one of the two; <letter> is a printable ASCII
-# character, <wide> one of two columns, <mark> one without a column of its own,
-# and <move> whatever puts the cursor somewhere else.
+# any bytes, and `a|b` is one of the two. <letter> is a printable ASCII
+# character, <wide> one of two columns, <mark> one without a column of its own.
+# <move> is whatever puts the cursor somewhere or says where it can go: also a
+# saved cursor, a tab stop, the margins and origin mode.
 
 # ---- What docs/LIMITATIONS.md says ----------------------------------------
 
@@ -42,8 +43,7 @@ size: 20x6
 stream: \033[1;20H漢
 parts: wrap history
 needs: <wide>
-with: <wide> <letter> <move> \033[*b \033[*S \033[*M \033[*r \033[?6* \033[3g
-  \033[?1049l
+with: <wide> <letter> <move> \033[*b \033[*S \033[*M \033[*L \033[?1049l
 why: The backend notes a wrap only where the last column held something, and a
   wide character that does not fit leaves it empty (issue 994).
 
@@ -60,17 +60,26 @@ why: A soft reset saves the cursor in the first row with its pending wrap. The
 size: 11x5
 stream: \033[?1049h\033[1;11Ha\033[?47lb
 parts: wrap history
-needs: \033[?*47*|\033[?*1049* \033[?*47*|\033[?*1049* <letter> <letter>
+needs: \033[?*47*|\033[?*1049* \033[?*47*|\033[?*1049* <letter>|<wide> <letter>|<wide>
 with: <letter> <wide> <move> \033[*b
 why: A switch of screens keeps a pending wrap, and the next character wraps
   from a row of the other screen whose last column is empty (issue 994).
+
+[a-wrap-after-a-scroll]
+size: 20x6
+stream: \033[1;20Ha\033[Sb
+parts: wrap history
+needs: \033[*S|\033[*T <letter>|<wide> <letter>|<wide>
+with: <letter> <wide> <move> \033[*b
+why: The same for a scroll that takes the row away and leaves the cursor where
+  it is, with its pending wrap (issue 994).
 
 [insert-mode-ends-a-wrap]
 size: 11x5
 stream: abcdefghijkl\033[4h\033[Hm
 parts: wrap history
 needs: \033[4h|\033[*@ <letter>
-with: <letter> <wide> <move> \0337 \033[*b \033[*r \033[?6* \033[?1049l
+with: <letter> <wide> <move> \033[*b \033[?1049l
 why: The backend forgets that a row wrapped when a character or a blank is
   put into it, and xterm does not (issue 994).
 
@@ -79,7 +88,7 @@ size: 11x5
 stream: abcdefghijkl\033[H\033[2K
 parts: wrap history
 needs: \033[2*K|\033[?2*K <letter>
-with: <letter> <wide> <move> \033[*b \033[*r \033[?6* \033[?1049l
+with: <letter> <wide> <move> \033[*b \033[?1049l
 why: xterm leaves the note of a wrap on a row that is erased whole, and the
   backend takes it away, which reads better.
 
@@ -88,7 +97,7 @@ size: 8x3
 stream: abcdefghi\033[H\033[X
 parts: wrap history
 needs: \033[*X <letter>
-with: <letter> <wide> <move> \033[*b \033[*r \033[?6* \033[?1049l
+with: <letter> <wide> <move> \033[*b \033[?1049l
 why: xterm ends the wrap of a row with any ECH in it, as with an erase to the
   right, even where the end of the row is left as it was.
 
@@ -97,7 +106,7 @@ size: 11x5
 stream: \033[4;11Hab\033[H\033M\033[5H\n
 parts: wrap history
 needs: \033M|\033[*T|\033[*L <letter> <letter>
-with: <letter> <wide> <move> \033[*b \033[*r \033[?6* \033[*S \033[*M
+with: <letter> <wide> <move> \033[*b \033[*S \033[*M
 why: A row goes on nowhere once a scroll has pushed the next one out at the
   bottom. xterm leaves the note that it wrapped.
 
@@ -106,7 +115,7 @@ size: 20x6
 stream: \033[40m\033[6;20Hab
 parts: look
 needs: \033[*m <letter>|<wide> <letter>|<wide>|\033[*b
-with: <letter> <wide> <move> \033[*b \033[*r \033[?6* \033[4h
+with: <letter> <wide> <move> \033[*b \033[4h
 why: The backend fills a row that a character's wrap scrolls in with the
   default colours, and xterm with the ones in force.
 
@@ -132,7 +141,7 @@ size: 20x6
 stream: a\033[4h\033[Hb\033[b
 parts: text look wrap history
 needs: \033[*b \033[4h <letter>|<wide>
-with: <letter> <wide> <move> \033[*@ \033[*m \033[*r \033[?6*
+with: <letter> <wide> <move> \033[*@ \033[*L \033[*m
 why: The characters that REP repeats overwrite the row even in insert mode,
   where xterm inserts them.
 
@@ -141,7 +150,7 @@ size: 11x5
 stream: abcdefghijk\033[Zl
 parts: text cursor wrap history
 needs: \033[*Z <letter>
-with: <letter> <wide> <move> \033[*b \033H
+with: <letter> <wide> <move> \033[*b
 why: The backend has no pending wrap anywhere but after the last column, so a
   back-tab ends it, where xterm keeps it at the stop.
 
@@ -159,7 +168,7 @@ size: 20x6
 stream: \033[?1049ha\033[?47;6l
 parts: text cursor
 needs: \033[?6;47*|\033[?47;6*|\033[?6;1049*|\033[?1049;6*
-with: <letter> <move> \033[?*47* \033[?*1049* \033[*r
+with: <letter> <move> \033[?*47* \033[?*1049*
 why: In one list with a switch of screens, origin mode does not home the cursor
   here (issue 820).
 
@@ -177,7 +186,7 @@ size: 20x6
 stream: \033[1m漢\033[Ha
 parts: look
 needs: <wide> \033[*m <letter>|<wide>
-with: <letter> <wide> <move> \033[*m \033[*r \033[?6*
+with: <letter> <wide> <move> \033[*m \033[?*1049*
 why: The half left over when a character is drawn on a wide one keeps all the
   attributes in force, and in xterm the colours alone.
 
@@ -232,8 +241,8 @@ size: 20x6
 stream: \033[1;2H\314\201
 parts: text history
 needs: <mark>
-with: <move> <letter> <wide> \033[*K \033[*@ \033[*L \033[*M \033[*P \033[*r
-  \033[?6*
+with: <move> <letter> <wide> \033[*J \033[*K \033[*X \033[*@ \033[*P \033[*L \033[*M
+  \033[*S \033[*T
 why: A mark joins the character before the cursor here, and in xterm the one
   under the cursor when the cursor has been moved since the last character.
 
@@ -296,7 +305,7 @@ size: 20x6
 stream: 漢\033N
 parts: text cursor wrap history
 needs: \033N <wide>
-with: <move>
+with: <letter> <wide> <move>
 why: xterm prints the wide character once more, since it has not yet forgotten
   what it printed last.
 
@@ -322,7 +331,7 @@ size: 20x6
 stream: \033[?6h\0337\033[2r\0338
 parts: cursor
 needs: \033[*r \033[?6h
-with: \0337 \0338 \033[?*1049* <move>
+with: <move> \033[?*1049*
 why: xterm answers that the cursor is in row 0, which is no row, when origin
   mode counts from a margin below it.
 
@@ -340,7 +349,7 @@ size: 20x6
 stream: 漢\033[9b\033[4h\033[Ha
 parts: text wrap
 needs: \033[4h|\033[*@ <wide>
-with: <letter> <wide> <move> \033[*b \033[?1049l
+with: <letter> <wide> <move> \033[*b \033[*L \033[?1049l
 why: xterm looks for the second half of a wide character everywhere but in the
   last column, so it leaves the first one of a character pushed half off.
 

@@ -36,8 +36,8 @@ fn a_stream_is_shown_as_termlens_draws_it() {
          |       x| wraps\n    \
          |y       |\n    \
          row 1, columns 3-5: bold fg=1\n    \
-         row 2, columns 8-8: bold fg=1\n    \
-         row 3, columns 1-1: bold fg=1\n"
+         row 2, column 8: bold fg=1\n    \
+         row 3, column 1: bold fg=1\n"
     );
 }
 
