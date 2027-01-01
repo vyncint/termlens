@@ -167,6 +167,7 @@ impl Cell {
     }
 
     /// Returns the colors and the text attributes of the cell.
+    #[cfg(test)]
     pub(crate) fn attrs(&self) -> &super::attrs::Attrs {
         &self.attrs
     }

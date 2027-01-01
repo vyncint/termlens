@@ -158,13 +158,10 @@ mechanism as frame boundaries), so a cursor-position report reflects the
 cursor *at the query*, not after later output in the same chunk moved
 it. Under origin mode (`DECOM`) the report counts rows from the top
 margin, as xterm's does, so an application that restores the position
-with `CUP` lands where it was; the backend keeps neither the margins nor
-the mode where termlens can read them, so the sequence tracker follows
-both (#689). A region is set by xterm's rule, which the emulator holds
-the backend to, and so are the motions the margins and origin mode stop
-or count from (#821); a switch of screens carries the margins, the mode
-and the cursor across, as xterm keeps one of each for both screens where
-the backend keeps one per screen (#820). Replies are built under the state
+with `CUP` lands where it was (#689). The margins, origin mode and the
+motions they stop follow xterm (#821), and so does a switch of screens: the
+terminal has one cursor, one region and one origin mode, and each screen a
+saved cursor of its own (#820). Replies are built under the state
 lock but written after it is released — the state lock and the writer
 lock are never held together.
 
@@ -1183,9 +1180,7 @@ native scrollback as it runs. Every other query on `Screen` (`contains`,
 `find`, `cell`, `text`) is visible-screen only, unchanged.
 
 A line deleted from the first row of the main screen (`CSI H`, `CSI M`)
-scrolls off like any other: xterm's `DeleteLine` saves it, and vt100 saves
-only what `SU` and a line feed move, so the emulator hands vt100 the `SU`
-that leaves the same screen (#952).
+scrolls off like any other, as xterm's `DeleteLine` saves it (#952).
 
 Two design constraints shaped this. First, **a snapshot is a fixed
 observation**: history is copied inside `process`, while bytes are being
@@ -1201,21 +1196,11 @@ scrolled nothing costs one length check. A hard reset (`RIS`, `ESC c`) is
 the exception: it rebuilds the screen and empties the history, so the feed
 is split at the reset byte — the rows that scrolled before it are captured
 while vt100 still holds them, and the capture after it sees an empty
-history, which is what re-syncs the mark (#391). An entry to the
-alternate screen splits the feed the same way, since from that byte every
-accessor reads the alternate grid and the main screen's newest rows are out
-of reach until it is back (#622). The exit splits it just after its final
-byte, so the main screen is read back before anything scrolls it: a taller
-resize while it was hidden pulled rows back out of its history, and new
-rows scrolling off in the same feed would cancel that in the length (#682).
-A resize while the alternate screen is up reaches the main grid too, out of
-sight, so the emulator puts the main grid on display for it (`CSI ? 47 l`,
-which in vt100 switches grids and nothing else, and `CSI ? 47 h` after) and
-copies and captures as if the main screen were up:
-a row the resize pushes is read at its own width, and a row it pulls back
-and pushes again is read again (#678). Bytes cannot be fed inside a
-sequence, so a resize that arrives while a read has left one open is still
-settled on the exit.
+history, which is what re-syncs the mark (#391). The history is the main
+screen's, whichever screen is up, so rows that scrolled off just before a
+switch are copied after it (#622), and a resize behind the alternate screen
+is captured as it is made: a row it pushes is read at its own width, and a
+row it pulls back and pushes again is read again (#678, #682).
 At the length, vt100
 evicts from the front and its length stops changing, so growth is no
 longer visible there — and the rows cannot say it either, since
@@ -1274,21 +1259,18 @@ screen with the cursor on its last row pushes its top rows into history,
 and a taller one pulls the newest back onto the grid — where they leave
 the history, so no row is on record twice. A taller screen moves down only
 by the rows the history holds, as xterm's `ScreenResize` does, and grows
-below for the rest; vt100 counts every row that ever scrolled off, and
-termlens resizes it in two steps so it adds no blank rows above the text
-(#684). The main screen behind the alternate one goes by its own cursor
-and its own history all the same, where xterm trims it by the cursor on
-display and saves nothing of it: following that would lose text a test may
-still ask for (#966). RIS and ED 3 (`CSI 3 J`, which `clear` sends) empty
+below for the rest (#684). The main screen behind the alternate one goes by
+its own cursor and its own history all the same, where xterm trims it by the
+cursor on display and saves nothing of it: following that would lose text a
+test may still ask for (#966). RIS and ED 3 (`CSI 3 J`, which `clear` sends) empty
 the terminal's own history; the rows already retained survive both, since
 a record that forgets what a test may still assert on is worse than one a
 real terminal would have cleared. ED 3 empties it from the alternate
 screen too, as in xterm, where the saved lines are the terminal's and not
-a screen's: vt100 empties the history of the grid on display, so the main
-grid is put there for it, as for a resize, and a taller resize finds no
-erased row to pull back (#954). The alternate screen accumulates no
-history at all (vt100 gives the alternate grid none), which is what makes
-retention safe to default on for full-screen TUIs.
+a screen's, and a taller resize finds no erased row to pull back (#954).
+The alternate screen accumulates no history at all (vt100 gives the alternate
+grid none), which is what makes retention safe to default on for full-screen
+TUIs.
 
 ## 3. What a `Screen` holds, and how it is saved
 
@@ -1356,8 +1338,8 @@ nothing without it:
   edge. `C=1`, `U=` and `P=` can say otherwise.
 - xterm puts it on the last row of the sixel and leaves the column.
 
-Both can scroll. The cursor is moved with sequences that are fed to the grid, so
-what they scroll away reaches the history like anything else. Why: #588, #697
+Both can scroll, with sequences that are fed to the grid, so what they scroll
+away reaches the history like anything else. Why: #588, #697
 for the margins, #929 for the scrolling of xterm.
 
 **Decoding** is behind the feature `decode`, and it happens when a test asks. A
@@ -1470,10 +1452,8 @@ detail:
   designation, locking shifts on G0/G1, SS2/SS3 for one character, two sets
   translated — DEC Special Graphics and the UK set — and everything else
   read as ASCII. `DECSC`/`DECRC` save and restore the charset state with the
-  cursor, in one slot per screen as xterm keeps it (#685); `LS2`/`LS3` are
-  not modelled. vt100 keeps the rendition half of a save in one slot for
-  both grids, so the emulator keeps it per screen too, and sets the slot's
-  rendition after vt100 restores (#819).
+  cursor, in one slot per screen as xterm keeps it (#685) and as the grid
+  keeps the rest of a save (#819); `LS2`/`LS3` are not modelled.
 - vt100's tab stops are a hardcoded eight with no way to be told otherwise,
   so **the stop set is termlens's too**, and for the same reason: `HTS`,
   `TBC`, `CHT` and `CBT` reached `unhandled_escape`/`unhandled_csi` and were
@@ -1482,15 +1462,13 @@ detail:
   the *cursor column* each operation is relative to is the grid's, so the
   tracker classifies and the emulator resolves — feeding the bytes it still
   owes the parser first, so the position it reads is current rather than
-  wherever the last feed stopped. A motion then goes out as `CSI n G`
-  (`CHA`), which vt100 does dispatch, so this is a rewrite on the same
-  staged stream the glyph substitution uses rather than a new grid
-  operation. The original escape is fed rather than dropped: vt100 ignores
+  wherever the last feed stopped. It then puts the cursor on the stop.
+  The original escape is fed rather than dropped: vt100 ignores
   all four, and dropping a final byte would leave its parser in a
-  half-consumed escape that swallows the next one. Plain `HT` is rewritten
-  too — vt100 *does* act on it, and its eight and a custom stop would
-  disagree the moment an application set one; the `CHA` lands after it and
-  wins, which is sound because `HT` draws nothing and only moves the cursor.
+  half-consumed escape that swallows the next one. Plain `HT` goes the same
+  way — vt100 *does* act on it, and its eight and a custom stop would
+  disagree the moment an application set one; the cursor is placed after it,
+  which is sound because `HT` draws nothing and only moves the cursor.
   Scope is in `docs/LIMITATIONS.md`: `TBC 0` and `TBC 3` only, back-tab to
   the nearest stop strictly left of the cursor, and a resize that extends
   into new columns with the default pattern while leaving existing stops

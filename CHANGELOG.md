@@ -344,6 +344,13 @@ error of `spawn`. Before, a test could pass with it.
 - Insert mode pushes the row to the right in two more cases, where the row was
   drawn over: for the characters that REP (`CSI n b`) repeats, and for one that
   wraps in the last row, below the scroll region. (#997)
+- The cursor is where xterm has it in the last cases that differed. When a row
+  is full, the next character starts a new one. That now holds after a back tab
+  (`CSI Z`) and after a resize to a wider screen too. A resize in the middle of
+  an escape sequence counts at once, where parts of it waited for the end of the
+  sequence. And a list of modes such as `CSI ? 6 ; 1049 h` is carried out one by
+  one. A saved screen can change by this: look at the difference, then accept
+  the new one. (#997)
 - `Screen::unsupported()` names a colour that is cut short or malformed, such
   as `CSI 48 m`. Such a colour changes nothing, and the list said so only when
   blink, conceal or strikethrough stood in the same sequence. These three are

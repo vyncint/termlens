@@ -1,0 +1,558 @@
+//! Where the module follows xterm and the crate it was copied from does not:
+//! one test for each rule, with the function of xterm 407 that it is from. What
+//! both do alike is compared in `upstream.rs`.
+
+use core::num::NonZeroU16;
+
+use super::{Attrs, Parser, Screen};
+
+/// What happens to a terminal, in order.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Feed(&'static str),
+    /// To so many rows and columns.
+    Resize(u16, u16),
+}
+use Step::{Feed, Resize};
+
+struct Silent;
+
+impl super::Callbacks for Silent {}
+
+/// A terminal with a history of four rows, after `steps`. Byte by byte they
+/// have to come to the same.
+fn after(rows: u16, cols: u16, steps: &[Step]) -> Parser<Silent> {
+    let nz = |n| NonZeroU16::new(n).expect("a size above 0");
+    let run = |at_once: bool| {
+        let mut parser = Parser::new_with_callbacks(nz(rows), nz(cols), 4, Silent);
+        for step in steps {
+            match *step {
+                Feed(bytes) if at_once => parser.process(bytes.as_bytes()),
+                Feed(bytes) => bytes.bytes().for_each(|byte| parser.process(&[byte])),
+                Resize(rows, cols) => parser.set_size(nz(rows), nz(cols)),
+            }
+        }
+        parser
+    };
+    let (whole, bytewise) = (run(true), run(false));
+    assert_eq!(
+        format!("{:?}", whole.screen()),
+        format!("{:?}", bytewise.screen()),
+        "{steps:?}"
+    );
+    whole
+}
+
+/// The rows from the top, each without the blanks at its end.
+fn text(screen: &Screen) -> String {
+    let rows = screen
+        .rows()
+        .map(|row| row.contents().trim_end().to_owned());
+    rows.collect::<Vec<_>>().join("|")
+}
+
+fn history(screen: &Screen) -> String {
+    let rows = screen.scrollback_from(0);
+    let rows = rows.map(|row| row.contents().trim_end().to_owned());
+    rows.collect::<Vec<_>>().join("|")
+}
+
+/// A character in the last column leaves the cursor there, and the next one
+/// starts the row below (`WriteText`, util.c, which sets `do_wrap`). What moves
+/// the cursor, erases or shifts cells calls `ResetWrap` and goes on from the
+/// last column.
+#[test]
+fn what_moves_or_erases_ends_a_wrap_to_come_from_the_last_column() {
+    for (sequence, cursor) in [
+        ("\x1b[A", (0, 4)),
+        ("\x1b[9A", (0, 4)),
+        ("\x1b[B", (2, 4)),
+        ("\x1b[C", (1, 4)),
+        ("\x1b[D", (1, 3)),
+        ("\x1b[2D", (1, 2)),
+        ("\x1b[9D", (1, 0)),
+        ("\x1b[E", (2, 0)),
+        ("\x1b[F", (0, 0)),
+        ("\x1b[G", (1, 0)),
+        ("\x1b[5G", (1, 4)),
+        ("\x1b[5`", (1, 4)),
+        ("\x1b[H", (0, 0)),
+        ("\x1b[2;5f", (1, 4)),
+        ("\x1b[2d", (1, 4)),
+        ("\x1b[3d", (2, 4)),
+        ("\x1b[2;3r", (0, 0)),
+        ("\x1b[?6h", (0, 0)),
+        ("\x1b[?6l", (0, 0)),
+        ("\r", (1, 0)),
+        ("\x08", (1, 3)),
+        ("\n", (2, 4)),
+        ("\x0b", (2, 4)),
+        ("\x0c", (2, 4)),
+        ("\x1bD", (2, 4)),
+        ("\x1bE", (2, 0)),
+        ("\x1bM", (0, 4)),
+        ("\x1b[@", (1, 4)),
+        ("\x1b[P", (1, 4)),
+        ("\x1b[X", (1, 4)),
+        ("\x1b[J", (1, 4)),
+        ("\x1b[1J", (1, 4)),
+        ("\x1b[2J", (1, 4)),
+        ("\x1b[?J", (1, 4)),
+        ("\x1b[K", (1, 4)),
+        ("\x1b[1K", (1, 4)),
+        ("\x1b[2K", (1, 4)),
+        ("\x1b[?2K", (1, 4)),
+        ("\x1b[L", (1, 0)),
+        ("\x1b[M", (1, 0)),
+        // Nothing was saved, and that has no wrap to come.
+        ("\x1b8", (0, 0)),
+        ("\x1bc", (0, 0)),
+    ] {
+        let parser = after(4, 5, &[Feed("\x1b[2Habcde"), Feed(sequence)]);
+        let screen = parser.screen();
+        let now = (screen.cursor_position(), screen.wrap_next());
+        assert_eq!(now, (cursor, false), "{sequence:?}");
+    }
+    // At a margin the region scrolls instead, and the wrap is over all the same
+    // (`xtermIndex`, util.c; `RevIndex`, cursor.c).
+    for (row, sequence) in [(1, "\x1bM"), (4, "\n"), (4, "\x0c"), (4, "\x1bD")] {
+        let at = if row == 1 {
+            "\x1b[1Habcde"
+        } else {
+            "\x1b[4Habcde"
+        };
+        let parser = after(4, 5, &[Feed(at), Feed(sequence)]);
+        let screen = parser.screen();
+        let now = (screen.cursor_position(), screen.wrap_next());
+        assert_eq!(now, ((row - 1, 4), false), "{sequence:?} in row {row}");
+    }
+    // The cells change from the last column on too.
+    for (sequence, row) in [
+        ("\x1b[@", "abcd"),
+        ("\x1b[P", "abcd"),
+        ("\x1b[X", "abcd"),
+        ("\x1b[K", "abcd"),
+        ("\x1b[J", "abcd"),
+        ("\x1b[1K", ""),
+        ("\x1b[D\x1b[X", "abc e"),
+    ] {
+        let parser = after(1, 5, &[Feed("abcde"), Feed(sequence)]);
+        assert_eq!(text(parser.screen()), row, "{sequence:?}");
+    }
+}
+
+/// A scroll, a tab, a save and a mode do not call `ResetWrap`, and `IL` and `DL`
+/// do nothing outside the region. `SwitchBufs` (charproc.c) and `ScreenResize`
+/// (screen.c) leave the flag as well.
+#[test]
+fn what_leaves_the_cursor_leaves_a_wrap_to_come() {
+    for steps in [
+        &[Feed("\x1b[2Habcde\x1b[S")][..],
+        &[Feed("\x1b[2Habcde\x1b[T")],
+        &[Feed("\x1b[2Habcde\x1b[3J")],
+        &[Feed("\x1b[2Habcde\t")],
+        &[Feed("\x1b[2Habcde\x07\x1b[1;31m\x1b[5 q\x1b]2;title\x07")],
+        &[Feed("\x1b[2Habcde\x1b[4h\x1b[?1h\x1b[?25l\x1b[?2004h")],
+        &[Feed("\x1b[2Habcde\x1b7")],
+        &[Feed("\x1b[2Habcde\x1b7\x1b[H\x1b[2J\x1b8")],
+        &[Feed("\x1b[2Habcde\x1b[!p")],
+        &[Feed("\x1b[2Habcde\x1b[?47h")],
+        &[Feed("\x1b[2Habcde\x1b[?47h\x1b[?47l")],
+        &[Feed("\x1b[2Habcde\x1b[?1049hx\x1b[?1049l")],
+        &[Feed("\x1b[3;4r\x1b[2Habcde\x1b[L\x1b[M")],
+        &[Feed("\x1b[2Habcde"), Resize(5, 5)],
+        &[Feed("\x1b[2Habcde"), Resize(3, 5)],
+        &[Feed("\x1b[2Habcde"), Resize(4, 3)],
+        &[Feed("\x1b[2Habcde"), Resize(4, 7)],
+        &[
+            Feed("\x1b[2Habcde"),
+            Resize(5, 7),
+            Resize(3, 9),
+            Resize(4, 5),
+        ],
+    ] {
+        let parser = after(4, 5, steps);
+        let screen = parser.screen();
+        assert_eq!(screen.cursor_position().0, 1, "{steps:?}");
+        assert!(screen.wrap_next(), "{steps:?}");
+        let parser = after(4, 5, &[steps, &[Feed("X")]].concat());
+        let screen = parser.screen();
+        assert_eq!(screen.cell(2, 0).unwrap().contents(), "X", "{steps:?}");
+        assert_eq!(screen.cursor_position(), (2, 1), "{steps:?}");
+    }
+    // The row that a wider screen gives back has room again, and the next
+    // character starts the row below all the same.
+    let parser = after(3, 5, &[Feed("abcde"), Resize(3, 8), Feed("X")]);
+    assert_eq!(text(parser.screen()), "abcde|X|");
+    // `place_cursor` is how a tab moves, back too, and after it the same holds.
+    let mut parser = after(3, 5, &[Feed("abcde")]);
+    parser.screen_mut().place_cursor((0, 1));
+    assert_eq!(parser.screen().cursor_position(), (0, 1));
+    parser.process(b"X");
+    assert_eq!(text(parser.screen()), "abcde|X|");
+    parser.screen_mut().place_cursor((9, 9));
+    assert_eq!(parser.screen().cursor_position(), (2, 4));
+}
+
+/// A margin stops a cursor that moves towards it, also from the other side of
+/// the region, and one that is past it already goes as far as the screen
+/// (`CursorUp` and `CursorDown`, cursor.c). Only at the margin itself does a
+/// line feed or `RI` scroll (`xtermIndex`, util.c, and `RevIndex`, cursor.c).
+#[test]
+fn the_margins_stop_what_moves_towards_them() {
+    // Six rows, and the region is the three from row 1 on. By the row that the
+    // cursor is on: where many steps up and many down lead, and `RI` and a line
+    // feed, and what those two scroll.
+    const STILL: &str = "a|b|c|d|e|f";
+    const DOWN: &str = "a||b|c|e|f";
+    const UP: &str = "a|c|d||e|f";
+    for (from, up, down, (reverse, reversed), (feed, fed)) in [
+        ("\x1b[1;2H", 0, 3, (0, STILL), (1, STILL)),
+        ("\x1b[2;2H", 1, 3, (1, DOWN), (2, STILL)),
+        ("\x1b[3;2H", 1, 3, (1, STILL), (3, STILL)),
+        ("\x1b[4;2H", 1, 3, (2, STILL), (3, UP)),
+        ("\x1b[5;2H", 1, 5, (3, STILL), (5, STILL)),
+        ("\x1b[6;2H", 1, 5, (4, STILL), (5, STILL)),
+    ] {
+        for (sequence, cursor, rows) in [
+            ("\x1b[9A", (up, 1), STILL),
+            ("\x1b[9B", (down, 1), STILL),
+            ("\x1b[9F", (up, 0), STILL),
+            ("\x1b[9E", (down, 0), STILL),
+            ("\x1bM", (reverse, 1), reversed),
+            ("\n", (feed, 1), fed),
+            ("\x1bD", (feed, 1), fed),
+            ("\x1bE", (feed, 0), fed),
+        ] {
+            let screen = [
+                Feed("a\r\nb\r\nc\r\nd\r\ne\r\nf\x1b[2;4r"),
+                Feed(from),
+                Feed(sequence),
+            ];
+            let parser = after(6, 4, &screen);
+            let now = (parser.screen().cursor_position(), text(parser.screen()));
+            assert_eq!(now, (cursor, rows.to_owned()), "{from:?} {sequence:?}");
+        }
+    }
+}
+
+/// `CSI r` needs a last row below the first. It then goes to the first row of
+/// the screen, and under origin mode to the region's. Otherwise it does nothing
+/// at all (`CASE_DECSTBM`, charproc.c 4773).
+#[test]
+fn a_region_is_set_with_the_cursor_or_not_at_all() {
+    for (sequence, region, cursor) in [
+        ("\x1b[2;4r", (1, 3), (0, 0)),
+        ("\x1b[4r", (3, 5), (0, 0)),
+        ("\x1b[;3r", (0, 2), (0, 0)),
+        ("\x1b[2;99r", (1, 5), (0, 0)),
+        ("\x1b[r", (0, 5), (0, 0)),
+        ("\x1b[4;4r", (2, 4), (3, 2)),
+        ("\x1b[4;2r", (2, 4), (3, 2)),
+        ("\x1b[6r", (2, 4), (3, 2)),
+        ("\x1b[9;12r", (2, 4), (3, 2)),
+    ] {
+        let parser = after(6, 4, &[Feed("\x1b[3;5r\x1b[4;3H"), Feed(sequence)]);
+        let screen = parser.screen();
+        let now = (screen.scroll_region(), screen.cursor_position());
+        assert_eq!(now, (region, cursor), "{sequence:?}");
+    }
+}
+
+/// Under origin mode the rows that the application names count from the top
+/// margin and end at the bottom one (`CursorSet`, cursor.c 62). To switch it on
+/// or off goes to the first of them.
+#[test]
+fn origin_mode_counts_rows_from_the_top_margin() {
+    for (sequence, cursor) in [
+        ("", (1, 0)),
+        ("\x1b[2;3H", (2, 2)),
+        ("\x1b[9;9H", (3, 3)),
+        ("\x1b[;2H\x1b[3d", (3, 1)),
+        ("\x1b[;2H\x1b[9d", (3, 1)),
+        ("\x1b[2;3H\x1b[G", (2, 0)),
+        ("\x1b[3;5r", (2, 0)),
+        ("\x1b[r", (0, 0)),
+        ("\x1b[3H\x1b[?6h", (1, 0)),
+        ("\x1b[3H\x1b[?6l", (0, 0)),
+        ("\x1b[?6l\x1b[3H", (2, 0)),
+    ] {
+        let parser = after(6, 4, &[Feed("\x1b[2;4r\x1b[?6h"), Feed(sequence)]);
+        let screen = parser.screen();
+        assert_eq!(screen.cursor_position(), cursor, "{sequence:?}");
+    }
+}
+
+/// `ESC 7` saves the position, a wrap to come, origin mode and the attributes,
+/// for the screen on display alone. `ESC 8` brings them back onto the screen as
+/// it is then (`CursorSave2` and `CursorRestoreFlags`, cursor.c).
+#[test]
+fn each_screen_has_a_saved_cursor_of_its_own() {
+    for (steps, cursor, bold) in [
+        // Nothing saved: the corner, and no attributes.
+        (&[Feed("\x1b[1m\x1b[3;3H\x1b8")][..], (0, 0), false),
+        (
+            &[Feed("\x1b[1m\x1b[3;3H\x1b7\x1b[m\x1b[H\x1b8")],
+            (2, 2),
+            true,
+        ),
+        // The alternate screen has none yet, and the main screen's is kept.
+        (
+            &[Feed("\x1b[1m\x1b[3;3H\x1b7\x1b[?47h\x1b8")],
+            (0, 0),
+            false,
+        ),
+        (
+            &[Feed(
+                "\x1b[1m\x1b[3;3H\x1b7\x1b[?47h\x1b[m\x1b[2H\x1b7\x1b[?47l\x1b8",
+            )],
+            (2, 2),
+            true,
+        ),
+        // `?1049h` saves the main screen's, and `?1049l` goes back to it.
+        (
+            &[Feed("\x1b[1m\x1b[3;3H\x1b[?1049h\x1b[m\x1b[2H\x1b[?1049l")],
+            (2, 2),
+            true,
+        ),
+        // When the alternate screen is up already it saves that one's.
+        (
+            &[Feed(
+                "\x1b[3;3H\x1b7\x1b[?47h\x1b[1m\x1b[2;4H\x1b[?1049h\x1b[m\x1b[H\x1b8",
+            )],
+            (1, 3),
+            true,
+        ),
+        // A screen that was smaller for a while does not change what is saved.
+        (
+            &[
+                Feed("\x1b[2;4H\x1b7"),
+                Resize(6, 2),
+                Resize(6, 8),
+                Feed("\x1b8"),
+            ],
+            (1, 3),
+            false,
+        ),
+        (
+            &[Feed("\x1b[2;4H\x1b7"), Resize(6, 2), Feed("\x1b8")],
+            (1, 1),
+            false,
+        ),
+        (
+            &[Feed("\x1b[6H\x1b7\x1b[H"), Resize(2, 4), Feed("\x1b8")],
+            (1, 0),
+            false,
+        ),
+        // The bottom margin stops it under origin mode, the top one does not.
+        (
+            &[Feed("\x1b[3;5r\x1b[?6h\x1b[3H\x1b7\x1b[1;3r\x1b8")],
+            (2, 0),
+            false,
+        ),
+        (
+            &[Feed("\x1b[1;5r\x1b[?6h\x1b7\x1b[3;5r\x1b8")],
+            (0, 0),
+            false,
+        ),
+        (&[Feed("\x1b[3;3H\x1b7\x1bc\x1b8")], (0, 0), false),
+    ] {
+        let parser = after(6, 4, steps);
+        let screen = parser.screen();
+        let now = (screen.cursor_position(), screen.attrs().bold());
+        assert_eq!(now, (cursor, bold), "{steps:?}");
+    }
+    // Origin mode is the one saved, and off when nothing was.
+    for (steps, origin) in [
+        (&[Feed("\x1b[?6h\x1b7\x1b[?6l\x1b8")][..], true),
+        (&[Feed("\x1b7\x1b[?6h\x1b8")], false),
+        (&[Feed("\x1b[?6h\x1b8")], false),
+    ] {
+        let parser = after(6, 4, steps);
+        assert_eq!(parser.screen().origin_mode(), origin, "{steps:?}");
+    }
+}
+
+/// The terminal has one cursor, one scroll region and one origin mode, and a
+/// switch of screens changes none of them (`SwitchBufs`, charproc.c 9564).
+#[test]
+fn both_screens_have_one_cursor_and_one_region() {
+    for (sequence, cursor, region, origin) in [
+        ("\x1b[2;4r\x1b[3;3H\x1b[?47h", (2, 2), (1, 3), false),
+        ("\x1b[2;4r\x1b[3;3H\x1b[?1049h", (2, 2), (1, 3), false),
+        (
+            "\x1b[?47h\x1b[2;4r\x1b[3;3H\x1b[?47l",
+            (2, 2),
+            (1, 3),
+            false,
+        ),
+        ("\x1b[2;4r\x1b[?6h\x1b[2;2H\x1b[?47h", (2, 1), (1, 3), true),
+        // `?1049l` restores the cursor and the origin mode, and not a region.
+        (
+            "\x1b[3;3H\x1b[?1049h\x1b[2;4r\x1b[?1049l",
+            (2, 2),
+            (1, 3),
+            false,
+        ),
+        (
+            "\x1b[3;3H\x1b[?1049h\x1b[2;4r\x1b[?6h\x1b[?1049l",
+            (2, 2),
+            (1, 3),
+            false,
+        ),
+        // A list is carried out mode by mode.
+        ("\x1b[2;4r\x1b[3;3H\x1b[?6;1049h", (1, 0), (1, 3), true),
+        ("\x1b[2;4r\x1b[3;3H\x1b[?1049;6h", (1, 0), (1, 3), true),
+        ("\x1b[?47h\x1b[3;3H\x1b[?47;6l", (0, 0), (0, 5), false),
+        ("\x1b[?47h\x1b[3;3H\x1b[?6;47l", (0, 0), (0, 5), false),
+        (
+            "\x1b[3;3H\x1b[?1049h\x1b[H\x1b[?6;1049l",
+            (2, 2),
+            (0, 5),
+            false,
+        ),
+        (
+            "\x1b[3;3H\x1b[?1049h\x1b[H\x1b[?1049;6l",
+            (0, 0),
+            (0, 5),
+            false,
+        ),
+        ("\x1b[3;3H\x1b[?47;1049h\x1b[H\x1b8", (2, 2), (0, 5), false),
+        // To go where one is already does nothing.
+        ("\x1b[3;3H\x1b[?47l", (2, 2), (0, 5), false),
+        ("\x1b[?47h\x1b[3;3H\x1b[?47h", (2, 2), (0, 5), false),
+    ] {
+        let parser = after(6, 4, &[Feed(sequence)]);
+        let screen = parser.screen();
+        let now = (screen.cursor_position(), screen.scroll_region());
+        assert_eq!(now, (cursor, region), "{sequence:?}");
+        assert_eq!(screen.origin_mode(), origin, "{sequence:?}");
+    }
+}
+
+/// A soft reset ends the region, origin mode, insert mode, the attributes and
+/// the modes of the cursor and its keys. The cursor stays where it is, with a
+/// wrap to come. What it saves is the corner, and the wrap with it, since xterm
+/// saves the cursor and then clears its row and column alone (`ReallyReset`,
+/// charproc.c 14314).
+#[test]
+fn a_soft_reset_keeps_the_cursor_and_saves_the_corner() {
+    let before = "\x1b[2;4r\x1b[?6h\x1b[4h\x1b[?1h\x1b[?25l\x1b[?2004h\x1b[1;31m\x1b[2;2Hx\x1b7";
+    for reset in ["\x1b[!p", "\x1b[1!p", "\x1b[0;2!p"] {
+        let parser = after(6, 4, &[Feed(before), Feed(reset)]);
+        let screen = parser.screen();
+        assert_eq!(screen.cursor_position(), (2, 2), "{reset:?}");
+        assert_eq!(screen.scroll_region(), (0, 5), "{reset:?}");
+        assert_eq!(screen.attrs(), Attrs::default(), "{reset:?}");
+        for (mode, on) in [
+            ("origin", screen.origin_mode()),
+            ("insert", screen.insert_mode()),
+            ("cursor keys", screen.application_cursor()),
+            ("hidden cursor", screen.hide_cursor()),
+        ] {
+            assert!(!on, "{mode} after {reset:?}");
+        }
+        assert!(screen.bracketed_paste(), "{reset:?}");
+        let parser = after(6, 4, &[Feed(before), Feed(reset), Feed("\x1b8")]);
+        assert_eq!(parser.screen().cursor_position(), (0, 0), "{reset:?}");
+    }
+    // At a wrap to come, and with a tab or a motion before the next character.
+    for (sequence, rows) in [
+        ("\x1b[2Habcd\x1b[!pX", "|abcd|X"),
+        ("\x1b[2Habcd\x1b[!p\x1b8X", "|Xbcd|"),
+        ("\x1b[2Habcd\x1b[!p\x1b8\rX", "X|abcd|"),
+        ("\x1b[2Habc\x1b[!p\x1b8X", "X|abc|"),
+        // The alternate screen's save is its own here too.
+        ("\x1b[2;2H\x1b7\x1b[?47h\x1b[!p\x1b[?47l\x1b8X", "| X|"),
+    ] {
+        let parser = after(3, 4, &[Feed(sequence)]);
+        assert_eq!(text(parser.screen()), rows, "{sequence:?}");
+    }
+    // A sub-parameter, or a second intermediate, and it is none.
+    for other in ["\x1b[1:2!p", "\x1b[! p", "\x1b[p", "\x1b[?p"] {
+        let parser = after(6, 4, &[Feed(before), Feed(other)]);
+        assert!(parser.screen().origin_mode(), "{other:?}");
+    }
+}
+
+/// A resize ends the region and origin mode (`ScreenResize`, screen.c 2458). A
+/// taller screen takes back the rows that the history holds, and has the others
+/// below. The crate counts the rows that its history has dropped as well, and
+/// puts a blank one above the text for each.
+#[test]
+fn a_taller_screen_takes_back_the_rows_there_are() {
+    for (steps, rows, kept, cursor) in [
+        // Of nine rows four are in the history and three are lost.
+        (
+            &[
+                Feed("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9"),
+                Resize(4, 3),
+            ][..],
+            "6|7|8|9",
+            "4|5",
+            (3, 1),
+        ),
+        (
+            &[
+                Feed("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9"),
+                Resize(8, 3),
+            ],
+            "4|5|6|7|8|9||",
+            "",
+            (5, 1),
+        ),
+        // Nothing left to take back.
+        (
+            &[Feed("1\r\n2\r\n3\r\n4\x1b[3J"), Resize(4, 3)],
+            "3|4||",
+            "",
+            (1, 1),
+        ),
+        // A shorter one gives rows to the history for a cursor low down.
+        (&[Feed("1\r\n2"), Resize(1, 3)], "2", "1", (0, 1)),
+        (&[Feed("1\r\n2\x1b[H"), Resize(1, 3)], "1", "", (0, 0)),
+        // Behind the alternate screen the same happens to the main one.
+        (
+            &[
+                Feed("1\r\n2\r\n3\r\n4\r\n5\x1b[?1049h"),
+                Resize(4, 3),
+                Feed("\x1b[?1049l"),
+            ],
+            "2|3|4|5",
+            "1",
+            (3, 1),
+        ),
+    ] {
+        let parser = after(2, 3, steps);
+        let screen = parser.screen();
+        assert_eq!(text(screen), rows, "{steps:?}");
+        assert_eq!(history(screen), kept, "{steps:?}");
+        assert_eq!(screen.cursor_position(), cursor, "{steps:?}");
+    }
+    for size in [(5, 4), (7, 4), (6, 3), (6, 5)] {
+        let steps = [Feed("\x1b[2;4r\x1b[?6h"), Resize(size.0, size.1)];
+        let parser = after(6, 4, &steps);
+        let screen = parser.screen();
+        assert_eq!(screen.scroll_region(), (0, size.0 - 1), "{size:?}");
+        assert!(!screen.origin_mode(), "{size:?}");
+    }
+}
+
+/// The lines that are saved are the terminal's, so `ED 3` erases them from the
+/// alternate screen too (`do_erase_display`, util.c).
+#[test]
+fn the_history_is_the_main_screens_and_erased_from_either() {
+    let lines = Feed("1\r\n2\r\n3\r\n4");
+    for (sequence, kept) in [
+        ("", "1|2"),
+        ("\x1b[3J", ""),
+        ("\x1b[?47h", "1|2"),
+        ("\x1b[?47hx\r\ny\r\nz", "1|2"),
+        ("\x1b[?47h\x1b[3J", ""),
+        ("\x1b[?1049h\x1b[3J\x1b[?1049l", ""),
+        ("\x1bc", ""),
+    ] {
+        let parser = after(2, 3, &[lines, Feed(sequence)]);
+        assert_eq!(history(parser.screen()), kept, "{sequence:?}");
+    }
+}

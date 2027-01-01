@@ -11,9 +11,9 @@
 //!
 //! Not everything vt100 declines is unsupported. The sequence tracker
 //! (`emu/seq.rs`) handles a set of them before or beside the backend — the
-//! character sets, tab stops, insert mode, DECSTR, DECSCUSR, the modes it
-//! tracks, every query the responder answers or names — and those still
-//! reach vt100's callbacks, because the bytes are fed through. They are
+//! character sets, tab stops, DECSCUSR, the modes it tracks, every query the
+//! responder answers or names — and those still reach vt100's callbacks,
+//! because the bytes are fed through. They are
 //! filtered here by shape, so the list means what its name says: sequences
 //! **termlens** did not honour. A query the responder answers or names is
 //! also filtered on the tracker's word, which the emulator passes on just
@@ -608,8 +608,8 @@ impl Callbacks for Unhandled {
             // Everything else in the family, the title stack included,
             // nobody honoured.
             (None, None, 't') => super::seq::is_window_report(first.map_or(0, u32::from)),
-            // DECSTR, DECSCUSR, DECRQM and the mode reports.
-            (None, Some(b'!'), 'p') | (None, Some(b' '), 'q') => true,
+            // DECSCUSR, DECRQM and the mode reports.
+            (None, Some(b' '), 'q') => true,
             (_, Some(b'$'), 'p' | 'y') => true,
             // The kitty keyboard probe and XTSMGRAPHICS, which the
             // responder names in a timeout (#641).

@@ -47,11 +47,9 @@
 //! capabilities are for, drew every column in the wrong place. The set
 //! lives here; the *cursor column* every one of those operations needs
 //! lives in the grid, so the tracker emits a [`TabOp`] and the emulator
-//! resolves it against the position it holds, rewriting a motion as `CHA`
-//! (`CSI n G`) — a sequence the backend does dispatch, the same way DEC
-//! Special Graphics became a glyph substitution. Plain `HT` is rewritten
-//! too, or vt100's fixed eight and these stops would disagree the moment an
-//! application set one.
+//! resolves it against the position it holds, and puts the cursor on the
+//! stop. Plain `HT` goes the same way, or vt100's fixed eight and these
+//! stops would disagree the moment an application set one.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -227,8 +225,6 @@ impl TabStops {
 
     /// `HTS`: a stop at `col`. Out-of-range columns are dropped rather than
     /// clamped — clamping would set a stop the application did not ask for.
-    /// The emulator hands over the last column for a cursor pending wrap,
-    /// which is where xterm's cursor is then.
     fn set(&mut self, col: u16) {
         if let Some(stop) = self.stops.get_mut(usize::from(col)) {
             *stop = true;
@@ -258,9 +254,6 @@ impl TabStops {
     /// stops run out first.
     fn forward(&self, col: u16, count: u16) -> u16 {
         let last = self.last_column();
-        // vt100 reports a column past the end while a wrap is pending, and
-        // clamps it in `col_tab`; clamping here keeps the rewrite agreeing
-        // with the move it replaces.
         let mut at = col.min(last);
         // Every step moves at least one column, so more steps than there are
         // columns cannot move further — and `CSI 65535 I` is a parameter an
@@ -311,79 +304,6 @@ pub(crate) enum TabOp {
     Back(u16),
 }
 
-/// The edge of a synchronized update (DEC private mode 2026) a mode list
-/// that also switches screens crossed — see
-/// [`SeqEvent::AlternateScreen`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SyncEdge {
-    /// The list began an update, as [`SeqEvent::SyncBegin`] does.
-    Begin,
-    /// The list ended one, as [`SeqEvent::SyncEnd`] does.
-    End,
-}
-
-/// A cursor motion or a character edit the emulator carries out in place
-/// of vt100, which starts it from somewhere xterm does not. Whether it
-/// differs depends on the cursor, which lives in the grid, so the tracker
-/// names the operation and its count and the emulator resolves it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Motion {
-    /// `ICH` (`CSI Ps @`): insert `n` blank cells at the cursor. xterm
-    /// erases a wide character the cursor splits first (#822).
-    InsertChars(u16),
-    /// `CUU` (`CSI Ps A`): up `n` rows. xterm stops at the top margin
-    /// unless the cursor starts above it (`CursorUp`, cursor.c 271);
-    /// vt100 stops there only from inside the region (#821).
-    Up(u16),
-    /// `CUD` (`CSI Ps B`): down `n` rows, stopping at the bottom margin
-    /// unless the cursor starts below it (`CursorDown`, cursor.c 251).
-    Down(u16),
-    /// `CNL` (`CSI Ps E`): [`Down`](Self::Down) and a carriage return
-    /// (`CursorNextLine`, cursor.c 527).
-    NextLine(u16),
-    /// `CPL` (`CSI Ps F`): [`Up`](Self::Up) and a carriage return.
-    PrevLine(u16),
-    /// `VPA` (`CSI Ps d`): to row `n`, counted from one. xterm counts it
-    /// from the top margin under origin mode and clamps it to the bottom
-    /// one (`CASE_VPA` through `CursorSet`, charproc.c 3952); vt100 counts
-    /// from the top of the screen whatever the mode (#821).
-    Row(u16),
-    /// `RI` (`ESC M`). xterm scrolls only at the top margin, and above
-    /// the region it is `CursorUp` (`RevIndex`, cursor.c 319); vt100
-    /// scrolled the region from row 0 above it (#821).
-    ReverseIndex,
-    /// `DECSTBM` (`CSI Pt ; Pb r`). xterm sets a region only when its
-    /// bottom is below its top, ignores the sequence otherwise, and homes
-    /// the cursor to row 0 outside origin mode (`CASE_DECSTBM`, charproc.c
-    /// 4773). vt100 took an invalid region for none and homed to the top
-    /// margin (#821). `valid` is xterm's test, which the tracker has
-    /// already applied to the margins it holds.
-    Margins { valid: bool },
-    /// `DCH` (`CSI Ps P`): delete `n` cells at the cursor, which xterm
-    /// starts from the last column at a pending wrap (`DeleteChar`, util.c
-    /// 1987; #814).
-    DeleteChars(u16),
-    /// `CUB` (`CSI Ps D`): left `n` columns, which xterm counts from the
-    /// last column at a pending wrap (`CursorBack`, cursor.c; #814).
-    Back(u16),
-    /// `LF`, `VT` or `FF` in ground: xterm's `CASE_VMOT`, `xtermIndex`,
-    /// which resets a pending wrap through `CursorDown` (charproc.c 3738).
-    /// vt100 kept the wrap pending on the next row (#814).
-    LineFeed,
-    /// `BS` in ground: `CursorBack(1)` (charproc.c 3707), from the last
-    /// column at a pending wrap (#814).
-    Backspace,
-}
-
-impl Motion {
-    /// Whether this is a C0 control, which the emulator acts on only when
-    /// a wrap may be pending: the common line feed after a carriage
-    /// return then costs nothing.
-    pub(crate) fn is_control(self) -> bool {
-        matches!(self, Self::LineFeed | Self::Backspace)
-    }
-}
-
 /// Which glyph set a G0–G3 designation currently names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Charset {
@@ -398,7 +318,7 @@ enum Charset {
 }
 
 /// What `DECSC` saves of the character-set state — see
-/// [`ScreenFrame::saved_charsets`].
+/// [`SeqTracker::saved_charsets`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SavedCharsets {
     g0: Charset,
@@ -406,43 +326,6 @@ struct SavedCharsets {
     g2: Charset,
     g3: Charset,
     shifted_out: bool,
-}
-
-/// What the tracker follows of one screen — the main one or the alternate —
-/// beside vt100, which keeps the same state per grid and exposes none of it.
-///
-/// The margins and origin mode are kept for the cursor position report,
-/// which counts rows from the top margin under origin mode (#689), and for
-/// `IL` and `DL`, which move the cursor to the left margin only inside the
-/// region (#686). They must be the ones vt100 holds, since a report is
-/// read back as a `CUP` that vt100 carries out, and vt100 decides whether
-/// a line moves. Where vt100's rules differ from xterm's, the emulator
-/// holds vt100 to xterm's, and these follow them: `DECSTBM` ignores a
-/// region whose bottom is not below its top (#821), a switch of screens
-/// carries the margins and origin mode across, as xterm keeps one set of
-/// each (#820), and a resize clears both screens'.
-/// The charset slot is xterm's `screen->sc[screen->whichBuf]`, one per
-/// screen, so a restore on the main screen never reads what the alternate
-/// screen saved (#685).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ScreenFrame {
-    /// The top margin `DECSTBM` set, 0-based; 0 with no region set.
-    top: u16,
-    /// The bottom margin `DECSTBM` set, 0-based; `None` with no region
-    /// set, for the screen's last row whatever its height.
-    bottom: Option<u16>,
-    /// Origin mode (`DECOM`, `CSI ? 6 h`).
-    origin: bool,
-    /// The origin mode `DECSC` saved and `DECRC` restores. vt100 saves it
-    /// with the cursor; the other saves, which vt100 does not implement,
-    /// leave it alone.
-    saved_origin: bool,
-    /// The charset half of the state a cursor save keeps: G0–G3 and which
-    /// of G0/G1 is locked in. A restore with nothing saved returns to the
-    /// power-on defaults, as xterm does. `None` after RIS and `DECSTR`, or
-    /// a restore after a reset would resurrect a designation from before
-    /// it.
-    saved_charsets: Option<SavedCharsets>,
 }
 
 /// How many bytes at the start of `bytes` are from `first` to `last`.
@@ -543,38 +426,16 @@ pub(crate) enum SeqEvent {
     SyncBegin,
     /// A `CSI ? 2026 … l` completed: a frame is now complete.
     SyncEnd,
-    /// `DECSTR` (`CSI ! p`) completed: the tracker has already returned
-    /// its own state to the defaults; the emulator must do the same for
-    /// the modes it holds.
-    SoftReset,
     /// `RIS` (`ESC c`) completed: the tracker has already returned its
     /// own state to power-on, and the emulator must save the rows that
     /// scrolled before this byte, because the backend's history is about
     /// to be rebuilt empty (#391).
     HardReset,
-    /// `ED 3` (`CSI 3 J`) completed: erase the saved lines. vt100 empties
-    /// the active grid's history for it, so this is RIS's case without the
-    /// reset: the emulator saves the rows that scrolled before this byte,
-    /// and the history it reads next starts over. With the alternate screen
-    /// up, it has the main grid's emptied (#954).
+    /// `ED 3` (`CSI 3 J`) completed: erase the saved lines. The grid empties
+    /// its history for it, so this is RIS's case without the reset: the
+    /// emulator saves the rows that scrolled before this byte, and the
+    /// history it reads next starts over.
     ScrollbackErased,
-    /// `CSI ? 47`, `? 1047` or `? 1049`, set or reset, is about to switch
-    /// screens. Every grid accessor reads the screen on display, so on the
-    /// way in (`h`) the rows that scrolled off the main screen before this
-    /// byte have to be copied before it is fed, or they are out of reach
-    /// until the main screen is back — and gone if a reset comes first
-    /// (#622). On the way out (`l`, `leaving`) the main screen has to be
-    /// read back as soon as it is on display, before anything after this
-    /// byte scrolls it (#682).
-    ///
-    /// `sync` is the edge of a synchronized update the same mode list
-    /// crossed by naming 2026, which the emulator acts on as it does on
-    /// [`SyncBegin`](Self::SyncBegin) and [`SyncEnd`](Self::SyncEnd) once
-    /// the switch is carried out: the list does both.
-    AlternateScreen {
-        leaving: bool,
-        sync: Option<SyncEdge>,
-    },
     /// The application asked the terminal a question.
     Query(Query),
     /// An inline graphics payload completed. Carried out of the tracker
@@ -589,13 +450,6 @@ pub(crate) enum SeqEvent {
     /// A tab-stop operation completed, and needs the cursor column to
     /// finish — carried out for the same reason a graphics placement is.
     Tabs(TabOp),
-    /// An erase of the grid completed: `ED` or `EL` with 0, 1 or 2, their
-    /// selective forms (`CSI ? Ps J`, `CSI ? Ps K`), or `ECH`. xterm keeps a
-    /// cursor pending wrap on the last column and erases from there, which
-    /// cancels the wrap; vt100 keeps it one column past the last, where the
-    /// erase leaves it. Whether the cursor was pending is the grid's, so
-    /// the emulator settles it (#809).
-    Erased,
     /// `REP` (`CSI Ps b`) completed, any form vt100 would carry out. vt100
     /// repeats the glyph it drew last, whatever came after it; xterm
     /// repeats the character printed just before the sequence, if one was,
@@ -603,13 +457,6 @@ pub(crate) enum SeqEvent {
     /// [`printed`](SeqTracker::printed). The emulator takes the sequence
     /// from vt100 and draws `glyph` `count` times, or nothing for `None`.
     Repeat { glyph: Option<char>, count: u16 },
-    /// `IND` (`ESC D`) or, with `next_line`, `NEL` (`ESC E`) completed.
-    /// vt100 has no arm for either; xterm's `CASE_IND` is `xtermIndex`,
-    /// which is what a line feed does, scrolling at the bottom margin, and
-    /// `CASE_NEL` is that and a carriage return (charproc.c 5430 and 5449).
-    /// The emulator takes the escape from vt100 and feeds it the line feed,
-    /// as it draws `REP`'s characters (#816).
-    Index { next_line: bool },
     /// A CSI completed that vt100 carries out and xterm does not: `CSI 0 T`
     /// and `CSI T` with more than one parameter, which are mouse highlight
     /// tracking to xterm, not `SD`. The emulator hands vt100 a final byte
@@ -626,21 +473,6 @@ pub(crate) enum SeqEvent {
     /// ignores such a character there and goes on with the escape, so the
     /// emulator ends the escape for it.
     GivenUp,
-    /// `DECSC` (`ESC 7`) completed. vt100 saves the rendition in one slot
-    /// for both screens, where xterm keeps a cursor save per screen
-    /// (`screen->sc[screen->whichBuf]`, cursor.c 419), so the emulator
-    /// keeps the rendition half per screen itself (#819), as this tracker
-    /// keeps the charset half (#685).
-    CursorSaved,
-    /// `DECRC` (`ESC 8`) completed: the emulator hands each parser the
-    /// rendition the screen on display saved, over vt100's shared slot
-    /// (#819).
-    CursorRestored,
-    /// A [`Motion`] completed, which the emulator carries out from the
-    /// cursor xterm would start it from: the bytes before the final byte
-    /// are fed, the cursor read, and the final byte either fed as it is or
-    /// replaced by the motion written out in moves vt100 gets right.
-    Motion(Motion),
 }
 
 /// A character that arrives inside an escape, gathered a byte at a time.
@@ -1147,18 +979,17 @@ pub(crate) struct SeqTracker {
     /// as a 0 the application did not write — see
     /// [`omitted_params`](Self::omitted_params).
     csi_omitted: u32,
-    /// The second parameter, for `DECSTBM`'s bottom margin.
+    /// The second parameter, which tells the size of the text area from the
+    /// whole window's in `CSI 14 ; Ps t`.
     csi_second_param: u32,
     csi_param_count: u8,
-    /// The modes of the current CSI that move a [`ScreenFrame`] — `6`,
-    /// `47`, `1048` and `1049` — in the order named. Unlike the flags
-    /// above, order matters here: `CSI ? 6 ; 1049 h` sets origin mode on
-    /// the main screen and saves it there, `CSI ? 1049 ; 6 h` sets it on
-    /// the alternate screen, and vt100 applies a list in order. Four is
-    /// more than any application names in one sequence; a fifth is
-    /// dropped.
-    csi_frame_modes: [u16; 4],
-    csi_frame_mode_count: u8,
+    /// The modes of the current CSI that save or restore the cursor or switch
+    /// screens — `47`, `1048` and `1049` — in the order named. Unlike for the
+    /// flags below, order matters here, since each screen has its own save:
+    /// `CSI ? 47 ; 1049 h` saves on the alternate screen. Four is more than
+    /// any application names in one sequence; a fifth is dropped.
+    csi_save_modes: [u16; 4],
+    csi_save_mode_count: u8,
     csi_saw_2026: bool,
     /// Set when the current CSI's parameter list contains 1004 (focus
     /// reporting), the same trick `csi_saw_2026` uses — a mode can arrive
@@ -1167,9 +998,6 @@ pub(crate) struct SeqTracker {
     csi_saw_1004: bool,
     /// The same for 12, the blinking of the cursor.
     csi_saw_blink: bool,
-    /// Whether the current CSI's parameter list names an alternate-screen
-    /// mode (`47`, `1047`, `1049`), for [`SeqEvent::AlternateScreen`].
-    csi_saw_alternate: bool,
     /// The mouse tracking modes (`9`, `1000`, `1002`, `1003`) named in the
     /// current CSI's parameter list, as [`mouse_bit`]s — the same scan as
     /// `csi_saw_1004`, for a group rather than one mode — and the last of
@@ -1321,21 +1149,20 @@ pub(crate) struct SeqTracker {
     /// an intervening control or designation must not consume it, or a
     /// mixed line that shifts then redraws would lose the graphic.
     single_shift: Option<SingleShift>,
-    /// The main screen's frame and the alternate screen's, in that order.
-    /// vt100 saves and restores the cursor and attributes itself; what it
-    /// does not know about, or does not expose, lives here.
-    screens: [ScreenFrame; 2],
-    /// Whether the alternate screen is up, by vt100's rule: `47` and
-    /// `1049` switch, and `1047`, which vt100 does not implement, does not.
+    /// The charset half of the cursor save of the main screen and of the
+    /// alternate one, in that order: G0–G3 and which of G0/G1 is locked in.
+    /// The grid keeps the rest of a save, and knows no character sets. One
+    /// for each screen, as xterm's `screen->sc[screen->whichBuf]` is, so a
+    /// restore on the main screen never reads what the alternate screen
+    /// saved (#685). A restore with nothing saved returns to the power-on
+    /// defaults, as xterm does; so it is `None` after RIS and `DECSTR`, or
+    /// one after a reset would resurrect a designation from before it.
+    saved_charsets: [Option<SavedCharsets>; 2],
+    /// Whether the alternate screen is up, by the grid's rule: `47` and
+    /// `1049` switch, and `1047`, which it does not implement, does not.
     /// Following xterm there would put the charset slot on one screen and
-    /// the cursor vt100 saves on the other.
+    /// the cursor the grid saves on the other.
     alternate: bool,
-    /// The grid's height, which decides whether a `DECSTBM` is a region or
-    /// a reset, as it does in vt100.
-    rows: u16,
-    /// The grid's width, kept so a resize to the same size is told apart:
-    /// vt100 clears the margins only when the size changes.
-    cols: u16,
     /// Which introducer opened the current DCS-class string: `P` (DCS),
     /// `X` (SOS), `^` (PM) or `_` (APC). Sixel and kitty graphics differ
     /// only by this, so consuming all four alike — which is all the tracker
@@ -1404,9 +1231,8 @@ pub(crate) struct SeqTracker {
 }
 
 impl SeqTracker {
-    /// `cols` sizes the tab-stop set, and `rows` decides which margins are
-    /// a region.
-    pub(crate) fn new(capture: usize, rows: u16, cols: u16) -> Self {
+    /// `cols` sizes the tab-stop set.
+    pub(crate) fn new(capture: usize, cols: u16) -> Self {
         Self {
             state: State::Ground,
             utf8_remaining: 0,
@@ -1424,12 +1250,11 @@ impl SeqTracker {
             csi_omitted: 0,
             csi_second_param: 0,
             csi_param_count: 0,
-            csi_frame_modes: [0; 4],
-            csi_frame_mode_count: 0,
+            csi_save_modes: [0; 4],
+            csi_save_mode_count: 0,
             csi_saw_2026: false,
             csi_saw_1004: false,
             csi_saw_blink: false,
-            csi_saw_alternate: false,
             csi_saw_mouse: 0,
             csi_last_mouse: MouseMode::None,
             csi_saw_highlight: false,
@@ -1468,10 +1293,8 @@ impl SeqTracker {
             g3: Charset::Ascii,
             shifted_out: false,
             single_shift: None,
-            screens: [ScreenFrame::default(); 2],
+            saved_charsets: [None; 2],
             alternate: false,
-            rows: rows.max(1),
-            cols: cols.max(1),
             dcs_introducer: 0,
             dcs_final: 0,
             dcs_intermediate: 0,
@@ -1494,135 +1317,34 @@ impl SeqTracker {
         }
     }
 
-    /// Follow a resize of the grid. The tab-stop set grows or shrinks with
-    /// it — see [`TabStops::set_cols`] for what happens to the columns on
-    /// either side of the change — and a change of size clears both
-    /// screens' margins, as vt100's does, and their origin mode, which
-    /// vt100 keeps: xterm's `ScreenResize` does both together
-    /// (`resetMargins(xw); UIntClr(*flags, ORIGIN);`, screen.c 2458), and
-    /// with origin mode kept the next region a program set moved where
-    /// `CUP` counted from (#826). The origin mode a `DECSC` saved stays, as
-    /// xterm's saved cursor keeps its own flags.
-    ///
-    /// Returns which screens, main then alternate, had origin mode on, for
-    /// the emulator to clear in vt100's grids too.
-    pub(crate) fn set_size(&mut self, rows: u16, cols: u16) -> [bool; 2] {
-        // vt100 makes a zero dimension one, so both are compared that way.
-        let size = (rows.max(1), cols.max(1));
-        let mut cleared = [false; 2];
-        if size != (self.rows, self.cols) {
-            for (screen, cleared) in self.screens.iter_mut().zip(&mut cleared) {
-                (screen.top, screen.bottom) = (0, None);
-                *cleared = std::mem::take(&mut screen.origin);
-            }
-        }
-        (self.rows, self.cols) = size;
+    /// Follow a resize of the grid: the tab-stop set grows or shrinks with it
+    /// — see [`TabStops::set_cols`] for what happens to the columns on either
+    /// side of the change.
+    pub(crate) fn set_cols(&mut self, cols: u16) {
         self.tabs.set_cols(cols);
-        cleared
     }
 
-    /// The frame of the screen on display.
-    fn frame(&self) -> &ScreenFrame {
-        &self.screens[usize::from(self.alternate)]
-    }
-
-    fn frame_mut(&mut self) -> &mut ScreenFrame {
-        &mut self.screens[usize::from(self.alternate)]
-    }
-
-    /// The row a cursor position report counts from: the top margin under
-    /// origin mode, where `CUP` counts from it too, and row 0 otherwise.
-    /// xterm subtracts `top_marg` when `ORIGIN` is set (#689).
-    pub(crate) fn report_origin_row(&self) -> u16 {
-        let frame = self.frame();
-        if frame.origin {
-            frame.top
-        } else {
-            0
-        }
-    }
-
-    /// The bottom margin of the screen on display, 0-based: the region's
-    /// last row, or the screen's with no region set. Where a line feed
-    /// starts to scroll, for an image that moves the cursor (#765).
-    pub(crate) fn bottom_margin(&self) -> u16 {
-        self.frame().bottom.unwrap_or(self.rows - 1)
-    }
-
-    /// The top margin of the screen on display, 0-based: the region's
-    /// first row, or 0 with no region set.
-    pub(crate) fn top_margin(&self) -> u16 {
-        self.frame().top
-    }
-
-    /// Whether origin mode (`DECOM`) is set on the screen on display.
-    pub(crate) fn origin_mode(&self) -> bool {
-        self.frame().origin
-    }
-
-    /// The origin mode the cursor save of the screen on display holds,
-    /// which `DECRC` restores — the half of xterm's `sc->flags` vt100
-    /// saves with the position.
-    pub(crate) fn saved_origin(&self) -> bool {
-        self.frame().saved_origin
-    }
-
-    /// The origin mode the cursor save of `screen`, 0 for the main screen
-    /// and 1 for the alternate one, holds, on display or not.
-    pub(crate) fn saved_origin_of(&self, screen: usize) -> bool {
-        self.screens[screen].saved_origin
-    }
-
-    /// Whether the CSI just completed, a `?` mode list naming `1049`,
-    /// names `47` before it: vt100 then switches screens first, and the
-    /// save `1049` makes goes to the alternate screen's slot.
-    pub(crate) fn names_47_before_1049(&self) -> bool {
-        let modes = &self.csi_frame_modes[..usize::from(self.csi_frame_mode_count)];
-        modes
-            .iter()
-            .position(|&mode| mode == 1049)
-            .is_some_and(|at| modes[..at].contains(&47))
-    }
-
-    /// Whether the CSI just completed, a `?` mode list naming `1049`,
-    /// names `6` before it: vt100 then homes the cursor that `1049`'s set
-    /// saves.
-    pub(crate) fn names_6_before_1049(&self) -> bool {
-        let modes = &self.csi_frame_modes[..usize::from(self.csi_frame_mode_count)];
-        modes
-            .iter()
-            .position(|&mode| mode == 1049)
-            .is_some_and(|at| modes[..at].contains(&6))
-    }
-
-    /// Whether the CSI just completed, a `?` mode list naming `1049`,
-    /// names `6` after the last `1049`: vt100 then homes the cursor that
-    /// `1049`'s reset restored.
-    pub(crate) fn names_6_after_1049(&self) -> bool {
-        let modes = &self.csi_frame_modes[..usize::from(self.csi_frame_mode_count)];
-        modes
-            .iter()
-            .rposition(|&mode| mode == 1049)
-            .is_some_and(|at| modes[at..].contains(&6))
+    /// The slot of the screen on display.
+    fn saved_charsets(&mut self) -> &mut Option<SavedCharsets> {
+        &mut self.saved_charsets[usize::from(self.alternate)]
     }
 
     /// Save the character sets into the slot of the screen on display.
     fn save_charsets(&mut self) {
-        let saved = SavedCharsets {
+        *self.saved_charsets() = Some(SavedCharsets {
             g0: self.g0,
             g1: self.g1,
             g2: self.g2,
             g3: self.g3,
             shifted_out: self.shifted_out,
-        };
-        self.frame_mut().saved_charsets = Some(saved);
+        });
     }
 
     /// Restore the character sets from the slot of the screen on display;
     /// with nothing saved there, xterm restores the defaults rather than
     /// leaving the current designation, and so do we.
     fn restore_charsets(&mut self) {
-        match self.frame().saved_charsets {
+        match *self.saved_charsets() {
             Some(saved) => {
                 self.g0 = saved.g0;
                 self.g1 = saved.g1;
@@ -1634,105 +1356,26 @@ impl SeqTracker {
         }
     }
 
-    /// `DECSC`: the charsets, and the origin mode vt100 saves with the
-    /// cursor.
-    fn save_cursor(&mut self) {
-        self.save_charsets();
-        let frame = self.frame_mut();
-        frame.saved_origin = frame.origin;
-    }
-
-    /// `DECRC`, the other half of [`save_cursor`](Self::save_cursor).
-    fn restore_cursor(&mut self) {
-        self.restore_charsets();
-        let frame = self.frame_mut();
-        frame.origin = frame.saved_origin;
-    }
-
-    /// `DECSTBM` (`CSI Pt ; Pb r`), read as xterm reads it (`CASE_DECSTBM`,
-    /// charproc.c 4773): an omitted or zero margin is the screen's edge, a
-    /// bottom past the screen is its last row, and a region that does not
-    /// have its top above its bottom is ignored, leaving the region as it
-    /// was. vt100 took that one for no region at all, and the emulator now
-    /// keeps it from vt100 (#821). Returns whether the region was set.
-    fn set_margins(&mut self) -> bool {
-        let given = |param: u32, default: u16| match u16::try_from(param).unwrap_or(u16::MAX) {
-            0 => default,
-            value => value,
-        };
-        let top = if self.csi_param_count == 0 {
-            1
-        } else {
-            given(self.csi_first_param, 1)
-        };
-        let bottom = if self.csi_param_count < 2 {
-            self.rows
-        } else {
-            given(self.csi_second_param, self.rows)
-        };
-        let (top, bottom) = (top - 1, (bottom - 1).min(self.rows - 1));
-        if top >= bottom {
-            return false;
-        }
-        let frame = self.frame_mut();
-        (frame.top, frame.bottom) = (top, Some(bottom));
-        true
-    }
-
-    /// Set or reset one of the modes that move a [`ScreenFrame`], in vt100's
-    /// way, but for the margins and origin mode, which go with a switch of
-    /// screens: xterm keeps one set of each, beside the cursor, for both
-    /// (`SwitchBufs`, charproc.c 9564, moves neither), and the emulator
-    /// carries vt100's across to match (#820).
-    fn set_frame_mode(&mut self, mode: u16, set: bool) {
-        let carried = {
-            let frame = self.frame();
-            (frame.top, frame.bottom, frame.origin)
-        };
+    /// Set or reset one of the modes that save or restore the cursor or
+    /// switch screens.
+    fn set_save_mode(&mut self, mode: u16, set: bool) {
         match (mode, set) {
-            (6, _) => self.frame_mut().origin = set,
             (47, _) => self.alternate = set,
-            // xterm's other cursor save. vt100 does not implement it, so
+            // xterm's other cursor save. The grid does not implement it, so
             // only the charset half is honoured.
             (1048, true) => self.save_charsets(),
             (1048, false) => self.restore_charsets(),
-            // vt100 saves the cursor, clears the alternate grid — margins,
-            // origin mode and saved cursor with it — and switches; and on
-            // the way back switches, then restores. The alternate screen's
-            // save is xterm's `sc[1]`, which `ToAlternate` leaves alone, so
-            // it survives: the charsets, and the origin mode, which the
-            // emulator saves there again with the position (#819).
+            // Saved on the screen it leaves, and restored on the main one.
             (1049, true) => {
-                self.save_cursor();
-                let alternate = &mut self.screens[1];
-                *alternate = ScreenFrame {
-                    saved_origin: alternate.saved_origin,
-                    saved_charsets: alternate.saved_charsets,
-                    ..ScreenFrame::default()
-                };
+                self.save_charsets();
                 self.alternate = true;
             }
             (1049, false) => {
                 self.alternate = false;
-                let frame = self.frame_mut();
-                (frame.top, frame.bottom, frame.origin) = carried;
-                self.restore_cursor();
-                return;
+                self.restore_charsets();
             }
             _ => {}
         }
-        if matches!(mode, 47 | 1049) {
-            let frame = self.frame_mut();
-            (frame.top, frame.bottom, frame.origin) = carried;
-        }
-    }
-
-    /// Whether the CSI just completed named `1049`, whose reset restores
-    /// the cursor saved on the main screen and whose set clears a pending
-    /// wrap with the screen, where `47` moves the cursor in neither
-    /// direction (charproc.c 7732 and 7759).
-    pub(crate) fn named_1049(&self) -> bool {
-        self.csi_frame_modes[..usize::from(self.csi_frame_mode_count)].contains(&1049)
     }
 
     /// Carry out a [`TabOp`] at cursor column `col`, returning the column the
@@ -2122,14 +1765,14 @@ impl SeqTracker {
 
     /// The tracker's half of `DECSTR`, which is xterm's soft reset
     /// (`ReallyReset` with `full` false): the character sets back to
-    /// power-on, the cursor shape back to the terminal's default, insert
-    /// mode off, and on the screen on display the margins and origin mode
-    /// cleared and the cursor save emptied — xterm saves the reset state
-    /// there and homes it, which a restore cannot tell from an empty slot.
+    /// power-on, the cursor shape back to the terminal's default, and the
+    /// charset save of the screen on display emptied, which a restore cannot
+    /// tell from the reset sets xterm saves there. The rest is the grid's.
     ///
     /// Kept, as xterm keeps them (it resets each only when `full`, for
-    /// `RIS`): mouse tracking and its encoding, focus reporting and the tab
-    /// stops (#687). The window title, the clipboard, the bell count and the
+    /// `RIS`): mouse tracking and its encoding, focus reporting, bracketed
+    /// paste, the alternate screen and the tab stops (#687). The window
+    /// title, the clipboard, the bell count and the
     /// link log stay too, for the same reason they survive `RIS`: they are
     /// records of what the application emitted, not modes the terminal
     /// holds. An open link span stays open — a soft reset clears no screen,
@@ -2140,8 +1783,7 @@ impl SeqTracker {
     fn soft_reset(&mut self) {
         self.reset_charsets();
         self.cursor_style = None;
-        let frame = self.frame_mut();
-        *frame = ScreenFrame::default();
+        *self.saved_charsets() = None;
     }
 
     /// Apply the final byte of an `ESC ( ) * + Ps` designation.
@@ -2218,11 +1860,10 @@ impl SeqTracker {
         self.csi_omitted = 0;
         self.csi_second_param = 0;
         self.csi_param_count = 0;
-        self.csi_frame_mode_count = 0;
+        self.csi_save_mode_count = 0;
         self.csi_saw_2026 = false;
         self.csi_saw_1004 = false;
         self.csi_saw_blink = false;
-        self.csi_saw_alternate = false;
         self.csi_saw_mouse = 0;
         self.csi_last_mouse = MouseMode::None;
         self.csi_saw_highlight = false;
@@ -2261,9 +1902,6 @@ impl SeqTracker {
         if self.csi_param == 12 {
             self.csi_saw_blink = true;
         }
-        if matches!(self.csi_param, 47 | 1047 | 1049) {
-            self.csi_saw_alternate = true;
-        }
         self.csi_saw_mouse |= mouse_bit(self.csi_param);
         if let Some(mode) = mouse_mode_of(self.csi_param) {
             self.csi_last_mouse = mode;
@@ -2275,11 +1913,11 @@ impl SeqTracker {
             self.csi_saw_encodings |= encoding_bit(encoding);
             self.csi_last_encoding = Some(encoding);
         }
-        if let Ok(mode @ (6 | 47 | 1048 | 1049)) = u16::try_from(self.csi_param) {
-            let at = usize::from(self.csi_frame_mode_count);
-            if at < self.csi_frame_modes.len() {
-                self.csi_frame_modes[at] = mode;
-                self.csi_frame_mode_count += 1;
+        if let Ok(mode @ (47 | 1048 | 1049)) = u16::try_from(self.csi_param) {
+            let at = usize::from(self.csi_save_mode_count);
+            if at < self.csi_save_modes.len() {
+                self.csi_save_modes[at] = mode;
+                self.csi_save_mode_count += 1;
             }
         }
         if !self.csi_has_digits && !self.csi_in_subparam {
@@ -2393,9 +2031,9 @@ impl SeqTracker {
             }
             return SeqEvent::Repeat { glyph, count };
         }
-        // ED, DECSTBM, IL and DL read the first value of a parameter with
-        // sub-parameters in vt100, so they act on one; nothing else does.
-        if self.csi_invalid || (self.csi_colon && !matches!(b, b'J' | b'r' | b'L' | b'M')) {
+        // ED reads the first value of a parameter with sub-parameters in the
+        // grid, so it acts on one; nothing else here does.
+        if self.csi_invalid || (self.csi_colon && b != b'J') {
             return SeqEvent::None;
         }
         // Whether a `;` was written: each one ended a parameter, so the
@@ -2431,17 +2069,15 @@ impl SeqTracker {
         // DECSTR (`CSI ! p`), the soft reset: what a well-behaved TUI sends
         // on startup and teardown for a known-good terminal without the
         // screen clear RIS brings. xterm's is the reference (#687): what it
-        // resets of the state this crate holds is reset here, and the
-        // emulator is told to do the same for the state it holds (#233).
-        // xterm reaches it from `CSI !` with or without parameters, and
-        // reads none: `CSI 1 ! p` reset nothing here while the shape was
-        // taken for the tracker's (#801). The `!` must be the only
-        // intermediate, as in xterm's table; a sub-parameter it rejects,
-        // above.
+        // resets of the state held here is reset here, and the rest in the
+        // grid (#233). xterm reaches it from `CSI !` with or without
+        // parameters, and reads none: `CSI 1 ! p` reset nothing here while
+        // the shape was taken for the tracker's (#801). The `!` must be the
+        // only intermediate, as in xterm's table; a sub-parameter it
+        // rejects, above.
         if self.csi_intermediate == b'!' {
             if b == b'p' && self.csi_collected == [b'!', 0] {
                 self.soft_reset();
-                return SeqEvent::SoftReset;
             }
             return SeqEvent::None;
         }
@@ -2469,22 +2105,17 @@ impl SeqTracker {
             return SeqEvent::None;
         }
 
-        // The screen frames — see `ScreenFrame`: the margins, origin mode,
-        // the screen switches vt100 carries out and the cursor saves. Ahead
-        // of 2026, whose edge returns from a list that names one of these
-        // too.
+        // The cursor saves and the switches of screens the grid carries out,
+        // for the character sets that go with a save. Ahead of 2026, whose
+        // edge returns from a list that names one of these too.
         match (self.csi_prefix, b) {
-            (0, b'r') => {
-                let valid = self.set_margins();
-                return SeqEvent::Motion(Motion::Margins { valid });
-            }
             // SCOSC / SCORC. With a parameter `CSI s` is DECSLRM in xterm
             // and `CSI u` belongs to kitty's keyboard protocol.
             (0, b's') if params_empty => self.save_charsets(),
             (0, b'u') if params_empty => self.restore_charsets(),
             (b'?', b'h' | b'l') => {
-                for i in 0..usize::from(self.csi_frame_mode_count) {
-                    self.set_frame_mode(self.csi_frame_modes[i], b == b'h');
+                for i in 0..usize::from(self.csi_save_mode_count) {
+                    self.set_save_mode(self.csi_save_modes[i], b == b'h');
                 }
             }
             _ => {}
@@ -2546,8 +2177,8 @@ impl SeqTracker {
             }
         }
 
-        // DEC private mode 2026 (synchronized output).
-        let mut sync = None;
+        // DEC private mode 2026 (synchronized output). A list that names it
+        // may name others too, which the grid carries out with the same byte.
         if self.csi_prefix == b'?' && self.csi_saw_2026 {
             match b {
                 // A Begin while an update is open is no new frame: kitty's
@@ -2558,7 +2189,7 @@ impl SeqTracker {
                 b'h' if !self.sync_update => {
                     self.sync_update = true;
                     self.frame_printable = 0;
-                    sync = Some(SyncEdge::Begin);
+                    return SeqEvent::SyncBegin;
                 }
                 // Only an End that closes a Begin we saw ends a frame.
                 // An unmatched End is ordinary application behaviour, not a
@@ -2572,30 +2203,10 @@ impl SeqTracker {
                 // correct response.
                 b'l' if self.sync_update => {
                     self.sync_update = false;
-                    sync = Some(SyncEdge::End);
+                    return SeqEvent::SyncEnd;
                 }
                 _ => {}
             }
-        }
-
-        // The alternate screen, announced rather than tracked: vt100 holds
-        // the state, and the emulator only needs to know where the switch
-        // falls in the stream. A list naming 2026 too carries its edge on
-        // the same event, so the switch is carried out as any other is: the
-        // cursor, the margins and the saves go across with it (#820,
-        // #819), where a frame event returned first had left vt100's grid
-        // with a region of its own, which the fill of a line feed then
-        // read from the tracker (#818).
-        if self.csi_prefix == b'?' && self.csi_saw_alternate && matches!(b, b'h' | b'l') {
-            return SeqEvent::AlternateScreen {
-                leaving: b == b'l',
-                sync,
-            };
-        }
-        match sync {
-            Some(SyncEdge::Begin) => return SeqEvent::SyncBegin,
-            Some(SyncEdge::End) => return SeqEvent::SyncEnd,
-            None => {}
         }
 
         // Tab stops: `TBC` (`CSI g`), `CHT` (`CSI n I`) and `CBT`
@@ -2628,26 +2239,9 @@ impl SeqTracker {
                 }
                 b'I' => return SeqEvent::Tabs(TabOp::Forward(count)),
                 b'Z' => return SeqEvent::Tabs(TabOp::Back(count)),
-                // ICH and the vertical motions by their first parameter,
-                // as vt100 and xterm read them.
-                b'@' => return SeqEvent::Motion(Motion::InsertChars(count)),
-                b'A' => return SeqEvent::Motion(Motion::Up(count)),
-                b'B' => return SeqEvent::Motion(Motion::Down(count)),
-                b'E' => return SeqEvent::Motion(Motion::NextLine(count)),
-                b'F' => return SeqEvent::Motion(Motion::PrevLine(count)),
-                b'd' => return SeqEvent::Motion(Motion::Row(count)),
-                b'D' => return SeqEvent::Motion(Motion::Back(count)),
-                b'P' => return SeqEvent::Motion(Motion::DeleteChars(count)),
                 // ED 3, erase the saved lines. vt100 reads the first
                 // parameter alone, and so does this.
                 b'J' if ps == 3 => return SeqEvent::ScrollbackErased,
-                // The erases of the grid, which xterm starts from the
-                // cursor's column and which cancel a pending wrap (#809):
-                // ED and EL by their first parameter, as vt100 and xterm
-                // read them, and ECH whatever its count. Not with a
-                // sub-parameter, which makes them no erase to xterm.
-                b'J' | b'K' if ps <= 2 && !self.csi_colon => return SeqEvent::Erased,
-                b'X' => return SeqEvent::Erased,
                 // `CSI T` is `SD` to xterm only with one parameter, and not
                 // 0: `CASE_TRACK_MOUSE` takes the rest for mouse highlight
                 // tracking (charproc.c 4030-4053), which acts only on the
@@ -2668,16 +2262,6 @@ impl SeqTracker {
         // (#621).
         if self.csi_prefix == b'?' && b == b'J' && !params_empty && self.csi_first_param == 3 {
             return SeqEvent::ScrollbackErased;
-        }
-        // DECSED and DECSEL (`CSI ? Ps J`, `CSI ? Ps K`), the selective
-        // erases. With no protected cell, which termlens does not model,
-        // xterm erases as ED and EL do, and vt100 carries them out as those.
-        if self.csi_prefix == b'?'
-            && matches!(b, b'J' | b'K')
-            && !self.csi_colon
-            && (params_empty || self.csi_first_param <= 2)
-        {
-            return SeqEvent::Erased;
         }
         if self.csi_colon {
             return SeqEvent::None;
@@ -3436,14 +3020,6 @@ impl SeqTracker {
                         // application set a stop of its own — a table drawn
                         // half from each.
                         HT => event = SeqEvent::Tabs(TabOp::Forward(1)),
-                        // The controls that cancel a pending wrap from the
-                        // last column in xterm (#814).
-                        0x0a..=0x0c if self.utf8_remaining == 0 => {
-                            event = SeqEvent::Motion(Motion::LineFeed);
-                        }
-                        0x08 if self.utf8_remaining == 0 => {
-                            event = SeqEvent::Motion(Motion::Backspace);
-                        }
                         _ => {}
                     }
                     // Anything that is not a C0 control or DEL. Named once
@@ -3557,9 +3133,8 @@ impl SeqTracker {
                 b'c' => {
                     self.cursor_style = None;
                     self.reset_charsets();
-                    // vt100 builds a new screen: the main one, with no
-                    // margins, no origin mode and nothing saved.
-                    self.screens = [ScreenFrame::default(); 2];
+                    // The main screen is up, and nothing is saved.
+                    self.saved_charsets = [None; 2];
                     self.alternate = false;
                     // Focus reporting and an open synchronized update are
                     // modes the terminal holds, so a reset ends both. Left
@@ -3586,17 +3161,14 @@ impl SeqTracker {
                 // DECSC / DECRC: the charset half of save-cursor and
                 // restore-cursor. The idiom is save, jump, draw a border,
                 // restore — and a restore that forgot the designation
-                // rendered the border after it as `lqk`. vt100 does the
-                // cursor and attributes; the sets are ours (#232), kept per
-                // screen (#685), and so is the origin mode vt100 saves.
+                // rendered the border after it as `lqk`. The grid does the
+                // rest; the sets are ours (#232), kept per screen (#685).
                 b'7' => {
-                    self.save_cursor();
-                    event = SeqEvent::CursorSaved;
+                    self.save_charsets();
                     State::Ground
                 }
                 b'8' => {
-                    self.restore_cursor();
-                    event = SeqEvent::CursorRestored;
+                    self.restore_charsets();
                     State::Ground
                 }
                 // HTS (`ESC H`): a tab stop at the cursor column, which the
@@ -3617,21 +3189,6 @@ impl SeqTracker {
                 }
                 b'O' => {
                     self.single_shift = Some(SingleShift::G3);
-                    State::Ground
-                }
-                // IND and NEL, which the emulator carries out (#816). The
-                // xterm-256color entry every child is handed advertises
-                // `nel`, so `tput nel` is entitled to work.
-                b'D' | b'E' => {
-                    event = SeqEvent::Index {
-                        next_line: b == b'E',
-                    };
-                    State::Ground
-                }
-                // RI, which the emulator carries out where it differs from
-                // vt100's (#821).
-                b'M' => {
-                    event = SeqEvent::Motion(Motion::ReverseIndex);
                     State::Ground
                 }
                 // DECID, the VT100's DA1 (#833).
@@ -3800,11 +3357,10 @@ mod tests {
     /// The size these tests construct a tracker at: the default terminal's.
     /// Only the tab-stop set and the margins are sized, and only the tests
     /// of those care what the size is.
-    const TEST_ROWS: u16 = 24;
     const TEST_COLS: u16 = 80;
 
     fn fed(bytes: &[u8]) -> SeqTracker {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         t.feed(bytes);
         t
     }
@@ -3897,7 +3453,7 @@ mod tests {
     /// which is the whole of what the knob is for.
     #[test]
     fn the_capture_bound_holds_across_a_chunked_transmission() {
-        let mut tracker = SeqTracker::new(40, TEST_ROWS, TEST_COLS);
+        let mut tracker = SeqTracker::new(40, TEST_COLS);
         // Ten chunks of eight data bytes: every escape fits the bound
         // comfortably, and the ten together do not.
         let mut wire: Vec<u8> = b"\x1b_Ga=T,f=32,s=4,v=4,m=1;AAAAAAAA\x1b\\".to_vec();
@@ -3924,7 +3480,7 @@ mod tests {
 
     /// Every payload a feed produced, in order.
     fn payloads(bytes: &[u8]) -> Vec<GraphicsPayload> {
-        let mut tracker = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut tracker = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let mut out = Vec::new();
         for &byte in bytes {
             if let SeqEvent::Graphics(payload, _) | SeqEvent::GraphicsQuery(payload, _, _) =
@@ -3939,7 +3495,7 @@ mod tests {
     /// Every payload and every query a feed produced, in order, and the
     /// tracker it left.
     fn kitty_events(bytes: &[u8]) -> (Vec<GraphicsPayload>, Vec<Query>, SeqTracker) {
-        let mut tracker = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut tracker = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let (mut seen, mut queries) = (Vec::new(), Vec::new());
         for &byte in bytes {
             match tracker.step(byte) {
@@ -4348,7 +3904,7 @@ mod tests {
         // At every capture bound: the keys are not read off the retained
         // body, which a bound of zero does not keep.
         for capture in [crate::graphics::DEFAULT_CAPTURE, 0] {
-            let mut tracker = SeqTracker::new(capture, TEST_ROWS, TEST_COLS);
+            let mut tracker = SeqTracker::new(capture, TEST_COLS);
             let mut seen = Vec::new();
             for &byte in &wire {
                 if let SeqEvent::Graphics(payload, placement) = tracker.step(byte) {
@@ -4826,7 +4382,7 @@ mod tests {
     fn a_sixel_keeps_its_declared_size_at_every_capture_bound() {
         let wire: &[u8] = b"\x1bPq\"1;1;8;45#0;2;100;0;0~~~~~~~~-~~~~~~~~\x1b\\";
         for capture in [crate::graphics::DEFAULT_CAPTURE, 20, 6, 0] {
-            let mut tracker = SeqTracker::new(capture, TEST_ROWS, TEST_COLS);
+            let mut tracker = SeqTracker::new(capture, TEST_COLS);
             let mut seen = None;
             for &byte in wire {
                 if let SeqEvent::Graphics(payload, placement) = tracker.step(byte) {
@@ -4849,7 +4405,7 @@ mod tests {
     /// plausible-looking wrong picture.
     #[test]
     fn a_payload_past_the_capture_bound_is_counted_and_not_kept() {
-        let mut tracker = SeqTracker::new(8, TEST_ROWS, TEST_COLS);
+        let mut tracker = SeqTracker::new(8, TEST_COLS);
         let mut seen = None;
         for &byte in b"\x1b_Ga=T,f=32,s=4,v=4;AAAABBBBCCCCDDDD\x1b\\" {
             if let SeqEvent::Graphics(payload, _) = tracker.step(byte) {
@@ -4922,7 +4478,7 @@ mod tests {
     /// it and the timeout said nothing.
     #[test]
     fn the_kitty_graphics_query_is_classified() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let mut events = Vec::new();
         for &b in b"\x1b_Gi=1,a=q;\x1b\\" {
             events.push(t.step(b));
@@ -4946,7 +4502,7 @@ mod tests {
     /// image is owed kitty's reply, and is named for that: #680.)
     #[test]
     fn a_kitty_transmission_is_not_treated_as_a_query() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let mut events = Vec::new();
         for &b in b"\x1b_Gf=24,s=1,v=1,a=T;QUJD\x1b\\" {
             events.push(t.step(b));
@@ -5265,18 +4821,17 @@ mod tests {
     /// once #801 let DECSTR take parameters, which come before the `!`.
     #[test]
     fn a_parameter_after_an_intermediate_makes_the_csi_nothing() {
-        let resets = |bytes: &[u8]| {
-            let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
-            bytes
-                .iter()
-                .filter(|&&b| t.step(b) == SeqEvent::SoftReset)
-                .count()
+        // A soft reset takes the cursor's shape back.
+        let shape_after = |bytes: &[u8]| {
+            let mut t = fed(b"\x1b[5 q");
+            t.feed(bytes);
+            t.cursor_style()
         };
         for ignored in [&b"\x1b[!1p"[..], b"\x1b[!;p", b"\x1b[1!2p", b"\x1b[!1:2p"] {
-            assert_eq!(resets(ignored), 0, "{ignored:?}");
+            assert_eq!(shape_after(ignored), Some(5), "{ignored:?}");
         }
         for reset in [&b"\x1b[!p"[..], b"\x1b[1!p", b"\x1b[1;2!p"] {
-            assert_eq!(resets(reset), 1, "{reset:?}");
+            assert_eq!(shape_after(reset), None, "{reset:?}");
         }
         // Nor is a marker that comes after a parameter one.
         assert!(fed(b"\x1b[?1004h").focus_events());
@@ -5318,7 +4873,7 @@ mod tests {
     #[test]
     fn hostile_input_cannot_panic_or_grow_a_buffer_past_its_bound() {
         let capture = crate::graphics::DEFAULT_CAPTURE;
-        let mut tracker = SeqTracker::new(capture, TEST_ROWS, TEST_COLS);
+        let mut tracker = SeqTracker::new(capture, TEST_COLS);
         // (links, label, osc, dcs_body, kitty_control, termcap_names)
         // high-water marks.
         type Peak = (usize, usize, usize, usize, usize, usize);
@@ -5432,7 +4987,7 @@ mod tests {
     /// with them, driven long enough to exercise eviction many times over.
     #[test]
     fn a_long_well_formed_stream_stays_bounded_and_consistent() {
-        let mut tracker = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut tracker = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         for n in 0..5_000u32 {
             let chunk = format!(
                 "\x1b]8;id={n};http://example.invalid/{n}\x1b\\label{n}\x1b]8;;\x1b\\\
@@ -5485,7 +5040,7 @@ mod tests {
         let (mut in_runs, mut alone) = (0, 0);
         for stream in 0..200 {
             let mut numbers = crate::vt::upstream::Numbers(stream);
-            let new = || SeqTracker::new(1000, TEST_ROWS, TEST_COLS);
+            let new = || SeqTracker::new(1000, TEST_COLS);
             let (mut runs, mut one_by_one) = (new(), new());
             for _ in 0..25 {
                 let piece = match numbers.below(2) {
@@ -5523,7 +5078,7 @@ mod tests {
     /// The glyphs a fed tracker would hand the grid for `text`, byte by
     /// byte: the translation where one applies, the byte itself otherwise.
     fn drawn(bytes: &[u8]) -> String {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let mut out = String::new();
         for &b in bytes {
             match t.charset_glyph(b) {
@@ -5623,7 +5178,7 @@ mod tests {
     #[test]
     fn a_multibyte_character_consumes_a_single_shift() {
         for ch in ["汉", "🦀", "é"] {
-            let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+            let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
             t.feed(b"\x1b*0\x1bN");
             assert_eq!(
                 t.charset_glyph(b'l'),
@@ -5656,7 +5211,7 @@ mod tests {
     /// OSC title, a CSI parameter or a DCS payload must pass untouched.
     #[test]
     fn bytes_inside_sequences_are_never_translated() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         for &b in b"\x1b(0" {
             t.step(b);
         }
@@ -5734,13 +5289,13 @@ mod tests {
 
     #[test]
     fn a_designation_split_across_feeds_still_applies() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         t.feed(b"\x1b(");
         assert!(t.mid_sequence());
         t.feed(b"0");
         assert_eq!(t.charset_glyph(b'l'), Some("\u{250c}"));
 
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         t.feed(b"\x1b*");
         assert!(t.mid_sequence());
         t.feed(b"0\x1bN");
@@ -5755,7 +5310,7 @@ mod tests {
 
     #[test]
     fn split_csi_is_mid_sequence_until_final_byte() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         t.feed(b"\x1b[3");
         assert!(t.mid_sequence());
         t.feed(b"1");
@@ -5811,7 +5366,7 @@ mod tests {
 
     #[test]
     fn sync_update_events_fire_on_2026_set_and_reset() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let events: Vec<SeqEvent> = b"\x1b[?2026h".iter().map(|&b| t.step(b)).collect();
         assert_eq!(*events.last().unwrap(), SeqEvent::SyncBegin);
         assert!(t.in_sync_update());
@@ -5823,10 +5378,10 @@ mod tests {
     /// A Begin inside an open update is no new frame: kitty's
     /// `screen_pause_rendering` returns at once when rendering is already
     /// paused, so the frame keeps its first Begin and everything drawn
-    /// since it (#838). A mode list naming another switch still reaches it.
+    /// since it (#838).
     #[test]
     fn a_second_begin_inside_an_open_update_starts_nothing() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let events: Vec<SeqEvent> = b"\x1b[?2026hAAAAAAAAAA\x1b[?2026hBB"
             .iter()
             .map(|&b| t.step(b))
@@ -5835,73 +5390,35 @@ mod tests {
         assert_eq!(begins, 1, "{events:?}");
         assert!(t.in_sync_update());
         let events: Vec<SeqEvent> = b"\x1b[?2026;1049h".iter().map(|&b| t.step(b)).collect();
-        assert_eq!(
-            *events.last().unwrap(),
-            SeqEvent::AlternateScreen {
-                leaving: false,
-                sync: None
-            }
-        );
+        assert_eq!(*events.last().unwrap(), SeqEvent::None);
         let events: Vec<SeqEvent> = b"\x1b[?2026l".iter().map(|&b| t.step(b)).collect();
         assert_eq!(*events.last().unwrap(), SeqEvent::SyncEnd);
         assert_eq!(t.take_frame_printable(), 12);
         assert!(!t.in_sync_update());
     }
 
-    /// A mode list naming 2026 and a screen switch is both: the switch
-    /// event carries the edge of the update, so the emulator carries the
-    /// switch out as any other (#820, #819) and opens or closes the frame
-    /// as well. A frame event returned first left the switch half done.
+    /// A mode list naming 2026 and a screen switch is both: the edge of the
+    /// update, and for the character sets the switch.
     #[test]
     fn a_list_naming_2026_and_a_switch_does_both() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
-        for (list, event) in [
-            (
-                &b"\x1b[?1049;2026h"[..],
-                SeqEvent::AlternateScreen {
-                    leaving: false,
-                    sync: Some(SyncEdge::Begin),
-                },
-            ),
-            (
-                b"\x1b[?2026;1049l",
-                SeqEvent::AlternateScreen {
-                    leaving: true,
-                    sync: Some(SyncEdge::End),
-                },
-            ),
-            (
-                b"\x1b[?2026;47h",
-                SeqEvent::AlternateScreen {
-                    leaving: false,
-                    sync: Some(SyncEdge::Begin),
-                },
-            ),
-            (
-                b"\x1b[?47;2026l",
-                SeqEvent::AlternateScreen {
-                    leaving: true,
-                    sync: Some(SyncEdge::End),
-                },
-            ),
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
+        for (list, event, alternate) in [
+            (&b"\x1b[?1049;2026h"[..], SeqEvent::SyncBegin, true),
+            (b"\x1b[?2026;1049l", SeqEvent::SyncEnd, false),
+            (b"\x1b[?2026;47h", SeqEvent::SyncBegin, true),
+            (b"\x1b[?47;2026l", SeqEvent::SyncEnd, false),
             // An End that closes no update is no edge.
             (
-                b"\x1b[?47;2026l",
-                SeqEvent::AlternateScreen {
-                    leaving: true,
-                    sync: None,
-                },
+                b"\x1b[?47;2026h\x1b[?2026l\x1b[?47;2026l",
+                SeqEvent::None,
+                false,
             ),
         ] {
             let events: Vec<SeqEvent> = list.iter().map(|&b| t.step(b)).collect();
             assert_eq!(*events.last().unwrap(), event, "{list:?}");
+            assert_eq!(t.alternate, alternate, "{list:?}");
         }
         assert!(!t.in_sync_update());
-        // With no switch named, the list is the frame event, its other
-        // modes applied as ever.
-        let events: Vec<SeqEvent> = b"\x1b[?2026;6h".iter().map(|&b| t.step(b)).collect();
-        assert_eq!(*events.last().unwrap(), SeqEvent::SyncBegin);
-        assert!(t.origin_mode());
     }
 
     /// The hard reset is the one sequence that empties the backend's
@@ -5910,11 +5427,11 @@ mod tests {
     /// reset, and the same final byte must not fire the event.
     #[test]
     fn hard_reset_fires_an_event_and_csi_c_does_not() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let events: Vec<SeqEvent> = b"\x1bc".iter().map(|&b| t.step(b)).collect();
         assert_eq!(*events.last().unwrap(), SeqEvent::HardReset);
 
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let events: Vec<SeqEvent> = b"\x1b[c".iter().map(|&b| t.step(b)).collect();
         assert!(!events.contains(&SeqEvent::HardReset));
     }
@@ -6113,7 +5630,7 @@ mod tests {
     #[test]
     fn every_spelling_of_erase_saved_lines_is_seen() {
         let erased = |bytes: &[u8]| {
-            let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+            let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
             bytes
                 .iter()
                 .filter(|&&b| t.step(b) == SeqEvent::ScrollbackErased)
@@ -6169,7 +5686,7 @@ mod tests {
         assert_eq!(fed(b"\x1b(\x07").bells(), 1);
         // The control is not part of the sequence: an unanswered query is
         // named as the application would recognise it.
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let named: Vec<SeqEvent> = b"\x1b[\r?u".iter().map(|&b| t.step(b)).collect();
         assert_eq!(
             named.last(),
@@ -6188,59 +5705,19 @@ mod tests {
         assert_eq!(drawn(b"\x1b)0\x1b\x0e[mq"), "\u{2500}");
     }
 
-    /// Entering the alternate screen is announced at its final byte, so
-    /// the emulator can copy the main screen's history before the switch
-    /// (#622), and so is leaving it, so the emulator can read the main
-    /// screen back before anything scrolls it (#682). The same numbers as
-    /// ANSI modes are not.
-    #[test]
-    fn switching_to_and_from_the_alternate_screen_fires_an_event() {
-        let last = |bytes: &[u8]| {
-            let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
-            bytes.iter().map(|&b| t.step(b)).last().unwrap()
-        };
-        for (switch, leaving) in [
-            (&b"\x1b[?47h"[..], false),
-            (b"\x1b[?1047h", false),
-            (b"\x1b[?1049h", false),
-            (b"\x1b[?25;1049h", false),
-            (b"\x1b[?47l", true),
-            (b"\x1b[?1047l", true),
-            (b"\x1b[?1049l", true),
-            (b"\x1b[?1049;25l", true),
-        ] {
-            assert_eq!(
-                last(switch),
-                SeqEvent::AlternateScreen {
-                    leaving,
-                    sync: None
-                },
-                "{switch:?}"
-            );
-        }
-        for other in [
-            &b"\x1b[1049l"[..],
-            b"\x1b[1049h",
-            b"\x1b[?104h",
-            b"\x1b[?10490h",
-        ] {
-            assert_eq!(last(other), SeqEvent::None, "{other:?}");
-        }
-    }
-
     #[test]
     fn sync_2026_is_recognized_anywhere_in_a_multi_mode_list() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         t.feed(b"\x1b[?2026;25h");
         assert!(t.in_sync_update());
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         t.feed(b"\x1b[?25;2026h");
         assert!(t.in_sync_update());
     }
 
     #[test]
     fn lookalike_sequences_do_not_toggle_sync() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         t.feed(b"\x1b[2026h"); // not private (no '?')
         assert!(!t.in_sync_update());
         t.feed(b"\x1b[?2026m"); // wrong final byte
@@ -6327,7 +5804,7 @@ mod tests {
 
     #[test]
     fn a_clipboard_read_is_a_query_not_a_write() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let events: Vec<SeqEvent> = b"\x1b]52;c;?\x07".iter().map(|&b| t.step(b)).collect();
         assert!(matches!(
             events.last(),
@@ -6341,19 +5818,19 @@ mod tests {
         // Applications reset terminal modes defensively at startup and on
         // crash, and such a reset string contains `?2026l`. It must not end
         // a frame that never began.
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let events: Vec<SeqEvent> = b"\x1b[?2026l".iter().map(|&b| t.step(b)).collect();
         assert!(!events.contains(&SeqEvent::SyncEnd));
         assert!(!t.in_sync_update());
 
         // Taken verbatim from a real crash handler.
         let reset = b"\x1b[?2026l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?2004l\x1b[?1049l";
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let events: Vec<SeqEvent> = reset.iter().map(|&b| t.step(b)).collect();
         assert!(!events.contains(&SeqEvent::SyncEnd));
 
         // And the End of a real frame still ends it, once only.
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let events: Vec<SeqEvent> = b"\x1b[?2026h\x1b[?2026l\x1b[?2026l"
             .iter()
             .map(|&b| t.step(b))
@@ -6366,7 +5843,7 @@ mod tests {
 
     #[test]
     fn sync_survives_an_aborted_csi_inside_the_update() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         t.feed(b"\x1b[?2026h\x1b[31\x18"); // CAN aborts the SGR, not the frame
         assert!(t.in_sync_update());
         t.feed(b"\x1b[?2026l");
@@ -6374,7 +5851,7 @@ mod tests {
     }
 
     fn queries_of(bytes: &[u8]) -> Vec<Query> {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         bytes
             .iter()
             .filter_map(|&b| match t.step(b) {
@@ -6811,7 +6288,7 @@ mod tests {
 
     #[test]
     fn osc_0_and_2_set_the_title_via_bel_or_st() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         assert_eq!(&*t.title(), "");
         t.feed(b"\x1b]2;hello world\x07");
         assert_eq!(&*t.title(), "hello world");
@@ -6821,7 +6298,7 @@ mod tests {
 
     #[test]
     fn titles_longer_than_the_diagnostic_capture_are_kept_whole() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let title = "t".repeat(80); // seq_buf truncates at 24; titles must not
         t.feed(format!("\x1b]2;{title}\x07").as_bytes());
         assert_eq!(&*t.title(), title.as_str());
@@ -6829,7 +6306,7 @@ mod tests {
 
     #[test]
     fn title_survives_chunked_delivery() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         t.feed(b"\x1b]2;split");
         t.feed(b" title\x07");
         assert_eq!(&*t.title(), "split title");
@@ -6837,14 +6314,14 @@ mod tests {
 
     #[test]
     fn title_keeps_embedded_semicolons() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         t.feed(b"\x1b]0;a;b;c\x07");
         assert_eq!(&*t.title(), "a;b;c");
     }
 
     #[test]
     fn icon_only_and_aborted_titles_do_not_change_the_title() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         t.feed(b"\x1b]2;kept\x07");
         t.feed(b"\x1b]1;icon only\x07"); // OSC 1: icon name, not the title
         assert_eq!(&*t.title(), "kept");
@@ -6859,7 +6336,7 @@ mod tests {
     #[test]
     fn split_utf8_is_mid_sequence() {
         let bytes = "汉".as_bytes(); // 3 bytes
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         t.feed(&bytes[..1]);
         assert!(t.mid_sequence());
         t.feed(&bytes[1..2]);
@@ -6871,7 +6348,7 @@ mod tests {
     /// Every [`TabOp`] a stream can produce, so the recognition is pinned
     /// apart from the rewrite that acts on it.
     fn tab_ops(bytes: &[u8]) -> Vec<TabOp> {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_COLS);
         let mut out = Vec::new();
         for &byte in bytes {
             if let SeqEvent::Tabs(op) = t.step(byte) {
@@ -6917,7 +6394,7 @@ mod tests {
 
     #[test]
     fn a_stop_set_at_the_cursor_is_where_the_next_tab_lands() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, 24);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, 24);
         // The default eight, until the application says otherwise.
         assert_eq!(t.tab_op(TabOp::Forward(1), 1), Some(8));
         assert_eq!(t.tab_op(TabOp::Set, 3), None);
@@ -6931,7 +6408,7 @@ mod tests {
 
     #[test]
     fn motions_move_by_whole_stops_and_saturate_at_the_edges() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, 24);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, 24);
         assert_eq!(t.tab_op(TabOp::Forward(2), 0), Some(16));
         // Past the last stop there is nowhere left to go but the last
         // column, and asking for more stops than exist does not overshoot.
@@ -6947,7 +6424,7 @@ mod tests {
 
     #[test]
     fn clearing_every_stop_leaves_the_two_edges() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, 24);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, 24);
         assert_eq!(t.tab_op(TabOp::ClearAll, 0), None);
         assert_eq!(t.tab_op(TabOp::Forward(1), 0), Some(23));
         assert_eq!(t.tab_op(TabOp::Back(1), 20), Some(0));
@@ -6961,7 +6438,7 @@ mod tests {
     #[test]
     fn a_hard_reset_restores_the_default_every_eighth_set_and_a_soft_one_does_not() {
         for (reset, after) in [(&b"\x1bc"[..], 8), (b"\x1b[!p", 3)] {
-            let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, 24);
+            let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, 24);
             assert_eq!(t.tab_op(TabOp::ClearAll, 0), None);
             assert_eq!(t.tab_op(TabOp::Set, 3), None);
             assert_eq!(t.tab_op(TabOp::Forward(1), 0), Some(3));
@@ -6977,10 +6454,10 @@ mod tests {
 
     #[test]
     fn a_resize_extends_the_set_without_disturbing_the_stops_it_had() {
-        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, 24);
+        let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, 24);
         assert_eq!(t.tab_op(TabOp::Set, 3), None);
         assert_eq!(t.tab_op(TabOp::ClearAtCursor, 16), None);
-        t.set_size(TEST_ROWS, 40);
+        t.set_cols(40);
         // The documented rule: new columns get the every-eighth pattern,
         // and both edits inside the old width survive.
         assert_eq!(t.tab_op(TabOp::Forward(1), 0), Some(3));
@@ -6988,7 +6465,7 @@ mod tests {
         assert_eq!(t.tab_op(TabOp::Forward(1), 24), Some(32), "new territory");
         // Narrowing drops the columns that no longer exist, and motion
         // clamps to the width that does.
-        t.set_size(TEST_ROWS, 10);
+        t.set_cols(10);
         assert_eq!(t.tab_op(TabOp::Forward(1), 8), Some(9));
     }
 }

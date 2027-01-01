@@ -46,6 +46,8 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
                 b'8' => self.decrc(),
                 // the keypad's modes, which nothing here reads
                 b'=' | b'>' => {}
+                b'D' => self.ind(),
+                b'E' => self.nel(),
                 b'M' => self.ri(),
                 b'c' => self.ris(),
                 b'g' => self.callbacks.visual_bell(&mut self.screen),
@@ -162,6 +164,10 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
                     );
                 }
             },
+            // DECSTR reads no parameter, and takes none with a sub-parameter.
+            Some(b'!') if c == 'p' && intermediates.len() == 1 && is_plain(params) => {
+                self.decstr();
+            }
             Some(i) => {
                 self.callbacks.unhandled_csi(
                     &mut self.screen,
@@ -187,6 +193,11 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
             }
         }
     }
+}
+
+/// Whether no parameter has a sub-parameter (`3:1`).
+fn is_plain(params: &vte::Params) -> bool {
+    params.iter().all(|param| param.len() == 1)
 }
 
 fn canonicalize_params_1(params: &vte::Params, default: u16) -> u16 {

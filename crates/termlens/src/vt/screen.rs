@@ -13,7 +13,6 @@ pub struct Screen {
     alternate_grid: super::grid::Grid,
 
     attrs: super::attrs::Attrs,
-    saved_attrs: super::attrs::Attrs,
 
     modes: u8,
 
@@ -34,7 +33,6 @@ impl Screen {
             alternate_grid: super::grid::Grid::new(size, super::grid::Scrollback::Disabled),
 
             attrs: super::attrs::Attrs::default(),
-            saved_attrs: super::attrs::Attrs::default(),
 
             modes: 0,
 
@@ -51,26 +49,17 @@ impl Screen {
         (size.rows, size.cols)
     }
 
-    /// Returns the number of lines in the scrollback.
+    /// Returns the number of lines in the scrollback, which is the main
+    /// screen's, whichever is on display: the alternate screen has none.
     #[must_use]
     pub fn scrollback_len(&self) -> usize {
-        self.grid().scrollback_len()
+        self.grid.scrollback_len()
     }
 
     /// Returns the rows of the scrollback from the `from`th on, oldest first,
     /// each without the blank cells at its end.
     pub fn scrollback_from(&self, from: usize) -> impl Iterator<Item = &super::Row> {
-        self.grid().scrollback_from(from)
-    }
-
-    /// Clears the scrollback history for the active screen.
-    ///
-    /// This does not erase the visible screen contents, reset terminal
-    /// modes, or call the `on_row` callback. To model a terminal action that
-    /// clears both the visible display and scrollback history, process both
-    /// `CSI 2 J` and `CSI 3 J`.
-    pub fn clear_scrollback(&mut self) {
-        self.grid_mut().erase_all_scrollback(|_| {});
+        self.grid.scrollback_from(from)
     }
 
     /// Returns the rows of the terminal from the top.
@@ -90,7 +79,8 @@ impl Screen {
         self.attrs = attrs;
     }
 
-    /// Returns the current cursor position of the terminal.
+    /// Returns the current cursor position of the terminal, which is on the
+    /// last column while the next character is to start the row below.
     ///
     /// The return value will be (row, col).
     #[must_use]
@@ -99,10 +89,37 @@ impl Screen {
         (pos.row, pos.col)
     }
 
+    /// Puts the cursor there as a tab or an image does in xterm: the position
+    /// counts from the corner of the screen, whatever the margins, and a wrap
+    /// that is to come still comes.
+    pub fn place_cursor(&mut self, (row, col): (u16, u16)) {
+        self.grid_mut().place_cursor(super::grid::Pos { row, col });
+    }
+
+    /// Returns the first and the last row of the scroll region.
+    #[must_use]
+    pub fn scroll_region(&self) -> (u16, u16) {
+        self.grid().scroll_region()
+    }
+
+    /// Returns whether the next character starts the row below, since the last
+    /// one has filled its own.
+    #[cfg(test)]
+    pub(crate) fn wrap_next(&self) -> bool {
+        self.grid().wrap_next()
+    }
+
+    /// Returns whether the application counts rows from the top of the scroll
+    /// region.
+    #[must_use]
+    pub fn origin_mode(&self) -> bool {
+        self.grid().origin_mode()
+    }
+
     /// Returns the [`Cell`](super::Cell) object at the given location in the
     /// terminal, if it exists.
-    #[must_use]
-    pub fn cell(&self, row: u16, col: u16) -> Option<&super::Cell> {
+    #[cfg(test)]
+    pub(crate) fn cell(&self, row: u16, col: u16) -> Option<&super::Cell> {
         self.grid().drawing_cell(super::grid::Pos { row, col })
     }
 
@@ -153,23 +170,30 @@ impl Screen {
         }
     }
 
+    // The screen left behind keeps where its cursor was, by which a resize
+    // moves its rows.
     fn enter_alternate_grid(&mut self) {
-        self.set_mode(MODE_ALTERNATE_SCREEN);
-        self.alternate_grid.allocate_rows();
+        if !self.mode(MODE_ALTERNATE_SCREEN) {
+            self.set_mode(MODE_ALTERNATE_SCREEN);
+            self.alternate_grid.allocate_rows();
+            self.alternate_grid.take_cursor(&self.grid);
+        }
     }
 
     fn exit_alternate_grid(&mut self) {
-        self.clear_mode(MODE_ALTERNATE_SCREEN);
+        if self.mode(MODE_ALTERNATE_SCREEN) {
+            self.clear_mode(MODE_ALTERNATE_SCREEN);
+            self.grid.take_cursor(&self.alternate_grid);
+        }
     }
 
     fn save_cursor(&mut self) {
-        self.grid_mut().save_cursor();
-        self.saved_attrs = self.attrs;
+        let attrs = self.attrs;
+        self.grid_mut().save_cursor(attrs);
     }
 
     fn restore_cursor(&mut self) {
-        self.grid_mut().restore_cursor();
-        self.attrs = self.saved_attrs;
+        self.attrs = self.grid_mut().restore_cursor();
     }
 
     fn set_mode(&mut self, mode: u8) {
@@ -187,7 +211,6 @@ impl Screen {
     // determine the width of the character we're about to draw, and whether
     // it makes sense to even attempt to draw a character of that width.
     fn calculate_width(&self, c: char) -> Option<u16> {
-        let pos = self.grid().pos();
         let size = self.grid().size();
 
         let width = c.width();
@@ -211,7 +234,7 @@ impl Screen {
 
         // a continuation character without a base character before it is
         // meaningless
-        if width == 0 && pos.col == 0 {
+        if width == 0 && self.grid().end() == 0 {
             return None;
         }
 
@@ -235,7 +258,7 @@ impl Screen {
         // the concept of triple width cells, which i really don't want
         // to do).
         let mut wrap = false;
-        if pos.col + width > size.cols() {
+        if self.grid().wrap_next() || pos.col + width > size.cols() {
             let last_cell = self
                 .grid()
                 .drawing_cell(super::grid::Pos {
@@ -261,7 +284,11 @@ impl Screen {
         let (attrs, blank, insert) = (self.attrs, self.blank(), self.insert_mode());
         let grid = self.grid_mut();
         let pos = grid.pos();
-        let room = usize::from(grid.size().cols() - pos.col);
+        let room = if grid.wrap_next() {
+            0
+        } else {
+            usize::from(grid.size().cols() - pos.col)
+        };
         let run = &run[..run.len().min(room)];
         if !run.is_empty() {
             // there is room for so many, so it is a column
@@ -272,7 +299,7 @@ impl Screen {
                 grid.insert_cells(width, blank);
             }
             grid.current_row_mut().draw_narrow(pos.col, run, attrs);
-            grid.col_inc(width);
+            grid.col_end(pos.col + width);
         }
         run.len()
     }
@@ -379,7 +406,7 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
         }
         let col = grid.pos().col;
         grid.current_row_mut().put(col, cell, blank);
-        grid.col_inc(width);
+        grid.col_end(col + width);
     }
 
     /// Adds a character that has no column of its own to the one before the
@@ -393,9 +420,9 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
         let (attrs, blank) = (self.screen.attrs, self.screen.blank());
         let insert = self.screen.insert_mode();
         let grid = self.screen.grid_mut();
-        let (end, cols) = (grid.pos().col, grid.size().cols());
+        let (end, cols) = (grid.end(), grid.size().cols());
         let row = grid.current_row_mut();
-        // There is a column before the cursor: see `calculate_width`.
+        // There is a column before that one: see `calculate_width`.
         let Some(col) = row.add(end - 1, c) else {
             return;
         };
@@ -404,7 +431,7 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
                 row.insert(end, 1, blank);
             }
             row.widen(col, blank);
-            grid.col_inc(1);
+            grid.col_end(end + 1);
             return;
         }
         let Some(mut emoji) = row.get(col).copied() else {
@@ -428,7 +455,7 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
     pub fn lf(&mut self) {
         let blank = self.screen.blank();
         let on_row = Self::on_row(&self.screen, &mut self.callbacks);
-        self.screen.grid_mut().row_inc_scroll(1, blank, on_row);
+        self.screen.grid_mut().row_inc_scroll(blank, on_row);
     }
 
     pub fn vt(&mut self) {
@@ -455,10 +482,21 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
         self.screen.restore_cursor();
     }
 
+    // ESC D
+    pub fn ind(&mut self) {
+        self.lf();
+    }
+
+    // ESC E
+    pub fn nel(&mut self) {
+        self.lf();
+        self.cr();
+    }
+
     // ESC M
     pub fn ri(&mut self) {
         let blank = self.screen.blank();
-        self.screen.grid_mut().row_dec_scroll(1, blank);
+        self.screen.grid_mut().row_dec_scroll(blank);
     }
 
     // ESC c
@@ -551,9 +589,12 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             0 => self.screen.grid_mut().erase_all_forward(blank),
             1 => self.screen.grid_mut().erase_all_backward(blank),
             2 => self.screen.grid_mut().erase_all(blank),
+            // The terminal's, whichever screen is on display.
             3 => {
-                let on_row = Self::on_row(&self.screen, &mut self.callbacks);
-                self.screen.grid_mut().erase_all_scrollback(on_row);
+                let callbacks = &mut self.callbacks;
+                self.screen
+                    .grid
+                    .erase_all_scrollback(|_| callbacks.on_scroll(false));
             }
             _ => unhandled(self),
         }
@@ -647,9 +688,8 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
                 [1049] => {
                     self.decsc();
                     let blank = self.screen.blank();
-                    self.screen.alternate_grid.clear();
                     self.screen.enter_alternate_grid();
-                    self.screen.alternate_grid.erase_all(blank);
+                    self.screen.grid_mut().erase_all(blank);
                 }
                 [2004] => screen.set_mode(MODE_BRACKETED_PASTE),
                 _ => unhandled(self),
@@ -817,6 +857,16 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
                 _ => unhandled(self),
             }
         }
+    }
+
+    // CSI ! p
+    pub fn decstr(&mut self) {
+        let screen = &mut self.screen;
+        for mode in [MODE_INSERT, MODE_APPLICATION_CURSOR, MODE_HIDE_CURSOR] {
+            screen.clear_mode(mode);
+        }
+        screen.attrs = super::attrs::Attrs::default();
+        screen.grid_mut().soft_reset();
     }
 
     // CSI r

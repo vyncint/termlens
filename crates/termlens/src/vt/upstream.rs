@@ -1,7 +1,7 @@
 //! The module beside the crate it was copied from: both are fed the same
 //! bytes, with nothing of termlens in front, and must show the same. What the
 //! copy does otherwise on purpose is kept out of these bytes (see
-//! [`Pair::comparable`]), or not compared.
+//! [`Pair::comparable`] and [`Pair::set_size`]), or not compared.
 //!
 //! The crate is a dev-dependency for this alone. When a new version of it is
 //! tried, a test that fails here names something upstream has changed, to be
@@ -160,10 +160,10 @@ macro_rules! pen {
 }
 
 macro_rules! state {
-    ($screen:expr, $pen:expr, $line:expr) => {{
+    ($screen:expr, $cursor:expr, $pen:expr, $line:expr) => {{
         let screen = $screen;
         State {
-            cursor: screen.cursor_position(),
+            cursor: $cursor,
             modes: [
                 screen.alternate_screen(),
                 screen.application_cursor(),
@@ -171,7 +171,12 @@ macro_rules! state {
                 screen.hide_cursor(),
             ],
             pen: $pen,
-            history: screen.scrollback_len(),
+            // The copy tells the main screen's behind the alternate one too.
+            history: if screen.alternate_screen() {
+                0
+            } else {
+                screen.scrollback_len()
+            },
             rows: (0..screen.size().0.get()).map($line).collect(),
         }
     }};
@@ -238,15 +243,52 @@ impl Pair {
     fn comparable(&self, mut piece: Vec<u8>) -> Option<Vec<u8>> {
         let screen = self.ours.screen();
         let (row, col) = screen.cursor_position();
-        let cols = screen.size().1.get();
+        let (rows, cols) = (screen.size().0.get(), screen.size().1.get());
+        let (top, bottom) = screen.scroll_region();
+        let outside = row < top || row > bottom;
+        if screen.wrap_next() && starts_from_the_cursor(&piece) {
+            // The cursor is on the last column here, and behind it there.
+            piece.insert(0, b'\r');
+        }
         // A selector widens a character in the last column. The crate loses it
         // where the row has to scroll, and then panics.
         let selector = "\u{fe0f}".as_bytes();
         if col + 1 >= cols && piece.windows(selector.len()).any(|at| at == selector) {
             piece.insert(0, b'\r');
         }
-        let plain_csi = piece.starts_with(b"\x1b[") && !matches!(piece[2], b'<'..=b'?');
+        let csi = piece.iter().position(|&b| b == b'[').filter(|&at| {
+            let before = piece[..at].last();
+            before == Some(&b'\x1b')
+        });
+        let plain_csi = csi.is_some_and(|at| !matches!(piece[at + 1], b'<'..=b'?'));
         match piece.last() {
+            // The margins stop a cursor outside them as well here, when it
+            // moves towards them, and do not scroll by it.
+            Some(b'A' | b'B' | b'E' | b'F') if plain_csi && outside => return None,
+            Some(b'M') if piece.ends_with(b"\x1bM") && outside => return None,
+            // Rows count from the top margin under origin mode here.
+            Some(b'd') if plain_csi && screen.origin_mode() => return None,
+            // A region that is none is no region here, and one that is puts
+            // the cursor in the corner. A cursor saved under origin mode goes
+            // no further down than the region there is when it is restored.
+            Some(b'r') if plain_csi => {
+                let (first, last) = margins(&piece, rows);
+                if first >= last {
+                    return None;
+                }
+                piece.extend(b"\x1b[H\x1b7");
+            }
+            // The history is the terminal's here, and the main screen's there.
+            Some(b'J') if screen.alternate_screen() && piece.contains(&b'3') => return None,
+            // Both screens have one cursor, region and origin mode here, and
+            // each its own there. Each has a save of its own for the
+            // attributes here, and both have one there.
+            Some(b'h' | b'l') if !plain_csi && switches_screens(&piece) => {
+                if outside || (top, bottom) != (0, rows - 1) || screen.origin_mode() {
+                    piece.splice(0..0, *b"\x1b[?6l\x1b[r");
+                }
+                piece.extend(b"\x1b[?6l\x1b[r\x1b[H\x1b[m\x1b7");
+            }
             Some(b'@') if plain_csi => {
                 // The crate inserts behind a wide character that the cursor is
                 // on the second half of.
@@ -276,19 +318,51 @@ impl Pair {
         true
     }
 
+    fn feed_both(&mut self, bytes: &[u8]) {
+        self.ours.process(bytes);
+        self.theirs.process(bytes);
+    }
+
+    /// A resize, and around it what keeps to what both do alike. The copy ends
+    /// origin mode and keeps a wrap that is to come. It brings a saved cursor
+    /// onto the screen when that is restored, and the crate at once.
     fn set_size(&mut self, rows: u16, cols: u16) {
+        let screen = self.ours.screen();
+        let (was, alternate) = (screen.size(), screen.alternate_screen());
+        let (origin, wrap) = (screen.origin_mode(), screen.wrap_next());
+        if origin {
+            self.feed_both(b"\x1b[?6l");
+        }
+        if wrap {
+            self.feed_both(b"\r");
+        }
         self.ours.set_size(nz(rows), nz(cols));
-        self.theirs.set_size(nz(rows), nz(cols));
+        // The crate's history is that of the screen on display.
+        if alternate {
+            self.theirs.process(b"\x1b[?47l");
+        }
+        resize_as_the_copy_does(&mut self.theirs, rows, cols);
+        if alternate {
+            self.theirs.process(b"\x1b[?47h");
+        }
+        if rows < was.0.get() || cols != was.1.get() {
+            self.feed_both(b"\x1b7");
+        }
     }
 
     fn assert_same(&mut self, whence: &dyn Fn() -> String) {
         let (a, b) = (self.ours.screen(), self.theirs.screen());
         let (pen, fg, bg) = (a.attrs(), same_color(b.fgcolor()), same_color(b.bgcolor()));
+        // With a wrap to come the crate's cursor is behind the last column.
+        let (row, col) = a.cursor_position();
+        let cursor = (row, col + u16::from(a.wrap_next()));
         assert_eq!(
-            state!(a, pen!(pen, pen.fgcolor, pen.bgcolor), |row| {
+            state!(a, cursor, pen!(pen, pen.fgcolor, pen.bgcolor), |row| {
                 our_line(a.rows().nth(row.into()).unwrap())
             }),
-            state!(b, pen!(b, fg, bg), |row| their_line(b, row)),
+            state!(b, b.cursor_position(), pen!(b, fg, bg), |row| {
+                their_line(b, row)
+            }),
             "{}",
             whence()
         );
@@ -305,6 +379,51 @@ impl Pair {
             assert_eq!(ours, theirs, "history row {row}, {}", whence());
         }
     }
+}
+
+/// Whether `piece` is a control that does something from where the cursor is.
+fn starts_from_the_cursor(piece: &[u8]) -> bool {
+    match piece {
+        [b'\x08'..=b'\x0c', ..] | [b'\x1b', b'M'] => true,
+        [b'\x1b', b'[', .., last] => b"@ABDJKLMPXd".contains(last),
+        _ => false,
+    }
+}
+
+/// Whether a list of private modes names one that switches screens.
+fn switches_screens(list: &[u8]) -> bool {
+    [&b"47"[..], b"1049"]
+        .iter()
+        .any(|mode| list.windows(mode.len()).any(|at| at == *mode))
+}
+
+/// The first and the last row that a plain `CSI r` sets, both from 0.
+fn margins(csi: &[u8], rows: u16) -> (u16, u16) {
+    let text = core::str::from_utf8(csi).expect("a CSI is ASCII");
+    let text = text.trim_start_matches(['\r', '\x1b', '[']);
+    let mut given = text.trim_end_matches('r').split(';').map(|param| {
+        let first = param.split(':').next().unwrap_or_default();
+        first.parse().unwrap_or(0)
+    });
+    let (top, bottom) = (given.next().unwrap_or(0), given.next().unwrap_or(0));
+    let bottom = if bottom == 0 { rows } else { bottom.min(rows) };
+    (u16::max(top, 1) - 1, bottom - 1)
+}
+
+/// The crate fills a taller screen with a blank row for each one that its
+/// history has dropped, and the copy does not (see [`super::grid`]).
+fn resize_as_the_copy_does<CB: ::vt100::Callbacks>(
+    parser: &mut ::vt100::Parser<CB>,
+    rows: u16,
+    cols: u16,
+) {
+    let was = parser.screen().size().0.get();
+    let held = u16::try_from(parser.screen().scrollback_len()).unwrap_or(u16::MAX);
+    if rows > was && held < rows - was {
+        parser.set_size(nz(was + held), nz(cols));
+        parser.screen_mut().clear_scrollback();
+    }
+    parser.set_size(nz(rows), nz(cols));
 }
 
 fn nz(n: u16) -> NonZeroU16 {
@@ -397,8 +516,6 @@ const SEQUENCES: &[&str] = &[
     "\x1b7",
     "\x1b8",
     "\x1bc",
-    "\x1bD",
-    "\x1bE",
     "\x1bM",
     "\x1b=",
     "\x1b>",
@@ -496,6 +613,8 @@ fn compare(streams: u64, seed: u64) {
             }
             pair.assert_same(&|| fed.clone());
         }
+        // The main screen's, which the crate does not tell behind the other.
+        pair.feed_both(b"\x1b[?47l");
         pair.assert_same_history(&|| fed.clone());
     }
     assert!(cut_short <= streams / 50, "{cut_short} of {streams}");
@@ -512,11 +631,14 @@ fn the_module_draws_what_the_crate_draws_for_long() {
     compare(200_000, 2);
 }
 
-/// How many CSI sequences were handed over as not carried out.
+/// How many sequences were handed over as not carried out.
 #[derive(Default)]
 struct HandedOver(usize);
 
 impl super::Callbacks for HandedOver {
+    fn unhandled_escape(&mut self, _: &mut super::Screen, _: Option<u8>, _: Option<u8>, _: u8) {
+        self.0 += 1;
+    }
     fn unhandled_csi(
         &mut self,
         _: &mut super::Screen,
@@ -530,6 +652,9 @@ impl super::Callbacks for HandedOver {
 }
 
 impl ::vt100::Callbacks for HandedOver {
+    fn unhandled_escape(&mut self, _: &mut ::vt100::Screen, _: Option<u8>, _: Option<u8>, _: u8) {
+        self.0 += 1;
+    }
     fn unhandled_csi(
         &mut self,
         _: &mut ::vt100::Screen,
@@ -564,5 +689,10 @@ fn the_copy_differs_where_it_means_to() {
     for sgr in ["38", "48;5", "38;2;1;2", "48;5;300", "38;2;1:1;2;3"] {
         let seen = handed_over(format!("\x1b[{sgr}m").as_bytes());
         assert_eq!(seen, (1, 0), "SGR {sgr}");
+    }
+    // IND, NEL and DECSTR are carried out here.
+    for sequence in ["\x1bD", "\x1bE", "\x1b[!p"] {
+        let seen = handed_over(sequence.as_bytes());
+        assert_eq!(seen, (0, 1), "{sequence:?}");
     }
 }
