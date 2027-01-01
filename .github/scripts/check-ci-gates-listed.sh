@@ -25,6 +25,7 @@ plumbing=(
   "Assert the MSRV toolchain is the one in use"
   "Read the breaking label as it is now"
   "Audit .github at pedantic level"
+  "Install xterm"
   "Fetch the tag of this version"
   "Verify every needed job succeeded"
 )

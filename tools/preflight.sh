@@ -15,10 +15,10 @@
 # for the reader, not gates, and are skipped below.
 #
 # A gate whose optional tooling is not installed is skipped by name, never
-# failed: cargo-deny, cargo-semver-checks, pipx, the MSRV toolchain, the
-# Windows and illumos targets, the newer Windows console. `--fast` runs only the fmt, clippy and test gates, by
-# matching the documented command, so a fmt/clippy/test line added to §1 is
-# picked up without touching this script.
+# failed: cargo-deny, cargo-semver-checks, pipx, xterm with Xvfb, the MSRV
+# toolchain, the Windows and illumos targets, the newer Windows console. `--fast`
+# runs only the fmt, clippy and test gates, by matching the documented command, so
+# a fmt/clippy/test line added to §1 is picked up without touching this script.
 #
 # Usage: tools/preflight.sh [--fast] [-h|--help]
 #   PREFLIGHT_DOC   the document to read; tools/preflight-selftest/run.sh
@@ -111,6 +111,14 @@ skip_reason() {
         echo "cargo-semver-checks is not installed (cargo install cargo-semver-checks)"
         return 0
       }
+      ;;
+    "tools/xterm-compare/run.sh" | "tools/xterm-compare-selftest/run.sh")
+      for tool in xterm Xvfb xauth; do
+        have "$tool" || {
+          echo "$tool is not installed (apt-get install xterm xvfb xauth)"
+          return 0
+        }
+      done
       ;;
   esac
   return 1
