@@ -292,6 +292,13 @@ macro_rules! assert_screen_snapshot {
             @capture $source, ::core::option::Option::Some(__after), $styles $(, @$inline)?
         )
     }};
+    // The two options in the other order.
+    ($source:expr, styles = $styles:expr, after = $after:ident $(, @$inline:literal)? $(,)?) => {
+        $crate::assert_screen_snapshot!($source, after = $after, styles = $styles $(, @$inline)?)
+    };
+    ($source:expr, styles = $styles:expr, after = $after:expr $(, @$inline:literal)? $(,)?) => {
+        $crate::assert_screen_snapshot!($source, after = $after, styles = $styles $(, @$inline)?)
+    };
     (@capture $source:expr, $after:expr, $styles:expr $(, @$inline:literal)?) => {{
         use $crate::SnapshotSource as _;
         let __screen = ($source).screen_for_snapshot($after)?;

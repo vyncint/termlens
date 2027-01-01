@@ -335,6 +335,8 @@ error of `spawn`. Before, a test could pass with it.
   line as one word. (#1024)
 - The documentation now explains what a failed test can disclose in
   logs and artifacts, including text hidden by SGR 8. (#1011)
+- `assert_screen_snapshot!` takes `after = …` and `styles = …` in either order. With
+  `styles` first, the compiler refused the other.
 
 ### Fixed
 

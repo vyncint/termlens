@@ -94,6 +94,19 @@ fn inline_snapshots_wait_and_honor_the_style_choice() -> termlens::Result<()> {
     Ready
     ");
     assert!(calls > 0);
+    // The options in the other order, a name and a closure.
+    termlens::assert_screen_snapshot!(t, styles = false, after = ready, @"
+    size: 30x3  cursor: 0,5
+    Ready
+    ");
+    termlens::assert_screen_snapshot!(t, styles = false, after = |s| {
+        calls = 0;
+        s.contains("Ready")
+    }, @"
+    size: 30x3  cursor: 0,5
+    Ready
+    ");
+    assert_eq!(calls, 0);
     termlens::assert_screen_snapshot!(t.screen(), styles = false, @"
     size: 30x3  cursor: 0,5
     Ready
@@ -136,7 +149,7 @@ fn a_named_predicate_is_borrowed_and_can_serve_again() -> termlens::Result<()> {
     termlens::assert_screen_snapshot!(t, after = ready, styles = false);
     termlens::assert_screen_snapshot!(t, after = ready, styles = false);
     assert!(ready(&t.screen()));
-    termlens::assert_screen_snapshot!(t, after = fixed, styles = false);
+    termlens::assert_screen_snapshot!(t, styles = false, after = fixed);
     let mut looks = 0;
     snapshot_through_dyn(&mut t, &mut |s| {
         looks += 1;
