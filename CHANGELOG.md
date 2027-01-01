@@ -22,8 +22,8 @@ reads that marker.
 **New:** on Windows, tests have complete frames, pictures and answers to a
 program's questions, with Microsoft's newer console and one line in GitHub
 Actions. A wait returns the screen it accepted. A failed one names its line in
-your test, and says how the program ended. CI holds the screen against a real
-xterm.
+your test, shows the colours too, and says how the program ended. CI holds the
+screen against a real xterm.
 
 **Faster:** one step of a test takes 0.1 ms where it took 3, in a debug build.
 

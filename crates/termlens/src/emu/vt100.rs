@@ -6313,6 +6313,77 @@ mod tests {
         assert!(s.cell(0, 3).unwrap().style().blink, "{s}");
     }
 
+    /// Nothing of one sequence reaches the next one. Most tests here begin
+    /// with a fresh emulator, which cannot tell. Each pair below is a sequence
+    /// that leaves something behind, and one that would take it up.
+    #[test]
+    fn nothing_of_one_sequence_reaches_the_next() {
+        let after = |capture: usize, parts: &[&[u8]]| {
+            let mut emu = Vt100Emulator::new(4, 20, 0, capture, false);
+            for part in parts {
+                feed_all(&mut emu, part);
+            }
+            emu
+        };
+        let sixel = |width: usize| {
+            let image = [b"\x1bPq".to_vec(), b"~".repeat(width), b"\x1b\\".to_vec()];
+            image.concat()
+        };
+
+        // A picture after another DCS, here a question about a capability.
+        let emu = after(1000, &[b"\x1bP+q544e\x1b\\", &sixel(1)]);
+        assert_eq!(emu.snapshot().graphics().sixel(), 1);
+
+        // The size of a picture is its own.
+        let emu = after(
+            1000,
+            &[b"\x1bPq\"1;1;30;60~\x1b\\", b"\x1bPq\"1;1;10;6~\x1b\\"],
+        );
+        let seen = emu.snapshot().graphics();
+        let sizes: Vec<_> = seen.payloads().iter().map(|p| p.size()).collect();
+        assert_eq!(sizes, [Some((30, 60)), Some((10, 6))]);
+
+        // One that is too large to be kept does not take the data of the next.
+        let seen = after(16, &[&sixel(40), &sixel(1)]).snapshot().graphics();
+        let kept: Vec<_> = seen.payloads().iter().map(|p| p.data()).collect();
+        assert_eq!(kept, [None, Some(&b"~"[..])]);
+
+        // Nor does one that was kept count once it is gone: these three fit.
+        let small = sixel(2);
+        let s = after(64, &[&sixel(49), &sixel(49), &small, &small, &small]).snapshot();
+        assert_eq!(s.graphics().payloads().len(), 4);
+
+        // Keys that end in a comma have no data, whatever came before.
+        let ends: &[u8] = b"\x1b_Ga=T,i=2,f=32,s=1,v=1,\x1b\\";
+        let uploaded: &[u8] = b"\x1b_Ga=t,i=1,f=32,s=1,v=1;AAAAAA==\x1b\\";
+        let total = |parts: &[&[u8]]| after(1000, parts).snapshot().graphics().total();
+        assert_eq!(total(&[uploaded, ends]), total(&[ends]) + 1);
+
+        // `?1001` and `?1006` are of the mouse, `?25` is not.
+        let emu = after(1000, &[b"\x1b[?1000h\x1b[?1001l\x1b[?1000h\x1b[?25l"]);
+        assert_eq!(emu.input_modes().mouse, crate::MouseMode::PressRelease);
+        let emu = after(1000, &[b"\x1b[?1006h\x1b[?1006l\x1b[?25h"]);
+        assert_eq!(emu.input_modes().mouse_encoding, MouseEncoding::Legacy);
+
+        // A number that was broken off is not the first one of the next.
+        let listed = |parts: &[&[u8]]| {
+            let s = after(1000, parts).snapshot();
+            let listed: Vec<_> = s.unsupported().iter().map(ToString::to_string).collect();
+            listed.last().cloned()
+        };
+        assert_eq!(
+            listed(&[b"\x1b[9\x18", b"\x1b[;1t"]),
+            listed(&[b"\x1b[;1t"])
+        );
+
+        // These do nothing, and the text behind them is drawn as it was.
+        let drawn = |part: &[u8]| after(1000, &[part]).snapshot().text();
+        assert_eq!(drawn(b"\x1b[0TX"), "X\n\n\n");
+        assert_eq!(drawn(b"\x1b(0\x1b[!xq"), "─\n\n\n", "no soft reset");
+        let emu = after(1000, &[b"\x1b[??2026hX"]);
+        assert!(!emu.in_sync_update(), "a second `?` makes it another one");
+    }
+
     /// The text, the cells, the cursor, the wrap flags and the history.
     type Observed = (String, Vec<Cell>, (u16, u16, bool), Vec<bool>, String);
 
