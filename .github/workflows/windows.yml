@@ -86,7 +86,8 @@ jobs:
         env:
           # Nothing matches every name.
           PROBE: ${{ inputs.probe }}
-        run: cargo test -p termlens --all-features --test conpty_probe -- --ignored --nocapture --test-threads=1 "$PROBE" 2>&1 | tee probe.log
+        # Optimized, as in stress.yml: nothing then waits for the probe itself.
+        run: cargo test --release -p termlens --all-features --test conpty_probe -- --ignored --nocapture --test-threads=1 "$PROBE" 2>&1 | tee probe.log
       - name: Try the tests that are skipped for what the console or Windows does
         if: inputs.probe == ''
         continue-on-error: true

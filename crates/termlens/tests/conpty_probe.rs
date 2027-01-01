@@ -688,16 +688,24 @@ fn key_through_termlens(sizes: &[(u16, u16)]) -> io::Result<(Fate, String)> {
         (false, true) => Fate::Lost,
         (false, false) => Fate::Stuck,
     };
-    Ok((fate, t.screen().text()))
+    let screen = t.screen();
+    let seen = format!(
+        "bracketed paste {}, {:?}, alternate screen {}\n{}",
+        screen.bracketed_paste(),
+        screen.mouse_modes(),
+        screen.alternate_screen(),
+        screen.text()
+    );
+    Ok((fate, seen))
 }
 
-/// Run `one` `runs` times, `at_a_time` of them together, and print what
-/// became of what was typed, with the output of the first that were not
-/// taken.
+/// Run `one` again and again for `time`, `at_a_time` of them together, and
+/// print what became of what was typed, with the output of the first that
+/// were not taken.
 fn fates(
     name: &str,
-    runs: usize,
     at_a_time: usize,
+    time: Duration,
     one: impl Fn() -> io::Result<(Fate, String)> + Sync,
 ) {
     let began = Instant::now();
@@ -705,7 +713,7 @@ fn fates(
     thread::scope(|scope| {
         for _ in 0..at_a_time {
             scope.spawn(|| {
-                for _ in 0..runs / at_a_time {
+                while began.elapsed() < time {
                     let fate = one();
                     all.lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -724,10 +732,7 @@ fn fates(
         *counts.entry(key).or_insert(0) += 1;
     }
     println!();
-    println!(
-        "{name}, {at_a_time} at a time, {:.0} s: {counts:?}",
-        began.elapsed().as_secs_f64()
-    );
+    println!("{name}, {at_a_time} at a time: {counts:?}");
     let missed = all
         .iter()
         .filter(|fate| !matches!(fate, Ok((Fate::Taken, _))));
@@ -744,40 +749,40 @@ fn fates(
 #[test]
 #[ignore = "diagnostic: counts the keys and mouse reports that arrive; run with --ignored --nocapture"]
 fn what_becomes_of_what_is_typed() {
+    const SIZES: &[(u16, u16)] = &[(60, 12), (40, 8), (100, 30)];
+    const LONG: Duration = Duration::from_secs(60);
+    const SHORT: Duration = Duration::from_secs(15);
     println!();
     println!("what becomes of what is typed on {}", std::env::consts::OS);
     common::fixture_bin("emit");
     common::fixture_bin("form-echo");
-    const SIZES: &[(u16, u16)] = &[(60, 12), (40, 8), (100, 30)];
     let none = Duration::ZERO;
     for at_a_time in [1, 4] {
-        fates(
-            "Esc through termlens, behind three resizes",
-            200,
-            at_a_time,
-            || key_through_termlens(SIZES),
-        );
-        fates("Esc through termlens, no resize", 200, at_a_time, || {
-            key_through_termlens(&[])
-        });
-        fates("Esc behind three resizes", 200, at_a_time, || {
+        let resized = "Esc through termlens, behind three resizes";
+        fates(resized, at_a_time, LONG, || key_through_termlens(SIZES));
+        let still = "Esc through termlens, no resize";
+        fates(still, at_a_time, SHORT, || key_through_termlens(&[]));
+        fates("Esc behind three resizes", at_a_time, LONG, || {
             key_into_a_form("\x1b", SIZES, none)
         });
-        fates("Esc behind three resizes and 30 ms", 200, at_a_time, || {
-            key_into_a_form("\x1b", SIZES, Duration::from_millis(30))
-        });
-        fates("Esc, no resize", 200, at_a_time, || {
+        fates(
+            "Esc behind three resizes and 30 ms",
+            at_a_time,
+            SHORT,
+            || key_into_a_form("\x1b", SIZES, Duration::from_millis(30)),
+        );
+        fates("Esc, no resize", at_a_time, SHORT, || {
             key_into_a_form("\x1b", &[], none)
         });
-        fates("x behind three resizes", 200, at_a_time, || {
+        fates("x behind three resizes", at_a_time, SHORT, || {
             key_into_a_form("x", SIZES, none)
         });
     }
     for at_a_time in [1, 4, 16] {
-        fates("five mouse reports, one by one", 320, at_a_time, || {
+        fates("five mouse reports, one by one", at_a_time, SHORT, || {
             reports_into_a_reader(false)
         });
-        fates("five mouse reports in one write", 320, at_a_time, || {
+        fates("five mouse reports in one write", at_a_time, SHORT, || {
             reports_into_a_reader(true)
         });
     }
