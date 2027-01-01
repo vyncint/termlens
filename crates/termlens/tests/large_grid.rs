@@ -319,16 +319,19 @@ fn a_page_repainted_sooner_than_a_look_at_it_takes_settles() -> termlens::Result
 }
 
 /// Every call returns on time beside a reader that is never idle (#910).
-/// The application redraws a counter a hundred times a second, a DEC 2026
-/// update each, and committing one snapshots this grid, which takes a debug
-/// build longer than that. So the reader always has output waiting when it
-/// lets go of the state that every wait, a send, `screen()` and a resize
-/// need, and it had the state back a few microseconds later, before a
-/// thread asleep on it could run: a wait of a second returned after up to
-/// fourteen, and `screen()` after twelve.
+/// The application redraws a counter without a pause, a DEC 2026 update each
+/// time, and committing one snapshots this grid. So the reader always has
+/// output waiting when it lets go of the state that every wait, a send,
+/// `screen()` and a resize need, and it had the state back a few
+/// microseconds later, before a thread asleep on it could run: a wait of a
+/// second returned after up to fourteen, and `screen()` after twelve.
 ///
-/// A call now waits for one read to be applied, a few snapshots. The margin
-/// is far more than that, and grows with what a snapshot costs here.
+/// A call now waits for one read to be applied, a few snapshots, and for as
+/// long as the system takes to run a thread that was woken. That was up to
+/// 35 ms on a free machine and 430 ms on two cores with six other threads at
+/// work; without the turns it was up to seven seconds. An application that
+/// paused left the reader of a fast machine idle between two updates, and
+/// then the turns could be taken out without a call being late.
 #[test]
 fn every_call_returns_on_time_beside_a_reader_that_is_never_idle() -> termlens::Result<()> {
     const ROUNDS: usize = 5;
@@ -347,13 +350,10 @@ fn every_call_returns_on_time_beside_a_reader_that_is_never_idle() -> termlens::
                 "--wait",
                 "--loop",
                 "--raw",
-                r"\e[?2026h\e[10;5Htick\e[H\e[?2026l",
-                "--sleep",
-                "5ms",
-                "--raw",
-                r"\e[?2026h\e[10;5Htock\e[H\e[?2026l",
-                "--sleep",
-                "5ms",
+                concat!(
+                    r"\e[?2026h\e[10;5Htick\e[H\e[?2026l",
+                    r"\e[?2026h\e[10;5Htock\e[H\e[?2026l"
+                ),
             ],
         )?;
         t.wait_until(|s| s.contains("ready"))?;
@@ -362,7 +362,7 @@ fn every_call_returns_on_time_beside_a_reader_that_is_never_idle() -> termlens::
         t.resize(300, 100)?;
         let at = Instant::now();
         drop(t.screen());
-        let margin = Duration::from_millis(500) + 20 * at.elapsed();
+        let margin = Duration::from_millis(1_500) + 20 * at.elapsed();
         t.send(termlens::Key::Enter)?;
         // The output backs up in this time, as it does in a longer test.
         std::thread::sleep(Duration::from_millis(300));
