@@ -76,8 +76,9 @@ If xterm is wrong, or if the difference is meant, add it to the list.
 There are three other messages:
 
 - **An entry "is no longer true".** Your change made both terminals show the
-  same where they did not before. Take the entry out of the list. If
-  LIMITATIONS has a sentence about it, take that out as well.
+  same where they did not before. Take the entry out of the list, and put its
+  stream into `REPAIRED` in [`table.rs`](src/table.rs), so that every run goes
+  on comparing it. If LIMITATIONS has a sentence about it, take that out.
 - **"no comparison".** xterm did not start or did not answer. That says nothing
   about termlens. Run the job again.
 - **`UNSTEADY`.** The two differed, and with a new xterm they did not. So what
