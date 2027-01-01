@@ -4267,6 +4267,12 @@ mod tests {
             ("x\x1b[0b", "xx".to_owned()),
             ("x\x1b[2;9b", "xxx".to_owned()),
             ("e\u{301}\x1b[2b", "e\u{301}ee".to_owned()),
+            // What xterm takes for a control character ends it, though it has
+            // no column either (`CASE_IGNORE`, 3223).
+            ("a\u{200d}\x1b[2b", "a\u{200d}".to_owned()),
+            ("a\u{200b}\x1b[2b", "a\u{200b}".to_owned()),
+            ("a\u{200d}\u{301}\x1b[2b", "a\u{200d}\u{301}".to_owned()),
+            ("a\u{200d}b\x1b[2b", "a\u{200d}bbb".to_owned()),
             ("\u{6f22}\x1b[1b", "\u{6f22}\u{6f22}".to_owned()),
             ("\u{FFFD}\x1b[1b", "\u{FFFD}\u{FFFD}".to_owned()),
         ] {

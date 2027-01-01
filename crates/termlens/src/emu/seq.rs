@@ -547,19 +547,22 @@ impl PassingChar {
             return false;
         };
         self.len = 0;
-        // Without a width, but control characters to xterm
-        // (`init_classtab`, charclass.c), which its combining path leaves
-        // to the parser.
-        let formatting = matches!(
-            c,
-            '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}'
-        );
-        c > '\u{ff}' && (formatting || crate::width::char_columns(c) != Some(0))
+        c > '\u{ff}' && (is_formatting(c) || crate::width::char_columns(c) != Some(0))
     }
+}
+
+/// Whether `c` is one of the characters without a width that are control
+/// characters to xterm (`init_classtab`, charclass.c), such as U+200D. Its
+/// combining path leaves them to the parser, which ignores them.
+fn is_formatting(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
 }
 
 /// A terminal query the application issued. The tracker classifies;
@@ -2950,10 +2953,11 @@ impl SeqTracker {
     /// Follow one byte of a character printed in ground: when it completes
     /// the character, that is what `REP` repeats next. A UTF-8 character
     /// arrives a byte at a time and is one character to xterm, so its
-    /// first bytes leave the last one as it was. A zero-width character
-    /// joins the cell before it, and xterm's combining path leaves its
-    /// `lastchar` alone (charproc.c 3099-3159), so `e`, U+0301, `REP`
-    /// repeats the `e`. A C1 control is no character printed.
+    /// first bytes leave the last one as it was. A combining mark joins the
+    /// cell before it, and xterm's combining path leaves its `lastchar`
+    /// alone (charproc.c 3099-3159), so `e`, U+0301, `REP` repeats the `e`.
+    /// A formatting character is ignored instead, like a C1 control, and no
+    /// character printed (#997).
     fn printed(&mut self, b: u8) {
         let at = usize::from(self.rep_partial_len);
         let complete = match b {
@@ -2979,8 +2983,8 @@ impl SeqTracker {
         };
         self.rep_partial_len = 0;
         match complete.map(|c| (c, crate::width::char_columns(c))) {
-            Some((_, Some(0))) => {}
-            Some((c, Some(_))) => self.rep = Some(c),
+            Some((c, Some(0))) if !is_formatting(c) => {}
+            Some((c, Some(1..))) => self.rep = Some(c),
             _ => self.rep = None,
         }
     }
@@ -4606,6 +4610,9 @@ mod tests {
         assert_eq!(seen[0].2.as_deref(), Some("abbbb"));
         let seen = links("\x1b]8;;http://x/\x1b\\─\x1b[2b\x1b]8;;\x1b\\".as_bytes());
         assert_eq!(seen[0].2.as_deref(), Some("───"), "a multi-byte glyph");
+        // Nothing is drawn after U+200D, so nothing comes to the label.
+        let seen = links("\x1b]8;;http://x/\x1b\\a\u{200d}\x1b[2b\x1b]8;;\x1b\\".as_bytes());
+        assert_eq!(seen[0].2.as_deref(), Some("a\u{200d}"));
     }
 
     #[test]

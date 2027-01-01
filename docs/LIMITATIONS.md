@@ -87,8 +87,9 @@ fresh random token for each run.
   single shifts, and two sets translated.** `ESC ( ) * + Ps` designations,
   the `SO`/`SI` locking shifts, and `ESC N`/`ESC O` (SS2/SS3, one character)
   are modelled; the DEC Special Graphics set (`0`) and the UK set (`A`,
-  `£` at `#`) are translated, and every other designation — the alternate
-  ROMs, the other national sets, the 96-character ISO Latin-1 set
+  `£` at `#`) are translated. xterm translates the UK set only after
+  `CSI ? 42 h`, and shows `#` otherwise. Every other designation — the
+  alternate ROMs, the other national sets, the 96-character ISO Latin-1 set
   (`ESC - A`, `ESC . A`, `ESC / A` into G1–G3) and the `%` sets
   (`ESC ( % 5`, DEC Supplemental Graphics, and the others xterm takes at
   its default VT420 level) — is acknowledged and reads as ASCII. A
@@ -125,7 +126,8 @@ fresh random token for each run.
 - **REP (`CSI n b`) repeats what xterm repeats**: the character printed
   just before it, drawn through the character set invoked now, and
   nothing when any other byte came between — a control, an SGR, a
-  character-set switch, another REP. So `x`, `ESC[31m`, `CSI 2 b` shows
+  character-set switch, another REP, or a character that only steers the
+  text, such as U+200D. So `x`, `ESC[31m`, `CSI 2 b` shows
   `x`, as in xterm. kitty (0.49.2, `screen_repeat_character`) remembers
   the last character it drew through every other sequence until a reset,
   and shows `xxx` there: an application tried only on kitty can rely on
