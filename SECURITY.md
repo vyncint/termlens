@@ -75,10 +75,10 @@ the feature `decode`.
 
 CI checks each of these on every change.
 
-**`unsafe` is confined to seventeen audited blocks.** Everything that reads the output
+**`unsafe` is confined to nineteen audited blocks.** Everything that reads the output
 of a program is safe Rust. Each block calls the system's library, has a comment that says why
 that is sound, and carries its own `#[allow(unsafe_code)]`. None of them touches memory that
-the program can reach. They are for Unix alone.
+the program can reach. Two are for Windows, and the others for Unix.
 
 | Calls | What for |
 |---|---|
@@ -91,6 +91,9 @@ the program can reach. They are for Unix alone.
 | `sigaction`, `setsid`, `ioctl`, `execve` and a few more, after a `fork` | starting it everywhere else. Nothing there takes memory or a lock |
 | `close_range` | closing the other files of the test process in it, on Linux |
 | `opendir`, `readdir`, `fcntl` | the same, where the system has no such call |
+| **To start it on Windows** (`src/ctrl_c.rs`) | |
+| `SetConsoleCtrlHandler` | The program hears Ctrl+C, also where the test process ignores it (#1083) |
+| `RtlGetCurrentPeb` | Does the test process ignore it? Then it does so again afterwards |
 | **To ask or to end a terminal** (`src/terminal.rs`) | |
 | `BorrowedFd::borrow_raw` | a second descriptor of the PTY for the reader, and one for the writer |
 | `tcgetattr`, `tcsetattr` | line editing by whole characters, on Linux and macOS (#924) |

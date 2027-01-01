@@ -126,7 +126,8 @@ shows how to get it.
 ### With either console
 
 - **There are no signals.** `signal` exists on Linux and macOS only, so a test
-  that uses it needs `#[cfg(unix)]` to compile on Windows.
+  that uses it needs `#[cfg(unix)]` to compile on Windows. To interrupt a program,
+  press Ctrl+C: `send(Key::Ctrl('c'))` works everywhere.
 - **Nobody can say how much typed input a program left unread,** or whether it
   reads slowly or has stopped. The console takes input whether it is read or not.
 - **A program that closes its terminal and goes on is not noticed.** The console

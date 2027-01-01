@@ -488,6 +488,11 @@ It works beside `ratatui` 0.29 again.
   list could end with its text, and not at the edge of the list. That console
   erases where the program wrote spaces, and means something else by it than
   xterm. termlens now takes its erases as it means them. (#978)
+- On Windows, Ctrl+C reaches a program in every workflow step. Git's bash makes
+  all that it starts without a terminal ignore Ctrl+C, and so in a step with
+  `shell: bash` a program went on after `send(Key::Ctrl('c'))`. The same test
+  passed at a desk. A program that reads single keys got the key in any case, and
+  on Linux and macOS a program always hears it. (#1083)
 - On Windows, a program started with `answer_queries(false)` never showed
   anything: the console asks the terminal a question of its own before it
   starts the program, and that went unanswered too. termlens now answers the

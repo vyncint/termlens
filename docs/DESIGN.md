@@ -341,6 +341,13 @@ reads its input as escape sequences, has the mouse with every console.
 So termlens takes the erases of a console that draws as that console means them, and those of
 a program as xterm does.
 
+**A program hears Ctrl+C, whatever the test process does** (`ctrl_c.rs`, #1083). Windows lets
+a process ignore Ctrl+C, and every process that it starts takes that over. Git's bash makes
+all that it starts without a terminal ignore it, as in a workflow step with `shell: bash`. So
+termlens switches it on for as long as a program takes to start, and then back. No call tells
+how it was before. termlens looks where Windows keeps that, which is not documented, and
+believes what it finds only if its own call has changed it.
+
 **Typed input goes through the console too.** With Windows' own, an input can wait for the
 next one, when it arrives just as a program begins to read text. That console notes who is
 waiting for input only after it has let go of its lock. An input that comes in between finds

@@ -28,7 +28,8 @@
 //! always reported), a slave device that cannot be named or opened, and,
 //! where only the `fork` is left, a process whose children the kernel reaps
 //! (std would panic reporting a failure). Windows always goes there, because
-//! ConPTY reports a failed `CreateProcess` directly.
+//! ConPTY reports a failed `CreateProcess` directly. What a program inherits
+//! there besides, whether it hears Ctrl+C, is set in `ctrl_c.rs`.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -82,6 +83,8 @@ pub(crate) fn spawn_child(
     if let Some(spawned) = unix::spawn(pair.master.as_ref(), &cmd, env_clear, env, false) {
         return spawned;
     }
+    #[cfg(windows)]
+    let _heard = crate::ctrl_c::Heard::by_what_starts_now();
     pair.slave
         .spawn_command(cmd)
         .map_err(|error| error.to_string())

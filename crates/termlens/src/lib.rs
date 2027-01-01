@@ -90,6 +90,8 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod console;
+#[cfg(windows)]
+mod ctrl_c;
 mod emu;
 mod error;
 mod graphics;
