@@ -8,13 +8,12 @@
 //! of a test, or of `termlens inspect`, is wherever somebody happens to be,
 //! and no part of the terminal comes from there.
 //!
-//! `SetDllDirectoryW` with an empty name takes the current folder out. PATH can
-//! bring it back: with an entry such as `.`, and perhaps with an empty one, as in
-//! `C:\a;;C:\b`, of which Microsoft does not say what it means. So each entry
-//! that is no whole path is left out too. Both settings belong to the whole
-//! process, and a program that is started takes them over. So they are made for as
-//! long as the first terminal takes to open, and taken back before the program is
-//! started, which finds its own libraries as it does without termlens.
+//! `SetDllDirectoryW` with an empty name takes the current folder out. And on PATH
+//! only whole paths count: of an empty entry, as in `C:\a;;C:\b`, Microsoft does not
+//! say what it means. Both settings belong to the whole process, and a program that
+//! is started takes them over. So they are made for as long as the first terminal
+//! takes to open, and taken back before the program is started, which finds its own
+//! libraries as it does without termlens.
 //!
 //! Two things are left as they are. What another thread does by itself in this
 //! moment has the settings too: a library that it loads by name, and a program that

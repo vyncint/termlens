@@ -1950,6 +1950,8 @@ fn a_path_from_canonicalize_names_a_batch_file_and_a_folder() -> termlens::Resul
 
 /// Ctrl+C ends the program that a batch file has started, and then Windows'
 /// shell asks whether the batch file should end too, as docs/LIMITATIONS.md says.
+/// It throws away what was typed before it reads the answer: of 72 answers that
+/// followed at once 3 were lost, and none of 504 that came 5 ms later or more.
 #[cfg(windows)]
 #[test]
 fn a_batch_file_asks_after_ctrl_c() -> termlens::Result<()> {
@@ -1971,8 +1973,15 @@ fn a_batch_file_asks_after_ctrl_c() -> termlens::Result<()> {
         .split("/N)")
         .next()
         .and_then(|before| before.chars().last());
-    t.send(Key::Char(yes.expect("a letter for yes")))?;
-    t.send(Key::Enter)?;
+    let yes = yes.expect("a letter for yes");
+    // A busy machine can need longer than the page says.
+    for _ in 0..10 {
+        t.send_after(Duration::from_millis(200), Key::Char(yes))?;
+        t.send(Key::Enter)?;
+        if t.wait_exit_for(Duration::from_secs(3)).is_ok() {
+            break;
+        }
+    }
     t.wait_exit()?;
     std::fs::remove_dir_all(&folder)?;
     Ok(())

@@ -138,8 +138,10 @@ shows how to get it.
   program behind it gets the arguments as they are. In the batch file itself, `%~1`
   has each quote twice. An argument with a line end in it is an error, and so are
   more than 8,191 characters in all.
-- **After Ctrl+C a batch file asks** "Terminate batch job (Y/N)?" and waits. Send `y`
-  and Enter before you call `wait_exit`.
+- **After Ctrl+C a batch file asks** "Terminate batch job (Y/N)?" and waits. Wait for
+  the question, and answer it before you call `wait_exit`. What is typed in the first
+  moment after it is lost, so leave a pause:
+  `t.send_after(Duration::from_millis(200), Key::Char('y'))?`, and then Enter.
 - **There are no signals.** `signal` exists on Linux and macOS only, so a test
   that uses it needs `#[cfg(unix)]` to compile on Windows. To interrupt a program,
   press Ctrl+C: `send(Key::Ctrl('c'))` works everywhere.
