@@ -45,6 +45,7 @@ shows, then those that only a run shows.
 | `s.contains("q")` is true where the screen shows a `q` with a mark under it | Write the whole character: `s.contains("q\u{353}")`. |
 | `s.contains("\u{353}")` looks for the mark alone | `s.text().contains('\u{353}')` |
 | `s.contains("⚠ Low")` is false where the screen shows `⚠️ Low` | It is true. |
+| on Windows, `s.title()` is the path of the program until that sets a title | It is empty until then. A screen saved as SVG or JSON held the path: look at the difference, then accept the new one. |
 | the line number is cut out of the text of `Error::Parse` | `Error::Parse { line, .. }` has it, as an `Option<usize>`. |
 | `s.unsupported()` lists `^[[22;0;0t` and `^[[23;0;0t` after a curses program, such as `less` | They are not on the list, and `s.title()` is the title from before the program. |
 | `s.unsupported()` lists `^[[?7l` after a program such as `fzf` | It is not on the list. What such a program writes past the edge is cut off there, and does not go on in the next row. |

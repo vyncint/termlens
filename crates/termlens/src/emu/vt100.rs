@@ -787,6 +787,17 @@ impl Emulator for Vt100Emulator {
                     self.record_string();
                     None
                 }
+                SeqEvent::OscTooLong => {
+                    self.feed_staged(&bytes[fed..=i]);
+                    fed = i + 1;
+                    // No question, so a wait that fails does not name it: see
+                    // `ends_unheeded`.
+                    let (introducer, head, len) = self.tracker.osc_opening();
+                    self.parser
+                        .callbacks_mut()
+                        .record_string(introducer, head, len);
+                    None
+                }
                 SeqEvent::GivenUp => {
                     // vte ignores the character that ended the escape and
                     // would read on for a final byte, so it is handed one:
@@ -1116,6 +1127,14 @@ impl Emulator for Vt100Emulator {
             12 => ModeState::Set,
             _ => ModeState::NotRecognized,
         }
+    }
+
+    fn console_asks_for_focus(&mut self) {
+        self.tracker.console_asks_for_focus();
+    }
+
+    fn drawn_by_a_console(&mut self, drawn: bool) {
+        self.parser.screen_mut().set_drawn_by_a_console(drawn);
     }
 
     fn set_size(&mut self, rows: u16, cols: u16) {
@@ -2400,6 +2419,7 @@ mod tests {
             ("\x1b[1m", None),
             ("\x1b[3b", None),
             ("\x1b]0;title\x07", None),
+            (&format!("\x1b]0;{}\x07", "t".repeat(1 << 17)), None),
             ("ab", None),
             ("", None),
         ] {
@@ -3124,8 +3144,50 @@ mod tests {
             let s = emu_fed_in_pieces(&stream, &[cap, cap + 4]).snapshot();
             assert_eq!(s.title(), "T".repeat(cap - "2;".len()), "{terminator:?}");
             assert_eq!(s.text(), "DONE\n\n\n", "{terminator:?}");
-            assert_eq!(s.unsupported(), [] as [&str; 0], "{terminator:?}");
         }
+    }
+
+    /// What the tracker takes of an `OSC` is on record when it was not all of
+    /// it. A title was cut, and a link was left out, without a word (#997).
+    #[test]
+    fn a_title_a_link_and_a_copied_text_past_the_capture_bound_are_listed() {
+        let cap = super::super::seq::OSC_CAPTURE_MAX;
+        // With so many targets, a whole number of base64 groups is left.
+        for start in ["0;", "2;", "8;;", "8;id=1;", "52;cps0;"] {
+            let just = format!("{start}{}", "A".repeat(cap - start.len()));
+            let entry = format!("^[]{}…", &just[..super::super::unhandled::MAX_STRING_SHAPE]);
+            for over in [0, 1, cap] {
+                for terminator in ["\x07", "\x1b\\"] {
+                    // An icon name after it: each string is listed by itself.
+                    let content = format!("{just}{}", "A".repeat(over));
+                    let stream = format!("a\x1b]{content}{terminator}b\x1b]1;n\x07");
+                    let end = "a\x1b]".len() + content.len();
+                    for cuts in [vec![], vec![3, end - 1, end + 1], vec![end]] {
+                        let s = emu_fed_in_pieces(stream.as_bytes(), &cuts).snapshot();
+                        let at = format!("{start} {over} {terminator:?} {cuts:?}");
+                        let listed: Vec<_> = s.unsupported().iter().collect();
+                        let expected = [&*entry, "^[]1;n"];
+                        assert_eq!(listed, expected[usize::from(over == 0)..], "{at}");
+                        assert_eq!(s.text(), "ab\n\n\n", "{at}");
+                        match &start[..1] {
+                            "8" => assert_eq!(s.links().len(), usize::from(over == 0), "{at}"),
+                            "5" => {
+                                let text = s.clipboard().unwrap().text().map(str::len);
+                                let whole = (cap - start.len()) / 4 * 3;
+                                assert_eq!(text, (over == 0).then_some(whole), "{at}");
+                            }
+                            _ => assert_eq!(s.title().len(), cap - start.len(), "{at}"),
+                        }
+                    }
+                }
+            }
+        }
+        // One that the tracker does not take is listed by the record itself,
+        // which sees the parameters that vte keeps, and not by both.
+        let stream = format!("\x1b]777{}{}\x07", ";".repeat(20), "A".repeat(cap));
+        let s = emu_with(stream.as_bytes()).snapshot();
+        let listed: Vec<_> = s.unsupported().iter().collect();
+        assert_eq!(listed, [format!("^[]777{}…", ";".repeat(15))]);
     }
 
     #[test]
@@ -4227,6 +4289,12 @@ mod tests {
             ("x\x1b[0b", "xx".to_owned()),
             ("x\x1b[2;9b", "xxx".to_owned()),
             ("e\u{301}\x1b[2b", "e\u{301}ee".to_owned()),
+            // What xterm takes for a control character ends it, though it has
+            // no column either (`CASE_IGNORE`, 3223).
+            ("a\u{200d}\x1b[2b", "a\u{200d}".to_owned()),
+            ("a\u{200b}\x1b[2b", "a\u{200b}".to_owned()),
+            ("a\u{200d}\u{301}\x1b[2b", "a\u{200d}\u{301}".to_owned()),
+            ("a\u{200d}b\x1b[2b", "a\u{200d}bbb".to_owned()),
             ("\u{6f22}\x1b[1b", "\u{6f22}\u{6f22}".to_owned()),
             ("\u{FFFD}\x1b[1b", "\u{FFFD}\u{FFFD}".to_owned()),
         ] {

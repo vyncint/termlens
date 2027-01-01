@@ -50,7 +50,7 @@ the screen.
 | `snapshot_after(\|s\| …)` | `Screen` | the condition has held, and nothing has changed for 100 ms. They count from the last change or the last input, and not before the program has drawn something |
 | `wait_stable(quiet)` | `Screen` | nothing visible has changed for so long |
 | `wait_idle(quiet)` | `Screen` | the program has written nothing at all for so long, which is stricter than needed |
-| `resize_and_wait(cols, rows, \|s\| …)` | `Screen` | the condition holds on a screen drawn after the resize. On Windows the console repaints the old one itself, so name something only the new layout has |
+| `resize_and_wait(cols, rows, \|s\| …)` | `Screen` | the condition holds on a screen drawn after the resize. Windows' own console repaints the old one itself, so there name something only the new layout has |
 | `wait_until_matches(&regex)` | `Screen` | the pattern matches a row (feature `regex`) |
 | `wait_frame(\|s\| …)` | `Screen` | a complete frame satisfies it. Only for a program that marks its frames (DEC 2026); stock ratatui does not |
 | `wait_exit()` | `ExitStatus` | the program has ended: `success()`, `code()`, `signal()` |

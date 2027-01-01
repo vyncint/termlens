@@ -88,11 +88,11 @@ a 0.x with a bigger number.
 ```sh
 # 0. Green main + no flakes: run the stress workflow on the exact commit
 #    that will be tagged — not an older main — and wait for it. All three
-#    OSes, all five shards, must pass. A release PR that lands after the
-#    stress run is a different tree; run it again on the merged commit
-#    before tagging.
+#    OSes, Windows with both of its consoles, and all five shards must
+#    pass. A release PR that lands after the stress run is a different
+#    tree; run it again on the merged commit before tagging.
 gh workflow run stress.yml --ref main
-gh run watch                                  # ubuntu, macos, windows × 5 shards
+gh run watch                                  # ubuntu, macos, windows with each console × 5 shards
 
 # 0b. Compare the speed with that of the last release, PREV, on a quiet
 #     machine. A figure that got worse is fixed, or has its reason in the

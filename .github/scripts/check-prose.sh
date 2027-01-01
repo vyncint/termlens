@@ -26,9 +26,9 @@ paragraph=120
 if [ $# -eq 0 ]; then
   cd "$(dirname "${BASH_SOURCE[0]}")/../.."
   set -- README.md SECURITY.md crates/termlens-cli/README.md .github/actions/report/README.md \
-    docs/README.md docs/ANY-LANGUAGE.md docs/CHEATSHEET.md docs/COOKBOOK.md \
-    docs/SNAPSHOT-FORMAT.md docs/UPGRADING.md docs/WHEN-A-TEST-FAILS.md \
-    skills/termlens/SKILL.md \
+    .github/actions/conpty/README.md docs/README.md docs/ANY-LANGUAGE.md \
+    docs/CHEATSHEET.md docs/COOKBOOK.md docs/SNAPSHOT-FORMAT.md docs/UPGRADING.md \
+    docs/WHEN-A-TEST-FAILS.md skills/termlens/SKILL.md \
     skills/termlens/references/{api,review,snapshots-and-ci}.md
 fi
 

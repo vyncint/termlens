@@ -23,6 +23,8 @@ pub struct Screen {
     modes: u8,
 
     last_char: Option<char>,
+
+    drawn_by_a_console: bool,
 }
 
 impl Screen {
@@ -43,6 +45,8 @@ impl Screen {
             modes: 0,
 
             last_char: None,
+
+            drawn_by_a_console: false,
         }
     }
 
@@ -83,6 +87,14 @@ impl Screen {
     /// SGR would.
     pub fn set_attrs(&mut self, attrs: super::Attrs) {
         self.attrs = attrs;
+    }
+
+    /// Says whether a Windows console draws what comes. Where a program wrote
+    /// spaces, such a console sends an erase, so what that leaves has all the
+    /// attributes in force. And behind a full row it sends one that has nothing
+    /// left to erase: the next character still starts the row below.
+    pub fn set_drawn_by_a_console(&mut self, drawn: bool) {
+        self.drawn_by_a_console = drawn;
     }
 
     /// Returns the current cursor position of the terminal, which is on the
@@ -310,6 +322,21 @@ impl Screen {
     fn blank(&self) -> super::Cell {
         super::Cell::blank(self.attrs)
     }
+
+    /// What an erase leaves of a cell.
+    fn erased(&self) -> super::Cell {
+        if self.drawn_by_a_console {
+            super::Cell::bare(self.attrs)
+        } else {
+            self.blank()
+        }
+    }
+
+    /// Whether an erase from the cursor on comes from a console that drew the
+    /// row to its end.
+    fn console_filled_the_row(&self) -> bool {
+        self.drawn_by_a_console && self.grid().room() == 0
+    }
 }
 
 /// Whether `c` is drawn in one column and does nothing to another character:
@@ -526,10 +553,12 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
 
     // ESC c
     pub fn ris(&mut self) {
+        let drawn_by_a_console = self.screen.drawn_by_a_console;
         self.screen = Screen::new(
             self.screen.grid.size(),
             self.screen.grid.scrollback_capacity(),
         );
+        self.screen.set_drawn_by_a_console(drawn_by_a_console);
     }
 
     // csi codes
@@ -640,7 +669,7 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
 
     // CSI J
     pub fn ed(&mut self, mode: u16, mut unhandled: impl FnMut(&mut Self)) {
-        let blank = self.screen.blank();
+        let blank = self.screen.erased();
         match mode {
             0 => self.screen.grid_mut().erase_all_forward(blank),
             1 => self.screen.grid_mut().erase_all_backward(blank),
@@ -663,8 +692,9 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
 
     // CSI K
     pub fn el(&mut self, mode: u16, mut unhandled: impl FnMut(&mut Self)) {
-        let blank = self.screen.blank();
+        let blank = self.screen.erased();
         match mode {
+            0 if self.screen.console_filled_the_row() => {}
             0 => self.screen.grid_mut().erase_row_forward(blank),
             1 => self.screen.grid_mut().erase_row_backward(blank),
             2 => self.screen.grid_mut().erase_row(blank),
@@ -711,8 +741,10 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
 
     // CSI X
     pub fn ech(&mut self, count: u16) {
-        let blank = self.screen.blank();
-        self.screen.grid_mut().erase_cells(count, blank);
+        let blank = self.screen.erased();
+        if !self.screen.console_filled_the_row() {
+            self.screen.grid_mut().erase_cells(count, blank);
+        }
     }
 
     // CSI d

@@ -1,0 +1,336 @@
+# What termlens and a real xterm show differently for the same output, and why
+# that is known. tools/xterm-compare/README.md says how to read a failure and
+# how to add an entry. An entry that is no longer true fails the check as well,
+# so that it gets taken out.
+#
+#   [a-name]
+#   size:    the screen, columns and rows
+#   stream:  the shortest output that shows it, in the escapes of printf
+#   parts:   all that can differ: panic text look cursor wrap history mode shape
+#            title
+#   needs:   the pieces that bring it about. The first is what is taken out of a
+#            stream to look for more behind it.
+#   with:    other pieces that may be in the shortest stream. Any piece that
+#            neither line names makes it another difference.
+#   shows:   what the comparison says of it, where that tells it from another
+#            difference with the same pieces. ` | ` stands between two sentences.
+#            <last> is the number of the last column, and <last-1> that of the
+#            one before it. <last-n> is further left by the number in the
+#            sequence that the first of `needs` finds, so by 2 for `\033[2P`.
+#   why:     a sentence. A line that begins with a blank goes on with it.
+#
+# A piece is one character, one control or one sequence. In a pattern `*` is
+# anything, `\052` a star, and `a|b` one of the two. <letter> is a printable
+# ASCII character, <wide> one of two columns, <mark> one without a column.
+# <move> is whatever puts the cursor somewhere or says where it can go: also a
+# saved cursor, a tab stop, the margins and origin mode. <edit> is what erases,
+# inserts, deletes or scrolls, and <switch> goes from one screen to the other.
+#
+# The shortest stream has no piece too many. So an entry hides less the more it
+# needs: a colour and two characters are a wrap, and a colour and one character
+# could be a fault of that colour.
+
+# ---- Faults and limits of termlens; docs/LIMITATIONS.md has most of them ----
+
+[a-latin-character-inside-a-sequence]
+size: 20x6
+stream: \033[é1m
+parts: text look cursor wrap history
+needs: \033[*\302*|\033[*\303*|\033
+with: é \302\240 <letter> <wide> \033[*m
+why: xterm reads a character from U+00A0 to U+00FF inside a sequence as the
+  ASCII character 128 below it, and termlens waits for the end of the sequence.
+
+[a-mark-inside-a-sequence]
+size: 20x6
+stream: a\033[\314\210m
+parts: text history
+needs: \033*\314*|\033*\342\200*|\033*\357\270*|\033*\343\202\231*
+with: <letter> <wide> <mark> <move> <edit> <switch> \033[*m
+why: xterm puts a mark inside a sequence on the character before it, in
+  passing, as it carries out a control character there. termlens leaves it out.
+
+[a-soft-hyphen-has-no-column]
+size: 20x6
+stream: \302\255
+parts: text look cursor wrap history
+needs: \302\255
+with: *
+why: The table of widths that termlens draws by gives U+00AD no column, and
+  xterm and the C library give it one.
+
+# ---- What nobody has to change ----------------------------------------------
+
+[the-history-outlives-a-reset]
+size: 20x6
+stream: \033[S\033c
+parts: history
+needs: \033c|\033[3J|\033[?3J
+with: *
+why: A test can still look at the rows that had left the screen when a program
+  clears the history of its terminal, by choice.
+
+[two-mouse-modes]
+size: 20x6
+stream: \033[?1000h\033[?1002h
+parts: mode
+needs: \033[?*h \033[?*h
+shows: mode ?9 is off in xterm, on in termlens |
+  mode ?1000 is off in xterm, on in termlens |
+  mode ?1002 is off in xterm, on in termlens |
+  mode ?1003 is off in xterm, on in termlens
+why: termlens reports each mouse mode that was set and not reset, and xterm
+  only the last one (docs/DESIGN.md says why).
+
+[two-mouse-modes-in-one-list]
+size: 20x6
+stream: \033[?1002;9h
+parts: mode
+needs: \033[?9;*h|\033[?100*;*h|\033[?*;9h|\033[?*;100*h
+shows: mode ?9 is off in xterm, on in termlens |
+  mode ?1000 is off in xterm, on in termlens |
+  mode ?1002 is off in xterm, on in termlens |
+  mode ?1003 is off in xterm, on in termlens
+why: termlens reports each mouse mode that was set and not reset, and xterm
+  only the last one (docs/DESIGN.md says why).
+
+[marks-that-fill-a-cell]
+size: 20x6
+stream: 漢\357\270\216\357\270\216\357\270\216\342\200\215\342\200\213\314\210
+parts: text history
+needs: <mark> <mark> <mark> <mark> <mark> <letter>|<wide>
+with: <letter> <wide> <mark> <move> <edit>
+why: A cell holds 22 bytes here, where a letter with five accents fits, and the
+  characters that only join or select take their share of it. xterm forgets
+  these.
+
+[an-emoji-with-a-selector]
+size: 20x6
+stream: ⚠\357\270\217
+parts: text look cursor wrap history
+needs: \357\270\217
+with: *
+why: A selector for the colourful form makes a narrow character two columns
+  wide here and in newer terminals, and in xterm only with a setting that is
+  off.
+
+[a-kind-of-underline]
+size: 20x6
+stream: \033[4:3ma
+parts: look
+needs: \033[4:*m|\033[*;4:*m <letter>|<wide>|<edit>
+with: <letter> <wide> <move> <edit> <switch> \033[*m
+shows: * is * in xterm, * in termlens
+why: A number with a colon that it does not know is nothing to xterm. termlens
+  takes the kinds of an underline, as newer terminals do.
+
+[a-mark-after-a-motion]
+size: 20x6
+stream: \033[1;2H\314\201
+parts: text history
+needs: <mark> <move>|<edit>|<switch>
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
+why: A mark joins the character before the cursor here, and in xterm the one
+  under the cursor when the cursor has been moved since the last character.
+
+[a-mark-on-a-new-row]
+size: 20x6
+stream: \033D\033[L\314\210
+parts: text look cursor wrap history
+needs: <mark> \n|\033D|\033M|\033[*L|\033[*M|\033[*S|\033[*T
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
+why: In a row that was just scrolled in xterm draws a mark as a character of
+  its own, since the cell under the cursor has never been written.
+
+[the-british-set]
+size: 20x6
+stream: \033(A#
+parts: text history
+needs: \033(A|\033)A #
+with: \016 <letter> <wide> <move> <edit> \033[!p
+shows: *#* in xterm, *£* in termlens*
+why: A program that asks for the British set gets its pound sign here, and in
+  xterm only once it has allowed national sets.
+
+[the-blank-of-the-line-drawing-set]
+size: 20x6
+stream: \033(0_
+parts: text history
+needs: _ \033(0|\033)0|\033\0520|\033+0
+with: \016 \033n \033o \033N \033O <letter> <move> <edit>
+shows: row *, column * holds the second half of a wide character in xterm, a
+  blank in termlens | row * reads "*" in xterm, "*" in termlens* |
+  the history prints as *
+why: The set has a blank there, and both show one. xterm keeps a zero in that
+  cell, as in the second half of a wide character, and leaves it out of the
+  text of the row.
+
+[a-set-in-g2]
+size: 20x6
+stream: \033*0漢
+parts: text look cursor wrap history
+needs: \033\0520
+with: *
+why: While G2 holds the line drawing set xterm reads no UTF-8, and takes every
+  byte of a character above ASCII for one of that set.
+
+[a-control-in-a-title]
+size: 20x6
+stream: \033]0;a\001b\007
+parts: title
+needs: \033]*
+shows: the title is "*?*" in xterm, *
+why: termlens gives a title as the program wrote it, and xterm puts a question
+  mark for a control character.
+
+# ---- What this tool cannot compare -------------------------------------------
+
+# xterm gives its history as it prints it, where a row that goes on in the next
+# one has no line end. termlens gives the text of the rows, and not which of
+# them go on. Such a row is full, as a rule. In these three it is not, and then
+# it could as well be a row too many.
+
+[a-row-that-goes-on-before-its-end]
+size: 20x6
+stream: \033[20G漢\033[6H\n
+parts: history
+needs: <wide> \n|\013|\014|\033D|\033E|\033[*S|\033[*b|<letter>|<wide>
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
+shows: the history has other row ends: *
+why: A wide character that does not fit into the last column goes to the next
+  row, whatever the program has left of this one.
+
+[an-erased-row-that-goes-on]
+size: 20x6
+stream: abcdefghijklmnopqrstu\033[H\033[2K\033[S
+parts: history
+needs: \033[1K|\033[2K|\033[?1K|\033[?2K|\033[1J|\033[?1J <letter>|<wide>
+  <letter>|<wide>
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
+shows: the history has other row ends: *
+why: An erase of the whole row, or of its beginning, does not end the line, so a
+  blank row can go on in the next one.
+
+[a-blank-row-that-a-wrap-leaves]
+size: 20x6
+stream: \033[1;20Ha\0337\033[2J\0338b\033[S
+parts: history
+needs: \033[*S|\033[*T|\0338|\033[u|<switch> <letter>|<wide> <letter>|<wide>
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
+shows: the history has other row ends: *
+why: A scroll, a switch of screens or a saved cursor can take the text away from
+  under a wrap that is still to come. It then goes on from a row without it.
+
+# ---- Faults of xterm --------------------------------------------------------
+
+[a-control-between-numbers-with-a-colon]
+size: 20x6
+stream: \033[38:5:9\rm
+parts: text cursor
+needs: \033[*:*\r*|\033[*:*\007*
+with: <letter>
+why: A control character inside an SGR with such numbers ends it in xterm, and
+  the rest is printed.
+
+[a-single-shift-beside-a-wide-character]
+size: 20x6
+stream: 漢\033N
+parts: text look cursor wrap history
+needs: \033N <wide>
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
+why: Between a wide character and a narrow one, xterm prints the first character
+  of its last text once more, since it has not yet forgotten that.
+
+[a-soft-reset-leaves-dim-on]
+size: 20x6
+stream: \033[2m\033[!pa
+parts: look
+needs: \033[!p \033[*m <letter>|<wide>
+with: \033[*m
+shows: * is dim* in xterm, * | * is strikethrough* in xterm, * |
+  * is underline* in xterm, *
+why: A soft reset ends all attributes, and xterm forgets dim, strikethrough
+  and the second line of a double underline.
+
+[a-reset-leaves-a-saved-cursor]
+size: 20x6
+stream: \033[?47h\033[1m\0337\033c\033[?47h\0338a
+parts: text look cursor
+needs: \033c \0337|\033[s|\033[?*1049h \0338|\033[u <switch>
+with: <letter> <wide> <move> <switch> \033[*m
+why: A reset forgets the saved cursor, and xterm forgets only the one of the
+  main screen.
+
+[a-reset-leaves-the-other-screen]
+size: 20x6
+stream: \033[?47ha\033[?47l\033c\033[?47h
+parts: text look
+needs: \033c <switch> <switch> <letter>|<wide>|<edit>
+with: <letter> <wide> <move> <edit> <switch> \033[*m
+why: A reset clears both screens, and xterm only the one it shows.
+
+[a-restored-cursor-above-the-margins]
+size: 20x6
+stream: \033[?6h\0337\033[2r\0338
+parts: cursor
+needs: \033[*r \033[?6h|\033[?6;*h|\033[?*;6h|\033[?*;6;*h
+with: <move> <switch>
+shows: `CSI 6 n` is answered 0;* by xterm, * |
+  `CSI 6 n` is answered 655*;* by xterm, *
+why: xterm answers that the cursor is in row 0 or 65535, which is no row, when
+  origin mode counts from a margin below it.
+
+[a-background-that-comes-back]
+size: 20x6
+stream: \033[40m\0338\033[27ma
+parts: look
+needs: \0338|\033[u|\033[?*1049*l \033[*m \033[*m
+with: <letter> <wide> <move> <edit>
+shows: * is *bg=* in xterm, * in termlens
+why: ESC 8 without a save ends the colours, and the next SGR brings the
+  background back in xterm, which has no place for it in a save.
+
+[half-a-character-cut-at-the-margin]
+size: 8x3
+stream: 漢漢漢漢\033[4h\033[Ha
+parts: text look history
+needs: \033[4h|\033[*@ <wide>
+with: <letter> <wide> <move> <edit> <switch> \033[*m
+shows: row * reads "*" in xterm, "*" in termlens (from column <last>)
+  | row *, column <last> is * in xterm, * in termlens | the history prints as *
+why: xterm looks for the second half of a wide character everywhere but in the
+  last column, so it leaves the first one of a character pushed half off.
+
+[half-a-character-before-the-margin]
+size: 8x3
+stream: abcd漢\033[41m漢\033[m\033[8Ge
+parts: look
+needs: <wide> \033[*m <letter>
+with: <letter> <wide> <move> <edit> <switch> \033[*m
+shows: row *, column <last-1> is * in xterm, * in termlens
+why: For the same reason the first half keeps its old colour there when the
+  second one is overwritten.
+
+[a-deletion-clears-one-cell-more]
+size: 8x3
+stream: 漢漢漢漢\033[H\033[P
+parts: text look history
+needs: \033[*P <wide>
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[4h \033[*b
+shows: row *, column <last-n> holds a blank in xterm, the second half of a wide
+  character in termlens
+  | row * reads "*" in xterm, "*" in termlens (from column <last-n>)
+  | row *, column <last-n> is * in xterm, * in termlens
+  | the history prints as *
+why: xterm moves the rest of the row and then clears the end of it, and one
+  cell more when the first of these still holds half of a wide character.
+
+[a-byte-that-is-no-character]
+size: 20x6
+stream: \205$
+parts: text cursor
+needs: \205
+with: <letter>
+why: xterm leaves out a lone byte from 0x80 to 0x9F when a letter was read
+  together with it, and shows the sign for a bad byte otherwise. Here it is
+  always that sign.

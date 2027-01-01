@@ -167,7 +167,6 @@ fn the_screens_that_are_not_a_list() -> termlens::Result<()> {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "the Windows console passes no clicks on")]
 fn the_screen_after_a_click_and_the_row_next_to_it() -> termlens::Result<()> {
     let mut t = start()?;
     let screen = t.wait_until(|s| s.mouse_mode() != MouseMode::None)?;

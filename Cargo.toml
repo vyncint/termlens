@@ -2,12 +2,19 @@
 #
 # `crates/` holds publishable members; `fixtures/` holds deterministic test
 # programs that the integration suite spawns inside real PTYs (publish = false).
-# `tools/speed` measures releases beside each other and is a member so that it
-# keeps compiling (publish = false).
+# `tools/speed` measures releases beside each other, and `tools/xterm-compare`
+# compares the screen with a real xterm's. Both are members so that they keep
+# compiling (publish = false).
 
 [workspace]
 resolver = "2"
-members = ["crates/termlens", "crates/termlens-cli", "fixtures/*", "tools/speed"]
+members = [
+    "crates/termlens",
+    "crates/termlens-cli",
+    "fixtures/*",
+    "tools/speed",
+    "tools/xterm-compare",
+]
 
 [workspace.package]
 version = "0.11.16"
@@ -85,6 +92,10 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 unsafe_code = "warn"
 unreachable_pub = "warn"
 missing_debug_implementations = "warn"
+# Tests on Windows run on one of two consoles, and `--cfg newer_conpty` in
+# RUSTFLAGS says that it is Microsoft's newer one: the tests that only
+# Windows' own console cannot honour are then not skipped (#978).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(newer_conpty)"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

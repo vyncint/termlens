@@ -160,6 +160,12 @@ fn what_a_run_shows() -> termlens::Result<()> {
     ]);
     assert!(s.contains("⚠ Low"), "{s}");
     page.row(&[
+        "on Windows, `s.title()` is the path of the program until that sets a title",
+        "It is empty until then. A screen saved as SVG or JSON held the path: look at the \
+         difference, then accept the new one.",
+    ]);
+    assert_eq!(t.screen().title(), "");
+    page.row(&[
         "the line number is cut out of the text of `Error::Parse`",
         "`Error::Parse { line, .. }` has it, as an `Option<usize>`.",
     ]);

@@ -96,8 +96,8 @@ fn expected(from: &Screen, state: &State) -> Screen {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn the_pty_rendering_equals_test_backend_at_two_sizes() -> termlens::Result<()> {
     let mut t = termlens::bin!("ratatui-app")?;

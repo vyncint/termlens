@@ -41,8 +41,13 @@ impl Cell {
     /// A cell with nothing on it, in the colors of `attrs` and without its
     /// attributes: what xterm clears a cell to, and what it brings one in as.
     pub(crate) fn blank(attrs: super::attrs::Attrs) -> Self {
+        Self::bare(attrs.colors_only())
+    }
+
+    /// A cell with nothing on it, and all of `attrs`.
+    pub(crate) fn bare(attrs: super::attrs::Attrs) -> Self {
         Self {
-            attrs: attrs.colors_only(),
+            attrs,
             ..Self::new()
         }
     }

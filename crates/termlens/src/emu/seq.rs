@@ -32,14 +32,13 @@
 //! and box-drawing uses the single shift instead, so `ESC * 0 ESC N l` is
 //! `┌` and the character after it is back to the locked set. Two sets are
 //! translated: DEC Special Graphics, and the UK set (`ESC ( A`), whose one
-//! difference from ASCII is `£` at `#`; every other designation — the
-//! alternate ROMs, the other national sets — is acknowledged and reads as
-//! ASCII. `DECSC`/`DECRC` save and restore this state alongside the cursor,
-//! and `RIS` and `DECSTR` return it to power-on. Locking shifts remain G0/G1
-//! (`SO`/`SI`); `LS2`/`LS3` are not modelled. The tracker decides, the
-//! emulator rewrites: the bytes the
-//! parsers see are then a translated stream rather than a sub-slice of the
-//! read, which `emu/vt100.rs` stages.
+//! difference from ASCII is `£` at `#`; every other set xterm knows — the
+//! alternate ROMs, the other national sets — reads as ASCII (see
+//! [`designated`]). `DECSC`/`DECRC` save and restore this state alongside the
+//! cursor, and `RIS` and `DECSTR` return it to power-on. Locking shifts remain
+//! G0/G1 (`SO`/`SI`); `LS2`/`LS3` are not modelled. The tracker decides, the
+//! emulator rewrites: the bytes the parsers see are then a translated stream
+//! rather than a sub-slice of the read, which `emu/vt100.rs` stages.
 //!
 //! The same split holds the **tab stops** (see [`TabStops`]). vt100 has a
 //! hardcoded eight and no way to be told otherwise, so `HTS`, `TBC`, `CHT`
@@ -64,7 +63,8 @@ use crate::screen::{with_cursor_blink, Clipboard, Link, MouseMode, MouseModes};
 
 /// OSC strings are captured whole (titles must not truncate), but bounded:
 /// a buggy or hostile stream must not grow memory without limit. No real
-/// title comes anywhere near this.
+/// title comes anywhere near this, and one that does is put on the record
+/// ([`SeqEvent::OscTooLong`]).
 pub(super) const OSC_CAPTURE_MAX: usize = 64 * 1024;
 
 /// How much of a kitty control block is kept: 256 KiB, the length past
@@ -308,15 +308,49 @@ pub(crate) enum TabOp {
 
 /// Which glyph set a G0–G3 designation currently names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Charset {
-    /// ASCII — and every designation this crate has no table for: the
-    /// alternate ROMs and the national replacement sets other than the UK
-    /// one, which differ from it in a handful of positions.
+pub(super) enum Charset {
+    /// ASCII — and every set xterm knows and this crate has no table for:
+    /// the alternate ROMs and the national replacement sets other than the
+    /// UK one, which differ from it in a handful of positions.
     Ascii,
     /// The DEC United Kingdom set (`ESC ( A`): ASCII with `£` at `#`.
     Uk,
     /// DEC Special Graphics (`ESC ( 0`): the line-drawing set.
     DecSpecialGraphics,
+}
+
+/// The set that `ESC`, the intermediates `first` and `second`, and `fin` put
+/// into one of G0 to G3. `None` when they put none there: xterm, at the VT420
+/// level that it has by default, ignores the sequence, and so the slot keeps
+/// the set it has. `unhandled.rs` asks too, and lists such a sequence.
+///
+/// xterm's tables take the finals below, and `xtermDecodeSCS` decides what
+/// they stand for. At that level the alternate ROMs (`1`, `2`) and the national
+/// sets are ASCII, since those need a VT100 or a mode that is off. The DEC
+/// Technical, Supplemental and ISO Latin-1 sets have characters of their own,
+/// and are read as ASCII here for want of a table. A guess at the odd position
+/// would be a worse answer than the plain one.
+pub(super) fn designated(first: u8, second: Option<u8>, fin: u8) -> Option<Charset> {
+    match (first, second, fin) {
+        // 94 characters (`scstable`).
+        (b'(' | b')' | b'*' | b'+', None, _) => match fin {
+            b'0' => Some(Charset::DecSpecialGraphics),
+            b'A' => Some(Charset::Uk),
+            b'1' | b'2' | b'4'..=b'7' | b'9' | b'<'..=b'>' | b'B' | b'C' | b'E' => {
+                Some(Charset::Ascii)
+            }
+            b'H'..=b'K' | b'Q' | b'R' | b'Y' | b'Z' | b'`' | b'f' => Some(Charset::Ascii),
+            _ => None,
+        },
+        // With a `%` in between (`scs_pct_table`). The ones with a `"` or a `&`
+        // need a VT5xx.
+        (b'(' | b')' | b'*' | b'+', Some(b'%'), b'0' | b'2' | b'3' | b'5' | b'6' | b'=') => {
+            Some(Charset::Ascii)
+        }
+        // 96 characters, for G1 to G3 (`scs96table`). The others need a VT5xx.
+        (b'-' | b'.' | b'/', None, b'A') => Some(Charset::Ascii),
+        _ => None,
+    }
 }
 
 /// What `DECSC` saves of the character-set state — see
@@ -470,6 +504,11 @@ pub(crate) enum SeqEvent {
     /// out (#934) — see [`string_opening`](SeqTracker::string_opening), and
     /// [`cuts_string`](SeqTracker::cuts_string) for one that never completes.
     StringIgnored,
+    /// A title, a link or a copied text completed that is longer than
+    /// [`OSC_CAPTURE_MAX`]: the title is cut, and the others are refused. The
+    /// emulator puts it on the record as well (#997) — see
+    /// [`osc_opening`](SeqTracker::osc_opening).
+    OscTooLong,
     /// A character above U+00FF arrived inside an escape and ended it,
     /// with no effect and nothing drawn (#931) — see [`PassingChar`]. vte
     /// ignores such a character there and goes on with the escape, so the
@@ -509,19 +548,22 @@ impl PassingChar {
             return false;
         };
         self.len = 0;
-        // Without a width, but control characters to xterm
-        // (`init_classtab`, charclass.c), which its combining path leaves
-        // to the parser.
-        let formatting = matches!(
-            c,
-            '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}'
-        );
-        c > '\u{ff}' && (formatting || crate::width::char_columns(c) != Some(0))
+        c > '\u{ff}' && (is_formatting(c) || crate::width::char_columns(c) != Some(0))
     }
+}
+
+/// Whether `c` is one of the characters without a width that are control
+/// characters to xterm (`init_classtab`, charclass.c), such as U+200D. Its
+/// combining path leaves them to the parser, which ignores them.
+fn is_formatting(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
 }
 
 /// A terminal query the application issued. The tracker classifies;
@@ -1163,6 +1205,11 @@ pub(crate) struct SeqTracker {
     /// Tracked here because vt100 does not model 1004 at all — the same
     /// reason the window title is tracked here.
     focus_events: bool,
+    /// Whether the next request for focus reports is the one that a Windows
+    /// console makes for itself. `None` where no such console stands between
+    /// (#978). The newer console asks at its start, and again right behind
+    /// whatever ends the reports, before anything else the program writes.
+    console_asks: Option<bool>,
     /// The mouse tracking modes the application has enabled since reporting
     /// was last turned off, as [`mouse_bit`]s. vt100 collapses the four
     /// into the one protocol it would report in — correct for the input
@@ -1356,6 +1403,7 @@ impl SeqTracker {
             printed_count: 0,
             printed_text: false,
             focus_events: false,
+            console_asks: None,
             mouse_tracking: 0,
             mouse_protocol: MouseMode::None,
             mouse_encoding: MouseEncoding::Legacy,
@@ -1662,6 +1710,23 @@ impl SeqTracker {
         self.focus_events
     }
 
+    /// From here on a console asks for focus reports itself: see the
+    /// `console_asks` field.
+    pub(crate) fn console_asks_for_focus(&mut self) {
+        self.console_asks = Some(true);
+    }
+
+    /// Something in the stream asks for focus reports, or ends them.
+    fn set_focus_events(&mut self, on: bool) {
+        if let Some(next) = &mut self.console_asks {
+            if on && std::mem::take(next) {
+                return;
+            }
+            *next |= !on;
+        }
+        self.focus_events = on;
+    }
+
     /// The mouse tracking modes the application has enabled and not yet
     /// disabled — the requested set, not the one protocol reports are made
     /// in, which is [`mouse_protocol`](Self::mouse_protocol).
@@ -1872,39 +1937,12 @@ impl SeqTracker {
         *self.saved_charsets() = None;
     }
 
-    /// Apply the final byte of an `ESC ( ) * + Ps` designation.
-    ///
-    /// `0` is DEC Special Graphics and `A` the United Kingdom set, whose one
-    /// difference from ASCII is `£` at `#`. Everything else — `B` (ASCII),
-    /// the alternate-ROM sets `1` and `2`, the other national sets — reads
-    /// as ASCII: a designation acknowledged and left untranslated, which is
-    /// close enough for every one of them that guessing at the odd position
-    /// would be a worse answer than the plain one.
-    ///
-    /// A 96-character set (`ESC - A`, `ESC . A`, `ESC / A` into G1–G3) and
-    /// a `%` one (`ESC ( % 5`) read as ASCII too, for the finals xterm's
-    /// tables take at its default VT420 level: `A`, ISO Latin-1
-    /// Supplemental, after `-`, `.` and `/` (`scs96table`, where the
-    /// others are VT5xx sets or none), and `0`, `2`, `3`, `5`, `6` and `=`
-    /// after `%` (`scs_pct_table`), which `xtermDecodeSCS` makes DEC
-    /// Supplemental Graphics for `5`, and ASCII for the rest at that
-    /// level, since they need a VT5xx or national-replacement mode. Each
-    /// replaces the set in its slot. They kept it, so a slot holding DEC
-    /// Special Graphics went on drawing lines (#824). A final xterm does
-    /// not take leaves the slot as it was, there as here.
+    /// Apply the final byte of an `ESC ( ) * + Ps` designation, one for a
+    /// 96-character set (`ESC - A`) among them. What xterm does not take leaves
+    /// the slot as it was (#824, #997).
     fn designate(&mut self, final_byte: u8) {
-        let set = if self.esc_percent {
-            matches!(final_byte, b'0' | b'2' | b'3' | b'5' | b'6' | b'=').then_some(Charset::Ascii)
-        } else if matches!(self.esc_intermediate, b'-' | b'.' | b'/') {
-            (final_byte == b'A').then_some(Charset::Ascii)
-        } else {
-            Some(match final_byte {
-                b'0' => Charset::DecSpecialGraphics,
-                b'A' => Charset::Uk,
-                _ => Charset::Ascii,
-            })
-        };
-        let Some(set) = set else {
+        let second = self.esc_percent.then_some(b'%');
+        let Some(set) = designated(self.esc_intermediate, second, final_byte) else {
             return;
         };
         match self.esc_intermediate {
@@ -2209,8 +2247,8 @@ impl SeqTracker {
         // asked for, exactly as `click` refuses without mouse tracking.
         if self.csi_prefix == b'?' && self.csi_saw_1004 {
             match b {
-                b'h' => self.focus_events = true,
-                b'l' => self.focus_events = false,
+                b'h' => self.set_focus_events(true),
+                b'l' => self.set_focus_events(false),
                 _ => {}
             }
         }
@@ -2438,6 +2476,7 @@ impl SeqTracker {
                     // title — state the vt100 backend does not track.
                     // OSC 1 (icon only) is deliberately not modelled, and
                     // `unhandled.rs` lists it (#760).
+                    let mut ours = true;
                     if let Some(title) = content
                         .strip_prefix(b"0;")
                         .or_else(|| content.strip_prefix(b"2;"))
@@ -2497,8 +2536,14 @@ impl SeqTracker {
                             };
                             self.clipboard = Some(Arc::new(Clipboard::new(&targets, text)));
                         }
+                    } else {
+                        ours = false;
                     }
-                    return SeqEvent::None;
+                    return if ours && self.osc_truncated {
+                        SeqEvent::OscTooLong
+                    } else {
+                        SeqEvent::None
+                    };
                 }
             }
         }
@@ -2708,6 +2753,13 @@ impl SeqTracker {
     pub(crate) fn string_opening(&self) -> (u8, &[u8], u64) {
         let head = &self.dcs_head[..usize::from(self.dcs_head_len)];
         (self.dcs_introducer, head, self.dcs_data_len)
+    }
+
+    /// The same of the `OSC` string that has completed: how it begins, and how
+    /// much of it was kept.
+    pub(crate) fn osc_opening(&self) -> (u8, &[u8], u64) {
+        let head = self.osc_buf.len().min(self.dcs_head.len());
+        (b']', &self.osc_buf[..head], self.osc_buf.len() as u64)
     }
 
     /// Whether `b` ends a DCS-class string that will never complete, so
@@ -3022,10 +3074,11 @@ impl SeqTracker {
     /// Follow one byte of a character printed in ground: when it completes
     /// the character, that is what `REP` repeats next. A UTF-8 character
     /// arrives a byte at a time and is one character to xterm, so its
-    /// first bytes leave the last one as it was. A zero-width character
-    /// joins the cell before it, and xterm's combining path leaves its
-    /// `lastchar` alone (charproc.c 3099-3159), so `e`, U+0301, `REP`
-    /// repeats the `e`. A C1 control is no character printed.
+    /// first bytes leave the last one as it was. A combining mark joins the
+    /// cell before it, and xterm's combining path leaves its `lastchar`
+    /// alone (charproc.c 3099-3159), so `e`, U+0301, `REP` repeats the `e`.
+    /// A formatting character is ignored instead, like a C1 control, and no
+    /// character printed (#997).
     fn printed(&mut self, b: u8) {
         let at = usize::from(self.rep_partial_len);
         let complete = match b {
@@ -3051,8 +3104,8 @@ impl SeqTracker {
         };
         self.rep_partial_len = 0;
         match complete.map(|c| (c, crate::width::char_columns(c))) {
-            Some((_, Some(0))) => {}
-            Some((c, Some(_))) => self.rep = Some(c),
+            Some((c, Some(0))) if !is_formatting(c) => {}
+            Some((c, Some(1..))) => self.rep = Some(c),
             _ => self.rep = None,
         }
     }
@@ -3232,7 +3285,7 @@ impl SeqTracker {
                     // never ended, so `wait_stable` could not succeed
                     // (#623). The half-drawn frame is dropped, not
                     // completed: nothing after the reset belongs to it.
-                    self.focus_events = false;
+                    self.set_focus_events(false);
                     self.sync_update = false;
                     self.frame_printable = 0;
                     self.mouse_tracking = 0;
@@ -4679,6 +4732,9 @@ mod tests {
         assert_eq!(seen[0].2.as_deref(), Some("abbbb"));
         let seen = links("\x1b]8;;http://x/\x1b\\─\x1b[2b\x1b]8;;\x1b\\".as_bytes());
         assert_eq!(seen[0].2.as_deref(), Some("───"), "a multi-byte glyph");
+        // Nothing is drawn after U+200D, so nothing comes to the label.
+        let seen = links("\x1b]8;;http://x/\x1b\\a\u{200d}\x1b[2b\x1b]8;;\x1b\\".as_bytes());
+        assert_eq!(seen[0].2.as_deref(), Some("a\u{200d}"));
     }
 
     #[test]
@@ -5308,6 +5364,60 @@ mod tests {
         assert_eq!(t.charset_glyph(b'x'), Some("\u{2502}"), "and ground again");
     }
 
+    /// Which set a sequence puts into its slot, for every final there is: what
+    /// xterm's tables take, and nothing for the others. `ESC ( z` put ASCII
+    /// there, so the lines after it were drawn as letters (#997).
+    #[test]
+    fn a_designation_xterm_does_not_take_leaves_the_set() {
+        // By the tables of xterm 407 (VTPrsTbl.c): `CASE_GSETS` and, for a VT3xx
+        // and up, `CASE_GSETS3`.
+        for (slots, second, taken) in [
+            ("()*+", "", "0124567<=ABCEHIJKQRYZf9>`"),
+            ("()*+", "%", "02356="),
+            ("-./", "", "A"),
+            ("()*+", "\"", ""),
+            ("()*+", "&", ""),
+            ("()*+", "%%", ""),
+            ("-./", "%", ""),
+            ("%", "", ""),
+        ] {
+            for slot in slots.chars() {
+                // The slot, and what draws from it.
+                let invoked = match slot {
+                    '(' | '%' => "",
+                    ')' | '-' => "\x0e",
+                    '*' | '.' => "\x1bN",
+                    _ => "\x1bO",
+                };
+                let lines = match slot {
+                    '-' => ')',
+                    '.' => '*',
+                    '/' => '+',
+                    '%' => '(',
+                    slot => slot,
+                };
+                for fin in '0'..='~' {
+                    let sequence = format!("\x1b{slot}{second}{fin}");
+                    let seen = drawn(format!("\x1b{lines}0{sequence}{invoked}q#").as_bytes());
+                    // Of the two characters a single shift is for the first.
+                    let rest = if matches!(slot, '*' | '.' | '+' | '/') {
+                        1
+                    } else {
+                        2
+                    };
+                    let expected = match fin {
+                        '0' if second.is_empty() && slot == lines => "\u{2500}#",
+                        'A' if second.is_empty() && slot == lines => "q\u{a3}",
+                        fin if taken.contains(fin) => "q#",
+                        _ => "\u{2500}#",
+                    };
+                    let expected: String = expected.chars().take(rest).collect();
+                    assert!(seen.starts_with(&expected), "{sequence:?}: {seen:?}");
+                }
+            }
+        }
+    }
+
     /// Other national sets and the alternate ROMs read as ASCII, and a second
     /// intermediate is not a designation at all.
     #[test]
@@ -5499,6 +5609,33 @@ mod tests {
             assert_eq!(t.alternate, alternate, "{list:?}");
         }
         assert!(!t.in_sync_update());
+    }
+
+    /// The newer Windows console asks for focus reports at its start and
+    /// right behind whatever ends them, and a program behind it asks for its
+    /// own (#978). What the console adds is in brackets here.
+    #[test]
+    fn a_console_s_requests_for_focus_reports_are_not_the_program_s() {
+        let after = |stream: &str| {
+            let mut t = fed(b"");
+            t.console_asks_for_focus();
+            let stream = format!("[\x1b[?1004h\x1b[?9001h]{stream}");
+            for b in stream.bytes() {
+                t.step(b);
+            }
+            t.focus_events()
+        };
+        assert!(!after(""), "the console's own, at its start");
+        assert!(after("\x1b[?1004h"), "the program's");
+        assert!(after("\x1b[?2004;1004h"), "the program's, in a list");
+        let ended = "\x1b[?1004h\x1b[?1004l[\x1b[?1004h]";
+        assert!(!after(ended), "the console's, behind the program's end");
+        assert!(after(&format!("{ended}\x1b[?1004h")), "asked for again");
+        let reset = "\x1b[?1004h\x1bc[\x1b[?1004h\x1b[?9001h]";
+        assert!(!after(reset), "the console's, behind a hard reset");
+        assert!(after(&format!("{reset}\x1b[?1004h")), "asked for again");
+        let twice = "\x1b[?1004l[\x1b[?1004h]\x1b[?1004l[\x1b[?1004h]";
+        assert!(!after(twice), "ended twice");
     }
 
     /// The hard reset is the one sequence that empties the backend's

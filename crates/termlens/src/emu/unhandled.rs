@@ -604,17 +604,9 @@ impl Callbacks for Unhandled {
         // (`ESC \`), which is not a sequence of its own but the terminator
         // of the OSC, DCS or APC string that came before it — the string
         // parser hands the ESC back and the backslash arrives here.
-        // DECID (`ESC Z`) is a query the responder answers (#833). The
-        // 96-character and `%` designations the tracker takes are the
-        // tracker's too, in the shapes it takes them in (#824).
-        let designation = match (i1, i2) {
-            (Some(b'(' | b')' | b'*' | b'+'), None) => true,
-            (Some(b'(' | b')' | b'*' | b'+'), Some(b'%')) => {
-                matches!(b, b'0' | b'2' | b'3' | b'5' | b'6' | b'=')
-            }
-            (Some(b'-' | b'.' | b'/'), None) => b == b'A',
-            _ => false,
-        };
+        // DECID (`ESC Z`) is a query the responder answers (#833). A
+        // designation is the tracker's if it takes it (#824, #997).
+        let designation = i1.is_some_and(|i1| super::seq::designated(i1, i2, b).is_some());
         // What asks for what there is anyway: text in UTF-8 (`ESC % G`),
         // answers without C1 controls (`ESC SP F`), a row of single width
         // (`ESC # 5`), cells that an erase does not spare (`ESC W`), and no
@@ -1248,6 +1240,16 @@ mod tests {
                      \x1b[?2026l\x1b[?1000h\x1b[?u\x1b]8;;http://x\x1b\\\x1b]52;c;aGk=\x07\
                      \x1b]11;?\x07\x0e\x0f";
         assert_eq!(shapes(ours), Vec::<String>::new());
+    }
+
+    /// A character set nobody knows is listed: the one in force stays.
+    #[test]
+    fn a_designation_the_tracker_does_not_take_is_reported() {
+        assert_eq!(shapes(b"\x1b(B\x1b)0\x1b*A\x1b+<\x1b-A\x1b(%5"), [""; 0]);
+        for shape in ["^[(z", "^[)U", "^[*3", "^[+@", "^[-B", "^[(%8", "^[(\"4"] {
+            let sequence = shape.replace("^[", "\x1b");
+            assert_eq!(shapes(sequence.as_bytes()), [shape]);
+        }
     }
 
     /// What the tracker handles, it handles without a sub-parameter, so none

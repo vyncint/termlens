@@ -108,7 +108,7 @@ jobs:
       # So is every other markdown file: the command's README is a crates.io
       # page too, and was not given to the gate (#947). The link selftest
       # fails when a file is missing here.
-      - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md skills/*/references/*.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md
+      - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md skills/*/references/*.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md tools/*/README.md
       # What the README tells a new user to do, on this system too (#1017);
       # `skill` has the Linux run and the gate's selftest.
       - run: .github/scripts/check-quick-start.sh
@@ -242,13 +242,15 @@ jobs:
           targets: x86_64-unknown-illumos
       - run: cargo clippy --workspace --all-targets --all-features --target x86_64-unknown-illumos -- -D warnings
 
-  # The Windows leg (#149): the whole suite over ConPTY, with the tests that
-  # ConPTY cannot honour marked `#[cfg_attr(windows, ignore = "…")]`, each
-  # with its reason. Required since #280: it ran non-required first and held
-  # on every push to main from the day it landed through the 0.10 series.
-  # A ConPTY surprise now blocks a merge, which is the point — the platform
-  # is claimed in docs/STABILITY.md. windows.yml is the dispatchable version
-  # with the ConPTY probe and the report, for reading rather than gating.
+  # The whole suite on Windows (#149), with the console that ships with it.
+  # It draws a program's output itself and sends its own drawing, so a test
+  # that needs the output as written is skipped here, and says so:
+  # `#[cfg_attr(all(windows, not(newer_conpty)), ignore = "…")]`. Required
+  # since #280: it ran non-required first and held on every push to main from
+  # the day it landed through the 0.10 series. A surprise from the console
+  # now blocks a merge, which is the point — the platform is claimed in
+  # docs/STABILITY.md. windows.yml is the dispatchable version with the probe
+  # and the report, for reading rather than gating.
   windows:
     name: windows
     runs-on: windows-latest
@@ -262,6 +264,27 @@ jobs:
           toolchain: stable
       - run: cargo test --workspace --all-features
       # What the README tells a new user to do, on this system too (#1017).
+      - run: .github/scripts/check-quick-start.sh
+        shell: bash
+
+  # …and with Microsoft's newer console, which sends the output as it was
+  # written (#978). What is skipped here is what Windows itself cannot do. A
+  # job of its own, so that the two run side by side.
+  windows-newer-console:
+    name: windows-newer-console
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/conpty
+      - run: cargo test --workspace --all-features
+        env:
+          RUSTFLAGS: --cfg newer_conpty
       - run: .github/scripts/check-quick-start.sh
         shell: bash
 
@@ -497,7 +520,8 @@ jobs:
   # against the library beside it, before either is published. release.yml's
   # publish job needs this workflow, so it can leave the building to this job,
   # which holds no token (#1010). It also tells of a tool whose package does
-  # not build before its library is out.
+  # not build before its library is out. The selftest shows that the archives
+  # of this run are what is built.
   package:
     name: package
     runs-on: ubuntu-latest
@@ -508,7 +532,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - run: cargo package -p termlens -p termlens-cli --locked --allow-dirty
+      - run: tools/packages-build-selftest/run.sh
+      - run: .github/scripts/check-packages-build.sh
 
   deny:
     name: deny
@@ -581,12 +606,44 @@ jobs:
       # so a change of the program must not leave an old picture (#1019).
       - run: tools/pictures.sh --check
 
+  # termlens's screen beside a real xterm's, for the same output (#980). Every
+  # other test says what termlens should draw in the words of whoever wrote it;
+  # this one asks a terminal.
+  #
+  # Required on every pull request. The random streams have fixed seeds, so the
+  # same commit gives the same answer, and it takes less than five minutes,
+  # which `test` does too. The search with new seeds is xterm-search.yml, once
+  # a week.
+  #
+  # The image is named, where the other jobs take `ubuntu-latest`: the list of
+  # known differences is about one version of xterm, and a new one should come
+  # with a pull request that looks at what it changes.
+  xterm:
+    name: xterm
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      # Tries three times, and says so when the package mirror is down: that
+      # is no difference between the two terminals.
+      - name: Install xterm
+        run: tools/xterm-compare/install-xterm.sh
+      # Proves that the comparison can fail: for a difference that the list
+      # does not have, for an entry that is not true, and without an xterm.
+      - run: tools/xterm-compare-selftest/run.sh
+      - run: tools/xterm-compare/run.sh
+
   # Single stable job name for branch protection: require this one check and
   # matrix/job changes never break the required-checks configuration.
   required-green:
     name: required-green
     if: always()
-    needs: [fmt, clippy, test, features, features-regex-serde, features-default, package, windows-check, illumos-check, windows, msrv, semver, docs, deny, zizmor, gates-listed, skill]
+    needs: [fmt, clippy, test, features, features-regex-serde, features-default, package, windows-check, illumos-check, windows, windows-newer-console, msrv, semver, docs, deny, zizmor, gates-listed, skill, xterm]
     runs-on: ubuntu-latest
     steps:
       - name: Verify every needed job succeeded

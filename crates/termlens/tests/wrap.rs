@@ -73,8 +73,8 @@ fn a_full_row_ended_by_a_newline_is_not_a_wrap() -> termlens::Result<()> {
 /// switching it on again leaves the shell like that, and `line_wrap` tells.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "the console wraps the lines itself, and the mode may not reach termlens: not tried there (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console wraps the lines itself, and passes on what it has drawn (#149)"
 )]
 fn a_line_ends_at_the_edge_while_line_wrap_is_off() -> termlens::Result<()> {
     let long = "the quick brown fox jumps\n";
@@ -147,8 +147,8 @@ fn logical_text_differs_from_text_only_by_the_joined_wrap() -> termlens::Result<
 /// is still joined, and the columns that came in are no gap in it (#994).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY applies a resize on its own thread and re-renders the screen itself, so the rows termlens holds after it are conhost's layout (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console applies a resize on its own thread and re-renders the screen itself, so the rows termlens holds after it are conhost's layout (#149)"
 )]
 fn a_resize_leaves_a_wrapped_line_joined() -> termlens::Result<()> {
     let mut t = emit(&["the quick brown fox jumps\nDONE", "--wait"])?;
@@ -172,8 +172,8 @@ fn a_resize_leaves_a_wrapped_line_joined() -> termlens::Result<()> {
 /// and the line goes with it (#994).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY lays out the wide character itself, so the bytes termlens reads are conhost's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console lays out the wide character itself, so the bytes termlens reads are conhost's (#149)"
 )]
 fn a_wide_character_without_room_is_joined_to_its_line() -> termlens::Result<()> {
     let mut t = emit_sized(6, 4, &["abcde\u{6f22}fg\nDONE", "--wait"])?;
@@ -194,8 +194,8 @@ fn a_wide_character_without_room_is_joined_to_its_line() -> termlens::Result<()>
 /// reader thread, so the screen stopped advancing (#619).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY lays out the emoji and re-renders the screen itself, so the bytes termlens reads are conhost's (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console lays out the emoji and re-renders the screen itself, so the bytes termlens reads are conhost's (#149)"
 )]
 fn a_selector_widened_emoji_in_the_bottom_right_cell_survives_a_redraw() -> termlens::Result<()> {
     let mut t = emit(&[

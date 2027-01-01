@@ -118,13 +118,13 @@ fn diff_color_always_keeps_the_overlap_note_and_paints_the_rows() -> termlens::R
     let two = s.cell(row, col + 2).expect("a changed cell");
     assert_eq!(two.contents(), "X");
     assert_eq!(two.style().fg, Color::Indexed(2), "{}", s.with_styles());
-    // The before side's changed cells are two blanks here, and ConPTY does
-    // not carry a foreground-only run written around isolated spaces across
-    // the line boundary: on Windows the blanks arrive uncoloured and the
-    // next row's red run is two cells wider (seen in the styles of run
-    // 35188093990). The exact attribution is pinned where the stream
+    // The before side's changed cells are two blanks here, and Windows' own
+    // console does not carry a foreground-only run written around isolated
+    // spaces across the line boundary: there the blanks arrive uncoloured
+    // and the next row's red run is two cells wider (seen in the styles of
+    // run 35188093990). The exact attribution is pinned where the stream
     // survives, and the note above is asserted everywhere.
-    #[cfg(not(windows))]
+    #[cfg(any(not(windows), newer_conpty))]
     {
         let (row, col) = s.find("│ab  │").expect("the before side");
         let blank = s.cell(row, col + 4).expect("a painted blank");
@@ -3377,7 +3377,7 @@ fn inspect_chatter_waits_for_the_deadline_and_says_still_running() -> termlens::
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "on Windows the terminal does not close with the program's handles"
+    ignore = "on Windows a program cannot close its terminal and go on"
 )]
 fn inspect_reports_still_running_when_the_child_closes_its_terminal() -> termlens::Result<()> {
     use std::process::Command;

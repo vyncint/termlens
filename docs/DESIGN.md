@@ -214,7 +214,7 @@ slowly, at any deadline of 150 ms or less (#919).
   on Linux 7.0).
 - On the other Unixes the write blocks. One held up for 50 ms, or past what
   any queue holds (4 KB on macOS), counts as one into a full queue.
-- On Windows ConPTY takes input in whether or not the application reads it
+- On Windows the console takes input in whether or not the application reads it
   (a program that never read took 800 KB in a second), so there the send
   says only that the input was still going in, and how much went.
 
@@ -324,7 +324,7 @@ which the note gave as the whole. So at 4,095 the note says "at least
 4095 bytes". Linux is measured, macOS reads `FIONREAD` from its terminal
 queues too and CI's leg runs the test that holds the count, and everywhere
 else the note is left out, never guessed: the other Unixes are unmeasured,
-and ConPTY keeps typed input on its own side of the pipe.
+and a Windows console keeps typed input on its own side of the pipe.
 
 `XTGETTCAP` is answered from a table of capabilities the crate actually
 implements, and every entry was checked against the code that implements it
@@ -520,41 +520,114 @@ slave, that terminal reports no EOF until the child exits. It is measured
 at a few in a thousand concurrent spawns, and only alongside processes the
 test starts itself.
 
-### Windows: ConPTY renders, and that decides what is claimed
+### Windows: a console stands between, and it decides what is claimed
 
-`portable-pty` gives the same four layers a ConPTY backend, and the crate
-builds and runs its suite on `windows-latest`. But ConPTY is a terminal
-emulator of its own standing between the child and layer 1: it renders the
-child's bytes into a screen and re-emits *its* rendering, and `portable-pty`
-creates it without `PSEUDOCONSOLE_PASSTHROUGH_MODE`. Measured with
-`tests/conpty_probe.rs` (twenty-one sequences in, six out verbatim):
+`portable-pty` gives the same four layers a ConPTY backend. But there a
+console stands between the child and layer 1, a program of its own, and there
+are two:
+
+- **Windows' own**, `conhost.exe`, is a terminal emulator. It renders the
+  child's bytes into a screen and re-emits *its* rendering.
+- **The newer one** is a package that Microsoft publishes, `conpty.dll` with
+  `OpenConsole.exe`. It sends the child's bytes on as they are. termlens uses
+  it when its folder is on PATH, and the `conpty` action puts it there
+  (#978).
+
+Measured with `tests/conpty_probe.rs`, twenty-one sequences in: Windows' own
+sends five on verbatim on Windows Server 2025 and seven on 2022, and the
+newer one all twenty-one on both. Windows 11 (build 26200) does what Server
+2025 does. What Windows' own does with the others:
 
 - **Eaten:** DA1, OSC 10/11, XTGETTCAP, DECRQM, mouse and focus mode sets,
   kitty and sixel payloads, HTS/TBC. The responder never sees the question,
   so the answers it is configured to give — `Graphics`, `background_rgb`,
-  `cell_size` — cannot reach the child.
+  `cell_size` — cannot reach the child. Server 2022 passes the OSC 11 query
+  and the focus mode sets on, the two it has more. Mouse mode sets do pass
+  while the child reads its input as escape sequences
+  (`ENABLE_VIRTUAL_TERMINAL_INPUT`), on either.
 - **Reordered:** a DEC 2026 update arrives as `?2026h ?2026l` *then* the
   content. A frame is the bracket, so `wait_frame` sees frames that never
   contain what was drawn. Screen assertions yes, frame assertions no.
 - **Rewritten but equivalent:** SGR split and reordered, OSC 2 as OSC 0, DEC
   Special Graphics already translated to UTF-8, a tab as `CUF`, an OSC 8
-  link with an id ConPTY chose.
-- **A preamble every child gets:** `CSI 6 n`, `?9001h`, `?1004h`, a title of
-  the executable path, `?25h`. Two of those bind the harness: the console
-  does **not start the child until the `6n` is answered** — the responder
-  answers it as it would any query, which is why the harness runs there at
-  all — and `?1004h` means `focus_events()` is true from the first byte.
-- **Child exit is not EOF.** The output pipe stays open until the console is
-  closed, whoever has exited. Every liveness decision reads EOF off the
-  master on Unix, so on Windows the reaped child plus the drain grace is the
-  signal instead, once the reader has caught up with the output
-  (`EXIT_CLOSES_THE_TERMINAL`, `ExitWatch`).
+  link with an id of the console's own.
+- **Erased where the child wrote spaces**, with `CSI n X` and `CSI K`, and the
+  cells are to have the attributes in force. On Server 2022 that goes for
+  reverse and underline too, and a `CSI K` comes behind a row that is full.
+  xterm erases in colours only, and from the last column. So the emulator
+  leaves its two corrections for xterm out where a console draws.
 
-Each test a row above makes impossible is `#[cfg_attr(windows, ignore)]`
-with that row as its reason; `docs/LIMITATIONS.md` carries the user-facing
-list. The `windows` workflow re-runs the probe and the whole suite on
-demand, and the `windows-check` gate keeps the build compiling from a
-Linux runner.
+**What a console says for itself is kept apart from what the child says**
+(`console.rs`, #978). Both put questions to the terminal and do **not start
+the child until they are answered**, so what comes first is the console's:
+
+| | Windows' own | the newer one |
+| --- | --- | --- |
+| asks first | where the cursor is, `CSI 6 n` | that, and what the terminal is, `CSI c` |
+| says next | on Server 2025 `?9001h ?1004h`; then a title, the path of the executable, and `?25h` | `?1004h ?9001h` |
+| behind a hard reset | on Server 2025 `?9001h ?1004h`; then its screen again | `?1004h ?9001h` |
+| behind the child's `?1004l` | nothing | `?1004h` |
+| after a resize | its screen again | where its cursor is; and it asks `CSI 6 n` once the child asks it for the size or the cursor |
+| when the child asks for the mouse with `SetConsoleMode` | on Server 2025 `?1003;1006h`, and `?1003;1006l` once it gives it back | the same |
+| when it is closed | on Server 2025 `?9001l ?1004l` | `?1004l ?9001l` |
+
+- **`CSI c` at the start tells the newer one.** Windows' own never asks it,
+  and never passes on a child's. termlens does not look for the files: a
+  later Windows may come with the newer console, and the first bytes say
+  what is there.
+- **Those questions are always answered**, with `answer_queries(false)` too,
+  and a timeout never names them. Left unanswered, Windows' own kept back
+  every byte the child wrote. The newer one's question after a resize is the
+  exception. Nothing tells it from one of the child's, so with
+  `answer_queries(false)` it goes unanswered too, and the console waits half
+  a second for it.
+- **The first title of Windows' own is dropped** if it is the path of a
+  program, so `Screen::title` is empty until the child sets one.
+- **The newer one asks for focus reports again** behind whatever ends them,
+  a hard reset or the child's `?1004l`. It writes its request together with
+  what that follows, so the child's own can only come after it, and
+  `SeqTracker` passes over the first one.
+- **Windows' own keeps the child's `?1004h` back on Server 2025** and asks for
+  itself. So there `focus_events()` is true from the first byte whatever the
+  child did, and it stays so: `focus_in` would refuse a child that did ask.
+- **The mouse of a program with crossterm is the console's word.** crossterm
+  writes no mode on Windows. It sets `ENABLE_MOUSE_INPUT`, and the console
+  turns that into `?1003;1006h`, except Windows' own on Server 2022. There
+  `click` refuses, as termlens cannot tell such a program from one without
+  the mouse.
+
+**Child exit is not EOF**, on either console. The output pipe stays open until
+the console is closed, whoever has exited. Every liveness decision reads EOF
+off the master on Unix, so on Windows the reaped child plus a grace is the
+signal instead, once the reader has caught up with the output
+(`EXIT_CLOSES_THE_TERMINAL`, `ExitWatch`).
+
+**Typed input goes through the console too.** Windows' own can hold the end of
+it back until more is typed. On Server 2025 it did so in 45 of 31,119 rounds
+of five inputs, a call for each, and on 2022 in none of 43,319. In one write
+it never did, nor where the child reads events (`ReadConsoleInput`, as
+crossterm does) and not text. termlens cannot see it, so the tests that send
+several inputs in a row and need the last one are skipped there. The newer
+one held back nothing in 341,249 rounds. A mouse report becomes an event in
+the console's input, which puts moves together that the child has not read:
+of a drag over three cells a program with crossterm read the last one. One
+that reads escape sequences gets a report for each cell.
+
+**Each console gets the time it needs, and no more.** Windows' own draws when
+it gets to it, so a pause is longer there, its last drawing comes after the
+child's exit, and a whole screen can be on its way. The newer one writes what
+the child wrote into the pipe before the child's own write returns, so it is
+as fast as a PTY. The times are the methods of `console::Kind`, each with what
+was measured, and the probe measures them again.
+
+Each test that Windows' own console makes impossible is
+`#[cfg_attr(all(windows, not(newer_conpty)), ignore)]` with the reason, and
+each that Windows does is `#[cfg_attr(windows, ignore)]` (CONTRIBUTING §3).
+`docs/LIMITATIONS.md` carries the user-facing list. CI runs the whole suite
+with each console, in the jobs `windows` and `windows-newer-console`, and the
+`windows-check` gate keeps the build compiling from a Linux runner. The
+`windows` workflow re-runs the probe and the suite on demand, and tries the
+skipped tests: one that passes has lost its reason.
 
 ## 2. Wait semantics
 
@@ -606,9 +679,10 @@ is.
   machine's. An ordinary screen is not spaced at all: below 5 ms the
   reader still gets 8 KiB in every 5 ms, and spacing only moved when a
   wait answers — on Windows, where a timed sleep can last a scheduler
-  tick, it made `resize_and_wait` answer on ConPTY's repaint of the old
-  screen in 9 runs of 200, against none in 240 without. The wait still
-  evaluates every screen it stops on, and the last before its deadline.
+  tick, it made `resize_and_wait` answer on the repaint of the old screen by
+  Windows' own console in 9 runs of 200, against none in 240 without. The
+  wait still evaluates every screen it stops on, and the last before its
+  deadline.
   Fails fast with `Error::Eof` the moment the PTY closes while `pred` is
   false: more waiting can never succeed. When rows
   have scrolled off the top, both errors say how many, and how many of them
@@ -737,10 +811,11 @@ is.
   kinds (`stillness.rs`). Where the application *paused*, nothing having
   come for 2 ms, or for a moment behind a query whose reply it may be
   waiting for, it has left on display what is there, and another picture is
-  a change. On Windows that takes 25 ms, as conhost sleeps for 8 ms between
-  two drawings, by a clock that may tick only every 15.6 ms: the parts of
-  one repaint came 8 to 24 ms apart, most of them within 10 on
-  `windows-latest`. Anywhere else another may be the first part of a
+  a change. With Windows' own console that takes 25 ms, as it sleeps for
+  8 ms between two drawings, by a clock that may tick only every 15.6 ms:
+  the parts of one repaint came up to 26 ms apart, ten of 1,505 more than 25.
+  With Microsoft's newer one it takes the 2 ms (`Kind::pause`). Anywhere else
+  another may be the first part of a
   repaint, or one of two pictures in turn, faster than there is ever a
   pause. The pauses tell which. The picture has held still if no other was
   there for `quiet`, or if its pauses make up seven tenths of the time from
@@ -815,7 +890,7 @@ is.
   busy machine.
   Then it waits until the screen shows all that the child wrote. EOF says so,
   right after the exit where nothing else has the PTY open. A descendant
-  that does holds it back, and gets 500ms (`DRAIN_GRACE`) for output of its
+  that does holds it back, and gets 500ms (`Kind::grace`) for output of its
   own. After that the wait lasts, up to its deadline, until the reader has
   once caught up with the PTY: all the child wrote is in there by the time
   it is reaped. The grace alone returned the screen of some moment before
@@ -825,11 +900,17 @@ is.
   `poll` tells, nor held are on the screen. On Windows nothing tells what is
   in the PTY. There the reader has caught up once nothing has come for 50 ms,
   or once two of its reads that far apart have come back with room to spare:
-  conhost draws some sixty times a second, so by then it has drawn what the
-  child wrote last.
+  Windows' own console draws some sixty times a second, so by then it has
+  drawn what the child wrote last. Microsoft's newer one has nothing left to
+  send once the child has exited, so there the grace is 50ms, in which the
+  reader gets its turn. A machine can stand still for as long as that, and
+  then wakes the reader and the waiting thread at once, so two looks in a row
+  have to find nothing. That makes a tenth of a second, and a descendant gets
+  no more.
   A descendant that writes on and on never lets it, so the wait also ends
   once as much has been applied as can have been written by the reap: what
-  the reader had taken in, and what a PTY and one read hold (`on_its_way`).
+  the reader had taken in, and what a PTY and one read hold
+  (`Kind::on_its_way`).
   Where the deadline cuts it short, the next call goes on waiting. Idempotent
   via a cached status.
 
@@ -1122,22 +1203,28 @@ at 300x100, and up to 360 ms on a busy machine. Beside an application that
 draws frame after frame without a pause it would take 1.7 seconds there, and a
 fifth of one at 80x24. Then the resize goes ahead, and an old frame can follow
 it.
-On Windows a resize does not wait at all: nothing says there whether output is
-left, and ConPTY draws the old screen again in any case. (To ask the PTY how
-many bytes it holds, with `FIONREAD`, is no help: Linux leaves out those that
-are still in its own buffers.)
+(To ask the PTY how many bytes it holds, with `FIONREAD`, is no help: Linux
+leaves out those that are still in its own buffers.)
 
-On Windows the stale frame comes back as output that draws. ConPTY repaints
-the screen itself after a resize, with the text from before it, so output
-arrives even when the application draws nothing, and a predicate the content
-from before the resize satisfies passes on that repaint. Measured on `windows-latest` (run 45393517904): a program
-that ignores the resize satisfied `contains("READY")` with the text it had
-drawn before it, where Linux and macOS time out. ConPTY also applies the
-resize on a thread of its own and lays out what it relays at the old width
-until it has (#499). A predicate naming what only the new layout shows holds
-on every platform; one the stale frame also satisfies holds only on Linux
-and macOS, and there only where the application paints in answer to the
-resize.
+On Windows nothing says whether output is left. With the newer console a
+silence has to: a resize waits until the reader holds nothing and 2 ms have
+passed without output, from the call on. By then all is in, as the console has
+handed on what the application wrote before the write returns. With Windows'
+own console a resize does not wait at all, as that draws the old screen again
+in any case.
+
+With Windows' own console the stale frame comes back as output that draws. It
+repaints the screen itself after a resize, with the text from before it, so
+output arrives even when the application draws nothing, and a predicate the
+content from before the resize satisfies passes on that repaint. Measured on
+`windows-latest` (run 45393517904): a program that ignores the resize
+satisfied `contains("READY")` with the text it had drawn before it, where
+Linux and macOS time out. It also applies the resize on a thread of its own
+and lays out what it relays at the old width until it has (#499).
+Microsoft's newer console does neither. A predicate naming what only the new
+layout shows holds everywhere; one the stale frame also satisfies does not
+hold with Windows' own console, and elsewhere only where the application
+paints in answer to the resize.
 
 ### The instant-exit caveat (macOS PTY teardown)
 
@@ -1449,10 +1536,10 @@ detail:
   reader (an open hyperlink label) still sees the same set. Scope is
   deliberately narrow and listed in `docs/LIMITATIONS.md`: G0–G3
   designation, locking shifts on G0/G1, SS2/SS3 for one character, two sets
-  translated — DEC Special Graphics and the UK set — and everything else
-  read as ASCII. `DECSC`/`DECRC` save and restore the charset state with the
-  cursor, in one slot per screen as xterm keeps it (#685) and as the grid
-  keeps the rest of a save (#819); `LS2`/`LS3` are not modelled.
+  translated — DEC Special Graphics and the UK set — and every other one that
+  xterm knows read as ASCII. `DECSC`/`DECRC` save and restore the charset
+  state with the cursor, in one slot per screen as xterm keeps it (#685) and
+  as the grid keeps the rest of a save (#819); `LS2`/`LS3` are not modelled.
 - vt100's tab stops are a hardcoded eight with no way to be told otherwise,
   so **the stop set is termlens's too**, and for the same reason: `HTS`,
   `TBC`, `CHT` and `CBT` reached `unhandled_escape`/`unhandled_csi` and were
@@ -1599,6 +1686,25 @@ was repeated by `REP`. Before, the emulator had to make room with an `ICH` in
 front of each run of text, which meant knowing beforehand where the text would
 land.
 
+### Held against a real xterm
+
+Most of these rules are xterm's, and were taken from its source. A test of one
+repeats what its author understood there. `tools/xterm-compare` asks a terminal
+instead (#980): it writes the same output to a real xterm and to termlens, and
+compares the characters, their colours and attributes, the wraps, the rows that
+scrolled away, the cursor and the modes. CI does that for every pull request,
+with each sequence by itself, with what this repository's tests write, and with
+random output of fixed seeds.
+
+Where the two differ today, `tools/xterm-compare/known-differences.txt` has an
+entry: the shortest output that shows it, and the reason. The entries are in
+three chapters, by who would have to change something: termlens, nobody, or
+xterm. A difference without an entry fails the job, and so does an entry that
+is no longer true. So the list says at any time how far the two are apart.
+
+`docs/LIMITATIONS.md` remains the place for whoever uses termlens. The tool's
+README names what is not compared, such as a change of the window's size.
+
 ## 5. Environment policy
 
 Tests must be hermetic. `TERM=xterm-256color` is always set (unless the
@@ -1687,6 +1793,13 @@ hazard they do not have while making the tests that need it work for a
 reason invisible at the call site. It is a heuristic either way — it works
 by making the application's read boundary fall between two writes, and a
 slow enough poll loop can still merge them.
+
+What termlens types by itself is another matter, as no test can see it
+coming. An answer to a query begins with an ESC too, and one right behind an
+`Esc` spoils the key: crossterm reads `ESC ESC [1;1R` as the Escape key and
+the text `[1;1R`, and Microsoft's newer Windows console drops the first ESC.
+So an answer waits until the `Esc` before it has been read. Linux tells when
+that is, and elsewhere the answer waits 50 ms (#978).
 
 A program that reads whole lines, a `[y/N]` prompt or a wizard, leaves
 their editing to the terminal driver, which takes a byte for a character

@@ -14,27 +14,19 @@ pub(crate) struct Silence {
     /// The read ended with a query that got a reply, so the application may
     /// be waiting for that.
     pub(crate) asked: bool,
+    /// How long it has to last before the application has paused
+    /// ([`Kind::pause`](crate::console::Kind::pause)).
+    pub(crate) pause: Duration,
 }
 
 impl Silence {
-    /// How long a silence is before the application has paused: long enough
-    /// for one that is writing to fill the PTY again, and short enough that
-    /// a picture shown for a hundredth of a second is one it left there.
-    ///
-    /// On Windows it is conhost that writes, drawing what the application
-    /// wrote, and it sleeps for 8 ms between two drawings, by a clock that
-    /// may tick only every 15.6 ms. So the rest of a repaint comes up to
-    /// 24 ms behind its first part, and no shorter silence says that the
-    /// application left on display what is there.
-    pub(crate) const PAUSE: Duration = Duration::from_millis(if cfg!(windows) { 25 } else { 2 });
-
     /// From when on this is a pause, if nothing comes before. The wait for
     /// an answer is one, however short.
     pub(crate) fn pause_from(self) -> Instant {
         if self.asked {
             self.since
         } else {
-            self.since + Self::PAUSE
+            self.since + self.pause
         }
     }
 }
@@ -229,8 +221,12 @@ mod tests {
     #[test]
     fn a_silence_becomes_a_pause_or_is_one_at_once_behind_a_question() {
         let since = Instant::now();
-        let silence = |asked| Silence { since, asked };
-        assert_eq!(silence(false).pause_from(), since + Silence::PAUSE);
+        let silence = |asked| Silence {
+            since,
+            asked,
+            pause: 3 * MS,
+        };
+        assert_eq!(silence(false).pause_from(), since + 3 * MS);
         assert_eq!(silence(true).pause_from(), since);
     }
 

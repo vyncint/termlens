@@ -47,12 +47,22 @@ const NOTHING_DRAWN: &str = "the program has drawn nothing since it was started"
 
 /// Runs the cases side by side, as each spends its time waiting, and fails
 /// with the first that did.
+///
+/// On Windows a few at a time. There each has a `conhost.exe` besides its
+/// program, and with sixty of them, next to the other tests, a runner had no
+/// more room: `CreateProcessW` failed with "Not enough memory resources are
+/// available to process this command".
 fn all_at_once(cases: Vec<Box<dyn FnOnce() -> termlens::Result<()> + Send>>) {
-    let running: Vec<_> = cases.into_iter().map(std::thread::spawn).collect();
-    for case in running {
-        match case.join() {
-            Ok(result) => result.expect("a case failed"),
-            Err(panicked) => std::panic::resume_unwind(panicked),
+    const AT_ONCE: usize = if cfg!(windows) { 8 } else { 64 };
+    let mut cases = cases.into_iter().peekable();
+    while cases.peek().is_some() {
+        let some = cases.by_ref().take(AT_ONCE);
+        let running: Vec<_> = some.map(std::thread::spawn).collect();
+        for case in running {
+            match case.join() {
+                Ok(result) => result.expect("a case failed"),
+                Err(panicked) => std::panic::resume_unwind(panicked),
+            }
         }
     }
 }
@@ -231,11 +241,12 @@ fn a_program_that_draws_nothing_is_named_as_the_reason() {
         r"\e]0;title\a\e[?25l\e[?1049h\e[2J",
         r"\e[?25l  \r\n  \e[3;3H",
         // Uploaded and not placed, then placed before the upload ended.
-        // ConPTY passes neither on (#149).
+        // Windows' own console passes neither on (#149).
         r"\e_Ga=t,i=1,f=24,s=1,v=1;AAAA\e\\",
         r"\e_Ga=t,i=1,f=24,s=2,v=1,m=1;AAAA\e\\\e_Ga=p,i=1,C=1\e\\",
     ];
-    let shows_nothing = &shows_nothing[..if cfg!(windows) { 3 } else { 5 }];
+    let own_console = cfg!(all(windows, not(newer_conpty)));
+    let shows_nothing = &shows_nothing[..if own_console { 3 } else { 5 }];
     let mut cases: Vec<Box<dyn FnOnce() -> termlens::Result<()> + Send>> = Vec::new();
     for first in shows_nothing {
         for delay in ["0ms", "300ms"] {
@@ -310,8 +321,8 @@ fn whatever_can_be_seen_counts_as_drawn() {
 /// was. Neither changes a cell.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
 )]
 fn an_image_counts_as_drawn() -> termlens::Result<()> {
     const IMAGES: [&str; 3] = [

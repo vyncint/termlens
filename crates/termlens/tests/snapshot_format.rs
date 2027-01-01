@@ -552,8 +552,8 @@ mod json {
 
     #[test]
     #[cfg_attr(
-        windows,
-        ignore = "ConPTY sets some of this state itself and drops some of it: the title, focus reporting, unsupported sequences (#149)"
+        all(windows, not(newer_conpty)),
+        ignore = "Windows' own console drops some of this state and sets some itself: pictures, unsupported sequences, focus reporting (#149)"
     )]
     fn every_key_of_the_state() -> termlens::Result<()> {
         let new = common::spawn_emit(Terminal::builder().size(20, 4), &["--wait"])?;
@@ -769,7 +769,10 @@ mod json {
     }
 
     #[test]
-    #[cfg_attr(windows, ignore = "the Windows console passes no images on (#149)")]
+    #[cfg_attr(
+        all(windows, not(newer_conpty)),
+        ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
+    )]
     fn every_key_of_an_image() -> termlens::Result<()> {
         let mut t = spawn(BUSY)?;
         t.wait_until(|s| s.contains("READY"))?;

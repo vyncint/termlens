@@ -14,43 +14,77 @@ Decided in 0.10 (September 2026). The issue each was decided in links
 back here.
 
 On this page:
-[1. Windows](#1-windows--screen-assertions-yes-frame-assertions-no-149) ·
+[1. Windows](#1-windows--screens-with-its-own-console-frames-with-the-newer-one-149-978) ·
 [2. Backend](#2-backend--vt100-stays-its-source-inside-termlens-150-987) ·
 [3. Styled history](#3-styled-history--a-knob-off-by-default-146) ·
 [What the promise covers](#what-the-promise-covers) ·
 [The 1.0 readiness criteria](#the-10-readiness-criteria)
 
-## 1. Windows — screen assertions yes, frame assertions no (#149)
+## 1. Windows — screens with its own console, frames with the newer one (#149, #978)
 
 **The question.** Does termlens run on Windows, and if so which of
 `wait_until`, `wait_frame` and the query responder are supported there?
 
-**The measurement.** `tests/conpty_probe.rs` sends twenty-one escape
-sequences through a ConPTY (`portable-pty` 0.9, no passthrough mode) and
-reports, per sequence, what the master read. Six came out verbatim. The
-rest ConPTY eats (DA1, OSC 10/11, XTGETTCAP, DECRQM, mouse and focus mode
-sets, kitty and sixel payloads, HTS/TBC), rewrites equivalently (SGR
-reordered, OSC 2 as OSC 0, DEC graphics as UTF-8, a tab as `CUF`, link ids
-of its own) or reorders: a DEC 2026 bracket closes *before* the content it
-wrapped. It also sends every child a preamble (`CSI 6 n`, `?9001h`,
-`?1004h`, a title, `?25h`) and does not start the child until the `6n` is
-answered, and a child's exit is not EOF on the pipe. The mechanics are in
-[DESIGN.md](DESIGN.md) §1.
+**The measurement.** On Windows a console stands between an application and
+termlens, and there are two. `tests/conpty_probe.rs` sends twenty-one escape
+sequences through each and counts those that arrive as they were written:
 
-**The decision.** Windows is a supported platform for what survives the
-re-render — the grid (text, cells, styles, cursor, wide characters, box
-drawing, title, links by URL, clipboard, bracketed paste, cursor shape,
-bell, the alternate screen), resize, typed input, `wait_until`,
-`wait_stable`, `snapshot_after`, `wait_exit`, `bin!` — and is documented
-as Unix-only for what does not: `wait_frame`, `frame_timings`, `record`,
-graphics, the responder's outbound claims (`Graphics`, `background_rgb`,
-`foreground_rgb`, `cell_size`), `mouse_mode(s)`, `focus_events`, link
-ids, `Terminal::signal`, non-UTF-8 bytes. Each test the platform cannot
-honour is `#[cfg_attr(windows, ignore = "<the probe row>")]`. The
-`windows-latest` leg runs the whole suite on every pull request and is a
-required check; the `windows` workflow re-runs the probe on demand. The
-[LIMITATIONS.md](LIMITATIONS.md) carries the user-facing list. A change to what
-ConPTY does is a change to this section, not a bug in termlens.
+| Console | Windows Server 2022 | Windows Server 2025 | Windows 11 on ARM |
+| --- | :-: | :-: | :-: |
+| the one that ships with Windows | 7 | 5 | 5 |
+| Microsoft's newer one, 1.25.261218001 | 21 | 21 | 21 |
+
+Windows' own draws the output on a screen of its own and sends its drawing.
+It eats some sequences (DA1, OSC 10/11, XTGETTCAP, DECRQM, mouse and focus
+mode sets, kitty and sixel payloads, HTS/TBC), rewrites others to the same
+effect (SGR reordered, OSC 2 as OSC 0, DEC graphics as UTF-8, a tab as `CUF`,
+link ids of its own) and reorders one: a DEC 2026 bracket closes *before* the
+content it wrapped. On Server 2022 it lets the OSC 11 query and the focus
+mode sets pass, which makes the two more. The newer one sends the output as
+it was written.
+
+The program that sends the twenty-one reads no input. A program that does has
+its mouse modes passed on, and was measured by itself (`what_becomes_of_the_mouse`):
+
+| Does a test learn that the program has the mouse, and do clicks arrive? | own, Server 2022 | own, Server 2025 and Windows 11 | the newer one |
+| --- | :-: | :-: | :-: |
+| a program with crossterm, which asks with a console call | no | yes | yes |
+| one that writes the modes and reads escape sequences | yes | yes | yes |
+
+Both say something for themselves first and do not start the child until
+their questions are answered. And on both a child's exit is not EOF on the
+pipe. Until 0.11 this page counted six sequences with Windows' own console.
+The sixth, `CSI 6 n`, was the console's own question (#978). The mechanics
+are in [DESIGN.md](DESIGN.md) §1.
+
+**The decision.** Windows is a supported platform with either console.
+
+- **With Windows' own**, for what survives its drawing: the grid (text,
+  cells, styles, cursor, wide characters, box drawing, title, links by URL,
+  clipboard, bracketed paste, cursor shape, bell, the alternate screen),
+  resize, typed input, the mouse, `wait_until`, `wait_stable`,
+  `snapshot_after`, `wait_exit` and `bin!`. Not for `wait_frame`,
+  `frame_timings`, `record`, graphics, the responder's outbound claims
+  (`Graphics`, `background_rgb`, `foreground_rgb`, `cell_size`),
+  `focus_events` and link ids. CI holds this on Server 2025. The console of
+  Server 2022 tells neither the alternate screen nor the mouse of a program
+  with crossterm.
+- **With the newer one**, for all of that. termlens knows it by its first
+  words and not by its files, so a later Windows that comes with it is
+  supported in the same way (#978).
+- **With neither** for what Windows itself does not have, such as
+  `Terminal::signal`. [LIMITATIONS.md](LIMITATIONS.md#windows) has the whole
+  list.
+
+Without the newer console nothing is different from before. The crate does
+not contain it and downloads nothing. Somebody who wants it puts it on PATH,
+in CI with the [`conpty` action](../.github/actions/conpty/README.md).
+
+Each test that one of them cannot honour is skipped there, with the reason in
+its attribute (CONTRIBUTING §3). The jobs `windows` and
+`windows-newer-console` run the whole suite on every pull request, and both
+are required. The `windows` workflow runs the probe on demand. A change to
+what a console does is a change to this section, not a bug in termlens.
 
 ## 2. Backend — `vt100` stays, its source inside termlens (#150, #987)
 
@@ -207,11 +241,12 @@ to be short.
 - **The coordinate conventions**: `(row, col)` for cells, `(cols, rows)` for
   geometry, both zero-based. *Checked by* the crate's own suite; there is no
   separate gate, since every accessor test encodes them.
-- **The platform list** of §1: Linux and macOS in full, Windows for what
-  survives ConPTY's re-render, each exclusion named in
-  [LIMITATIONS.md](LIMITATIONS.md). *Checked by* the `test` matrix and the
-  required `windows` leg on every pull request, and `stress.yml` on all
-  three before a release.
+- **The platform list** of §1: Linux and macOS in full, and Windows for what
+  the console there passes on, which is all of it with Microsoft's newer one.
+  Each exclusion is named in [LIMITATIONS.md](LIMITATIONS.md). *Checked by*
+  the `test` matrix and the required jobs `windows` and
+  `windows-newer-console` on every pull request, and by `stress.yml` on all
+  three systems, with each console, before a release.
 - **The builder defaults and `TERMLENS_ARTIFACT_DIR`**: `TerminalBuilder`
   defaults to an `80x24` terminal, a `5 s` wait timeout, `1,000` rows of
   scrollback history and the test process's environment with

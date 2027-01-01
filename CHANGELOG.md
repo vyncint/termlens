@@ -20,7 +20,11 @@ reads that marker.
 ### In short
 
 **New:** a wait returns the screen it accepted, and a failed one names its line
-in your test.
+in your test. On Windows, tests can have complete frames and pictures, with
+Microsoft's newer console and one line in GitHub Actions.
+
+**Look at your snapshots if you** save screens as SVG or JSON on Windows. A
+title that the program never set is gone from them.
 
 **Look at your tests if they** match on `Error`, end a helper function with a
 wait, look for a letter without the mark on it, or pin what `unsupported()`
@@ -247,6 +251,17 @@ error of `spawn`. Before, a test could pass with it.
   `Terminal` whose program still waits for input takes 0.9 ms instead of 4.3,
   in a debug build on a machine with 540 processes. 300 terminals on 12
   threads take 0.7 s instead of 2.1 with this and the faster start. (#1008)
+- With Microsoft's newer console on Windows, `wait_exit` returns a tenth of a
+  second after the program has ended, where it took half a second, and
+  `wait_stable` goes by the same short pauses as on Linux and macOS. Windows'
+  own console still gets the longer times: it draws the output itself, and is
+  later with it. A helper that the program leaves behind is not waited for with
+  the newer one. (#978)
+- **Breaking:** on Windows, `Screen::title()` is empty until the program sets
+  a title, as its documentation says. It began with the path of the program,
+  which Windows' own console gives itself. An SVG or JSON snapshot of a
+  program that sets no title held that path, so accept it once more on
+  Windows. (#978)
 
 ### Added
 
@@ -255,6 +270,22 @@ error of `spawn`. Before, a test could pass with it.
   leaves its user a shell that cuts long lines off. A test finds that with
   `assert!(s.line_wrap())`. A saved screen in JSON has the key `line_wrap` only
   where it is off.
+- **Windows with Microsoft's newer console.** The console that ships with
+  Windows draws a program's output again before a test sees it. Frames,
+  pictures and the program's questions get lost there. Microsoft publishes a
+  newer one that sends the output on as it is, and termlens works with it once
+  its folder is on PATH. `wait_frame`, `record`, `graphics`, `focus_events`,
+  `unsupported` and the answers to the program's questions then work as on
+  Linux and macOS, and on Windows Server 2022 so does the mouse. In GitHub
+  Actions one line does that:
+  `uses: vyncint/termlens/.github/actions/conpty@v0.12.0`.
+  [The action's page](https://github.com/vyncint/termlens/blob/main/.github/actions/conpty/README.md)
+  has a whole workflow and the same for your own PC. CI runs the whole suite
+  of termlens with each of the two. (#978)
+- A wait that runs out on Windows says so if the console itself never sent a
+  byte. The program has then not started, and the empty screen is not its
+  fault. In the first four seconds the advice is to wait longer, and after
+  that to run the test again. (#978)
 - The README begins with a table of what one may want to do and where it is
   described, and `docs/README.md` is an index of all documents. Every long
   page begins with links to its sections. The pages on crates.io and docs.rs,
@@ -305,6 +336,27 @@ error of `spawn`. Before, a test could pass with it.
 
 ### Fixed
 
+- On Windows, a program started with `answer_queries(false)` never showed
+  anything: the console asks the terminal a question of its own before it
+  starts the program, and that went unanswered too. termlens now answers the
+  console's own questions always, and no timeout names them. (#978)
+- An Esc sent while termlens answers a question of the program arrives as the
+  Escape key and nothing else. The answer begins with the same byte and went
+  out right behind it, so a program could read both at once. One with crossterm
+  then got the rest of the answer as typed text. With Microsoft's newer console
+  on Windows, which asks such a question after a resize, the key was lost. The
+  answer now waits until the Esc has been read, 50 ms at the most. (#978)
+- The documentation said that with Windows' own console no test learns that a
+  program has the mouse on. Since Windows Server 2025 a test does, and `click`,
+  `drag` and `scroll` reach the program. `docs/LIMITATIONS.md` says what
+  remains on Windows: Server 2022, the cells that a `drag` crosses, and the
+  set that `mouse_modes` returns. (#978)
+- On Windows Server 2022, with the console that ships with Windows, two things
+  were drawn wrong since 0.11.12. The row below one that the program filled to
+  the right edge stood a column too far to the left. And the highlight of a
+  list could end with its text, and not at the edge of the list. That console
+  erases where the program wrote spaces, and means something else by it than
+  xterm. termlens now takes its erases as it means them. (#978)
 - The sides of a box are unbroken lines in a screen drawn as SVG or HTML. Each
   row was higher than a line character, so every side was a dashed line. An
   SVG row is 16 px high now, and was 18. (#1019)
@@ -326,8 +378,9 @@ error of `spawn`. Before, a test could pass with it.
   written, and termlens had not read yet, counted as drawn after it: at 80x24
   that went wrong in 12 to 20 of 20 runs, and on larger screens in nearly all.
   A resize now takes that output in first. Mostly there is none, and it costs
-  nothing; it waits for a second at most. On Windows, where the console draws
-  the old screen again after a resize, nothing changes. (#989)
+  nothing, or 2 ms with Microsoft's newer console on Windows; it waits for a
+  second at most. With Windows' own console nothing changes, as it draws the
+  old screen again after a resize. (#989)
 - `resize_and_wait` takes an image for the answer to a resize. It timed out
   on a program that draws its new layout as one sixel or kitty image, without
   a character. (#988)
@@ -439,6 +492,14 @@ error of `spawn`. Before, a test could pass with it.
   500 ms for 11.7 s in a debug build. Now it takes the emulator 0.1 s. The
   screen, the history and the number of rows that scrolled off are the same.
   (#997)
+- `CSI n b` repeats nothing after a character that only steers the text, such as
+  U+200D, as in xterm. It repeated the character before that one. (#997)
+- `Screen::unsupported()` lists a title, a link or a copied text of more than
+  64 KiB. termlens keeps the first 64 KiB of such a title and refuses the others,
+  as before. Only the copied text showed that something was missing. (#997)
+- A character set that xterm does not know, such as `ESC ( z`, leaves the one in
+  force, and `Screen::unsupported()` lists it. It put ASCII there, so the lines
+  that a program drew after it came out as letters. (#997)
 - `GraphicsPayload::cells()` has the one side that an application gives a kitty
   image, with 0 for the other: `c=4` alone is `Some((4, 0))`. It was `None`, and
   `c=4,r=0`, which asks kitty for the same, was not. With neither side it is
