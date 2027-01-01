@@ -39,9 +39,12 @@ inputs:
     required: false
     default: crates.io
   cli-version:
-    description: The termlens-cli version to install from crates.io; empty means the latest.
+    description: >-
+      The termlens-cli version to install from crates.io. Defaults to the one
+      this action was released with, so an action pinned to a commit or a tag
+      runs the same program every day. "latest" installs the newest release.
     required: false
-    default: ""
+    default: "0.11.16"
   name:
     description: The name of the uploaded artifact.
     required: false
@@ -62,11 +65,11 @@ runs:
           workspace)
             cargo install --path crates/termlens-cli --locked --root "$root" ;;
           crates.io)
-            if [ -n "$CLI_VERSION" ]; then
-              cargo install termlens-cli --version "$CLI_VERSION" --locked --root "$root"
-            else
-              cargo install termlens-cli --locked --root "$root"
-            fi ;;
+            # Empty meant the newest release until the input had a default.
+            case "$CLI_VERSION" in
+              "" | latest) cargo install termlens-cli --locked --root "$root" ;;
+              *) cargo install termlens-cli --version "$CLI_VERSION" --locked --root "$root" ;;
+            esac ;;
           *)
             echo "::error::cli must be crates.io or workspace, got '$CLI'"; exit 1 ;;
         esac
@@ -114,9 +117,11 @@ runs:
         # pipefail that status ended the step before the summary had a line
         # in it (#597). The output is kept and the status is not. Names are
         # NUL-separated: a file name may hold a newline, and one read line by
-        # line became two entries, neither of them a file (#648).
+        # line became two entries, neither of them a file (#648). Regular
+        # files only: a link of that name put the first line of whatever it
+        # points at into the log (#1010).
         {
-          find . -path ./target -prune -o -name '*.snap.new' -print0 2>/dev/null || true
+          find . -path ./target -prune -o -type f -name '*.snap.new' -print0 2>/dev/null || true
           if [ -d "$dir" ]; then find "$dir" -type f -print0 || true; fi
         } | sort -z > "${work}/files.z"
 

@@ -15,9 +15,13 @@ One page, copy-pasteable. Maintainers only.
 
   No token or secret is stored for publishing.
 - The publish job runs in the **`release` GitHub environment**, which
-  only deploys from `v*` tags — an OIDC publish token can never be
-  minted from a branch. (Optionally set the environment name `release`
-  on the crates.io side too, for the server-side binding.)
+  only deploys from `v*` tags.
+- **Enter the same environment on crates.io**, for each crate: the row under
+  Settings → Trusted Publishing then says `Environment: release`. Without
+  it, crates.io gives a publish token to any job of `release.yml`, on any
+  branch, and the rule about `v*` tags is never asked. A row cannot be
+  edited: add a second one with the environment, then remove the old one. Do
+  it for both crates, or the library goes out and the command does not.
 
 ## The stability candidate, and what may break
 
@@ -88,13 +92,16 @@ gh run watch                                  # ubuntu, macos, windows × 5 shar
 #    = … }` — a path dependency publishes by its version. The `report@vX.Y.Z`
 #    action pin lives in three hand-maintained files, and releases bumped two
 #    of the three twice before the gate that catches it existed (#386);
-#    `check-report-pin.sh` fails whenever one disagrees with this number.
+#    `check-report-pin.sh` fails whenever one disagrees with this number,
+#    and so it does for the version of the command that the action installs,
+#    the default of `cli-version` in its action.yml.
 #    Two more copies of the version have no gate: SKILL.md's "Written
 #    against **termlens X.Y.Z**" line, and the bug report form's version
 #    placeholder, which still said 0.5.0 through eleven later releases,
 #    0.6.0 to 0.11.1, until #432 caught it.
 $EDITOR Cargo.toml crates/termlens-cli/Cargo.toml
 $EDITOR README.md .github/actions/report/README.md skills/termlens/SKILL.md
+$EDITOR .github/actions/report/action.yml     # default: "X.Y.Z" under cli-version
 $EDITOR .github/ISSUE_TEMPLATE/bug_report.yml # placeholder: "X.Y.Z (or git SHA)"
 cargo check --workspace                       # refreshes Cargo.lock
 
@@ -172,7 +179,10 @@ Pushing the tag runs `release.yml`, which:
    there, and the tagged commit passed it on its way to `main`,
 3. `cargo publish -p termlens` then `cargo publish -p termlens-cli`, both
    via Trusted Publishing (OIDC); each crate needs its own publisher
-   link, and the step says so if one is missing,
+   link, and the step says so if one is missing. This job compiles nothing:
+   the `package` job of the CI run before it has built both crates from
+   their packages, without a token, so a build script of a dependency never
+   runs beside one,
 4. creates the GitHub Release with notes extracted from the CHANGELOG
    section for that version (`.github/scripts/extract-changelog.sh`), as a
    pre-release when the version is one (`v1.0.0-rc.N`), and

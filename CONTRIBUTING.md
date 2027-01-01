@@ -61,8 +61,9 @@ cargo build -p termlens-cli                              # then the CLI's docume
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 .github/scripts/check-candidate-statement.sh              # README, CHANGELOG and STABILITY state the candidate in the same words
-.github/scripts/check-report-pin.sh                       # the three report@v refs agree with the workspace version
+.github/scripts/check-report-pin.sh                       # the three report@v refs and the version the action installs agree with the workspace version
 .github/scripts/check-package-contents.sh                 # neither published crate ships its tests/, which cannot pass outside the workspace, and both ship LICENSE-MIT and LICENSE-APACHE
+cargo package -p termlens -p termlens-cli --locked --allow-dirty   # both crates build from what crates.io gets, the command against the library beside it
 .github/scripts/check-unsafe-blocks.sh                    # SECURITY.md's audited unsafe block count matches the codebase, and there is no other unsafe code
 .github/scripts/check-skill-snippets.sh                   # every Rust block in SKILL.md and README.md still compiles
 .github/scripts/check-quick-start.sh                      # the README's Quick start, followed from an empty folder: red, accepted, green, red again
@@ -303,9 +304,10 @@ allowlist is a list on purpose, so that widening it is a visible decision.
   unless the maintainer sets another subject at merge — so keep both in
   Conventional Commit form. Branches are deleted on merge.
 - Required checks: `required-green`, which needs every CI job — `fmt`,
-  `clippy`, `test` (Ubuntu + macOS), `features`, `windows-check`,
-  `illumos-check`, `windows`, `msrv`, `semver`, `docs`, `deny`, `zizmor`,
-  `gates-listed` and `skill` — plus `commit-policy` (DCO + attribution). All must pass before merge; direct pushes to `main` are blocked by a ruleset.
+  `clippy`, `test` (Ubuntu + macOS), `features`, `features-regex-serde`,
+  `features-default`, `package`, `windows-check`, `illumos-check`,
+  `windows`, `msrv`, `semver`, `docs`, `deny`, `zizmor`, `gates-listed` and
+  `skill` — plus `commit-policy` (DCO + attribution). All must pass before merge; direct pushes to `main` are blocked by a ruleset.
 - **Every change lands with a test, and the test must be able to fail.** If
   you add a guard, break it once and watch it go red before you commit.
 - **Say what you did not do.** A PR that lists what it left out and why is

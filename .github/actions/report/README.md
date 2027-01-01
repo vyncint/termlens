@@ -185,5 +185,7 @@ runner. Inputs:
 - `name`: the artifact's, default `termlens-report`. Give each matrix leg
   its own, as above. upload-artifact refuses a second artifact of one name
   in a run, so with the default only one failing leg's screens are kept.
-- `cli-version`: a `termlens-cli` version; empty means the latest.
+- `cli-version`: the version of `termlens-cli` to install. It defaults to the
+  one the action was released with, so an action that you pin runs the same
+  program every day. `latest` installs the newest release.
 - `cli: workspace`, for the termlens repository itself.
