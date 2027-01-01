@@ -4,7 +4,7 @@ name: xterm search
 #
 # The `xterm` job in ci.yml compares random streams of fixed seeds, so that the
 # same commit always gets the same answer. This one takes seeds that no run has
-# had, for half an hour, once a week and on demand.
+# had, once a week and on demand.
 #
 # It is not required and never blocks a merge: what it finds was there before
 # the last pull request. tools/xterm-compare/README.md says how to read a
@@ -14,6 +14,15 @@ on:
   schedule:
     - cron: "41 5 * * 3" # Wednesdays, 05:41 UTC
   workflow_dispatch:
+    inputs:
+      minutes:
+        description: How many minutes to look, 150 at most
+        type: number
+        default: 30
+      seed:
+        description: The first seed. Without one it is a seed that no run has had
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -26,7 +35,7 @@ jobs:
     name: xterm search
     # The image that ci.yml names, for the same xterm.
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,5 +46,9 @@ jobs:
       - name: Install xterm
         run: tools/xterm-compare/install-xterm.sh
       # Each run begins ten thousand seeds after the last one, and gets through
-      # some twenty. All that it finds, since each costs half an hour.
-      - run: tools/xterm-compare/run.sh --seed "${GITHUB_RUN_NUMBER}0000" --minutes 30 --at-most 1000
+      # some twenty in half an hour. It lists all that it finds and not only the
+      # first ones, since a run costs so much time.
+      - env:
+          MINUTES: ${{ inputs.minutes || '30' }}
+          SEED: ${{ inputs.seed }}
+        run: tools/xterm-compare/run.sh --seed "${SEED:-${GITHUB_RUN_NUMBER}0000}" --minutes "$MINUTES" --at-most 1000

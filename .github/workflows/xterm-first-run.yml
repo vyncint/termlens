@@ -33,17 +33,32 @@ jobs:
         shell: bash
         env:
           PART: ${{ matrix.part }}
-          MINUTES: 30
           WHAT: ${{ github.job }}
         run: |
           case "$WHAT" in
             look)
               time tools/xterm-compare-selftest/run.sh
               time tools/xterm-compare/run.sh --at-most 400 ;;
-            search) time tools/xterm-compare/run.sh --seed "${PART}000" --minutes "$MINUTES" --at-most 1000 ;;
-            mistakes) time python3 -I tools/xterm-compare/mistakes.py run "$PART" 3 ;;
+            explained) time tools/xterm-compare/run.sh --at-most 400 --show-known ;;
+            starts)
+              for i in $(seq 40); do
+                tools/xterm-compare/run.sh --known-only > out.log 2>&1 || { echo "run $i ended with $?"; cat out.log; }
+              done
+              pgrep -a Xvfb || echo "no server is left" ;;
+            search) time tools/xterm-compare/run.sh --seed "${PART}000" --minutes 20 --at-most 1000 ;;
+            mistakes) time python3 -I tools/xterm-compare/mistakes.py run "$PART" 5 ;;
             systems) cargo test --locked -p xterm-compare ;;
           esac
+  explained:
+    name: what the list explains
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps: *steps
+  starts:
+    name: forty starts in a row
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps: *steps
   search:
     name: search ${{ matrix.part }}
     runs-on: ubuntu-26.04
@@ -51,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [20]
+        part: [30, 31, 32]
     steps: *steps
   mistakes:
     name: mistakes ${{ matrix.part }}
@@ -60,7 +75,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [0, 1, 2]
+        part: [0, 1, 2, 3, 4]
     steps: *steps
   systems:
     name: tests of the tool on ${{ matrix.part }}

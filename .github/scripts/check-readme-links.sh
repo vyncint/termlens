@@ -25,8 +25,9 @@
 #   `../CONTRIBUTING.md` from `/vyncint/termlens/pull/351` is a 404 in every
 #   pull request that uses the template (#369). So it gets the absolute-only
 #   rule too, for a different URL than the README's.
-# * The READMEs of the actions and of `docs/` are read on GitHub alone, in
-#   their own directory, and may use relative links like any other file.
+# * The READMEs of the actions, of `docs/` and of a tool are read on GitHub
+#   alone, in their own directory, and may use relative links like any other
+#   file.
 #
 # So each file gets the rule that generalises -- an in-repo target names a path
 # that is really here -- and only the packaged ones and the template get the
@@ -117,7 +118,7 @@ for file in "${files[@]}"; do
   absolute_only=no
   crate=
   case "${dir#"$root"}/${file##*/}" in
-    */.github/actions/*/README.md | */docs/README.md) ;;
+    */.github/actions/*/README.md | */docs/README.md | */tools/xterm-compare/README.md) ;;
     */crates/*/README.md)
       absolute_only=yes
       crate="crates/${dir##*/crates/}/" ;;

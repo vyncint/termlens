@@ -5,6 +5,7 @@
 #   a difference that the list does not have        exit 1, with its stream
 #   an entry of the list that is no longer true     exit 1, with its name
 #   no xterm, or one that ends at once              exit 2: nothing was compared
+#   an X server that does not start                 the same
 #   a package mirror that is down                   three tries, and a message
 #                                                   that says so
 #
@@ -66,12 +67,18 @@ expect "an entry of the list that is not true" 1 \
 
 mkdir "$scratch/stubs" "$scratch/few"
 ln -s "$(command -v dirname)" "$scratch/few/dirname"
-expect "no xterm" 2 "not installed: xterm Xvfb xvfb-run xauth" \
+expect "no xterm" 2 "not installed: xterm Xvfb xauth" \
   env PATH="$scratch/few" "$BASH" "$run"
 
 stub xterm 'echo "no display" >&2; [ "$1" = -version ]'
 expect "an xterm that ends at once" 2 "This says nothing about termlens" \
   with_stubs "$run" --known-only
+rm "$scratch/stubs/xterm"
+
+stub Xvfb 'echo "no room for a screen" >&2; exit 1'
+expect "an X server that does not start" 2 "no room for a screen" \
+  with_stubs "$run" --known-only
+rm "$scratch/stubs/Xvfb"
 
 # What the installer calls, without a system that changes.
 stub sudo 'exec "$@"'
@@ -100,6 +107,6 @@ expect "a mirror that is down" 1 "3 downloads, 0 installations" installed 3
 expect "…is not taken for a difference" 1 "this says nothing about termlens" installed 3
 
 if [ "$status" -eq 0 ]; then
-  echo "xterm-compare selftest: a difference, a stale entry and a missing xterm are all seen"
+  echo "xterm-compare selftest: a difference, a stale entry, and a missing xterm or X server are all seen"
 fi
 exit "$status"

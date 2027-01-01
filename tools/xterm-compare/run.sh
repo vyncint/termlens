@@ -13,7 +13,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 missing=()
-for tool in xterm Xvfb xvfb-run xauth; do
+for tool in xterm Xvfb xauth; do
   command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
 done
 if [ "${#missing[@]}" -gt 0 ]; then
@@ -26,5 +26,38 @@ xterm -version
 
 # Optimised, which takes longer to build and saves more than that.
 cargo build --locked --quiet --release -p xterm-compare || exit 2
-exec xvfb-run -a -s '-screen 0 1280x1024x24 -nolisten tcp' \
-  cargo run --locked --quiet --release -p xterm-compare -- "$@"
+
+# `xvfb-run` starts such a server too. But it ended with 5 when it could not
+# remove its folder, whatever the comparison had said, and left the server
+# running. That was one run in six.
+scratch="$(mktemp -d)"
+server=
+clean_up() {
+  if [ -n "$server" ]; then
+    kill "$server" 2>/dev/null || true
+    wait "$server" 2>/dev/null || true
+  fi
+  rm -rf "$scratch"
+}
+trap clean_up EXIT
+
+# It lets in whoever knows the cookie, and so nobody else on this machine. It
+# looks for a free display by itself, and names it once it is ready.
+cookie="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+touch "$scratch/server" "$scratch/client"
+xauth -q -f "$scratch/server" add :0 . "$cookie"
+mkfifo "$scratch/display"
+Xvfb -displayfd 3 -auth "$scratch/server" -screen 0 1280x1024x24 -nolisten tcp \
+  3> "$scratch/display" 2> "$scratch/log" &
+server=$!
+if ! read -r -t 60 display < "$scratch/display"; then
+  echo "the X server for xterm did not start, so nothing was compared. This says nothing about termlens." >&2
+  sed 's/^/  /' "$scratch/log" >&2
+  exit 2
+fi
+xauth -q -f "$scratch/client" add ":$display" . "$cookie"
+
+status=0
+DISPLAY=":$display" XAUTHORITY="$scratch/client" \
+  cargo run --locked --quiet --release -p xterm-compare -- "$@" || status=$?
+exit "$status"

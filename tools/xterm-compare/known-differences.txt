@@ -47,7 +47,7 @@ needs: <wide>
 with: <letter> <wide> <move> <edit> <switch>
 shows: row * goes on in the next row in xterm, and ends there in termlens |
   the history has other row ends: *
-why: The backend notes a wrap only where the last column held something, and a
+why: termlens notes a wrap only where the last column held something, and a
   wide character that does not fit leaves it empty (issue 994).
 
 [a-pending-wrap-that-outlives-its-character]
@@ -70,8 +70,8 @@ needs: \033[4h|\033[*@ <letter>|<wide>
 with: <letter> <wide> <move> <edit> <switch>
 shows: row * goes on in the next row in xterm, and ends there in termlens |
   the history has other row ends: *
-why: The backend forgets that a row wrapped when a character or a blank is
-  put into it, and xterm does not (issue 994).
+why: termlens forgets that a row wrapped when a character or a blank is put
+  into it, and xterm does not (issue 994).
 
 [a-row-scrolled-in-by-a-wrap]
 size: 20x6
@@ -80,8 +80,8 @@ parts: look
 needs: \033[*m <letter>|<wide> <letter>|<wide>|\033[*b
 with: <letter> <wide> <move> \033[4h \033[*b
 shows: * is *=* in xterm, plain in termlens
-why: The backend fills a row that a character's wrap scrolls in with the
-  default colours, and xterm with the ones in force.
+why: termlens fills a row that a character's wrap scrolls in with the default
+  colours, and xterm with the ones in force.
 
 [a-row-scrolled-in-by-a-wide-character]
 size: 20x6
@@ -109,7 +109,7 @@ parts: look
 needs: \033[*m \033[?*1049h
 shows: * is *=* in xterm, plain in termlens
 why: xterm clears the alternate screen for the switch to it in the colours in
-  force, as any erase, and the backend leaves it in the default ones.
+  force, as any erase, and termlens leaves it in the default ones.
 
 [a-repeat-overwrites-in-insert-mode]
 size: 20x6
@@ -126,8 +126,8 @@ stream: \033[4h\033[1;2r\033[6;20Hab
 parts: text look
 needs: \033[4h \033[*;*r <letter>|<wide> <letter>|<wide>
 with: <letter> <wide> <move> \033[*m
-why: A wrap below the margins stays in the last row of the screen, and the
-  backend then overwrites that row, where xterm inserts.
+why: A wrap below the margins stays in the last row of the screen, and termlens
+  then overwrites that row, where xterm inserts.
 
 [a-back-tab-ends-a-pending-wrap]
 size: 11x5
@@ -135,7 +135,7 @@ stream: abcdefghijk\033[Zl
 parts: text look cursor wrap history
 needs: \033[*Z <letter>|<wide> <letter>|<wide>
 with: <letter> <wide> <move> <edit> \033[*m
-why: The backend has no pending wrap anywhere but after the last column, so a
+why: termlens has no pending wrap anywhere but after the last column, so a
   back-tab ends it, where xterm keeps it at the stop.
 
 [a-control-inside-a-sequence-at-a-pending-wrap]
@@ -144,8 +144,8 @@ stream: abcdefghijk\033[\010m
 parts: text look cursor wrap history
 needs: \033*\010*|\033*\n*|\033*\013*|\033*\014* <letter>|<wide>
 with: <letter> <wide> <move> <edit> <switch> \033[*m
-why: The backend carries a backspace or a line feed inside a sequence out by
-  itself, and counts from the column past the last one.
+why: termlens counts from the column past the last one for a backspace or a
+  line feed inside a sequence, and xterm from the last one.
 
 [a-pending-wrap-in-a-soft-reset]
 size: 11x5
@@ -154,7 +154,7 @@ parts: text cursor wrap history
 needs: \033[!p \0338|\033[u|<switch> <letter>|<wide>
 with: <letter> <wide> <move> <edit> <switch>
 why: A soft reset saves the cursor in the corner together with its pending
-  wrap, which the backend can only keep at the end of a row.
+  wrap, which termlens can only keep at the end of a row.
 
 [a-list-with-origin-mode-and-a-switch]
 size: 20x6
@@ -243,8 +243,8 @@ needs: \033[1*K|\033[?1*K|\033[2*K|\033[?2*K|\033[1*J|\033[?1*J
 with: <letter> <wide> <move> <edit> <switch>
 shows: row * goes on in the next row in xterm, and ends there in termlens |
   the history has other row ends: *
-why: xterm leaves the note of a wrap on a row that is erased whole, and the
-  backend takes it away, which reads better.
+why: xterm leaves the note of a wrap on a row that is erased whole, and
+  termlens takes it away, which reads better.
 
 [a-character-erase-keeps-a-wrap]
 size: 8x3

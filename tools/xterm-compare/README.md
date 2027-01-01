@@ -5,7 +5,7 @@ against a real one. It writes the same output to
 [xterm](https://invisible-island.net/xterm/) and to termlens, asks both what is
 on the screen, and compares the answers.
 
-The job `xterm` in [`ci.yml`](https://github.com/vyncint/termlens/blob/main/.github/workflows/ci.yml) runs it on every
+The job `xterm` in [`ci.yml`](../../.github/workflows/ci.yml) runs it for every
 pull request.
 
 ## Run it
@@ -15,8 +15,8 @@ sudo apt-get install xterm xvfb xauth    # once, on Debian and Ubuntu
 tools/xterm-compare/run.sh
 ```
 
-No window opens. xterm gets an X server of its own that draws to no screen.
-It takes about three minutes on four processors.
+No window opens, since xterm gets an X server of its own that draws to no
+screen. The run takes about three minutes on four processors.
 
 | To | Options of `run.sh` |
 | --- | --- |
@@ -31,26 +31,44 @@ Without an xterm, termlens's half still works:
 cargo run -p xterm-compare -- --termlens-only --stream 'ab\033[2;3Hc'
 ```
 
-It ends with 0 when nothing differs but what the list has, with 1 when
-something else does or an entry of the list is no longer true, and with 2 when
-it could not compare.
+| Exit code | What it says |
+| --- | --- |
+| 0 | Nothing differs but what the list has. |
+| 1 | Something else differs, or an entry of the list is no longer true. |
+| 2 | Nothing could be compared. That says nothing about termlens. |
 
 ## Read a failure
 
-EXAMPLE
+This one came up when "erase to the cursor" left the cell under the cursor as
+it was:
 
-The stream is as short as it gets: without any one piece of it, the two screens
-are the same. The line with `run.sh` shows it again.
+```text
+A NEW DIFFERENCE, from the table of sequences
+  text: row 1 reads "" in xterm, "7" in termlens
+  the shortest stream that shows it, on 11x5 cells:
+    printf '7\033[H\033[1J'
+  to see it again:
+    tools/xterm-compare/run.sh --size 11x5 --stream '7\033[H\033[1J'
+  xterm: 11x5, cursor at row 1, column 1
+    |           |
+    and 4 blank below
+  termlens: 11x5, cursor at row 1, column 1
+    |7          |
+    and 4 blank below
+```
 
-One of the two is wrong then, and it is not always termlens. These say who:
+The stream is as short as it gets: without any one piece of it, both screens
+are the same. Here it writes a `7`, goes back to the corner, and erases.
+
+One of the two is wrong, and it is not always termlens. These say who:
 
 - the manuals of the terminals that xterm imitates, at
   [vt100.net](https://vt100.net/docs/vt510-rm/);
 - xterm's [list of its sequences](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html),
-  and its source, where `charproc.c` carries out a sequence and `screen.c`,
+  and its source. There `charproc.c` carries out a sequence, and `screen.c`,
   `util.c` and `cursor.c` do the work;
-- [`docs/LIMITATIONS.md`](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md), which has what termlens
-  does differently and knows about.
+- [LIMITATIONS](../../docs/LIMITATIONS.md), which has what termlens does
+  differently and knows about.
 
 If termlens is wrong, repair it, and write a test for it in `crates/termlens`.
 If xterm is wrong, or if the difference is meant, add it to the list.
@@ -58,8 +76,8 @@ If xterm is wrong, or if the difference is meant, add it to the list.
 There are three other messages:
 
 - **An entry "is no longer true".** Your change made both terminals show the
-  same where they did not before. Take the entry out of the list, and its
-  sentence out of `docs/LIMITATIONS.md`.
+  same where they did not before. Take the entry out of the list. If
+  LIMITATIONS has a sentence about it, take that out as well.
 - **"no comparison".** xterm did not start or did not answer. That says nothing
   about termlens. Run the job again.
 - **`UNSTEADY`.** The two differed, and with a new xterm they did not. So what
@@ -68,12 +86,19 @@ There are three other messages:
 
 ## Add a known difference
 
-[`known-differences.txt`](https://github.com/vyncint/termlens/blob/main/tools/xterm-compare/known-differences.txt) has all of them, each with its
-reason, and begins with the format. An entry names the pieces that bring the
-difference about, because one difference comes up in many streams:
+[`known-differences.txt`](known-differences.txt) has all of them, and begins
+with the format. An entry names the pieces that bring the difference about,
+because one difference comes up in many streams:
 
 ```text
-[a-set-in-g2]
+[two-mouse-modes]
+size: 20x6
+stream: \033[?1000h\033[?1002h
+parts: mode
+needs: \033[?9h|\033[?100*h \033[?9h|\033[?100*h
+shows: mode * is off in xterm, on in termlens
+why: termlens reports each mouse mode that was set and not reset, and xterm
+  only the last one (docs/DESIGN.md says why).
 ```
 
 Be strict. An entry with too few `needs` hides faults that have nothing to do
@@ -82,14 +107,14 @@ run `--known-only`, and the stream from the failure.
 
 ## What is compared
 
-- each cell: its character, its two colours, and whether it is bold, dim,
-  italic, underlined, blinking, reversed, hidden or struck through;
-- each row: its whole text, marks included, and whether it goes on in the next;
-- the rows that have scrolled off the top of the main screen;
-- the cursor: its place, its shape, and the answer to `CSI 6 n`;
-- the modes that both terminals answer for, such as the alternate screen,
-  origin mode, insert mode, bracketed paste and the mouse modes;
-- the title of the window.
+- Each cell: its character, its two colours, and whether it is bold, dim,
+  italic, underlined, blinking, reversed, hidden or struck through.
+- Each row: its whole text, marks included, and whether it goes on in the next.
+- The rows that have scrolled off the top of the main screen.
+- The cursor: its place, its shape, and the answer to `CSI 6 n`.
+- The modes that both terminals answer for, such as the alternate screen,
+  origin mode, insert mode, bracketed paste and the mouse modes.
+- The title of the window.
 
 ## What is not compared
 
@@ -115,23 +140,25 @@ A green run says nothing about these:
 A small program runs inside each terminal. It writes the output, then the
 questions, and sends the answers back. xterm answers for each cell
 (`DECRQCRA`, `XTREPORTSGR`) and prints its rows and its history. termlens is
-read through its library. For each stream there is a new termlens, and an xterm
-that is reset.
+read through its library. Each stream gets a new termlens, and an xterm that is
+reset.
 
-There are three kinds of streams:
+There are four kinds of streams:
 
-1. the one of each entry of the list, which must still differ;
-2. the output in the string literals of this repository's Rust files, and its
-   saved screens;
-3. random ones, of fixed seeds. Their sequences are in
-   [`generate.rs`](https://github.com/vyncint/termlens/blob/main/tools/xterm-compare/src/generate.rs), and the numbers in front say how often each
-   comes up. Small screens make the edges come up often.
+1. The one of each entry of the list, which must still differ.
+2. The tables in [`table.rs`](src/table.rs): each sequence from each kind of
+   place, each attribute and colour, and each state through each reset.
+3. The output in the string literals of this repository's Rust files, and its
+   saved screens.
+4. Random ones, of fixed seeds. Their sequences are in
+   [`generate.rs`](src/generate.rs), and the numbers in front of them say how
+   often each comes up. Small screens make the edges come up often.
 
-A stream that differs is made shorter as long as it still differs. What the list
-knows is then taken out of it, and the rest is compared again. So a known
+A stream that differs is made shorter for as long as it still differs. What the
+list knows is then taken out of it, and the rest is compared again. So a known
 difference does not hide a new one.
 
-xterm runs with the settings that [`xterm.rs`](https://github.com/vyncint/termlens/blob/main/tools/xterm-compare/src/xterm.rs) lists, each with
+xterm runs with the settings that [`xterm.rs`](src/xterm.rs) lists, each with
 its reason. It is also made to finish each scroll before the next piece of
-output comes. By default it puts scrolls off, and what it shows then depends on
-how fast the output arrives.
+output comes. By default it puts scrolls off, and what it shows would then
+depend on how fast the output arrives.

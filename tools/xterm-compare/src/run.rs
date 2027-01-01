@@ -360,8 +360,8 @@ fn command(options: &Options) -> io::Result<bool> {
             }
             if report.new.len() >= options.at_most {
                 println!(
-                    "\nThat makes {} new differences, and the rest is not looked at. Most of them \
-                     may have one cause.",
+                    "\nStopped here: new differences so far: {}. The rest is not looked at, and \
+                     most of it may have one cause.",
                     report.new.len()
                 );
                 break;
@@ -626,8 +626,9 @@ impl<'a> Report<'a> {
         let known: u64 = self.causes.iter().sum();
         let new: u64 = self.new.values().sum();
         format!(
-            "{} s: {} streams show the same in both. {known} times a known difference. {new} \
-             streams differ in {} new ways. {} streams hold something termlens does not carry out.",
+            "{} s: the same {} times, a known difference {known} times, a new one {new} times ({} \
+             of them). Left out, since termlens names something in it that it does not carry out: \
+             {}.",
             self.began.elapsed().as_secs(),
             self.same,
             self.new.len(),
@@ -638,7 +639,9 @@ impl<'a> Report<'a> {
     /// Whether all is as the list says.
     fn end(self) -> io::Result<bool> {
         println!("\n{}", self.so_far());
-        for (entry, count) in self.known.iter().zip(&self.causes) {
+        // The stream of each entry was compared as well, and is not counted.
+        let came_up = self.known.iter().zip(&self.causes).filter(|(_, n)| **n > 0);
+        for (entry, count) in came_up {
             println!("  {count:6}  [{}]", entry.name);
         }
         let mut new: Vec<_> = self.new.iter().collect();
@@ -652,7 +655,11 @@ impl<'a> Report<'a> {
                 self.failed
             )));
         }
-        Ok(new.is_empty() && self.gone == 0 && self.unsteady == 0)
+        let good = new.is_empty() && self.gone == 0 && self.unsteady == 0;
+        if !good {
+            println!("\nHow to read this, and what to do: tools/xterm-compare/README.md");
+        }
+        Ok(good)
     }
 }
 

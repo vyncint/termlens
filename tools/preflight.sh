@@ -106,7 +106,7 @@ skip_reason() {
       }
       ;;
     "tools/xterm-compare/run.sh" | "tools/xterm-compare-selftest/run.sh")
-      for tool in xterm Xvfb xvfb-run xauth; do
+      for tool in xterm Xvfb xauth; do
         have "$tool" || {
           echo "$tool is not installed (apt-get install xterm xvfb xauth)"
           return 0
