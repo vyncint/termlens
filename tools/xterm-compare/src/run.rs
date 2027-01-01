@@ -216,8 +216,15 @@ enum Job {
 enum Outcome {
     StillThere,
     Gone(usize),
-    Examined { from: String, verdict: Verdict },
-    Failed { from: String, says: String },
+    Examined {
+        from: String,
+        verdict: Verdict,
+        took: Duration,
+    },
+    Failed {
+        from: String,
+        says: String,
+    },
 }
 
 fn command(options: &Options) -> io::Result<bool> {
@@ -338,8 +345,13 @@ fn work(real: &mut Real, known: &[Known], generator: &Generator, job: Job) -> Ou
             (format!("--seed {seed} --number {number}"), stream, size)
         }
     };
+    let began = Instant::now();
     match twice(real, |real| examine(real, known, &stream, size)) {
-        Ok(verdict) => Outcome::Examined { from, verdict },
+        Ok(verdict) => Outcome::Examined {
+            from,
+            verdict,
+            took: began.elapsed(),
+        },
         Err(e) => Outcome::Failed {
             from: format!("{from}, {size}: '{}'", stream.quoted()),
             says: e.to_string(),
@@ -490,43 +502,56 @@ impl<'a> Report<'a> {
                 self.failed += 1;
                 self.error(&format!("no comparison for {from}: {says}"));
             }
-            Outcome::Examined { from, verdict } => match verdict {
-                Verdict::Same => self.same += 1,
-                Verdict::LeftOut => self.left_out += 1,
-                Verdict::Known(causes) => {
-                    for cause in causes {
-                        self.causes[cause] += 1;
-                    }
+            Outcome::Examined {
+                from,
+                verdict,
+                took,
+            } => {
+                if took > Duration::from_secs(10) {
+                    println!("{} s for {from}", took.as_secs());
                 }
-                Verdict::New(found) => {
-                    let seen = self
-                        .new
-                        .entry((found.stream.clone(), found.size))
-                        .or_default();
-                    *seen += 1;
-                    if *seen == 1 {
-                        print!("{}", new_difference(&found, &from));
-                        self.error(&format!(
-                            "termlens and xterm differ for '{}' on {} cells: {}",
-                            found.stream.quoted(),
-                            found.size,
-                            found.differences[0].says
-                        ));
-                    }
-                }
-                Verdict::Unsteady(stream, size) => {
-                    self.unsteady += 1;
-                    println!(
-                        "\nUNSTEADY, from {from}: '{}' on {size} cells differed once, and not in \
-                         a new xterm",
-                        stream.quoted()
-                    );
-                }
-            },
+                self.examined(&from, verdict);
+            }
         }
         if self.spoke.elapsed() > Duration::from_secs(30) {
             self.spoke = Instant::now();
             println!("{}", self.so_far());
+        }
+    }
+
+    fn examined(&mut self, from: &str, verdict: Verdict) {
+        match verdict {
+            Verdict::Same => self.same += 1,
+            Verdict::LeftOut => self.left_out += 1,
+            Verdict::Known(causes) => {
+                for cause in causes {
+                    self.causes[cause] += 1;
+                }
+            }
+            Verdict::New(found) => {
+                let seen = self
+                    .new
+                    .entry((found.stream.clone(), found.size))
+                    .or_default();
+                *seen += 1;
+                if *seen == 1 {
+                    print!("{}", new_difference(&found, from));
+                    self.error(&format!(
+                        "termlens and xterm differ for '{}' on {} cells: {}",
+                        found.stream.quoted(),
+                        found.size,
+                        found.differences[0].says
+                    ));
+                }
+            }
+            Verdict::Unsteady(stream, size) => {
+                self.unsteady += 1;
+                println!(
+                    "\nUNSTEADY, from {from}: '{}' on {size} cells differed once, and not in \
+                         a new xterm",
+                    stream.quoted()
+                );
+            }
         }
     }
 
