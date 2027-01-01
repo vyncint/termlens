@@ -73,8 +73,7 @@ fresh random token for each run.
 - A `resize` that arrives while the alternate screen is up **and** a read
   has left an escape sequence open is applied to the main screen behind it
   as vt100 applies it, and settled when the main screen is back: a taller
-  screen there gains blank rows above the text, a row the resize pushed is
-  read at the width the screen has by then, and a row it pulled back and
+  screen there gains blank rows above the text, and a row it pulled back and
   pushed again keeps the text it was first copied with (#678, #684). A
   `RIS` before then leaves a row it pulled back in the history. A cursor
   the main screen saved at a pending wrap keeps its row through such a
@@ -198,9 +197,9 @@ fresh random token for each run.
   drawn past the right margin on the bottom margin scrolls a row in too,
   and there the backend leaves the rest of the row past the character in
   the default background, where xterm fills it; so does a line feed
-  written inside an escape sequence, which both parsers are still
-  reading. Telling the wrap that scrolls would mean reading the cursor
-  after every character drawn while a colour is in force.
+  written inside an escape sequence, which the parser is still reading.
+  Telling the wrap that scrolls would mean reading the cursor after every
+  character drawn while a colour is in force.
 - **A wide character's stranded half keeps the attributes in force.** A
   character drawn on a wide character's second half erases the whole
   character in the colours in force, as xterm does; only the first
@@ -240,6 +239,19 @@ fresh random token for each run.
   synchronized updates, and only the last 8 completed frames are retained;
   everything else waits with `wait_until`, under the three rules in
   [DESIGN.md](DESIGN.md) §2.
+- **A wait for a screen at rest does not know that an answer is still to
+  come.** `wait_idle`, `wait_stable`, `snapshot_after` and
+  `assert_screen_snapshot!` count their quiet time from the last output or
+  the last input (#988). An application that takes longer than that to
+  *begin* its answer to a key gives the screen from before it. Name what the
+  key changes, in the predicate of `snapshot_after` or in the macro's
+  `after =`.
+- **A picture in the old layout can come after a resize**, from two kinds of
+  application: one that draws on its own, and does so once more before it
+  learns of the new size, and one that writes more than termlens can take in.
+  A resize first puts on the grid what the application has written, and waits
+  a second for that at most (#989). With these, wait for something that only
+  the new layout shows.
 - **`wait_stable` judges by what the application leaves on display**, and
   so do `snapshot_after` and `assert_screen_snapshot!`. While one waits, the
   reader compares the picture with the one the wait last looked at whenever
@@ -295,13 +307,11 @@ fresh random token for each run.
   behind the returned picture can be, the repaints that may not settle,
   and the 20 ms between whole-picture comparisons at 300x300 — are
   reader speed, not rules, and a project need not run its tests with
-  `--release` to lift them. Cargo can optimize single dependencies: in
+  `--release` to lift them. Cargo can optimize a single dependency: in
   the `Cargo.toml` of the workspace root,
 
   ```toml
   [profile.dev.package.termlens]
-  opt-level = 3
-  [profile.dev.package.vt100]
   opt-level = 3
   ```
 
@@ -329,7 +339,8 @@ fresh random token for each run.
   text-area size, is answered, and the pixel sizes `14 t` and `16 t` are
   once a cell size is declared) — because a guessed reply is worse than
   none. An application blocked on one is **named in the next timeout** rather
-  than left to hang unexplained.
+  than left to hang unexplained. So is one blocked on a question that termlens
+  does not know, as the last thing the application wrote.
 
 ## Graphics and hyperlinks
 
@@ -654,22 +665,29 @@ fresh random token for each run.
   its own that shows the `/proc` of the system outside: the drop finds it
   only if its number happens to be in use outside too. Mount a `/proc` for
   the container, or end such a job before the drop.
-- Exotic grapheme clusters render as the vt100 crate renders them; the
-  unicode-torture fixture pins the current behaviour.
-- **Needle matching is NFC, then substring, not grapheme matching.**
-  `contains`, `find` and `mask_matching` fold both sides to NFC, as the
-  `regex` methods fold the row and the pattern's literal runs (#847),
-  which joins a base and a mark only where Unicode has a precomposed character
-  (`e` + U+0301 is `é`, so `contains("e")` misses it). Any other mark —
-  U+0353, Thai and Devanagari vowel signs — stays a character of its
-  own, so `contains("q")` is true on a screen showing only `q` with
-  U+0353 under it, and a mask covers that cell. A multi-row needle has to
-  include such a mark wherever its row ends in one, so `"q\nq"` is not
-  found over two of those rows (#726). A pattern that keeps a base and a
-  mark apart, under a quantifier (`e\u{301}?`) or in a class, cannot
-  match the one character NFC joins them into. Making the match
-  grapheme-shaped would change which needles match, so it is left for a
-  0.12 candidate.
+- Exotic grapheme clusters render as the emulator renders them, whose source
+  is that of the crate `vt100`; the unicode-torture fixture pins the current
+  behaviour.
+- **How wide a character is depends on the `unicode-width` in your lock
+  file**, and termlens takes any 0.2. `ratatui` 0.29 allows 0.2.0 only, where
+  1,487 characters have another width than in 0.2.3: the trigrams ☰ to ☷
+  (U+2630 to U+2637), for example, take one column there and two since 0.2.2.
+  The program and termlens then use the same version and agree. A saved
+  screen with such a character can change when the version does (#987).
+- **A needle matches whole cells, which is not always what a reader calls
+  one character.** `contains`, `find`, `locate` and `mask_matching` find no
+  `e` in `é`, and no consonant under a Thai vowel sign (#983). But a cell
+  holds one character that has a width and the marks behind it, and a flag
+  or a family emoji takes several cells, so its parts are found: the first
+  person of a family, or the first letter of a flag. A mark by itself is
+  found nowhere; `text().contains(..)` looks for code points.
+- **A pattern reads characters, not cells.** The `regex` methods fold the
+  row and the pattern's literal runs to NFC (#847) and compare what is then
+  there: `q` matches `q` with U+0353 under it, because Unicode has no single
+  character for the two, and a presentation selector (U+FE0F) has to be in
+  the pattern. A pattern that keeps a base and a mark apart, under a
+  quantifier (`e\u{301}?`) or in a class, cannot match the one character
+  that NFC joins them into.
 - **A saved text screen from before 0.11.7 can read a VS16 emoji a column
   too wide.** Releases up to 0.11.6 drew `⚠️` and other emoji with a
   presentation selector (U+FE0F) one column wide; later ones draw two,

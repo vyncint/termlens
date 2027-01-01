@@ -108,7 +108,7 @@ jobs:
       # So is every other markdown file: the command's README is a crates.io
       # page too, and was not given to the gate (#947). The link selftest
       # fails when a file is missing here.
-      - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md
+      - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md
       # What the README tells a new user to do, on this system too (#1017);
       # `skill` has the Linux run and the gate's selftest.
       - run: .github/scripts/check-quick-start.sh
@@ -145,6 +145,9 @@ jobs:
   # --no-default-features consumer in install.yml, landed with #238: that
   # workflow's matrix now runs both shapes, and its registry step demands
   # `decode` only on the leg that asks for it.
+  #
+  # Three jobs side by side. In one, the suites ran one after the other for
+  # twelve minutes, twice as long as any other job here.
   features:
     name: features
     runs-on: ubuntu-latest
@@ -155,7 +158,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: .github/scripts/check-feature-isolation.sh
       # The other end of what a consumer can have: the lowest version of
@@ -165,10 +167,40 @@ jobs:
       # proves the gate can fail.
       - run: tools/minimal-versions-selftest/run.sh
       - run: .github/scripts/check-minimal-versions.sh
+      # And what a project with an older ratatui has: 0.29 takes only
+      # unicode-width 0.2.0, and a termlens that wanted a newer one could not
+      # be added to any of them (#987).
+      - run: tools/beside-ratatui-selftest/run.sh
+      - run: .github/scripts/check-beside-ratatui.sh
       - run: cargo test -p termlens --no-default-features
       - run: cargo test -p termlens --no-default-features --features decode
+
+  features-regex-serde:
+    name: features-regex-serde
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test -p termlens --no-default-features --features regex
       - run: cargo test -p termlens --no-default-features --features serde
+
+  features-default:
+    name: features-default
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -293,6 +325,10 @@ jobs:
       # message through that way (#937).
       - run: .github/scripts/check-grep-pipes.sh
       - run: tools/grep-pipes-gate-selftest/run.sh
+      # The documents for users keep to sentences that a person can read
+      # (#1032). The selftest shows that the count is a reader's count.
+      - run: .github/scripts/check-prose.sh
+      - run: tools/prose-gate-selftest/run.sh
       # The emit fixture's documented steps against the ones it implements
       # (#318). It lives in this job because it needs no toolchain — it is
       # two greps and a `comm` — and the fixture is what almost every
@@ -332,10 +368,10 @@ jobs:
             || { echo "::error::the msrv job is not running rustc ${MSRV}"; exit 1; }
       # --all-targets: tests and examples compile against the same floor,
       # so they are part of the claim. Passes at 1.85 today without a bump.
-      # The one exclusion is the ratatui fixture: ratatui 0.30 needs 1.88,
-      # and a fixture's floor is not the library's (#252). Its own
-      # `rust-version` says so, and the `test` job builds it on stable.
-      - run: cargo check --workspace --exclude ratatui-app --locked --all-targets
+      # The two exclusions are the ratatui fixtures: ratatui 0.30 needs 1.88,
+      # and a fixture's floor is not the library's (#252). Their own
+      # `rust-version` says so, and the `test` job builds them on stable.
+      - run: cargo check --workspace --exclude ratatui-app --exclude cookbook --locked --all-targets
         env:
           RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.msrv }}
       # --all-targets does not enable optional features, so `decode`, `regex`
@@ -434,7 +470,8 @@ jobs:
       # The `report` action's tag is pinned in three hand-maintained files
       # and the workspace version is a fourth copy of the same number; two
       # releases bumped two of the three and missed the action's own README
-      # (#386). This is the check that keeps the four in step.
+      # (#386). This is the check that keeps the four in step, and the version
+      # of the command that the action installs (#1010).
       - run: .github/scripts/check-report-pin.sh
       # A published crate that ships its tests ships tests that cannot pass
       # outside the workspace: the library's build fixture binaries, and the
@@ -444,6 +481,23 @@ jobs:
       # The audited unsafe block count documented in SECURITY.md matches the
       # codebase (#706), and there is no unsafe code but those blocks (#864).
       - run: .github/scripts/check-unsafe-blocks.sh
+
+  # Both crates as crates.io gets them, built from their packages: the tool
+  # against the library beside it, before either is published. release.yml's
+  # publish job needs this workflow, so it can leave the building to this job,
+  # which holds no token (#1010). It also tells of a tool whose package does
+  # not build before its library is out.
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: cargo package -p termlens -p termlens-cli --locked --allow-dirty
 
   deny:
     name: deny
@@ -508,13 +562,16 @@ jobs:
       - run: .github/scripts/check-quick-start.sh
       # The page about programs in other languages, followed the same way (#1024).
       - run: .github/scripts/check-any-language.sh
+      # The pictures in the README are screens of a program in `fixtures/`,
+      # so a change of the program must not leave an old picture (#1019).
+      - run: tools/pictures.sh --check
 
   # Single stable job name for branch protection: require this one check and
   # matrix/job changes never break the required-checks configuration.
   required-green:
     name: required-green
     if: always()
-    needs: [fmt, clippy, test, features, windows-check, illumos-check, windows, msrv, semver, docs, deny, zizmor, gates-listed, skill]
+    needs: [fmt, clippy, test, features, features-regex-serde, features-default, package, windows-check, illumos-check, windows, msrv, semver, docs, deny, zizmor, gates-listed, skill]
     runs-on: ubuntu-latest
     steps:
       - name: Verify every needed job succeeded

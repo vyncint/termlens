@@ -95,7 +95,7 @@ grep -Fv 'cargo test -p termlens --no-default-features --features regex' "$doc" 
 expect "a gate CONTRIBUTING.md stops listing fails" nonzero "$ci" "$scratch/CONTRIBUTING.md"
 # §7's Required checks must name exactly the jobs required-green needs
 # (#861): it went without illumos-check while this gate passed.
-sed 's/`illumos-check`, //' "$doc" > "$scratch/CONTRIBUTING.md"
+sed 's/`illumos-check`,//' "$doc" > "$scratch/CONTRIBUTING.md"
 expect "§7 without a job required-green needs fails" nonzero "$ci" "$scratch/CONTRIBUTING.md"
 sed 's/^\(    needs: \[fmt, \)clippy, /\1/' "$ci" > "$scratch/ci.yml"
 expect "§7 naming a job required-green does not need fails" nonzero "$scratch/ci.yml" "$doc"

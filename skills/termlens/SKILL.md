@@ -87,11 +87,16 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
    including half a row. Either wait on the **last** thing the application
    paints, or use `snapshot_after`, which waits for the predicate and then
    for the picture to hold still for 100 ms before handing you the screen.
+   The 100 ms count from the last change or the last input, whichever came
+   later, and not before the app has drawn something. So a snapshot right
+   after a key shows what the key did, if the app begins its answer within
+   that time. For a slower one, name the change in the predicate.
 
-3. **One predicate per instant.** Everything you assert about one moment
+3. **One predicate per instant.** Everything you wait for about one moment
    goes into one closure: `wait_until(|s| s.contains("NORMAL") &&
-   s.contains("Tasks 1/10"))`. `wait_until(a)` followed by
-   `assert!(screen().b)` is a race between two instants.
+   s.contains("Tasks 1/10"))`. Assert on the screen that the wait returns:
+   `t.wait_until(a)?` followed by `assert!(t.screen().b)` is a race between
+   two instants.
 
 4. **Spawn your own binary with `termlens::bin!("myapp")`.** It expands to
    the builder chain every test otherwise repeats — `size(80, 24)`,
@@ -139,9 +144,9 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
    helpers then chain without an `.unwrap()` each, and a failed wait still
    prints everything: `Error: ` and the message that §6 explains, with its
    notes and the screen under it. The first line ends with the file and line
-   of the wait that failed, so `?` says which one it was (up to 0.11.16 only
-   `unwrap()` named the line). `err.to_string()` is this text too, for a
-   test that asserts on an error it expects.
+   of the call that failed, a wait or an input, so `?` says which one it was
+   (up to 0.11.16 only `unwrap()` named the line). `err.to_string()` is this
+   text too, for a test that asserts on an error it expects.
 
 10. **Snapshot the `Screen`, not its text.** `insta::assert_snapshot!(screen)`
     records the header (`size: 80x24  cursor: 3,5` or `cursor: hidden`) and
@@ -166,9 +171,10 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
 12. **The grid is Unicode-aware; think in cells.** A double-width character
     (CJK, most emoji) occupies two cells: the leading one `is_wide()`, the
     next `is_wide_continuation()`. `find` reports real terminal columns.
-    `contains`, `find` and the `regex` methods fold both sides to NFC
-    (a pattern too: give its flags inline, `(?i)`) and search the **visible
-    screen only** — text that scrolled off is in `full_text()` (and
+    `contains` and `find` compare whole characters, both sides folded to
+    NFC: no `e` is found in `é`, and `⚠` finds `⚠️`. The `regex` methods
+    fold too (give a pattern's flags inline, `(?i)`). All of them search the
+    **visible screen only** — text that scrolled off is in `full_text()` (and
     `locate` says which region holds a needle), and a line that wrapped is
     two rows, so a needle spanning the wrap is found by `logical_text()`,
     not by `contains`. `find_all` lists every match; a volatile cell is
@@ -190,13 +196,11 @@ step), `decode` (the pixels of inline images).
 
 On a large screen, `wait_stable`, `snapshot_after` and
 `assert_screen_snapshot!` have limits in a debug build that a release
-build does not. Do not reach for `--release` to lift them: optimize the
-two dependencies instead, in the `Cargo.toml` of the workspace root —
+build does not. Do not reach for `--release` to lift them: optimize
+termlens alone instead, in the `Cargo.toml` of the workspace root —
 
 ```toml
 [profile.dev.package.termlens]
-opt-level = 3
-[profile.dev.package.vt100]
 opt-level = 3
 ```
 
@@ -361,7 +365,7 @@ fn cells_styles_and_wide_characters() -> termlens::Result<()> {
     let mut t = termlens::bin!("myapp")?;
     let s = t.snapshot_after(|s| s.contains("Ready"))?;
 
-    // Text: visible screen, NFC-folded, trailing padding never matched.
+    // Text: visible screen, whole characters, trailing padding never matched.
     assert!(s.contains("Alpha") && s.contains("Beta"), "{s}");
     assert_eq!(s.find("Ready"), Some((23, 0)), "status line sits on the last row: {s}");
 
@@ -474,13 +478,16 @@ to `termlens render`. (Before 0.11.16, a test that failed through `?` or
 | ``timed out after 5s: the condition of `wait_until` never became true`` (up to 0.11.16: `timed out after 5s while waiting for the screen predicate to hold`) | the predicate never became true | look at the embedded grid; the text is usually spelled differently, on another row, scrolled off (the note says how many rows scrolled), or ends in trailing spaces (e.g. `contains("> ")` at an empty prompt never matches, because `contains` does not search the blanks at the end of a row — match `">"` instead) |
 | `… note: N rows have scrolled off the top` | the text went into history | assert with `full_text()` / `scrollback_text()`; where the note says the history keeps only the newest of them, or none, raise `.scrollback(rows)` |
 | `… note: the application queried the terminal (^[[?u …) and received no answer` | the app is blocked on a probe termlens deliberately does not answer | the app needs a fallback; see [the questions termlens leaves unanswered](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md#waits-frames-and-queries) |
+| ``… note: the last thing the application wrote was `^[[?4m`, which termlens does not carry out …`` | the app may wait for the answer to a question that termlens does not know. A setting that comes last is named too | if it waits there: give the app a fallback for a terminal that does not answer. If not, read the rest of the line: the condition is the reason |
+| `… — the program has drawn nothing since it was started` | `wait_idle`, `wait_stable` or `snapshot_after`, which do not take the blank screen of a program that has yet to begin for its first picture | find out what it waits for. To a program that draws nothing before its first input, such as `cat`, send at once: the terminal keeps the input |
 | `… no output has been read since the resize …` | the app does not repaint when resized, or the resize came before it looked for events for the first time and is lost | press a key and wait for its effect, then resize; for an app that never repaints, `wait_until` on the screen as it is |
-| ``terminal closed (EOF) before the condition of `wait_until` became true``, `terminal closed (EOF) while waiting for …` | the app exited before the predicate held | check `wait_exit()` first, or the app crashed — the final screen shows why |
-| ``failed to send Char('x') to `…` (the child is gone (exit code 7) and the terminal is closed)`` | input was sent after the child exited | check `wait_exit()` first and inspect the screen embedded under `--- screen at the failed write ---` |
-| ``failed to send … to `…` (the application is not reading its input, and the PTY buffer is full — a write into it was still blocked after 5s; …)`` | the child is alive but has stopped draining terminal input; the unwritten bytes stay queued, so do not retry the send | wait for the application to draw the state that is ready for input before typing |
-| ``failed to send … to `…` (the application is reading its input more slowly than the deadline allows — 98304 of 200000 bytes were written in 2s, …)`` | the child is reading, but takes the send in more slowly than the deadline allows; the rest stays queued and is delivered as it reads, so do not retry the send | build the terminal with a longer `timeout`, or send less at once and wait for the application between |
-| ``failed to send … to `…` (the input was still going in when the deadline came — 803840 of 67108864 bytes were written in 1s; ConPTY takes input in whether or not the application reads it, …)`` (Windows) | the send ran out of time while ConPTY was still taking its bytes in, which ConPTY does whether or not the child reads, so this does not say whether the child is reading; the rest stays queued, so do not retry the send | wait for the application to draw the state that is ready for input before typing, and build the terminal with a longer `timeout` for a large send |
-| ``failed to send … to `…` (the child released the terminal (EOF) before this write of 4096 bytes finished; …)`` | the child exited while the send was blocked on input it had stopped reading | the embedded screen is its last; if the exit is expected, `wait_exit()` instead of typing into it |
+| ``terminal closed (EOF) before the condition of `wait_until` became true — the program has ended: exit code 3``, `terminal closed (EOF) while waiting for … — …` | the app was over before the predicate held. The end of the line says how: `exit code 0` is an app that finished too early, `killed by signal: Segmentation fault` a crash (on Windows an exit code such as `0xc0000005`), and `the program closed its terminal and is still running` neither | the final screen shows what it last drew; `wait_exit()` still returns the status |
+| `timed out after … — the program has ended: exit code 3, and something it started still has the terminal open` (Linux, macOS) | the app is over, but a helper it started holds the terminal, so the wait could not know that nothing more comes | find out why the app ended; have it stop its helpers |
+| ``failed to send Char('x') to `…`: the program has ended: exit code 7`` | input was sent after the app had ended | look at the screen under `--- screen at the failed write ---`; if the app is meant to end here, `wait_exit()` before you go on |
+| ``failed to send … to `…`: the application is not reading its input, and the PTY buffer is full — a write into it was still blocked after 5s; …`` | the child is alive but has stopped draining terminal input; the unwritten bytes stay queued, so do not retry the send | wait for the application to draw the state that is ready for input before typing |
+| ``failed to send … to `…`: the application is reading its input more slowly than the deadline allows — 98304 of 200000 bytes were written in 2s, …`` | the child is reading, but takes the send in more slowly than the deadline allows; the rest stays queued and is delivered as it reads, so do not retry the send | build the terminal with a longer `timeout`, or send less at once and wait for the application between |
+| ``failed to send … to `…`: the input was still going in when the deadline came — 803840 of 67108864 bytes were written in 1s; ConPTY takes input in whether or not the application reads it, …`` (Windows) | the send ran out of time while ConPTY was still taking its bytes in, which ConPTY does whether or not the child reads, so this does not say whether the child is reading; the rest stays queued, so do not retry the send | wait for the application to draw the state that is ready for input before typing, and build the terminal with a longer `timeout` for a large send |
+| ``failed to send … to `…`: the program has ended: exit code 0; this write of 4096 bytes had not finished, …`` | the app ended while the send was blocked on input it had stopped reading | the embedded screen is its last; if the exit is expected, `wait_exit()` instead of typing into it |
 | `… note: the application left 100 bytes of input unread` (Linux, macOS) | the app has stopped reading: what you sent sits in the terminal's input queue — in canonical mode, complete lines only; `at least 4095 bytes` on Linux means the 4 KiB read buffer is full and more may wait behind it | find why it stopped reading (a blocking call, a stalled read loop: crossterm 0.29 can stall after 1,024 bytes arrive at once, crossterm#1142) rather than lengthening the wait |
 | `the application never emitted a DEC 2026 synchronized update` | `wait_frame` or `record().stop()` against an app without synchronized output | use `snapshot_after` / `wait_until` (rule 8) |
 | `the application began a DEC 2026 synchronized update and has not ended it (Begin with no End)` | `wait_frame` or `record().stop()` while the app is stalled inside a repaint, on a read or on a query's reply (a query note names it) | find what it is blocked on; `wait_frame` returns once the update ends |
@@ -488,7 +495,7 @@ to `termlens render`. (Before 0.11.16, a test that failed through `?` or
 | `input not receivable: the application has not enabled mouse tracking` | `click`/`drag`/`scroll` before the app enabled the mouse, or after it reset a tracking mode: `CSI ? 1000 l` ends reporting whichever of `?9`, `?1000`, `?1002`, `?1003` was set, as in xterm | `wait_until(|s| s.mouse_mode() != MouseMode::None)` first; an app that resets one mode to keep another must set that one again |
 | `input not receivable: mouse at (50, 2) is outside the 20x5 grid` | coordinates swapped or out of range | rule 6 |
 | `input not receivable: the application enabled button-event mouse tracking (CSI ?1002 h), which reports motion only while a button is held` | `mouse_move` with no button held, which only `?1003` reports; `?1000` and X10 report no motion at all | `mouse_down` first for a drag; a hover needs an app that enables `?1003` (crossterm's `EnableMouseCapture` does) |
-| ``input not receivable: cannot deliver Term to `…`: it already exited (wait_exit has its status)`` | `signal` came after the child had ended by itself, so nothing was left to shut down | wait for what the app draws while it runs, then signal; `wait_exit()` says how it ended |
+| ``input not receivable: cannot deliver Term to `…`: the program has ended: exit code 0`` | `signal` came after the app had ended by itself, so nothing was left to shut down | wait for what the app draws while it runs, then signal |
 | `failed to spawn \`sh\`: \`sh\` is a bare program name and env_clear() removed PATH` | bare program name under `env_clear` | absolute path, `bin!`, or `.env("PATH", …)` |
 | ``failed to spawn `./x`: cannot execute …: its #! interpreter "…" does not exist`` | the script's `#!` line names a file that is not there, or with `is not an executable file` one that cannot be run; a `\r` at the end of the quoted name means CRLF line endings | install the interpreter, point the `#!` line at one that exists, or save the script with LF endings |
 | ``failed to spawn `./x`: cannot execute …: Exec format error (os error 8); the file is empty``, or `… it was built for another processor or system, or it is damaged` | the file is no program for this machine; up to 0.11.16 the shell was given it, and an empty one exited with 0 | build it again, for this machine |
@@ -520,12 +527,12 @@ environment variables and defaults, see
 
 | Method | Returns | Use for |
 |---|---|---|
-| `wait_until(\|s\| bool)` | `()` | a fact about the screen |
+| `wait_until(\|s\| bool)` | `Screen` | a fact about the screen; the one it holds on comes back |
 | `snapshot_after(\|s\| bool)` | `Screen` | a fact, then a settled whole-screen snapshot |
-| `wait_stable(quiet)` | `Screen` | the picture unchanged for `quiet`; bells and no-op repaints do not reset it |
-| `wait_idle(quiet)` | `()` | no *bytes* for `quiet` — a weaker, older sibling of `wait_stable` |
+| `wait_stable(quiet)` | `Screen` | the picture unchanged for `quiet`, counted from the last change or the last input; bells and no-op repaints do not reset it |
+| `wait_idle(quiet)` | `Screen` | no *bytes* for `quiet`, counted from the last output or the last input — a weaker, older sibling of `wait_stable` |
 | `wait_frame(\|s\| bool)` | `Screen` | complete DEC 2026 frames only (rule 8) |
-| `resize_and_wait(cols, rows, \|s\| bool)` | `Screen` | a resize: the predicate is asked only once the app has drawn after it (a printable character, or a changed cell; a cursor hide, a mode or a query alone does not count), so on Linux and macOS the old screen at the new size cannot pass it. The first screen it holds on comes back, and the rest may still be on its way: name the text drawn last. On Windows ConPTY repaints the old screen after a resize, so there, and where the app paints on its own, name what only the new layout has |
+| `resize_and_wait(cols, rows, \|s\| bool)` | `Screen` | a resize: the predicate is asked only once the app has drawn after it (a printable character, an image, or a changed cell; a cursor hide, a mode or a query alone does not count), so on Linux and macOS the old screen at the new size cannot pass it. The first screen it holds on comes back, and the rest may still be on its way: name the text drawn last. On Windows ConPTY repaints the old screen after a resize, so there, and where the app paints on its own, name what only the new layout has |
 | `wait_exit()` | `ExitStatus` | the child's exit; `success()`, `code() -> Option<u32>`, `signal() -> Option<&str>` |
 | `wait_until_matches(&Regex)` | `Screen` | feature `regex`: a pattern over a row of the screen — the expect-style wait, on the grid |
 | `record()` … `.stop()` | `Recording` | every complete DEC 2026 frame with its time; `frames()`, `duration()` (to the last frame), `write_asciicast(path)` for a file `asciinema` plays — its header carries when recording began, what was recorded and the child's `TERM` |
@@ -551,7 +558,7 @@ navigation and function keys: `Key::Right.ctrl()`, `Key::F(5).ctrl().shift()`
 
 | Accessor | Returns |
 |---|---|
-| `contains(&str)` / `find(&str)` / `find_all(&str)` | `bool` / `Option<(row, col)>` / `Vec<(row, col)>` — visible grid, NFC-folded |
+| `contains(&str)` / `find(&str)` / `find_all(&str)` | `bool` / `Option<(row, col)>` / `Vec<(row, col)>` — visible grid, whole characters, NFC-folded |
 | `locate(&str)` | `Option<Location>`: `Screen { row, col }` or `History { row, col }`, with `is_on_screen()`, `is_in_history()` and `col()` — and deliberately **no** `row()`: a grid row and a history row are different things, so match on the variant when the row matters |
 | `logical_text()` / `row_wrapped(row)` | wrapped rows joined back into lines / where the backend wrapped |
 | `find_by(\|&Cell\| bool)` | `Option<(row, col)>` |
@@ -590,7 +597,7 @@ directory (see §9b).
 |---|---|
 | `std::thread::sleep(Duration::from_millis(500)); let s = t.screen();` | `let s = t.snapshot_after(\|s\| s.contains("…"))?;` |
 | `t.wait_until(\|s\| s.contains("title"))?; insta::assert_snapshot!(t.screen());` | `let s = t.snapshot_after(\|s\| s.contains("…last painted…"))?; insta::assert_snapshot!(s);` |
-| `t.wait_until(a)?; assert!(t.screen().b);` | `t.wait_until(\|s\| a(s) && b(s))?;` |
+| `t.wait_until(a)?; assert!(t.screen().b);` | `let s = t.wait_until(a)?; assert!(s.b);`, and where the app draws `b` after `a`: `t.wait_until(\|s\| a(s) && b(s))?;` |
 | `.size(0, 0)` / `.size(1, 1)` | leave the 80x24 default, or `.size(cols, rows)` with both in 2..=1000 |
 | `Terminal::builder().spawn("myapp")` | `termlens::bin!("myapp")?` — a name on `PATH` is not your binary, and under `env_clear` there is no `PATH` |
 | `t.click(row, col)` / passing `s.find("x")` coordinates to `t.drag(b, …)` unchanged | `t.click(col, row)`; destructure the `find` result and pass each coordinate in column-first order |
@@ -641,7 +648,9 @@ directory (see §9b).
 
 - `cargo install termlens-cli --locked` gives the harness as a command: `termlens
   inspect --size 120x40 myapp` prints what a program shows (`--ansi` for
-  colour), `termlens diff old.snap new.snap.new` prints the cell diff of two
+  colour; `--wait TEXT`, `--press KEY` and `--type TEXT`, in the order
+  written, reach a screen behind a key: `termlens inspect --wait Ready
+  --press Down myapp`), `termlens diff old.snap new.snap.new` prints the cell diff of two
   saved screens and exits 1 if anything changed, `termlens render --svg
   failing.snap` makes an image (`--html`, `--ansi`, `--text` and `--json`
   are the other formats — the last two are the ones another program can

@@ -181,6 +181,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cookbook"
+version = "0.11.16"
+dependencies = [
+ "insta",
+ "ratatui",
+ "termlens",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1405,6 +1414,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
+name = "speed"
+version = "0.11.16"
+dependencies = [
+ "termlens",
+]
+
+[[package]]
 name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1535,6 +1551,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-width",
  "vt100",
+ "vte",
 ]
 
 [[package]]

@@ -441,7 +441,7 @@ fn only_an_update_that_is_never_ended_is_blamed_for_a_timeout() -> termlens::Res
     let (message, screen) = said(t.wait_stable_for(quiet, timeout));
     assert!(!message.contains(blame), "{message}");
     assert!(screen.contains("line 199"), "half painted:\n{screen}");
-    let idle = t.wait_idle_for(quiet, timeout).map(|()| t.screen());
+    let idle = t.wait_idle_for(quiet, timeout);
     let (message, _) = said(idle);
     assert!(!message.contains(blame), "{message}");
 
@@ -459,7 +459,7 @@ fn only_an_update_that_is_never_ended_is_blamed_for_a_timeout() -> termlens::Res
     let (message, screen) = said(t.wait_stable_for(quiet, timeout));
     assert!(message.contains(blame), "{message}");
     assert_eq!(screen.text().trim_end(), "half");
-    let idle = t.wait_idle_for(quiet, timeout).map(|()| t.screen());
+    let idle = t.wait_idle_for(quiet, timeout);
     let (message, _) = said(idle);
     assert!(message.contains(blame), "{message}");
     Ok(())
@@ -577,7 +577,7 @@ fn a_hard_reset_ends_an_open_synchronized_update() -> termlens::Result<()> {
     let screen = t.wait_stable(Duration::from_millis(50))?;
     assert!(!screen.focus_events(), "RIS turned focus reporting off");
     let err = t.focus_in().unwrap_err();
-    assert!(matches!(err, Error::Input(_)), "got: {err}");
+    assert!(matches!(err, Error::Input { .. }), "got: {err}");
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())
@@ -604,6 +604,14 @@ fn a_screen_that_already_holds_still_settles_at_once() -> termlens::Result<()> {
         start.elapsed()
     );
     assert!(screen.contains("settled"), "{screen}");
+    // So does silence, for `wait_idle`.
+    let start = Instant::now();
+    t.wait_idle(Duration::from_secs(1))?;
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "a 1s silence already elapsed was waited out again: {:?}",
+        start.elapsed()
+    );
 
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());

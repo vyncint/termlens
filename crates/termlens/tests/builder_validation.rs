@@ -135,7 +135,10 @@ fn a_single_row_or_column_is_refused_like_a_zero() {
     for (cols, rows) in [(1u16, 8u16), (80, 1), (1, 1), (2, 1), (1, 2)] {
         let err = emit(Terminal::builder().size(cols, rows), &[])
             .expect_err(&format!("{cols}x{rows} must be refused"));
-        assert!(matches!(err, Error::Size(_)), "{cols}x{rows}: got {err}");
+        assert!(
+            matches!(err, Error::Size { .. }),
+            "{cols}x{rows}: got {err}"
+        );
         assert!(
             err.to_string().contains("at least 2"),
             "the message must name the floor: {err}"
@@ -189,7 +192,10 @@ fn a_zero_dimension_is_rejected_before_it_reaches_the_emulator() {
             &["--wait"],
         )
         .expect_err("a terminal cannot have a zero dimension");
-        assert!(matches!(err, Error::Size(_)), "{cols}x{rows}: got {err}");
+        assert!(
+            matches!(err, Error::Size { .. }),
+            "{cols}x{rows}: got {err}"
+        );
         assert!(
             err.to_string().contains(&format!("{cols}x{rows}")),
             "the offending size belongs in the message: {err}"
@@ -214,7 +220,10 @@ fn resize_to_zero_is_refused_without_touching_the_pty_or_the_grid() -> termlens:
         let err = t
             .resize(cols, rows)
             .expect_err("a terminal needs at least two columns and two rows");
-        assert!(matches!(err, Error::Size(_)), "{cols}x{rows}: got {err}");
+        assert!(
+            matches!(err, Error::Size { .. }),
+            "{cols}x{rows}: got {err}"
+        );
     }
     // The grid is untouched and the terminal still works.
     assert_eq!(t.screen().size(), (80, 24));
@@ -252,7 +261,7 @@ fn resize_after_the_child_exits_is_refused_like_send() -> termlens::Result<()> {
     assert!(matches!(err, Error::Write { .. }), "got: {err}");
     let msg = err.to_string();
     assert!(msg.contains("resize"), "{msg}");
-    assert!(msg.contains("the child is gone"), "{msg}");
+    assert!(msg.contains("the program has ended: exit code 0"), "{msg}");
     // The final screen is untouched: still the size the child exited with,
     // and the very same observation.
     assert_eq!(t.screen().size(), (20, 4));
@@ -263,7 +272,7 @@ fn resize_after_the_child_exits_is_refused_like_send() -> termlens::Result<()> {
     );
     // A size that cannot work is still the size error, and is checked first.
     let resized = t.resize(0, 10);
-    assert!(matches!(resized, Err(Error::Size(_))), "{resized:?}");
+    assert!(matches!(resized, Err(Error::Size { .. })), "{resized:?}");
     Ok(())
 }
 
@@ -296,7 +305,10 @@ fn an_implausible_size_is_refused_with_the_limit_named() {
     for (cols, rows) in [(5000, 5000), (1001, 24), (80, 1001), (u16::MAX, u16::MAX)] {
         let err = emit(Terminal::builder().size(cols, rows), &[])
             .expect_err("a terminal this large is refused");
-        assert!(matches!(err, Error::Size(_)), "{cols}x{rows}: got {err}");
+        assert!(
+            matches!(err, Error::Size { .. }),
+            "{cols}x{rows}: got {err}"
+        );
         let msg = err.to_string();
         assert!(
             msg.contains("1000"),
@@ -323,7 +335,7 @@ fn the_limit_is_inclusive_and_resize_honours_it() -> termlens::Result<()> {
     assert_eq!(t.screen().size(), (1000, 1000));
 
     let err = t.resize(1001, 1000).expect_err("past the limit");
-    assert!(matches!(err, Error::Size(_)), "{err}");
+    assert!(matches!(err, Error::Size { .. }), "{err}");
     assert!(err.to_string().contains("1000"), "{err}");
     // Refused without disturbing the grid, like the zero case.
     assert_eq!(t.screen().size(), (1000, 1000));

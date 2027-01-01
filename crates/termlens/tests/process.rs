@@ -1185,6 +1185,48 @@ fn drop_stops_a_hangup_ignoring_helper_after_the_child_exited_unreaped() -> term
     Ok(())
 }
 
+/// An error that says how the program ended has only looked (#996). A drop
+/// stops what an ended program left behind as long as nobody has reaped the
+/// program, so a helper that ignores the hang-up is gone after it, as above.
+#[cfg(unix)]
+#[test]
+fn an_error_that_says_how_the_program_ended_leaves_its_helper_to_the_drop() -> termlens::Result<()>
+{
+    type Call = fn(&mut Terminal) -> termlens::Result<()>;
+    let calls: [(&str, Call); 2] = [
+        ("wait", |t| t.wait_until(|_| false).map(drop)),
+        ("send", |t| t.send(Key::Enter)),
+    ];
+    for (name, call) in calls {
+        let dir = helper_dir(&format!("group-after-error-{name}"))?;
+        // It lets go of the terminal once it has printed its pid, which
+        // would not close for the program's end otherwise.
+        let start = HUP_PROOF_HELPER.replace("while", "exec <&- >&- 2>&-; while");
+        let mut t = sh_in(&dir, &format!("{start} read _; exit 3"))?;
+        let helper = Helper::armed(&mut t, &dir)?;
+        t.send(Key::Enter)?;
+        let deadline = Instant::now() + GROUP_DEADLINE;
+        let error = loop {
+            match call(&mut t) {
+                Err(error) => break error,
+                Ok(()) => assert!(Instant::now() < deadline, "the child did not exit"),
+            }
+            std::thread::yield_now();
+        };
+        assert!(
+            error.to_string().contains("has ended: exit code 3"),
+            "{name}: {error}"
+        );
+        drop(t);
+        assert!(
+            helper.gone(),
+            "helper {} outlived the drop after a failed {name}",
+            helper.pid
+        );
+    }
+    Ok(())
+}
+
 /// Whether `pid`, this process's own unreaped child, has exited, asked so
 /// that it stays unreaped.
 #[cfg(unix)]
@@ -1380,9 +1422,9 @@ fn signal_after_reap_is_a_typed_error_not_a_stray_kill() {
     t.wait_exit().unwrap();
 
     let err = t.signal(Signal::Term).unwrap_err();
-    assert!(matches!(err, Error::Input(_)), "got: {err}");
+    assert!(matches!(err, Error::Input { .. }), "got: {err}");
     assert!(
-        err.to_string().contains("already exited"),
+        err.to_string().contains("the program has ended: "),
         "unhelpful message: {err}"
     );
 }
@@ -1413,8 +1455,8 @@ fn a_signal_to_a_program_that_already_exited_is_refused() -> termlens::Result<()
         }
         std::thread::yield_now();
     };
-    assert!(matches!(err, Error::Input(_)), "got: {err}");
-    assert!(err.to_string().contains("already exited"), "{err}");
+    assert!(matches!(err, Error::Input { .. }), "got: {err}");
+    assert!(err.to_string().contains("the program has ended: "), "{err}");
     // The refusal took nothing: the exit is still there to be waited for.
     let status = t.wait_exit()?;
     assert_eq!(status.code(), Some(0), "status: {status}");

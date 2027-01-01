@@ -1,0 +1,60 @@
+# The source of `vt100`, carried inside termlens
+
+[`vt100`](https://crates.io/crates/vt100/0.18.1) is the crate that reads what a
+terminal program writes and keeps the screen it draws. Jesse Luehrs wrote it.
+
+This folder holds the source of its version 0.18.1, and termlens is built with
+it. Its licence, MIT, is in
+[`LICENSE`](https://github.com/vyncint/termlens/blob/main/crates/termlens/src/vt/LICENSE).
+The folder's first commit holds the files as crates.io serves them, not one
+byte changed.
+[DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md)
+section 4 says why termlens carries a copy.
+
+## What was changed
+
+- The files are formatted like the rest of this repository. `lib.rs` is called
+  `mod.rs`, and paths begin with `super::` and `std::`, not with `crate::` and
+  `alloc::`.
+- What termlens never calls is gone: the mouse modes, the cursor's style, the
+  keypad mode, the title, the bell and the clipboard, all of which
+  `src/emu/seq.rs` keeps track of, and everything that writes a screen as
+  escape sequences.
+- Blink, conceal and strikethrough are attributes of a cell, where the crate
+  hands them to `unhandled_csi`.
+- A colour that is cut short or malformed (`CSI 48 m`) is handed to
+  `unhandled_csi`, where the crate drops it without a word.
+- `attrs` and `set_attrs` read and set the colours and attributes of the text
+  drawn next.
+- `rows` gives the rows on the screen, and `scrollback_from` those of the
+  history. The crate shows its history only through a view that has to be moved,
+  and moving it widens the rows in it.
+- `on_scroll` says that a row was dropped and from which screen, no longer what
+  was in it.
+- `upstream.rs` is new. It is a test that feeds this copy and the published
+  crate the same bytes and compares all that they show.
+
+To see the differences, run `cargo fetch --locked` and then:
+
+```sh
+cp -r ~/.cargo/registry/src/index.crates.io-*/vt100-0.18.1/src /tmp/vt100
+cd /tmp/vt100
+sed -i.orig 's/crate::/super::/g; s/alloc::/std::/g' *.rs && rm *.orig
+mv lib.rs mod.rs
+rustfmt --edition 2021 mod.rs
+cd -
+diff -r /tmp/vt100 crates/termlens/src/vt
+```
+
+## When `vt100` has a new version
+
+The crate stays a dev-dependency, so Dependabot opens a pull request for a new
+version. The tests in `upstream.rs` then say whether it draws anything
+differently:
+
+```sh
+cargo test -p termlens --lib vt::upstream -- --include-ignored
+```
+
+Read what upstream changed, and carry over what is a repair. A difference that
+is meant to stay needs a line in the list above.

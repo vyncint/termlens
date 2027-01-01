@@ -230,7 +230,7 @@ fn a_resize_that_came_too_early_is_named_as_a_reason() -> termlens::Result<()> {
         .spawn("/bin/sh")?;
     t.wait_until(|s| s.contains("first screen"))?;
 
-    let lost = |result: termlens::Result<()>, size: &str| match result {
+    let lost = |result: termlens::Result<termlens::Screen>, size: &str| match result {
         Err(error @ termlens::Error::Timeout { .. }) => {
             let message = error.to_string();
             assert!(
@@ -242,12 +242,16 @@ fn a_resize_that_came_too_early_is_named_as_a_reason() -> termlens::Result<()> {
         }
         other => panic!("nobody heard of the resize, so the wait must time out: {other:?}"),
     };
-    let waited = t.resize_and_wait_for(50, 6, |s| s.contains("6 50"), EXPIRES);
-    lost(waited.map(drop), "50x6");
+    lost(
+        t.resize_and_wait_for(50, 6, |s| s.contains("6 50"), EXPIRES),
+        "50x6",
+    );
     t.resize(52, 6)?;
     lost(t.wait_until_for(|s| s.contains("6 52"), EXPIRES), "52x6");
-    let waited = t.snapshot_after_for(|s| s.contains("6 52"), EXPIRES);
-    lost(waited.map(drop), "52x6");
+    lost(
+        t.snapshot_after_for(|s| s.contains("6 52"), EXPIRES),
+        "52x6",
+    );
 
     t.send(Key::Enter)?;
     t.wait_until(|s| s.contains("listening"))?;
@@ -256,7 +260,7 @@ fn a_resize_that_came_too_early_is_named_as_a_reason() -> termlens::Result<()> {
     // Output has come since, so a wait that fails now does not blame it.
     match t.wait_until_for(|s| s.contains("never"), EXPIRES) {
         Err(error) => assert!(!error.to_string().contains("resize"), "{error}"),
-        Ok(()) => panic!("the program never writes that"),
+        Ok(_) => panic!("the program never writes that"),
     }
     Ok(())
 }
@@ -353,6 +357,35 @@ fn resize_and_wait_is_answered_by_an_identical_repaint() -> termlens::Result<()>
     assert!(s.contains("size: 80x24"), "only row 1 is repainted:\n{s}");
     t.send(Key::Char('q'))?;
     assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// A repaint that only shows an image again answers `resize_and_wait`, and
+/// one that only uploads it does not (#988): neither changes a cell.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+)]
+fn resize_and_wait_is_answered_by_an_image_that_is_shown() -> termlens::Result<()> {
+    let mut t = spawn_resize_echo("image-only")?;
+    let s = t.resize_and_wait(100, 30, |s| s.contains("press q to quit"))?;
+    assert_eq!(s.graphics().total(), 1, "{s}");
+
+    let mut t = spawn_resize_echo("upload-only")?;
+    let expired = t.resize_and_wait_for(
+        100,
+        30,
+        |s| s.contains("press q to quit"),
+        Duration::from_millis(500),
+    );
+    match expired {
+        Err(err @ termlens::Error::Timeout { .. }) => assert!(
+            err.to_string().contains("but none of it drew anything"),
+            "{err}"
+        ),
+        other => panic!("nothing was shown, so the wait must time out: {other:?}"),
+    }
     Ok(())
 }
 

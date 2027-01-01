@@ -17,8 +17,102 @@ reads that marker.
 
 ## [Unreleased]
 
+### In short
+
+**New:** a wait returns the screen it accepted, and a failed one names its line
+in your test.
+
+**Look at your tests if they** match on `Error`, end a helper function with a
+wait, or look for a letter without the mark on it.
+[docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md)
+shows what to write instead.
+
 ### Changed
 
+- **Breaking:** a needle matches whole characters. `contains`, `find`,
+  `find_all`, `find_all_styled`, `locate` and `mask_matching` found a base
+  under a mark wherever Unicode has no single character for the two: `q` in
+  `q` with U+0353 under it, or a Thai consonant without its vowel sign, but
+  not `e` in `é`. Now none of them is found. The presentation selectors
+  U+FE0E and U+FE0F are left out on both sides, so `⚠ Low` finds `⚠️ Low`.
+  `locate` follows the same rules in the history, and `mask_matching` masks
+  what `find_all` finds. The `regex` methods are unchanged. (#983)
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `s.contains("q")` is true where the screen shows `q` with U+0353 under it | false; write the whole character, `s.contains("q\u{353}")` |
+  | `s.contains("\u{353}")` looks for a mark alone | `s.text().contains('\u{353}')` |
+  | `s.contains("⚠ Low")` is false where the screen shows `⚠️ Low` | true |
+
+- **Breaking:** `GraphicsTransmission` is `#[non_exhaustive]`, like
+  `GraphicsProtocol`, `GraphicsAction` and `GraphicsFormat` (#984). It came
+  later than the three (#429) and missed the attribute, so a variant for a
+  medium that kitty adds would have broken every exhaustive `match` on it.
+  None of the 21 public projects that use termlens (2026-12-22) matches on
+  it.
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | a `match` on a `GraphicsTransmission` that names all five variants | needs a `_` arm: a minor release can add a variant |
+
+- The JSON of a `GraphicsTransmission` reads in both spellings, `"File"`
+  and the `"file"` that the other graphics enums use (#984). It is still
+  written as `"File"`, because 0.11.2 to 0.11.16 refuse a whole saved
+  screen over the other one.
+- **Breaking:** `wait_until` and `wait_until_for` return the `Screen` that
+  the predicate accepted, and `wait_idle` and `wait_idle_for` the one that was
+  quiet, as every other wait for a picture does. A test that looked at
+  `screen()` next looked at another instant, and the program could have drawn
+  in between. `t.wait_until(…)?;` compiles as before, without a new warning.
+  (#982)
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `t.wait_until(a)?; assert!(!t.screen().contains("b"));` | still compiles; better is `let s = t.wait_until(a)?; assert!(!s.contains("b"));` |
+  | `t.wait_until(a)` as the last expression of a helper that returns `Result<()>` | `t.wait_until(a).map(drop)`, or return the `Screen` |
+  | an arm `Ok(()) => …` | `Ok(_) => …` |
+  | `.map(\|()\| t.screen())` | nothing: the wait returns that screen |
+
+- **Breaking:** the variants of `Error` have named fields and are
+  `#[non_exhaustive]`, all but `Io`, so that one can get a further field
+  without breaking a test that matches it. `Pty`, `Size`, `Input` and `Parse`,
+  which held one `String`, have a `message`, and `Parse` has the number of the
+  `line` beside it, which stood in its text alone. What an error prints is
+  unchanged. (#992)
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `Error::Timeout { waiting_for, timeout, screen }` in a pattern | `Error::Timeout { waiting_for, timeout, screen, .. }`, and `..` in the patterns of `Eof`, `Spawn`, `Emulator` and `Write` too |
+  | `Error::Size(_)`, and so `Pty`, `Input` and `Parse` | `Error::Size { .. }` |
+  | `Error::Input(message)` | `Error::Input { message, .. }` |
+  | the line number cut out of the text of `Error::Parse(text)` | `Error::Parse { line, .. }`, an `Option<usize>` |
+  | a test that builds such a variant itself | not possible outside of termlens; call something that fails that way |
+
+- **Breaking:** the quiet time of `wait_idle`, `wait_stable`, `snapshot_after`
+  and `assert_screen_snapshot!` counts from the last output or the last input,
+  whichever came later, and it does not begin before the program has drawn
+  something. On a screen at rest the four returned at once after a key, with
+  the picture from before it. So a test could record that picture as the
+  answer to the key, and pass for good. And a program that took longer than
+  the quiet time to its first text was recorded as a blank screen. A timeout
+  now says so where the program has drawn nothing since it was started.
+  (#988)
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `t.send(key)?; t.wait_stable(q)?;` could return at once, with the screen from before the key | takes `q` at least, and returns the screen with the answer if that begins within `q`. A snapshot that was recorded too early fails: look at the difference, and accept the new one |
+  | `t.wait_idle(q)?;` as a pause before the first input to a program that draws nothing, such as `cat` | times out. Send at once: the terminal keeps the input until the program reads it |
+
+- A saved screen in JSON is refused over a key that termlens does not know in
+  a cell or a style. The message names the key and says that a newer termlens
+  may have written the file, and so does the one for an unknown token in the
+  text format. The key was skipped, so `termlens diff` would have said "no
+  difference" about two pictures that differ in an attribute of a later
+  release. No release has written such a key. (#991)
+- The `report` action installs the version of the `termlens` command that it
+  was released with, where it installed the newest one. An action pinned to a
+  commit or a tag now runs the same program every day. `cli-version: latest`
+  asks for the newest release. (#1010)
 - A failed wait names the file and line that called it at the end of its
   first line, so a test with several waits that ends in `?` says which one
   failed; with `assert_screen_snapshot!` it is the line of the macro, and a
@@ -27,6 +121,25 @@ reads that marker.
   `wait_until` never became true`` and ``terminal closed (EOF) before the
   condition of `wait_until` became true``. They begin as before, with
   `timed out after` and `terminal closed (EOF)`. (#995)
+- An error says how the program ended. A wait or an input that met a closed
+  terminal said the same of a program that had finished too early and of one
+  that had crashed. Now its first line says `the program has ended: exit code
+  0`, or `killed by signal: Segmentation fault`, or that the program closed its
+  terminal and is still running. A wait that runs out of time says it too,
+  where something that the program started holds the terminal open. The status
+  is only looked at: `wait_exit` returns it afterwards, and the drop stops
+  helpers that were left behind, as before. An exit code of Windows with the
+  first bit set, its way to report a crash, is written as `0xc0000005`. (#996)
+- A wait that runs out of time names the last thing the application wrote,
+  where that is a sequence that termlens does not carry out: the application
+  may be waiting for an answer to it. Only the questions that termlens knows
+  were named, and a program blocked on any other looked as if it hung by
+  itself. (#993)
+- All errors of a `Terminal` but `Error::Io` name the file and line of the
+  call, as the failed waits do: a key, a paste, the mouse, the focus, a signal
+  and a resize, and so does `Recorder::stop`. In the message of a failed send
+  the reason follows a colon: ``failed to send Char('x') to `app`: the program
+  has ended: exit code 7 (tests/app.rs:12)``. (#996)
 - The `report` action heads each screen with the name of its test and what
   happened, such as `main_screen`: changed, where it showed the path of the
   file; the path now stands below. The first screen is open, and a `styles:`
@@ -64,6 +177,25 @@ reads that marker.
 
 ### Added
 
+- `docs/WHEN-A-TEST-FAILS.md` says for each message what happened and what to
+  do. It also explains a saved screen part by part, helps with a test that
+  fails only now and then, and lists which failures leave a file for the
+  report. Tests provoke the failures and compare the messages with the page.
+  (#1021)
+- The README and the start page on docs.rs begin with a picture of a program
+  and five lines of a test. The README also explains its first saved screen
+  part by part, and shows a failed test as two pictures. termlens draws them
+  itself, and CI compares them with what the program shows. (#1019)
+- A cookbook (`docs/COOKBOOK.md`): ten everyday jobs, such as a form, the
+  mouse, a clock or a crash, each with its screen, a complete test to copy and
+  what goes wrong most often. CI runs the tests on the page against a small
+  program, `fixtures/cookbook`, and compares the page's screens with what it
+  draws. (#1023)
+- `termlens inspect` reaches a screen behind a key: `--wait TEXT`, `--press KEY`
+  and `--type TEXT` are done in the order in which they are written, and then
+  the screen is printed. If the text does not come or a key cannot be sent, the
+  exit code is 1, nothing goes to standard output, and the message and the
+  screen go to standard error. (#1034)
 - The README answers "which wait?" with a picture and a time line, states the
   three rules for race-free waits itself, and shows what to do with a screen
   that never stands still, a message that is visible only for a short time,
@@ -73,6 +205,9 @@ reads that marker.
 - A cheat sheet (`docs/CHEATSHEET.md`) covering keys, coordinate orders,
   colour numbers, environment variables and defaults on one page, backed by
   integration tests and linked from `README.md`, `docs.rs` and `SKILL.md`. (#1022)
+- `docs/UPGRADING.md` shows what to change in your tests for a new version,
+  before and now, and the notes of a release begin with a part "In short": what
+  is new, and when to look at your snapshots and tests. (#1030)
 - A page that shows how to test a program written in any language, with a
   Python program as the example. CI follows it. `termlens inspect` also asks
   whether you meant a command without quotes when you pass a whole command
@@ -82,6 +217,12 @@ reads that marker.
 
 ### Fixed
 
+- The sides of a box are unbroken lines in a screen drawn as SVG or HTML. Each
+  row was higher than a line character, so every side was a dashed line. An
+  SVG row is 16 px high now, and was 18. (#1019)
+- The `report` action reads regular files only. A link named like a new
+  snapshot, `*.snap.new`, put the first line of the file it points at into the
+  log of the job. (#1010)
 - Corrected fourteen documentation inaccuracies and omissions across
   `README.md`, `skills/termlens/SKILL.md`, `docs/LIMITATIONS.md`,
   `docs/STABILITY.md`, and the rustdoc of `Screen` and `Terminal`
@@ -92,6 +233,16 @@ reads that marker.
   and builder defaults in `STABILITY.md`, `unsupported()` with `ratatui`
   0.30, trailing spaces in `contains`, `HPR`/`VPR`/`DECALN` in
   `LIMITATIONS.md`, and the `ratatui` 0.29 workaround). (#998)
+- `wait_frame` after a `resize`, and `resize_and_wait`, no longer return a
+  picture that the application had finished before the resize. What it had
+  written, and termlens had not read yet, counted as drawn after it: at 80x24
+  that went wrong in 12 to 20 of 20 runs, and on larger screens in nearly all.
+  A resize now takes that output in first. Mostly there is none, and it costs
+  nothing; it waits for a second at most. On Windows, where the console draws
+  the old screen again after a resize, nothing changes. (#989)
+- `resize_and_wait` takes an image for the answer to a resize. It timed out
+  on a program that draws its new layout as one sixel or kitty image, without
+  a character. (#988)
 - A panic over a wrong argument names the line that made the call, not a
   line inside termlens: `send` and `send_after` with a key that has no
   encoding, `Screen::row_text` with a row off the screen, `rect_text` and
@@ -142,6 +293,20 @@ reads that marker.
   `Terminal::signal` says which signal it could not deliver to which program,
   where it only said `Operation not permitted`. Compare the `kind()` of that
   error, which is as before: its `raw_os_error()` is `None` now. (#1000)
+- `cargo add --dev termlens` works in a project with `ratatui` 0.29. It ended
+  in ``failed to select a version for `unicode-width` ``, because that version
+  of `ratatui` allows `unicode-width` 0.2.0 only and the crate `vt100`, which
+  termlens draws its screens with, asks for 0.2.2. termlens now carries the
+  source of `vt100` 0.18.1, by Jesse Luehrs and under MIT, as a private module,
+  and takes any `unicode-width` 0.2. The library's licence field therefore
+  reads `(MIT OR Apache-2.0) AND MIT`. If your `Cargo.toml` has the lines
+  `[profile.dev.package.vt100]`, take them out: Cargo warns that they match
+  nothing, and `[profile.dev.package.termlens]` alone is as fast. (#987)
+- `Screen::unsupported()` names a colour that is cut short or malformed, such
+  as `CSI 48 m`. Such a colour changes nothing, and the list said so only when
+  blink, conceal or strikethrough stood in the same sequence. These three are
+  now read like bold and the other attributes: not behind such a colour, and
+  not past the 32nd parameter of a sequence. (#987)
 
 ## [0.11.16] - 2026-12-23
 

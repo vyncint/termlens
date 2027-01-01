@@ -35,7 +35,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use vt100::Callbacks;
+use crate::vt::Callbacks;
 
 /// Distinct shapes kept before the record only counts.
 pub(super) const MAX_UNSUPPORTED: usize = 32;
@@ -69,6 +69,11 @@ pub(super) struct Unhandled {
     /// Hashes of the shapes [`overflow`](Self::overflow) has counted, at
     /// most [`MAX_OVERFLOW_TRACKED`] of them.
     overflow_seen: HashSet<u64>,
+    /// How many sequences were put on record, listed already or not, and
+    /// the entry of the newest: for a wait that ran out of time to name the
+    /// one the output ends in — see [`reports`](Self::reports).
+    reports: u64,
+    newest: String,
     visual_bells: u64,
     /// Rows dropped off the front of the main screen's history since the
     /// emulator last took the count — see [`take_evicted`](Self::take_evicted).
@@ -107,6 +112,8 @@ impl Default for Unhandled {
             shared: Arc::from([] as [Arc<str>; 0]),
             overflow: 0,
             overflow_seen: HashSet::new(),
+            reports: 0,
+            newest: String::new(),
             visual_bells: 0,
             evicted: 0,
             icon_name: false,
@@ -131,6 +138,17 @@ impl Unhandled {
     /// to [`MAX_OVERFLOW_TRACKED`] of them.
     pub(super) fn overflow(&self) -> u64 {
         self.overflow
+    }
+
+    /// How many sequences were put on record, each time anew, where
+    /// [`shapes`](Self::shapes) lists a shape once.
+    pub(super) fn reports(&self) -> u64 {
+        self.reports
+    }
+
+    /// The entry of the newest of them.
+    pub(super) fn newest(&self) -> &str {
+        &self.newest
     }
 
     /// `ESC g` seen.
@@ -256,6 +274,8 @@ impl Unhandled {
     }
 
     fn record(&mut self, shape: String) {
+        self.reports += 1;
+        self.newest.clone_from(&shape);
         if self.seen.iter().any(|s| **s == *shape) {
             return;
         }
@@ -448,69 +468,12 @@ const AUTOWRAP: u16 = 7;
 /// reporting whichever tracking mode is in force, as in xterm (#962).
 const HIGHLIGHT_TRACKING: u16 = 1001;
 
-/// The SGR parameters [`shadow`](super::shadow) recovers: blink, conceal,
-/// strikethrough and their three "off" forms.
-///
-/// vt100 drops these, so they arrive here as unhandled — and the shadow
-/// parser then puts the attribute on the cell anyway, which is the whole
-/// reason it exists. Recording them said the emulator did not implement a
-/// sequence whose effect `Style::blink` reports on the same `Screen`
-/// (#320): the accessor names *the emulator's* gaps, and this is the
-/// backend's, in front of which termlens does the work.
-///
-/// Kept in step with `shadow::sgr_substitute` by a test.
-pub(super) const SHADOW_SGR_PARAMS: &[u16] = &[5, 6, 8, 9, 25, 28, 29];
-
-/// Whether every parameter of an SGR is honoured: by vt100's own `sgr`, or
-/// by the shadow ([`SHADOW_SGR_PARAMS`]).
-///
-/// vt100 reports the whole sequence as soon as one parameter is unknown to
-/// it, so a sequence that mixes the two — `ESC[0;5m` and `ESC[0;8m`, which
-/// ncurses's `sgr` writes for blinking and for invisible text — arrives
-/// here though the cell shows all of it. Requiring every parameter to be
-/// the shadow's listed those beside the attribute they set (#754).
-///
-/// One parameter that is neither still puts the whole sequence on record:
-/// dropping it would hide a genuine gap, and `^[[5;59m` — blink recovered,
-/// underline colour modelled by nobody — is exactly that shape. A
-/// parameter with a sub-parameter is neither, whatever its values, save
-/// the extended colours vt100 reads in that form: the shadow carries none
-/// (#688), so `^[[5:6m` is a gap too. The extended colours are read as
-/// vt100 reads them, a form and its arguments together, and one vt100
-/// cannot read — no colour form, an argument missing — is a gap. One with
-/// an index or a channel past 255 does not get here: the emulator drops
-/// it before vt100 reads the SGR, as xterm ignores it (#823).
-fn sgr_honoured(params: &[&[u16]]) -> bool {
-    let byte = |value: u16| value <= u16::from(u8::MAX);
-    let mut rest = params;
-    while let Some((param, tail)) = rest.split_first() {
-        rest = tail;
-        match **param {
-            [0..=4 | 7 | 22..=24 | 27 | 30..=37 | 39 | 40..=47 | 49 | 90..=97 | 100..=107] => {}
-            [value] if SHADOW_SGR_PARAMS.contains(&value) => {}
-            // vt100's own two forms: the arguments as sub-parameters, or
-            // as the parameters after the one that names the form.
-            [38 | 48, 2, r, g, b] if [r, g, b].into_iter().all(byte) => {}
-            [38 | 48, 5, index] if byte(index) => {}
-            [38 | 48] => match *rest {
-                [&[2], &[r], &[g], &[b], ref after @ ..] if [r, g, b].into_iter().all(byte) => {
-                    rest = after;
-                }
-                [&[5], &[index], ref after @ ..] if byte(index) => rest = after,
-                _ => return false,
-            },
-            _ => return false,
-        }
-    }
-    true
-}
-
 impl Callbacks for Unhandled {
-    fn visual_bell(&mut self, _: &mut vt100::Screen) {
+    fn visual_bell(&mut self, _: &mut crate::vt::Screen) {
         self.visual_bells = self.visual_bells.saturating_add(1);
     }
 
-    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+    fn on_scroll(&mut self, alternate_screen: bool) {
         // The alternate screen keeps no history: every row it scrolls off
         // arrives here, and none of them is the main screen's.
         if !alternate_screen {
@@ -518,7 +481,7 @@ impl Callbacks for Unhandled {
         }
     }
 
-    fn set_window_icon_name(&mut self, _: &mut vt100::Screen, name: &[u8]) {
+    fn set_window_icon_name(&mut self, _: &mut crate::vt::Screen, name: &[u8]) {
         // `OSC 1 ; name` sets the icon name, which nothing models, and
         // vt100 hands its two-operand form here rather than to
         // `unhandled_osc`, so it was listed nowhere (#760). The icon half
@@ -530,13 +493,13 @@ impl Callbacks for Unhandled {
         }
     }
 
-    fn resize(&mut self, _: &mut vt100::Screen, (rows, cols): (u16, u16)) {
+    fn resize(&mut self, _: &mut crate::vt::Screen, (rows, cols): (u16, u16)) {
         // The grid's size is the test's to set, so the request is not
         // honoured — and that is exactly what makes it worth recording.
         self.record(format!("^[[8;{rows};{cols}t"));
     }
 
-    fn unhandled_control(&mut self, _: &mut vt100::Screen, b: u8) {
+    fn unhandled_control(&mut self, _: &mut crate::vt::Screen, b: u8) {
         // SO and SI are the locking shifts the tracker handles.
         if matches!(b, 0x0e | 0x0f) {
             return;
@@ -548,7 +511,13 @@ impl Callbacks for Unhandled {
         });
     }
 
-    fn unhandled_escape(&mut self, _: &mut vt100::Screen, i1: Option<u8>, i2: Option<u8>, b: u8) {
+    fn unhandled_escape(
+        &mut self,
+        _: &mut crate::vt::Screen,
+        i1: Option<u8>,
+        i2: Option<u8>,
+        b: u8,
+    ) {
         // Designations (`ESC ( 0` …), HTS, SS2/SS3: the tracker's. And ST
         // (`ESC \`), which is not a sequence of its own but the terminator
         // of the OSC, DCS or APC string that came before it — the string
@@ -576,7 +545,7 @@ impl Callbacks for Unhandled {
 
     fn unhandled_csi(
         &mut self,
-        _: &mut vt100::Screen,
+        _: &mut crate::vt::Screen,
         i1: Option<u8>,
         i2: Option<u8>,
         params: &[&[u16]],
@@ -612,11 +581,10 @@ impl Callbacks for Unhandled {
         };
         let first = params.first().and_then(|p| p.first()).copied();
         let handled = match (prefix, intermediate, c) {
-            // An SGR every one of whose parameters is honoured, by vt100 or
-            // by the shadow, is implemented, and naming it here would
-            // contradict the cell (#320, #754). See `sgr_honoured`, which
-            // reads the sub-parameters vt100 reads.
-            (None, None, 'm') => sgr_honoured(params),
+            // The emulator carries out every SGR parameter it knows and
+            // hands the sequence over for the others, so one that comes here
+            // holds a parameter that took no effect.
+            (None, None, 'm') => false,
             // Nothing below is the tracker's with a sub-parameter: it reads
             // one only for ED, DECSTBM, IL and DL, which vt100 carries out,
             // and xterm ignores these forms. Read by their values alone,
@@ -687,7 +655,7 @@ impl Callbacks for Unhandled {
         self.record(csi_shape([i1, i2], &params_text(params, omitted), c));
     }
 
-    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+    fn unhandled_osc(&mut self, _: &mut crate::vt::Screen, params: &[&[u8]]) {
         // Links and the clipboard are the tracker's in every form. The
         // colour and palette codes are the tracker's only as questions —
         // the responder answers `10;?` and `11;?` and names `4;n;?` in a
@@ -747,8 +715,8 @@ impl Callbacks for Unhandled {
 mod tests {
     use super::*;
 
-    fn fed(bytes: &[u8]) -> vt100::Parser<Unhandled> {
-        let mut parser = vt100::Parser::new_with_callbacks(
+    fn fed(bytes: &[u8]) -> crate::vt::Parser<Unhandled> {
+        let mut parser = crate::vt::Parser::new_with_callbacks(
             super::super::vt100::nz(4),
             super::super::vt100::nz(20),
             0,
@@ -774,7 +742,7 @@ mod tests {
     /// screen keeps no history, and its rows are none of the main one's.
     #[test]
     fn the_rows_a_full_history_drops_are_counted_and_the_alternate_screens_are_not() {
-        let mut parser = vt100::Parser::new_with_callbacks(
+        let mut parser = crate::vt::Parser::new_with_callbacks(
             super::super::vt100::nz(2),
             super::super::vt100::nz(10),
             2,
@@ -909,7 +877,7 @@ mod tests {
     fn an_icon_name_is_listed_on_the_trackers_word() {
         /// One `OSC` ended by BEL, the word given before the BEL when
         /// `icon`, then what the emulator does after a feed.
-        fn osc(parser: &mut vt100::Parser<Unhandled>, body: &[u8], icon: bool) {
+        fn osc(parser: &mut crate::vt::Parser<Unhandled>, body: &[u8], icon: bool) {
             parser.process(&[b"\x1b]", body].concat());
             if icon {
                 parser.callbacks_mut().expect_icon_name();
@@ -956,25 +924,24 @@ mod tests {
     }
 
     /// An SGR parameter with a sub-parameter is read by nobody, so the
-    /// sequence is on record even when every value in it is one the shadow
-    /// recovers as a plain parameter (#688).
+    /// sequence is on record even when every value in it is one that the
+    /// emulator carries out as a plain parameter (#688).
     #[test]
     fn an_sgr_sub_parameter_is_recorded_whatever_its_values() {
         assert_eq!(
             shapes(b"\x1b[5:6m\x1b[9:9:9m\x1b[5;8:8m"),
             ["^[[5:6m", "^[[9:9:9m", "^[[5;8:8m"]
         );
-        // The plain forms are the shadow's, as before (#320).
+        // The plain forms are carried out (#320).
         assert!(shapes(b"\x1b[5m\x1b[5;6;8;9;25;28;29m").is_empty());
     }
 
-    /// An SGR is honoured when each of its parameters is, by vt100 or by
-    /// the shadow. ncurses's `sgr` for `xterm-256color` writes blinking
-    /// text as `ESC[0;5m` and invisible text as `ESC[0;8m`, and both were
-    /// listed beside a cell showing them, because vt100 reports the whole
-    /// sequence and its `0` is not one the shadow carries (#754).
+    /// An SGR is honoured when each of its parameters is. ncurses's `sgr`
+    /// for `xterm-256color` writes blinking text as `ESC[0;5m` and invisible
+    /// text as `ESC[0;8m`, and both were listed beside a cell showing them
+    /// (#754).
     #[test]
-    fn an_sgr_mixing_the_shadows_parameters_with_vt100s_is_not_recorded() {
+    fn an_sgr_is_recorded_only_for_a_parameter_nobody_honours() {
         let mut listed = Vec::new();
         for sgr in [
             &b"\x1b(B\x1b[0;5m"[..],

@@ -603,8 +603,8 @@ pub(crate) enum SeqEvent {
     /// vt100 has no arm for either; xterm's `CASE_IND` is `xtermIndex`,
     /// which is what a line feed does, scrolling at the bottom margin, and
     /// `CASE_NEL` is that and a carriage return (charproc.c 5430 and 5449).
-    /// The emulator takes the escape from vt100 and feeds both parsers the
-    /// line feed, as it draws `REP`'s characters (#816).
+    /// The emulator takes the escape from vt100 and feeds it the line feed,
+    /// as it draws `REP`'s characters (#816).
     Index { next_line: bool },
     /// `SU` or `SD` (`CSI S`, `CSI T`) completed, in a form vt100 carries
     /// out. vt100 fills the rows each brings in with default cells; xterm
@@ -627,7 +627,7 @@ pub(crate) enum SeqEvent {
     /// A character above U+00FF arrived inside an escape and ended it,
     /// with no effect and nothing drawn (#931) — see [`PassingChar`]. vte
     /// ignores such a character there and goes on with the escape, so the
-    /// emulator ends the escape in both parsers.
+    /// emulator ends the escape for it.
     GivenUp,
     /// `DECSC` (`ESC 7`) completed. vt100 saves the rendition in one slot
     /// for both screens, where xterm keeps a cursor save per screen
@@ -1259,6 +1259,9 @@ pub(crate) struct SeqTracker {
     /// a resize compares two readings of it to learn whether the application
     /// drew anything in between, an identical repaint included (#788).
     printed_count: u64,
+    /// Whether one of those was not a space, and so could be seen. Never
+    /// reset either (#988).
+    printed_text: bool,
     /// True while the application has focus reporting (mode 1004) enabled.
     /// Tracked here because vt100 does not model 1004 at all — the same
     /// reason the window title is tracked here.
@@ -1474,6 +1477,7 @@ impl SeqTracker {
             capture,
             frame_printable: 0,
             printed_count: 0,
+            printed_text: false,
             focus_events: false,
             mouse_tracking: 0,
             mouse_protocol: MouseMode::None,
@@ -2017,17 +2021,21 @@ impl SeqTracker {
         self.printed_count
     }
 
+    /// Whether a character other than a space was ever written.
+    pub(crate) fn printed_text(&self) -> bool {
+        self.printed_text
+    }
+
     /// Whether `b` is the body of an OSC string past [`OSC_CAPTURE_MAX`],
-    /// which this tracker drops and the parsers must not be given either.
+    /// which this tracker drops and the parser must not be given either.
     ///
-    /// vte keeps an OSC string whole until its terminator, in each of the
-    /// emulator's two parsers, so a child that never terminated one grew
-    /// the test process by twice the body (#694). Withholding the bytes this
-    /// tracker drops leaves the parsers the same capped string the title is
-    /// read from, while the terminators — BEL, the ESC of an ST, CAN and
-    /// SUB — still reach them, so the string ends in all three at the same
-    /// byte. A C0 control in the body is withheld too, which changes nothing:
-    /// vte ignores it there.
+    /// vte keeps an OSC string whole until its terminator, so a child that
+    /// never terminated one grew the test process with the body (#694).
+    /// Withholding the bytes this tracker drops leaves the parser the same
+    /// capped string the title is read from, while the terminators — BEL,
+    /// the ESC of an ST, CAN and SUB — still reach it, so the string ends in
+    /// both at the same byte. A C0 control in the body is withheld too, which
+    /// changes nothing: vte ignores it there.
     ///
     /// And whether `b` is a 0x9C byte inside a DCS-class string, which
     /// vte reads as ST in a DCS's data, as a raw byte: “ (`e2 80 9c`), М
@@ -2958,6 +2966,7 @@ impl SeqTracker {
                             if let Some((payload, placement)) = &mut completed {
                                 self.counts.record(payload);
                                 placement.moves &= !nothing;
+                                placement.shows &= !nothing;
                             }
                             let unanswered = KittyAsk::of(&keys, self.seq_printable())
                                 .filter(|ask| {
@@ -3034,6 +3043,7 @@ impl SeqTracker {
                 let mut completed = self.finish_building();
                 if let Some((_, placement)) = &mut completed {
                     placement.moves &= !nothing;
+                    placement.shows &= !nothing;
                 }
                 return kitty_completed(completed, unanswered);
             }
@@ -3554,6 +3564,7 @@ impl SeqTracker {
                     if printable && self.utf8_remaining == 0 {
                         self.frame_printable = self.frame_printable.saturating_add(1);
                         self.printed_count = self.printed_count.saturating_add(1);
+                        self.printed_text |= b != b' ';
                     }
                     // Text written inside an `OSC 8` span is that link's
                     // label. Bytes rather than characters here, so a
@@ -6085,10 +6096,11 @@ mod tests {
         assert_eq!(t.take_frame_printable(), 2);
     }
 
-    /// The running count `resize_and_wait` reads (#788) counts what the
-    /// frame count counts, a character once however many bytes it takes,
-    /// and only grows: a reset does not take it back, so two readings
-    /// always say whether anything was printed between them.
+    /// The running count that `resize_and_wait` and the waits for quiet go
+    /// by (#788, #988) counts what the frame count counts, a character once
+    /// however many bytes it takes, and only grows: a reset does not take it
+    /// back, so two readings always say whether anything was printed between
+    /// them.
     #[test]
     fn the_printed_count_counts_characters_and_only_grows() {
         // A cursor hide, an update begun, a position query, a title: none
@@ -6109,6 +6121,19 @@ mod tests {
         );
         t.feed(b"x");
         assert_eq!(t.printed_count(), 4);
+    }
+
+    /// Blanks are counted and cannot be seen; the first other character can,
+    /// and stays on record (#988).
+    #[test]
+    fn a_space_is_printed_and_is_no_text() {
+        let mut t = fed(b"\x1b[?25l  \r\n \x1b]0;title\x07");
+        assert_eq!((t.printed_count(), t.printed_text()), (3, false));
+        t.feed("\u{e9}".as_bytes());
+        assert!(t.printed_text());
+        t.feed(b"\x1bc ");
+        assert!(t.printed_text());
+        assert!(fed(b"x").printed_text());
     }
 
     /// The three spellings vt100 reads as "erase the saved lines" are all

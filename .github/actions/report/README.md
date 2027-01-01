@@ -59,6 +59,9 @@ others open with a click:
 pictures are in the `termlens-report` download under **Artifacts**, on the same
 page: one `.svg` and one `.html` for each screen.
 
+What the message of a failed test means, and what to do, is in
+[When a test fails](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md).
+
 **Check the text summary as well as the pictures.** SVG and HTML leave
 SGR 8 text blank. The summary, test errors and ANSI renderings still
 contain the hidden characters. GitHub may mask a secret in the job log
@@ -185,5 +188,7 @@ runner. Inputs:
 - `name`: the artifact's, default `termlens-report`. Give each matrix leg
   its own, as above. upload-artifact refuses a second artifact of one name
   in a run, so with the default only one failing leg's screens are kept.
-- `cli-version`: a `termlens-cli` version; empty means the latest.
+- `cli-version`: the version of `termlens-cli` to install. It defaults to the
+  one the action was released with, so an action that you pin runs the same
+  program every day. `latest` installs the newest release.
 - `cli: workspace`, for the termlens repository itself.

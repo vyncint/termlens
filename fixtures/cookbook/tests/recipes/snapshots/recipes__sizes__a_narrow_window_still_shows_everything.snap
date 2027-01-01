@@ -1,0 +1,17 @@
+---
+source: fixtures/cookbook/tests/recipes/sizes.rs
+expression: t
+---
+size: 30x8  cursor: hidden
+Tasks                   3 open
+  Buy milk
+> Call Ada
+  Water the plants
+
+
+
+a add   d done   q quit
+
+styles:
+0: 0-29 fg=6 bold
+2: 0-29 reverse

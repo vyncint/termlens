@@ -45,6 +45,18 @@ use crate::wait::{
 /// for output written by then alone: see [`Terminal::drain`].
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
+/// How long a resize waits, at most, until what the application had written
+/// before it is on the grid (#989). In a debug build that took up to 46 ms for
+/// two frames on a 300x100 grid, and up to 360 ms on a busy machine. Beside an
+/// application that draws frame after frame without a pause it would take 1.7
+/// seconds there, and a fifth of one at 80x24.
+const CATCH_UP: Duration = Duration::from_secs(1);
+
+/// How long a program has to end once its terminal has closed, before an
+/// error says that it is still running (#996): a program that exits closes its
+/// terminal a moment before it is gone.
+const EXIT_GRACE: Duration = Duration::from_millis(100);
+
 /// More output than can be on its way to the reader at any one time: in the
 /// PTY, and in a read that is just returning. On Windows the console keeps a
 /// picture of the screen, and may still have to draw all of it.
@@ -76,6 +88,9 @@ const DRAWN: Duration = Duration::from_millis(50);
 /// (#149). There, a reaped child plus [`DRAIN_GRACE`] of drain is the
 /// terminal closing.
 const EXIT_CLOSES_THE_TERMINAL: bool = cfg!(windows);
+
+/// Why a wait for quiet timed out on the screen of a new terminal (#988).
+const NOTHING_DRAWN: &str = "the program has drawn nothing since it was started";
 
 /// How long a wait for quiet sleeps at most while nothing changes. An EOF
 /// wakes it, as all output does. An exit wakes nobody: where that is what
@@ -782,7 +797,7 @@ pub(crate) fn open_pty(size: PtySize) -> Result<(PtyPair, LifecycleGuard)> {
             }
         }
     }
-    Err(Error::Pty(format!(
+    Err(Error::pty(format!(
         "openpty failed after {PTY_OPEN_ATTEMPTS} attempts: {last}"
     )))
 }
@@ -1095,6 +1110,13 @@ impl MouseChord {
     }
 }
 
+/// The error of a call that the application cannot receive, with the file
+/// and line of that call: every function between is `#[track_caller]`.
+#[track_caller]
+fn refused(message: impl Into<String>) -> Error {
+    Error::input(message).placed(Location::caller())
+}
+
 /// The error every mouse action shares: bytes the application never
 /// asked for would be misparsed as keys.
 ///
@@ -1102,13 +1124,13 @@ impl MouseChord {
 /// reporting, whichever one was set (#693), so "no `h` was seen" is false
 /// of an application that set one mode and reset another, and that is the
 /// application whose author needs telling.
+#[track_caller]
 fn no_mouse_tracking() -> Error {
-    Error::Input(
+    refused(
         "the application has not enabled mouse tracking \
          (no CSI ?9/?1000/?1002/?1003 h is in force: none was seen, or \
          reporting was turned off after it, as a CSI ? … l of any of the \
-         four does)"
-            .into(),
+         four does)",
     )
 }
 
@@ -1118,11 +1140,12 @@ fn no_mouse_tracking() -> Error {
 /// [`Terminal::resize`] that shrank the window, a coordinate that was
 /// in-bounds earlier is rejected against the new size, and the message
 /// says so rather than leaving the size implicit.
+#[track_caller]
 fn check_mouse_in_grid(col: u16, row: u16, cols: u16, rows: u16) -> Result<()> {
     if col < cols && row < rows {
         return Ok(());
     }
-    Err(Error::Input(format!(
+    Err(refused(format!(
         "mouse at ({col}, {row}) is outside the {cols}x{rows} grid \
          (columns x rows at the time of the call; valid cells are \
          col 0..{}, row 0..{})",
@@ -1391,6 +1414,7 @@ impl Recorder {
     /// [`Error::Emulator`] once the emulation has failed, as every wait
     /// returns it: no frame after the failure was seen, so the recording
     /// would end there without saying so.
+    #[track_caller]
     pub fn stop(self) -> Result<Recording> {
         let state = self.take();
         // Ahead of the frames, as `resize` puts it ahead of its own refusal
@@ -1398,12 +1422,14 @@ impl Recorder {
         // "never emitted a synchronized update" could be false, and frames
         // recorded before it made a recording cut at the panic (#776).
         if let Some((detail, screen)) = state.failure {
-            return Err(Error::Emulator { detail, screen }.recorded());
+            return Err(Error::Emulator { detail, screen }
+                .placed(Location::caller())
+                .recorded());
         }
         if !state.frame_seen && state.open_update {
             // It emitted one and stalled inside it, which "never emitted"
             // misdescribed (#837): the wording wait_frame gives.
-            return Err(Error::Input(
+            return Err(refused(
                 "nothing to record yet — the application began a DEC 2026 synchronized \
                  update and has not ended it (Begin with no End), so no frame has completed. \
                  A recording is made of complete frames, as wait_frame is; stop once the \
@@ -1412,7 +1438,7 @@ impl Recorder {
             ));
         }
         if !state.frame_seen {
-            return Err(Error::Input(
+            return Err(refused(
                 "nothing to record — the application never emitted a DEC 2026 synchronized \
                  update. A recording is made of complete frames, as wait_frame is; an \
                  application that does not bracket its repaints has no frames to record, and \
@@ -1700,6 +1726,9 @@ impl fmt::Display for ExitStatus {
             // No "(code 1)" tail: that number is the OS placeholder, not a
             // status the process ever returned.
             (Some(signal), _) => write!(f, "killed by signal: {signal}"),
+            // How Windows reports a crash: 0xc0000005 is an access violation,
+            // and nobody knows it as 3221225477. `std` writes it so too.
+            (None, Some(code)) if code >> 31 == 1 => write!(f, "exit code {code:#x}"),
             (None, Some(code)) => write!(f, "exit code {code}"),
             // Neither: not reachable through `from_pty`, but the type
             // allows it, so say so rather than printing a made-up code.
@@ -1867,11 +1896,16 @@ struct EmuState {
     /// seen reaped, of what has been applied, where nothing but the reads
     /// says so ([`Piece::emptied`]).
     emptied: Option<(Instant, Instant)>,
-    /// The emulator's [`printed`](Emulator::printed) count as of the last
+    /// The emulator's [`drawn`](Emulator::drawn) count as of the last
     /// `process` call that returned, kept here as `last_input_modes` is, so
     /// that it can be read without calling into an emulator that may since
     /// have panicked.
-    printed: u64,
+    drawn: u64,
+    /// The same of its [`has_shown`](Emulator::has_shown).
+    shown: bool,
+    /// The generation in which [`has_drawn`](EmuState::has_drawn) last found
+    /// the screen of a new terminal.
+    untouched_in: Option<u64>,
     /// How many bytes have come since the newest frame in `frames`
     /// completed, or `None` where the grid may have changed besides.
     since_frame: Option<usize>,
@@ -1942,11 +1976,13 @@ impl EmuState {
         } = responder;
         let emu_snapshot = emu.snapshot();
         let last_input_modes = emu.input_modes();
-        let printed = emu.printed();
+        let (drawn, shown) = (emu.drawn(), emu.has_shown());
         Self {
             emu,
             last_input_modes,
-            printed,
+            drawn,
+            shown,
+            untouched_in: None,
             last_activity: Instant::now(),
             eof: false,
             utf8_pending: false,
@@ -2330,6 +2366,23 @@ impl EmuState {
         self.emu_panic.is_none() && self.emu.in_sync_update()
     }
 
+    /// Whether the application has drawn anything that can be seen since it
+    /// was started (#988): a character other than a space or an image,
+    /// whatever became of it since, or a coloured cell, or the cursor away
+    /// from the top left and not hidden, as they are now. A title, a mode or
+    /// a clear draws nothing. Windows' own console carries a clear out by
+    /// painting every row, and leaves a hidden cursor on the last one.
+    fn has_drawn(&mut self) -> bool {
+        if self.shown {
+            return true;
+        }
+        if self.untouched_in != Some(self.generation) {
+            let untouched = self.snapshot().is_untouched();
+            self.untouched_in = untouched.then_some(self.generation);
+        }
+        self.untouched_in.is_none()
+    }
+
     /// Whether the DEC 2026 update the application is inside may be one it
     /// never ends: it has been open for `quiet`, or no update has ended
     /// since a wait began, when `frames_before` had. An application that
@@ -2573,6 +2626,33 @@ impl EmuState {
         }
     }
 
+    /// The note of a wait that ran out of time on what the application asked
+    /// the terminal: [`query_note`](Self::query_note) names the questions
+    /// termlens knows, and this one any other it can have asked (#993).
+    ///
+    /// Whether a sequence that nobody carried out is a question cannot be
+    /// told from it. But an application that waits for the answer writes
+    /// nothing after it, so the last one is named, and only while it is the
+    /// last thing the application wrote. That it waits is not claimed: of 19
+    /// installed programs, `vim -u NONE` ends its first picture with
+    /// `CSI ? 4 m`, a question, and goes on without the answer.
+    fn asked_note(&self) -> String {
+        let note = self.query_note();
+        // A panicked emulator is never asked again (#211).
+        let last = match self.emu_panic {
+            None => self.emu.ends_unheeded(),
+            Some(_) => None,
+        };
+        match last {
+            None => note,
+            Some(last) => format!(
+                "{note} — note: the last thing the application wrote was `{last}`, which \
+                 termlens does not carry out; if it waits for an answer to that, none \
+                 will come"
+            ),
+        }
+    }
+
     /// One-line diagnosis when a query went unanswered, appended to every
     /// wait's error — a probing app blocked on a reply is otherwise
     /// indistinguishable from a hung one.
@@ -2746,13 +2826,11 @@ impl TerminalBuilder {
     /// either; a deliberately huge grid is a known trade-off rather than a
     /// surprise, and past 1000 per axis it stops being a trade-off — hence
     /// the limit. A suite need not run with `--release` to leave the debug
-    /// column behind, though: Cargo can optimize single dependencies, in
+    /// column behind, though: Cargo can optimize a single dependency, in
     /// the `Cargo.toml` of the workspace root —
     ///
     /// ```toml
     /// [profile.dev.package.termlens]
-    /// opt-level = 3
-    /// [profile.dev.package.vt100]
     /// opt-level = 3
     /// ```
     ///
@@ -2942,10 +3020,8 @@ impl TerminalBuilder {
     /// history. It used to pay one refcount per retained row, about 10 µs
     /// for every 1,000 rows.
     ///
-    /// The attributes only the shadow parser sees — blink, conceal and
-    /// strikethrough — are retained too: the shadow keeps the same history
-    /// and is read in lockstep, so a concealed field is still concealed in
-    /// row 700 of history.
+    /// Every attribute is retained, so a concealed field is still concealed
+    /// in row 700 of history.
     #[must_use]
     pub fn scrollback_styles(mut self, retain: bool) -> Self {
         self.scrollback_styles = retain;
@@ -3281,14 +3357,14 @@ impl TerminalBuilder {
                     .pair()
                     .master
                     .try_clone_reader()
-                    .map_err(|e| Error::Pty(format!("cloning PTY reader failed: {e}")))?,
+                    .map_err(|e| Error::pty(format!("cloning PTY reader failed: {e}")))?,
             )))),
         };
         let writer = opening
             .pair()
             .master
             .take_writer()
-            .map_err(|e| Error::Pty(format!("taking PTY writer failed: {e}")))?;
+            .map_err(|e| Error::pty(format!("taking PTY writer failed: {e}")))?;
 
         let replies_pending = Arc::new(AtomicUsize::new(0));
         // Reply bytes waiting for the writer, so the drain can refuse on a
@@ -3416,9 +3492,11 @@ impl TerminalBuilder {
             shared,
             dropped,
             default_timeout: self.timeout,
+            last_input: None,
             exit_status: None,
             reaped_elsewhere: false,
             drained: false,
+            ends_by: None,
             command_desc,
             frame_cursor: 0,
             frame_cursor_resize: None,
@@ -3662,7 +3740,7 @@ fn pixel_span(cells: u16, per_cell: Option<u16>) -> u16 {
 /// the problem. A named error at the call site is the whole fix.
 fn check_size(cols: u16, rows: u16) -> Result<()> {
     if cols < MIN_DIMENSION || rows < MIN_DIMENSION {
-        return Err(Error::Size(format!(
+        return Err(Error::size(format!(
             "a terminal needs at least {MIN_DIMENSION} columns and {MIN_DIMENSION} \
              rows, got {cols}x{rows} (columns x rows); at one column the emulator \
              panics on a double-width character, and at one row it panics on a line \
@@ -3670,7 +3748,7 @@ fn check_size(cols: u16, rows: u16) -> Result<()> {
         )));
     }
     if cols > MAX_DIMENSION || rows > MAX_DIMENSION {
-        return Err(Error::Size(format!(
+        return Err(Error::size(format!(
             "{cols}x{rows} (columns x rows) is past the {MAX_DIMENSION}-per-axis \
              limit; a snapshot costs one entry per cell, so a grid this large \
              makes every wait slow enough to look like a hang"
@@ -4243,9 +4321,10 @@ fn reader_loop(
                     let processed = state.emu.process(next);
                     // Kept per call rather than per read, so a panic
                     // later in this chunk keeps the modes up to the
-                    // last call that returned. The printed count too.
+                    // last call that returned. The count of what it drew too.
                     state.last_input_modes = state.emu.input_modes();
-                    state.printed = state.emu.printed();
+                    state.drawn = state.emu.drawn();
+                    state.shown = state.emu.has_shown();
                     offset += processed.consumed;
                     state.since_frame = state
                         .since_frame
@@ -4414,7 +4493,7 @@ fn queue_replies(
 #[derive(Debug, Clone)]
 struct Resized {
     reads: u64,
-    printed: u64,
+    drawn: u64,
     /// The grid as the resize left it, the old frame at the new size: kept
     /// for `resize_and_wait`, which compares against it, and not by
     /// `resize`, which would only have paid to build it.
@@ -4425,9 +4504,9 @@ struct Resized {
 
 impl Resized {
     /// Whether the application has drawn on the grid since the resize, as
-    /// `state` and its current `screen` show: a printable character, an
-    /// identical repaint included, or a cell whose text or style is no
-    /// longer what the resize left, a clear included.
+    /// `state` and its current `screen` show: a printable character or an
+    /// image, an identical repaint included, or a cell whose text or style is
+    /// no longer what the resize left, a clear included.
     ///
     /// A read is not enough. Output that draws nothing — a cursor hidden, a
     /// mode set, a query, the start of a synchronized update — leaves the
@@ -4436,7 +4515,7 @@ impl Resized {
     /// hid its cursor before repainting, or asked where its cursor was,
     /// passed every time on the screen from before the resize (#788).
     fn drawn_since(&self, state: &EmuState, screen: &Screen) -> bool {
-        state.printed > self.printed
+        state.drawn > self.drawn
             || self
                 .left
                 .as_ref()
@@ -4498,6 +4577,9 @@ pub struct Terminal {
     /// ends its last read.
     dropped: Arc<AtomicBool>,
     default_timeout: Duration,
+    /// When input or a signal was sent last. Quiet counts from there, where
+    /// the last output is older (#988).
+    last_input: Option<Instant>,
     exit_status: Option<ExitStatus>,
     /// The child was reaped by someone other than termlens, with its status
     /// lost: the kernel, where SIGCHLD is ignored (#630). Its pid may name
@@ -4511,6 +4593,10 @@ pub struct Terminal {
     /// The child was reaped, and what it wrote is on the screen
     /// ([`drain`](Self::drain)).
     drained: bool,
+    /// Until when the program has to end after its terminal closed:
+    /// [`EXIT_GRACE`] from the first error that was about to say how it did.
+    /// The ones after it look once.
+    ends_by: Option<Instant>,
     command_desc: String,
     /// Index of the newest frame [`wait_frame`](Terminal::wait_frame) has
     /// already returned from this terminal. Each call looks only past it,
@@ -4790,6 +4876,7 @@ impl Terminal {
     /// # Errors
     ///
     /// Same contract as [`send`](Self::send).
+    #[track_caller]
     pub fn send_str(&mut self, s: &str) -> Result<()> {
         self.ensure_deliverable("literal text")?;
         self.write_input(s.as_bytes(), "literal text")
@@ -4823,6 +4910,7 @@ impl Terminal {
     /// # Errors
     ///
     /// Same contract as [`send`](Self::send).
+    #[track_caller]
     pub fn paste(&mut self, text: &str) -> Result<()> {
         self.ensure_deliverable("a paste")?;
         // Real terminals send CR for a pasted line break; \r\n collapses
@@ -4869,6 +4957,7 @@ impl Terminal {
     ///
     /// [`Error::Write`] when the child is gone, then [`Error::Input`] when
     /// the application has not enabled focus reporting.
+    #[track_caller]
     pub fn focus_in(&mut self) -> Result<()> {
         self.focus(true)
     }
@@ -4878,18 +4967,19 @@ impl Terminal {
     /// # Errors
     ///
     /// Same conditions as [`focus_in`](Self::focus_in).
+    #[track_caller]
     pub fn focus_out(&mut self) -> Result<()> {
         self.focus(false)
     }
 
+    #[track_caller]
     fn focus(&mut self, gained: bool) -> Result<()> {
         let what = if gained { "focus-in" } else { "focus-out" };
         self.ensure_deliverable(what)?;
         if !self.input_modes().focus_events {
-            return Err(Error::Input(
+            return Err(refused(
                 "the application has not enabled focus reporting \
-                 (no CSI ?1004 h was seen)"
-                    .into(),
+                 (no CSI ?1004 h was seen)",
             ));
         }
         let bytes: &[u8] = if gained { b"\x1b[I" } else { b"\x1b[O" };
@@ -4930,6 +5020,7 @@ impl Terminal {
     /// Under X10 tracking (`CSI ? 9 h`) the report carries the button
     /// alone, as xterm's does: modifiers given to
     /// [`click_with`](Self::click_with) are not sent.
+    #[track_caller]
     pub fn click(&mut self, col: u16, row: u16) -> Result<()> {
         self.click_with(MouseButton::Left, col, row)
     }
@@ -4957,6 +5048,7 @@ impl Terminal {
     /// # Errors
     ///
     /// Same conditions as [`click`](Self::click).
+    #[track_caller]
     pub fn click_with(&mut self, button: impl Into<MouseChord>, col: u16, row: u16) -> Result<()> {
         self.ensure_deliverable("a mouse click")?;
         let chord = button.into();
@@ -5023,6 +5115,7 @@ impl Terminal {
     /// Only the endpoints are checked against the grid. The interpolated
     /// path stays between them on both axes, so an interior step cannot
     /// leave the grid unless an endpoint already has.
+    #[track_caller]
     pub fn drag(
         &mut self,
         button: impl Into<MouseChord>,
@@ -5037,10 +5130,9 @@ impl Terminal {
         let report_motion = match modes.mouse {
             MouseMode::None => return Err(no_mouse_tracking()),
             MouseMode::Press => {
-                return Err(Error::Input(
+                return Err(refused(
                     "the application enabled X10 mouse tracking (CSI ?9 h), which \
-                     reports presses only — a drag has no release to report"
-                        .into(),
+                     reports presses only — a drag has no release to report",
                 ))
             }
             MouseMode::PressRelease => false,
@@ -5114,6 +5206,7 @@ impl Terminal {
     /// on `click`, when no tracking is enabled, when `(col, row)` is outside
     /// the current grid, or when the position is unrepresentable in the
     /// legacy encoding (columns/rows beyond 222).
+    #[track_caller]
     pub fn mouse_move(&mut self, col: u16, row: u16) -> Result<()> {
         self.ensure_deliverable("a mouse move")?;
         let modes = self.input_modes();
@@ -5128,28 +5221,25 @@ impl Terminal {
         match (modes.mouse, held) {
             (MouseMode::None, _) => return Err(no_mouse_tracking()),
             (MouseMode::Press, _) => {
-                return Err(Error::Input(
+                return Err(refused(
                     "the application enabled X10 mouse tracking (CSI ?9 h), which \
-                     reports presses only — a terminal sends no motion in that mode"
-                        .into(),
+                     reports presses only — a terminal sends no motion in that mode",
                 ))
             }
             (MouseMode::PressRelease, _) => {
-                return Err(Error::Input(
+                return Err(refused(
                     "the application enabled press-and-release mouse tracking \
                      (CSI ?1000 h), which reports no motion — a move needs \
                      button-event tracking (?1002) with a button held, or any-event \
-                     tracking (?1003)"
-                        .into(),
+                     tracking (?1003)",
                 ))
             }
             (MouseMode::ButtonMotion, None) => {
-                return Err(Error::Input(
+                return Err(refused(
                     "the application enabled button-event mouse tracking (CSI ?1002 h), \
                      which reports motion only while a button is held, and no \
                      mouse_down holds one — a move with no button needs any-event \
-                     tracking (?1003)"
-                        .into(),
+                     tracking (?1003)",
                 ))
             }
             (MouseMode::ButtonMotion, Some(_)) | (MouseMode::AnyMotion, _) => {}
@@ -5196,6 +5286,7 @@ impl Terminal {
     /// Same conditions as [`click`](Self::click). A press whose write gave
     /// up is held all the same: [`Error::Write`] says its bytes stay queued
     /// for the application.
+    #[track_caller]
     pub fn mouse_down(&mut self, button: impl Into<MouseChord>, col: u16, row: u16) -> Result<()> {
         self.ensure_deliverable("a mouse press")?;
         let chord = button.into();
@@ -5234,6 +5325,7 @@ impl Terminal {
     /// Same conditions as [`click`](Self::click), and [`Error::Input`] under
     /// X10 tracking (`CSI ? 9 h`), in which a terminal reports no release.
     /// The button is then still held.
+    #[track_caller]
     pub fn mouse_up(&mut self, button: impl Into<MouseChord>, col: u16, row: u16) -> Result<()> {
         self.ensure_deliverable("a mouse release")?;
         let chord = button.into();
@@ -5241,10 +5333,9 @@ impl Terminal {
         match modes.mouse {
             MouseMode::None => return Err(no_mouse_tracking()),
             MouseMode::Press => {
-                return Err(Error::Input(
+                return Err(refused(
                     "the application enabled X10 mouse tracking (CSI ?9 h), which \
-                     reports presses only — a terminal sends no release in that mode"
-                        .into(),
+                     reports presses only — a terminal sends no release in that mode",
                 ))
             }
             MouseMode::PressRelease | MouseMode::ButtonMotion | MouseMode::AnyMotion => {}
@@ -5264,6 +5355,7 @@ impl Terminal {
     /// # Errors
     ///
     /// Same conditions as [`scroll_with`](Self::scroll_with).
+    #[track_caller]
     pub fn scroll(&mut self, col: u16, row: u16, direction: Scroll) -> Result<()> {
         self.scroll_with(direction, col, row)
     }
@@ -5296,6 +5388,7 @@ impl Terminal {
     ///
     /// Same conditions as [`click`](Self::click), and [`Error::Input`] under
     /// X10 tracking (`CSI ? 9 h`), in which a terminal reports no wheel.
+    #[track_caller]
     pub fn scroll_with(
         &mut self,
         direction: impl Into<ScrollChord>,
@@ -5310,11 +5403,10 @@ impl Terminal {
             // xterm reports buttons 1 to 3 alone in X10 mode, so a wheel
             // notch never reaches an application that asked for it (#642).
             MouseMode::Press => {
-                return Err(Error::Input(
+                return Err(refused(
                     "the application enabled X10 mouse tracking (CSI ?9 h), which \
                      reports button presses only — a terminal sends no wheel \
-                     events in that mode"
-                        .into(),
+                     events in that mode",
                 ))
             }
             MouseMode::PressRelease | MouseMode::ButtonMotion | MouseMode::AnyMotion => {}
@@ -5330,6 +5422,7 @@ impl Terminal {
         self.shared.lock().input_modes()
     }
 
+    #[track_caller]
     fn mouse_report(
         &self,
         modes: &InputModes,
@@ -5346,7 +5439,7 @@ impl Terminal {
         // this position rather than saying the application chose legacy:
         // an application that enabled 1015 was told that before #640.
         if modes.mouse_encoding == MouseEncoding::Legacy && (col > 222 || row > 222) {
-            return Err(Error::Input(format!(
+            return Err(refused(format!(
                 "({col}, {row}) is unrepresentable in the legacy mouse \
                  encoding (max 222), which is in force because the \
                  application enabled no extended one (SGR ?1006, urxvt \
@@ -5375,17 +5468,17 @@ impl Terminal {
     }
 
     /// Hand `bytes` to the child, or report why it was impossible.
+    #[track_caller]
     fn write_input(&mut self, bytes: &[u8], what: &str) -> Result<()> {
         // Build the message (which takes the state lock for the screen)
         // strictly after the write attempt finishes, so no two locks are
         // ever held together.
-        match self.write_within_deadline(bytes) {
+        let written = self.write_within_deadline(bytes);
+        // Also where it failed: part of it may have arrived.
+        self.last_input = Some(Instant::now());
+        match written {
             Ok(()) => Ok(()),
-            Err(reason) => Err(Error::Write {
-                what: format!("{what} to `{}` ({reason})", self.command_desc).into(),
-                screen: self.screen(),
-            }
-            .recorded()),
+            Err(reason) => Err(self.not_sent(what, &reason, Location::caller())),
         }
     }
 
@@ -5414,19 +5507,58 @@ impl Terminal {
     /// Windows is the exception, and a documented one: a pseudoconsole
     /// never reports EOF while it is open, so there the reaped child is
     /// the signal (see [`EXIT_CLOSES_THE_TERMINAL`]).
+    #[track_caller]
     fn ensure_deliverable(&mut self, what: &str) -> Result<()> {
         if !self.terminal_closed() {
             return Ok(());
         }
-        let reason = match &self.exit_status {
-            Some(status) => format!("the child is gone ({status}) and the terminal is closed"),
-            None => "the child released the terminal (EOF), so nothing can read this".to_owned(),
-        };
-        Err(Error::Write {
-            what: format!("{what} to `{}` ({reason})", self.command_desc).into(),
+        let fate = self.fate();
+        Err(self.not_sent(what, &fate.to_string(), Location::caller()))
+    }
+
+    /// The error of an input that did not reach the program.
+    fn not_sent(&self, what: &str, reason: &str, place: &Location<'_>) -> Error {
+        Error::Write {
+            what: format!("{what} to `{}`: {reason}", self.command_desc).into(),
             screen: self.screen(),
         }
-        .recorded())
+        .placed(place)
+        .recorded()
+    }
+
+    /// What became of the program, now that its terminal has closed (#996).
+    fn fate(&mut self) -> Fate {
+        let by = *self
+            .ends_by
+            .get_or_insert_with(|| Instant::now() + EXIT_GRACE);
+        self.fate_by(by)
+    }
+
+    /// What has become of the program by `by`, or as soon as it has ended.
+    ///
+    /// Its status is looked at and not taken. That is
+    /// [`wait_exit`](Self::wait_exit)'s to do, and a drop stops what the
+    /// program left behind only while nobody has reaped it.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    fn fate_by(&mut self, by: Instant) -> Fate {
+        if let Some(status) = &self.exit_status {
+            return Fate::Ended(status.clone());
+        }
+        #[cfg(unix)]
+        if let (false, Some(child)) = (self.reaped_elsewhere, self.child_id) {
+            if settled_by(child, by, &self.output_end) == ChildState::Running {
+                return Fate::Running;
+            }
+            match child.look() {
+                (_, Some(status)) => return Fate::Ended(status),
+                (_, None) => self.reaped_elsewhere = true,
+            }
+        }
+        if self.reaped_elsewhere {
+            Fate::Lost
+        } else {
+            Fate::Running
+        }
     }
 
     /// Whether the terminal has closed, by the signal
@@ -5446,15 +5578,37 @@ impl Terminal {
     ///
     /// How much of it went is not said: what the terminal had taken in may
     /// never have been read, and is lost with it just the same.
-    fn closed_mid_write(&self, len: usize) -> String {
-        let closed = match &self.exit_status {
-            Some(status) => format!("the child is gone ({status}) and the terminal closed"),
-            None => "the child released the terminal (EOF)".to_owned(),
-        };
+    fn closed_mid_write(&mut self, len: usize) -> String {
+        let bytes = if len == 1 { "byte" } else { "bytes" };
         format!(
-            "{closed} before this write of {len} bytes finished; nothing can read \
-             what it had not written"
+            "{}; this write of {len} {bytes} had not finished, and nothing can read \
+             the rest of it",
+            self.fate()
         )
+    }
+
+    /// The timeout note's clause on a program that has ended, or nothing.
+    ///
+    /// A wait is over as soon as the terminal closes. So where it ran out of
+    /// time all the same, something else has the terminal open: a helper the
+    /// program started, which can write to it for as long as it likes. Said
+    /// only once the end of the output had its time to come in.
+    fn ended_note(&mut self) -> String {
+        if EXIT_CLOSES_THE_TERMINAL {
+            return String::new();
+        }
+        let fate = match self.fate_by(Instant::now()) {
+            Fate::Running => return String::new(),
+            fate => fate,
+        };
+        let closed = self
+            .shared
+            .wait_until(Instant::now() + EXIT_GRACE, |state| state.eof.then_some(()));
+        let open = match closed {
+            Ok(()) => "",
+            Err(Expired) => ", and something it started still has the terminal open",
+        };
+        format!(" — {fate}{open}")
     }
 
     /// The timeout note's clause on the input the application left unread,
@@ -5606,7 +5760,7 @@ impl Terminal {
         }
     }
 
-    /// Block until `predicate` holds on the screen.
+    /// Block until `predicate` holds on the screen, and return that screen.
     ///
     /// The predicate is re-evaluated whenever new output arrives. Fails with
     /// [`Error::Timeout`] at the deadline (builder `timeout`), or
@@ -5630,9 +5784,10 @@ impl Terminal {
     /// half-painted screen, including half a row. Three rules (with the
     /// field stories behind them: `docs/DESIGN.md` §2):
     ///
-    /// 1. **Put everything you assert into this one predicate.** A
+    /// 1. **Assert on the screen that the wait returned.** A
     ///    [`Screen`] is one consistent instant; `wait_until(a)` followed by
-    ///    `assert!(screen().b)` is a race between two instants.
+    ///    `assert!(screen().b)` is a race between two instants. What the
+    ///    program may paint a moment after `a` belongs into the predicate.
     /// 2. **Wait on the last thing your app paints** (the rightmost text
     ///    of the bottom row, the cursor's resting position) before
     ///    snapshotting a whole screen — not on a line drawn midway.
@@ -5657,13 +5812,22 @@ impl Terminal {
     /// After a [`resize`](Self::resize), also see the stale-frame trap
     /// documented there.
     ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// let s = t.wait_until(|s| s.contains("Status: main"))?;
+    /// assert!(!s.contains("Loading"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
     /// [`Error::Timeout`] / [`Error::Eof`], each carrying the screen.
     /// [`Error::Emulator`] if the emulation itself failed, in which case the
     /// grid stopped advancing and no predicate over it means anything.
     #[track_caller]
-    pub fn wait_until(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<()> {
+    pub fn wait_until(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<Screen> {
         placed(
             self.wait_until_deadline(predicate, self.default_timeout),
             Location::caller(),
@@ -5682,7 +5846,7 @@ impl Terminal {
         &mut self,
         predicate: impl FnMut(&Screen) -> bool,
         timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<Screen> {
         placed(
             self.wait_until_deadline(predicate, timeout),
             Location::caller(),
@@ -5693,9 +5857,8 @@ impl Terminal {
         &mut self,
         predicate: impl FnMut(&Screen) -> bool,
         timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<Screen> {
         self.wait_screen_deadline(predicate, timeout, None, "wait_until")
-            .map(drop)
     }
 
     /// [`wait_screen_deadline`](Self::wait_screen_deadline) for a wait
@@ -5770,7 +5933,7 @@ impl Terminal {
             // Before the predicate: a frozen screen can still satisfy one,
             // and a match on a grid that stopped advancing is not an answer.
             if let Some(failure) = state.emulator_failure() {
-                return Check::Done(Err(failure));
+                return Check::Done(Err(Stopped::Failed(failure)));
             }
             // A read counts once it has been processed, and the resize took
             // its counts under the lock that processes them, so no read falls
@@ -5788,18 +5951,14 @@ impl Terminal {
                 }
             }
             if state.eof {
-                let screen = state.snapshot();
-                return Check::Done(Err(Error::Eof {
-                    waiting_for: format!("{what}{}{}", state.query_note(), history_note(&screen)),
-                    screen,
-                }
-                .recorded()));
+                return Check::Done(Err(Stopped::closed(state)));
             }
             last = Some((Instant::now(), began.elapsed()));
             Check::Wait
         });
         match outcome {
-            Ok(inner) => inner,
+            Ok(Ok(screen)) => Ok(screen),
+            Ok(Err(stopped)) => Err(self.stopped(stopped, &what)),
             Err(Expired) => {
                 let screen = self.screen();
                 let (note, undrawn, unheard) = {
@@ -5820,7 +5979,7 @@ impl Terminal {
                     let unheard = self
                         .last_resize
                         .filter(|last| resized.is_none() && state.reads == last.reads);
-                    (state.query_note(), undrawn, unheard)
+                    (state.asked_note(), undrawn, unheard)
                 };
                 // Nothing at all since the resize, or nothing that drew, is a
                 // different failure from a predicate that held on none of it,
@@ -5848,7 +6007,8 @@ impl Terminal {
                 };
                 Err(Error::Timeout {
                     waiting_for: format!(
-                        "{what}{silent}{note}{}{}",
+                        "{what}{silent}{}{note}{}{}",
+                        self.ended_note(),
                         self.unread_note(),
                         history_note(&screen)
                     ),
@@ -6020,6 +6180,20 @@ impl Terminal {
         )
     }
 
+    /// The error of a wait for `what` that stopped before its deadline. Made
+    /// with no lock held: what became of the program can take a moment to
+    /// show.
+    fn stopped(&mut self, stopped: Stopped, what: &str) -> Error {
+        match stopped {
+            Stopped::Failed(error) => error,
+            Stopped::Closed { screen, query } => Error::Eof {
+                waiting_for: format!("{what} — {}{query}{}", self.fate(), history_note(&screen)),
+                screen,
+            }
+            .recorded(),
+        }
+    }
+
     fn wait_frame_deadline(
         &mut self,
         mut predicate: impl FnMut(&Screen) -> bool,
@@ -6050,7 +6224,7 @@ impl Terminal {
             self.exit_watch
                 .tick(&mut self.child, &mut self.exit_status, state);
             if let Some(failure) = state.emulator_failure() {
-                return Some(Err(failure));
+                return Some(Err(Stopped::Failed(failure)));
             }
             if after_resize && state.stale_frame == Some(cursor + 1) {
                 cursor += 1;
@@ -6085,12 +6259,7 @@ impl Terminal {
                 }
             }
             if state.eof {
-                let screen = state.snapshot();
-                return Some(Err(Error::Eof {
-                    waiting_for: format!("{WHAT}{}{}", state.query_note(), history_note(&screen)),
-                    screen,
-                }
-                .recorded()));
+                return Some(Err(Stopped::closed(state)));
             }
             None
         });
@@ -6106,7 +6275,7 @@ impl Terminal {
                 self.last_frame = Some(frame.clone());
                 Ok(frame)
             }
-            Ok(Err(e)) => Err(e),
+            Ok(Err(stopped)) => Err(self.stopped(stopped, WHAT)),
             Err(Expired) => {
                 // The live screen, like every other wait: the error's
                 // header says "screen at timeout" and a CI log is often
@@ -6124,7 +6293,7 @@ impl Terminal {
                     (
                         guard.frames_seen,
                         screen,
-                        guard.query_note(),
+                        guard.asked_note(),
                         open,
                         open_at_resize,
                     )
@@ -6140,7 +6309,12 @@ impl Terminal {
                          only the newest {FRAME_HISTORY} are kept"
                     ),
                 };
-                let note = format!("{query}{}{}", self.unread_note(), history_note(&screen));
+                let note = format!(
+                    "{}{query}{}{}",
+                    self.ended_note(),
+                    self.unread_note(),
+                    history_note(&screen)
+                );
                 let open_note = if open {
                     "; the next one is open, begun and not yet ended"
                 } else {
@@ -6256,21 +6430,40 @@ impl Terminal {
 
     /// Block until the terminal has been quiet — no bytes for `quiet`, the
     /// stream not ending mid-escape-sequence, and **no synchronized update
-    /// left open**. EOF counts as idle (nothing more can arrive).
+    /// left open** — and return the screen as it then is. EOF counts as idle
+    /// (nothing more can arrive).
     ///
     /// That last condition is a guarantee, not an implementation detail: an
     /// application that has begun a DEC 2026 repaint and not finished it is
     /// mid-update in exactly the sense a half-received escape sequence is,
     /// so it is not idle. This is what makes the "settle before
-    /// whole-screen snapshots" rule work — after `wait_idle` returns, a
-    /// [`screen`](Self::screen) snapshot cannot be a torn frame. An
+    /// whole-screen snapshots" rule work: the screen that `wait_idle`
+    /// returns cannot be a torn frame. An
     /// application that opens an update and never closes it therefore times
     /// out here, and the error says so. So does one whose output goes silent
     /// inside an escape sequence or a UTF-8 character it never finishes,
     /// and the error names that too, with the sequence's first bytes.
     ///
-    /// This is a heuristic: "no output for N ms" is evidence, not proof,
-    /// that the application finished rendering. Prefer
+    /// # What the quiet time counts from
+    ///
+    /// The last output or the last input, whichever came later. An input is
+    /// a key, a text, a paste, the mouse, the focus, a signal or a resize, so
+    /// the screen from before a key is not taken for the answer to it. Quiet
+    /// from before the call counts: on a terminal left alone for longer than
+    /// `quiet`, the wait returns at once.
+    ///
+    /// And it does not begin before the program has drawn something that can
+    /// be seen: a character, a colour, an image, or the cursor moved from the
+    /// top left. Blanks, a clear and a hidden cursor are nothing.
+    /// So a program that is slow to start is waited for, and not taken for
+    /// one with a blank screen. One that has ended without drawing is not
+    /// waited for.
+    ///
+    /// # A heuristic
+    ///
+    /// "No output for N ms" is evidence, not proof, that the application
+    /// finished rendering. One that needs longer than `quiet` to answer a
+    /// key still gives the screen from before it. Prefer
     /// [`wait_until`](Self::wait_until) on visible content where possible,
     /// or [`wait_frame`](Self::wait_frame) where the application emits
     /// DEC 2026 synchronized updates. `docs/DESIGN.md` §2 discusses the
@@ -6279,10 +6472,11 @@ impl Terminal {
     /// # Errors
     ///
     /// [`Error::Timeout`] when the overall deadline (builder `timeout`)
-    /// expires first — e.g. when `quiet` exceeds the timeout, or the child
-    /// keeps chattering.
+    /// expires first — e.g. when `quiet` exceeds the timeout, the child
+    /// keeps chattering, or it has drawn nothing since it was started, which
+    /// the message says.
     #[track_caller]
-    pub fn wait_idle(&mut self, quiet: Duration) -> Result<()> {
+    pub fn wait_idle(&mut self, quiet: Duration) -> Result<Screen> {
         placed(
             self.wait_idle_deadline(quiet, self.default_timeout),
             Location::caller(),
@@ -6310,11 +6504,11 @@ impl Terminal {
     ///
     /// Same as [`wait_idle`](Self::wait_idle), against `timeout`.
     #[track_caller]
-    pub fn wait_idle_for(&mut self, quiet: Duration, timeout: Duration) -> Result<()> {
+    pub fn wait_idle_for(&mut self, quiet: Duration, timeout: Duration) -> Result<Screen> {
         placed(self.wait_idle_deadline(quiet, timeout), Location::caller())
     }
 
-    fn wait_idle_deadline(&mut self, quiet: Duration, timeout: Duration) -> Result<()> {
+    fn wait_idle_deadline(&mut self, quiet: Duration, timeout: Duration) -> Result<Screen> {
         let deadline = deadline_after(timeout);
         let mut guard = self.shared.lock();
         let frames_before = guard.frames_seen;
@@ -6327,18 +6521,20 @@ impl Terminal {
                 return Err(failure);
             }
             if guard.eof {
-                return Ok(());
+                return Ok(guard.snapshot());
             }
-            let elapsed = guard.last_activity.elapsed();
+            let elapsed = self.quiet_since(guard.last_activity).elapsed();
             // Bytes the reader holds, kept out while this wait or anything
-            // else held the lock, arrived: not silence (#893).
+            // else held the lock, arrived: not silence (#893). Asked last,
+            // whether anything was drawn can take a look at the whole grid.
             if elapsed >= quiet
                 && !self.shared.input_held()
                 && !guard.emu.mid_sequence()
                 && !guard.utf8_pending
                 && !guard.emu.in_sync_update()
+                && (guard.has_drawn() || self.program_ended())
             {
-                return Ok(());
+                return Ok(guard.snapshot());
             }
 
             let now = Instant::now();
@@ -6355,10 +6551,11 @@ impl Terminal {
                 } else {
                     None
                 };
+                let undrawn = !guard.has_drawn();
                 let screen = guard.snapshot();
-                let query = guard.query_note();
+                let query = guard.asked_note();
                 drop(guard);
-                let note = format!("{query}{}", self.unread_note());
+                let note = format!("{}{query}{}", self.ended_note(), self.unread_note());
                 let waiting_for = if stuck_mid_frame {
                     format!(
                         "{quiet:?} of output silence — the application is inside an \
@@ -6371,6 +6568,8 @@ impl Terminal {
                          long, but it stopped inside {unfinished}, and the terminal is \
                          still waiting for the rest of it{note}"
                     )
+                } else if undrawn {
+                    format!("{quiet:?} of output silence — {NOTHING_DRAWN}{note}")
                 } else {
                     format!("{quiet:?} of output silence{note}")
                 };
@@ -6426,6 +6625,12 @@ impl Terminal {
     /// Assert on the returned `Screen` rather than on a later
     /// [`screen`](Self::screen): the live grid may already have moved on,
     /// and the returned one is the instant that was seen to hold still.
+    /// The 100ms count from the last change or the last input, whichever
+    /// came later, and not before the program has drawn something
+    /// ([`wait_stable`](Self::wait_stable) says more). So with a predicate
+    /// that the screen from before a key satisfies too, the answer to the
+    /// key is still waited for, if it comes within that time.
+    ///
     /// The settle is a heuristic — stillness is evidence a render
     /// finished, not proof — so an application that emits DEC 2026
     /// synchronized updates should prefer [`wait_frame`](Self::wait_frame),
@@ -6499,13 +6704,31 @@ impl Terminal {
     /// the bell, rewrites a cell with the glyph already in it, or answers
     /// a query produces output that changes nothing, and `wait_idle` never
     /// sees silence through it; this does not care, because the grid is
-    /// what a snapshot asserts on. Stillness before the call counts — a
-    /// grid that has been quiet longer than `quiet` returns at once — and
-    /// the screen returned is the newest observation of that picture, so
-    /// its counters ([`Screen::bells`], [`Screen::repaints`]) are current.
+    /// what a snapshot asserts on. The screen returned is the newest
+    /// observation of that picture, so its counters ([`Screen::bells`],
+    /// [`Screen::repaints`]) are current.
+    ///
+    /// # What the quiet time counts from
+    ///
+    /// The last change or the last input, whichever came later. An input is
+    /// a key, a text, a paste, the mouse, the focus, a signal or a resize, so
+    /// the screen from before a key is not taken for the answer to it. Quiet
+    /// from before the call counts: on a screen that has held still for
+    /// longer than `quiet`, the wait returns at once.
+    ///
+    /// And it does not begin before the program has drawn something that can
+    /// be seen: a character, a colour, an image, or the cursor moved from the
+    /// top left. Blanks, a clear and a hidden cursor are nothing.
+    /// So a program that is slow to start is waited for, and not taken for
+    /// one with a blank screen. One that has ended without drawing is not
+    /// waited for.
+    ///
+    /// # A heuristic
     ///
     /// The same honest caveat as `wait_idle`: a picture that stopped
     /// changing is evidence the application finished rendering, not proof.
+    /// One that needs longer than `quiet` to answer a key still gives the
+    /// screen from before it.
     /// Prefer [`wait_until`](Self::wait_until) on visible content where
     /// possible, [`wait_frame`](Self::wait_frame) where the application
     /// emits DEC 2026 synchronized updates, and
@@ -6537,9 +6760,10 @@ impl Terminal {
     /// # Errors
     ///
     /// [`Error::Timeout`] when the deadline (builder `timeout`) expires
-    /// first — the picture kept changing, `quiet` exceeds the timeout, or
-    /// the application is inside an unfinished synchronized update, escape
-    /// sequence or UTF-8 character, which the message names.
+    /// first — the picture kept changing, `quiet` exceeds the timeout, or,
+    /// as the message then says, the program has drawn nothing since it was
+    /// started, or the application is inside an unfinished synchronized
+    /// update, escape sequence or UTF-8 character.
     /// [`Error::Emulator`] if the emulation failed.
     #[track_caller]
     pub fn wait_stable(&mut self, quiet: Duration) -> Result<Screen> {
@@ -6681,7 +6905,7 @@ impl Terminal {
                         owed.clear();
                         repainted = None;
                         moved_since = None;
-                        looked = Some((shown, guard.last_activity));
+                        looked = Some((shown, self.quiet_since(guard.last_activity)));
                         seen_generation = guard.generation;
                         unwatched = true;
                     }
@@ -6713,6 +6937,7 @@ impl Terminal {
             // look can settle on both.
             let still = left == Some(Duration::ZERO) && guard.generation == seen_generation;
             let settled = still
+                && (guard.has_drawn() || self.program_ended())
                 && if guard.in_open_update() {
                     let frames = guard.frames_seen;
                     let strayed = guard.watch.as_ref().and_then(|watch| watch.strayed);
@@ -6743,13 +6968,19 @@ impl Terminal {
                 } else {
                     None
                 };
+                let undrawn = !guard.has_drawn();
                 // The half-painted frame only where the message says so.
                 let shown = guard.on_display().filter(|_| !stuck_mid_frame);
                 let screen = shown.unwrap_or_else(|| guard.snapshot());
-                let query = guard.query_note();
+                let query = guard.asked_note();
                 watch.end(&mut guard);
                 drop(guard);
-                let note = format!("{query}{}{}", self.unread_note(), history_note(&screen));
+                let note = format!(
+                    "{}{query}{}{}",
+                    self.ended_note(),
+                    self.unread_note(),
+                    history_note(&screen)
+                );
                 let waiting_for = if stuck_mid_frame {
                     format!(
                         "the screen to hold still for {quiet:?} — the application is inside \
@@ -6762,6 +6993,8 @@ impl Terminal {
                          long, but the output is inside {unfinished}, and the terminal is \
                          still waiting for the rest of it{note}"
                     )
+                } else if undrawn {
+                    format!("the screen to hold still for {quiet:?} — {NOTHING_DRAWN}{note}")
                 } else {
                     format!("the screen to hold still for {quiet:?}{note}")
                 };
@@ -6847,43 +7080,30 @@ impl Terminal {
     /// by itself before (#925). Once the child is reaped, its pid may be
     /// another process's too.
     #[cfg(unix)]
+    #[track_caller]
     pub fn signal(&mut self, signal: Signal) -> Result<()> {
-        if let Some(status) = &self.exit_status {
-            return Err(Error::Input(format!(
-                "cannot deliver {signal:?} to `{}`: it already exited ({status})",
+        // Looked at, and not reaped: its status is `wait_exit`'s to report,
+        // and its zombie holds its group's id for `Drop`.
+        let fate = self.fate_by(Instant::now());
+        let why = match fate {
+            Fate::Running => None,
+            Fate::Ended(_) => Some(""),
+            Fate::Lost => Some(", so its pid may be another process's now"),
+        };
+        if let Some(why) = why {
+            return Err(refused(format!(
+                "cannot deliver {signal:?} to `{}`: {fate}{why}",
                 self.command_desc
             )));
         }
-        // Asked, and not reaped: its status is `wait_exit`'s to report, and
-        // its zombie holds its group's id for `Drop`.
-        if !self.reaped_elsewhere {
-            match self.child_id.map(ChildId::state) {
-                Some(ChildState::Exited) => {
-                    return Err(Error::Input(format!(
-                        "cannot deliver {signal:?} to `{}`: it already exited (wait_exit \
-                         has its status)",
-                        self.command_desc
-                    )))
-                }
-                state => self.reaped_elsewhere = state == Some(ChildState::Gone),
-            }
-        }
-        if self.reaped_elsewhere {
-            return Err(Error::Input(format!(
-                "cannot deliver {signal:?} to `{}`: it already exited and {}, so its pid \
-                 may be another process's now",
-                self.command_desc,
-                reaped_elsewhere_cause()
-            )));
-        }
         let Some(pid) = self.pid() else {
-            return Err(Error::Input(format!(
+            return Err(refused(format!(
                 "cannot deliver {signal:?} to `{}`: the platform reports no pid",
                 self.command_desc
             )));
         };
         let pid = libc::pid_t::try_from(pid)
-            .map_err(|_| Error::Input(format!("pid {pid} exceeds the platform's pid range")))?;
+            .map_err(|_| Error::input(format!("pid {pid} exceeds the platform's pid range")))?;
         // Our own un-reaped child, guarded above.
         send_signal(pid, signal.raw()).map_err(|error| {
             Error::Io(io::Error::new(
@@ -6893,7 +7113,33 @@ impl Terminal {
                     self.command_desc
                 ),
             ))
-        })
+        })?;
+        self.last_input = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Whether the program has ended, whoever else has its terminal open. It
+    /// is not reaped here: its status is [`wait_exit`](Self::wait_exit)'s to
+    /// report.
+    fn program_ended(&self) -> bool {
+        if self.exit_status.is_some() || self.reaped_elsewhere {
+            return true;
+        }
+        // Elsewhere the exit watch of each wait fills in the status.
+        #[cfg(unix)]
+        if let Some(child) = self.child_id {
+            return child.state() != ChildState::Running;
+        }
+        false
+    }
+
+    /// Since when the terminal has been left alone: the last output, or the
+    /// last input where that is later. Quiet from before an input is no
+    /// answer to it (#988). A resize counts as output: see
+    /// [`EmuState::touch`].
+    fn quiet_since(&self, last_output: Instant) -> Instant {
+        self.last_input
+            .map_or(last_output, |input| input.max(last_output))
     }
 
     /// Block until the child exits, then return its status. Idempotent:
@@ -6975,7 +7221,7 @@ impl Terminal {
             }
             let now = Instant::now();
             if now >= deadline {
-                let query = self.shared.lock().query_note();
+                let query = self.shared.lock().asked_note();
                 return Err(Error::Timeout {
                     waiting_for: format!(
                         "`{}` to exit{query}{}",
@@ -7081,6 +7327,24 @@ impl Terminal {
     /// and the frame the application last drew is the current truth.
     /// `docs/DESIGN.md` §2 shows the trap in full.
     ///
+    /// # What the application had written before
+    ///
+    /// It is put on the grid first, so that a picture finished before the
+    /// resize does not count as drawn after it, for
+    /// [`wait_frame`](Self::wait_frame) and for
+    /// [`resize_and_wait`](Self::resize_and_wait). Mostly all of it is there
+    /// already, and this takes no time. A picture of the old layout can still
+    /// come after the resize from two kinds of application:
+    ///
+    /// - one that draws on its own, such as an animation or a clock, and draws
+    ///   once more before it learns of the new size;
+    /// - one that writes more than termlens can take in: the resize waits for
+    ///   its output for a second at most, and goes ahead then.
+    ///
+    /// With these, wait for something that only the new layout shows. On
+    /// Windows that is always the way: ConPTY draws the old screen again after
+    /// a resize, so there is nothing to wait for before it.
+    ///
     /// # Wait before typing
     ///
     /// Let the application acknowledge the resize before sending it anything.
@@ -7147,19 +7411,67 @@ impl Terminal {
     /// [`Error::Write`] when the child has
     /// released the terminal, carrying the final screen; [`Error::Pty`] if
     /// the ioctl fails.
+    #[track_caller]
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        self.resize_counted(cols, rows, false).map(drop)
+        self.resize_counted(cols, rows, false, self.default_timeout)
+            .map(drop)
+    }
+
+    /// Wait until what the application has written so far is on the grid, for
+    /// [`CATCH_UP`] at most, and `timeout`. What is applied after a resize
+    /// counts as drawn after it, and a frame that was finished before it and
+    /// not read yet was taken for the answer to it (#989).
+    ///
+    /// The end is that of the wait for the output of a child that has exited
+    /// ([`ExitWatch::output_is_in`]): nothing is left in the PTY and nothing
+    /// is held, or as much is applied as can have been written by now, which
+    /// an application that goes on writing reaches as well. Nothing is done
+    /// where nothing says what is left: on Windows, where ConPTY draws the old
+    /// screen again after a resize anyway.
+    fn catch_up(&self, timeout: Duration) {
+        let Some(master) = &self.master else { return };
+        if left_to_read(master.as_ref()).is_none() {
+            return;
+        }
+        let mut written = None;
+        // At the deadline the resize goes on all the same.
+        let _ = self
+            .shared
+            .wait_until(deadline_after(CATCH_UP.min(timeout)), |state| {
+                let written = *written.get_or_insert_with(|| {
+                    state.bytes_taken.load(Ordering::SeqCst) + on_its_way(state.size())
+                });
+                let over = state.eof || state.emu_panic.is_some();
+                // In this order, as output is held before it has left the PTY.
+                let caught_up =
+                    left_to_read(master.as_ref()) != Some(true) && !self.shared.input_held();
+                (over || caught_up || state.bytes_read >= written).then_some(())
+            });
     }
 
     /// [`resize`](Self::resize), and what a wait after it needs to know:
     /// `None` for a resize to the size the grid already has, which nothing
     /// answers. With `keep_left`, the grid as the resize left it as well.
-    fn resize_counted(&mut self, cols: u16, rows: u16, keep_left: bool) -> Result<Option<Resized>> {
-        check_size(cols, rows)?;
+    /// `timeout` is that of the call.
+    #[track_caller]
+    fn resize_counted(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        keep_left: bool,
+        timeout: Duration,
+    ) -> Result<Option<Resized>> {
+        placed(check_size(cols, rows), Location::caller())?;
+        // First of all, as it can bring the end of the output with it. A
+        // resize to the size the grid has is none, and has nothing to tell
+        // apart.
+        if self.shared.lock().size() != (cols, rows) {
+            self.catch_up(timeout);
+        }
         // Ahead of the refusal after an exit, as in the waits: a reader that
         // drained to EOF behind a panicked emulator is not why this failed.
         if let Some(failure) = self.shared.lock().emulator_failure() {
-            return Err(failure);
+            return Err(failure.placed(Location::caller()));
         }
         self.ensure_deliverable("a resize")?;
         let size = PtySize {
@@ -7187,8 +7499,8 @@ impl Terminal {
         // hold for `wait_frame`: a frame drawn at the old size cannot be the
         // repaint that answers this resize, so it stops being offered.
         //
-        // The read and printed counts, and the grid as the resize left it,
-        // are taken under the same lock for the same reason:
+        // The counts of what was read and drawn, and the grid as the resize
+        // left it, are taken under the same lock for the same reason:
         // `resize_and_wait` asks its predicate only once the application has
         // drawn past them, and no read can be processed between the resize
         // and the counts.
@@ -7219,7 +7531,7 @@ impl Terminal {
             if let Err(e) = master.resize(size) {
                 // The grid and the kernel must not disagree: undo the grid.
                 state.emu.set_size(old_rows, old_cols);
-                return Err(Error::Pty(format!("resize failed: {e}")));
+                return Err(Error::pty(format!("resize failed: {e}")));
             }
             state.touch();
             // An update open now was begun at the old size; the frame it
@@ -7239,14 +7551,14 @@ impl Terminal {
                 state.frames_seen,
                 Resized {
                     reads: state.reads,
-                    printed: state.printed,
+                    drawn: state.drawn,
                     left,
                     cols,
                     rows,
                 },
             )))
-        })?;
-        let Some((cursor, resized)) = taken else {
+        });
+        let Some((cursor, resized)) = placed(taken, Location::caller())? else {
             return Ok(None);
         };
         self.frame_cursor = cursor;
@@ -7271,12 +7583,12 @@ impl Terminal {
     /// `wait_until(|s| s.contains("ready"))` returns at once on a screen
     /// still reading `size 80x24 ready`. Here the predicate is not asked
     /// about that screen at all. It is asked only once the application has
-    /// drawn on the grid since the resize: written a printable character, a
-    /// repaint of exactly what was there included, or changed a cell's text
-    /// or style, a clear included. Output that draws nothing — a cursor
-    /// hidden, a mode set, a query, the start of a synchronized update —
-    /// leaves the old frame on the grid, and does not count, so it cannot
-    /// answer the wait with that frame:
+    /// drawn on the grid since the resize: written a printable character or
+    /// shown an image, a repaint of exactly what was there included, or
+    /// changed a cell's text or style, a clear included. Output that draws
+    /// nothing — a cursor hidden, a mode set, a query, the start of a
+    /// synchronized update — leaves the old frame on the grid, and does not
+    /// count, so it cannot answer the wait with that frame:
     ///
     /// ```
     /// # fn main() -> termlens::Result<()> {
@@ -7318,7 +7630,9 @@ impl Terminal {
     ///
     /// What is drawn after the resize is not always drawn for it: an
     /// application that paints on its own, a clock or a spinner, can paint
-    /// the old layout before it handles the resize. Where that can happen,
+    /// the old layout before it handles the resize, and the output of one that
+    /// never pauses can be too much to take in first
+    /// ([`resize`](Self::resize) says more). Where that can happen,
     /// name what only the new layout shows — the size as the application
     /// reports it, or text that needs the new width; `s.size()` is new at
     /// once, so it tells nothing apart — as the stale-frame trap advises for
@@ -7371,7 +7685,7 @@ impl Terminal {
         predicate: impl FnMut(&Screen) -> bool,
         timeout: Duration,
     ) -> Result<Screen> {
-        let resized = self.resize_counted(cols, rows, true)?;
+        let resized = self.resize_counted(cols, rows, true, timeout)?;
         placed(
             self.wait_screen_deadline(predicate, timeout, resized, "resize_and_wait"),
             Location::caller(),
@@ -7437,15 +7751,52 @@ impl Terminal {
     }
 }
 
-/// Adds the file and line of the wait to a failed wait's message, so that a
-/// test ending in `?` says which of its waits it was (#995). It goes at the
-/// end of the first line: `wait_frame` can put a comparison of frames below.
-fn placed<T>(mut result: Result<T>, place: &Location<'_>) -> Result<T> {
-    if let Err(Error::Timeout { waiting_for, .. } | Error::Eof { waiting_for, .. }) = &mut result {
-        let end = waiting_for.find('\n').unwrap_or(waiting_for.len());
-        waiting_for.insert_str(end, &format!(" ({}:{})", place.file(), place.line()));
+/// [`Error::placed`], for the result of a call.
+fn placed<T>(result: Result<T>, place: &Location<'_>) -> Result<T> {
+    result.map_err(|error| error.placed(place))
+}
+
+/// Why a wait stopped before its deadline.
+enum Stopped {
+    /// The emulator failed, so the screen does not move any more.
+    Failed(Error),
+    /// The terminal closed.
+    Closed {
+        /// The last screen.
+        screen: Screen,
+        /// What there is to say about a question the application asked.
+        query: String,
+    },
+}
+
+impl Stopped {
+    fn closed(state: &mut EmuState) -> Self {
+        Stopped::Closed {
+            screen: state.snapshot(),
+            query: state.query_note(),
+        }
     }
-    result
+}
+
+/// What became of a program whose terminal has closed, in the words that
+/// every error has for it (#996).
+enum Fate {
+    /// It has ended, and so.
+    Ended(ExitStatus),
+    /// It has ended, and something else took its status.
+    Lost,
+    /// It closed its terminal, and goes on.
+    Running,
+}
+
+impl fmt::Display for Fate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Fate::Ended(status) => write!(f, "the program has ended: {status}"),
+            Fate::Lost => write!(f, "the program has ended, and {}", reaped_elsewhere_cause()),
+            Fate::Running => write!(f, "the program closed its terminal and is still running"),
+        }
+    }
 }
 
 /// Whether a wait's error means the child was reaped by someone else:
@@ -7486,18 +7837,19 @@ enum ChildState {
     Gone,
 }
 
-/// Ask where `pid`, our own child that no wait of ours has reaped, stands:
-/// with `WNOWAIT`, which leaves a child that has exited for the wait that
-/// will report it, rather than taking its status here.
+/// Ask where `pid`, our own child that no wait of ours has reaped, stands, and
+/// how one that has exited ended: with `WNOWAIT`, which leaves it for the wait
+/// that will report it, rather than taking its status here.
 #[cfg(unix)]
-fn child_state(pid: u32) -> ChildState {
+fn look_at(pid: u32) -> (ChildState, Option<ExitStatus>) {
     // id_t is u32 on Linux and macOS, but i32 on illumos and Solaris.
     #[allow(clippy::useless_conversion)]
     let id = libc::id_t::try_from(pid).expect("a child pid, which came from a pid_t, fits in id_t");
     // SAFETY: waitid only writes the zeroed siginfo_t it is handed, which
-    // outlives the call, and si_pid reads a field of that same value.
+    // outlives the call, and si_pid and si_status read fields of that same
+    // value.
     #[allow(unsafe_code)]
-    let (rc, exited) = unsafe {
+    let (rc, exited, code, status) = unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         let rc = libc::waitid(
             libc::P_PID,
@@ -7507,20 +7859,35 @@ fn child_state(pid: u32) -> ChildState {
         );
         // With WNOHANG and nothing to report, waitid returns 0 and leaves
         // si_pid as it was, zero; a child that has exited fills it in.
-        (rc, info.si_pid() != 0)
+        (rc, info.si_pid() != 0, info.si_code, info.si_status())
     };
-    if rc == 0 {
-        if exited {
-            ChildState::Exited
-        } else {
-            ChildState::Running
-        }
-    } else if io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-        ChildState::Gone
-    } else {
-        // Nothing says it is gone, so it is taken as running, as before.
-        ChildState::Running
+    if rc != 0 {
+        let gone = io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
+        return match gone {
+            true => (ChildState::Gone, None),
+            // Nothing says it is gone, so it is taken as running, as before.
+            false => (ChildState::Running, None),
+        };
     }
+    if !exited {
+        return (ChildState::Running, None);
+    }
+    (ChildState::Exited, Some(ended_as(code, status)))
+}
+
+/// The status of a child that ended as `waitid` says: `status` is the exit
+/// code where `code` is `CLD_EXITED`, and the signal where it is not. Put
+/// together as `waitpid` reports it, and turned into text on the way that
+/// `wait_exit` takes, so that both say the same.
+#[cfg(unix)]
+fn ended_as(code: libc::c_int, status: libc::c_int) -> ExitStatus {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let status = std::process::ExitStatus::from_raw(match code {
+        libc::CLD_EXITED => (status & 0xff) << 8,
+        _ => status & 0x7f,
+    });
+    ExitStatus::from_pty(&portable_pty::ExitStatus::from(status))
 }
 
 /// Our own child, as the system knows it.
@@ -7549,22 +7916,26 @@ impl ChildId {
         })
     }
 
-    /// Where it stands, as [`child_state`] has it.
+    /// Where it stands, and how it ended, as [`look_at`] has it.
     ///
     /// Once someone else has reaped it, the kernel where SIGCHLD is ignored, a
     /// later child of this process can get its pid: the program of another
     /// terminal, say. A wait answers for that one then, and only the time of
     /// its start tells on Linux that it is not the one meant.
-    fn state(self) -> ChildState {
-        let state = child_state(self.pid);
+    fn look(self) -> (ChildState, Option<ExitStatus>) {
+        let found = look_at(self.pid);
         #[cfg(target_os = "linux")]
-        if state != ChildState::Gone {
+        if found.0 != ChildState::Gone {
             let now = self.started.and_then(|_| stat_of(self.pid));
             if now.is_some_and(|now| Some(now.started) != self.started) {
-                return ChildState::Gone;
+                return (ChildState::Gone, None);
             }
         }
-        state
+        found
+    }
+
+    fn state(self) -> ChildState {
+        self.look().0
     }
 }
 
@@ -8446,8 +8817,8 @@ mod tests {
 
     use super::{
         cells_between, check_mouse_in_grid, check_size, history_note, paced_until, panic_detail,
-        reader_loop, EmuState, Graphics, Monitor, OutputEnd, ReadOnly, RecordingState, Responder,
-        Scroll, ScrollChord, TerminalBuilder, Vt100Emulator, PACE_FROM,
+        reader_loop, EmuState, ExitStatus, Graphics, Monitor, OutputEnd, ReadOnly, RecordingState,
+        Responder, Scroll, ScrollChord, TerminalBuilder, Vt100Emulator, PACE_FROM,
     };
     use crate::emu::{Emulator, InputModes, KittyLoad, ModeState, MouseEncoding, Processed, Query};
     use crate::screen::{Cell, RowLog, Style, TermState};
@@ -8463,6 +8834,48 @@ mod tests {
         assert_eq!(builder.timeout, Duration::from_secs(5));
         assert_eq!(builder.scrollback, 1000);
         assert!(!builder.env_clear, "the environment is inherited");
+    }
+
+    /// What `waitid` says of a child that has ended, in the words that
+    /// `wait_exit` has for it (#996). A crash is not tried with a program:
+    /// some systems show their user a report of each.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_was_only_looked_at_ended_as_wait_exit_says() {
+        use super::ended_as;
+
+        for code in [0, 1, 3, 127, 255] {
+            let status = ended_as(libc::CLD_EXITED, code);
+            assert_eq!(status.code(), u32::try_from(code).ok());
+            assert_eq!(status.success(), code == 0);
+            assert_eq!(status.to_string(), format!("exit code {code}"));
+        }
+        // Beginnings: macOS puts the number of the signal behind the name.
+        for (code, signal, says) in [
+            (libc::CLD_KILLED, libc::SIGKILL, "killed by signal: Killed"),
+            (
+                libc::CLD_DUMPED,
+                libc::SIGSEGV,
+                "killed by signal: Segmentation ",
+            ),
+            (libc::CLD_KILLED, libc::SIGABRT, "killed by signal: Abort"),
+        ] {
+            let status = ended_as(code, signal);
+            assert_eq!(status.code(), None);
+            assert!(!status.success());
+            assert!(status.to_string().starts_with(says), "{status}");
+        }
+    }
+
+    /// Windows reports a crash as an exit code with its first bit set, which
+    /// is known by its hexadecimal form.
+    #[test]
+    fn the_exit_code_of_a_crash_on_windows_is_hexadecimal() {
+        let says = |code| ExitStatus::from_pty(&portable_pty::ExitStatus::with_exit_code(code));
+        assert_eq!(says(0xC000_0005).to_string(), "exit code 0xc0000005");
+        assert_eq!(says(0x8000_0000).to_string(), "exit code 0x80000000");
+        assert_eq!(says(0x7FFF_FFFF).to_string(), "exit code 2147483647");
+        assert_eq!(says(0xC000_0005).code(), Some(0xC000_0005));
     }
 
     /// An evaluation that cost [`PACE_FROM`] or more puts the next off by as
@@ -8614,8 +9027,11 @@ mod tests {
         fn bells(&self) -> (u64, u64) {
             (0, 0)
         }
-        fn printed(&self) -> u64 {
+        fn drawn(&self) -> u64 {
             0
+        }
+        fn has_shown(&self) -> bool {
+            false
         }
         fn input_modes(&self) -> InputModes {
             InputModes {
@@ -8714,9 +9130,13 @@ mod tests {
             self.called();
             self.inner.bells()
         }
-        fn printed(&self) -> u64 {
+        fn drawn(&self) -> u64 {
             self.called();
-            self.inner.printed()
+            self.inner.drawn()
+        }
+        fn has_shown(&self) -> bool {
+            self.called();
+            self.inner.has_shown()
         }
         fn input_modes(&self) -> InputModes {
             self.called();
@@ -8769,7 +9189,10 @@ mod tests {
         terminal.send_str("go\r").expect("the child is reading");
         match terminal.wait_until_for(|s| s.contains("never"), Duration::from_secs(10)) {
             Err(Error::Emulator { detail, .. }) => {
-                assert_eq!(detail, "an injected emulator fault");
+                assert!(
+                    detail.starts_with(concat!("an injected emulator fault (", file!(), ":")),
+                    "{detail}"
+                );
             }
             other => panic!("expected Error::Emulator, got {other:?}"),
         }
@@ -8778,7 +9201,10 @@ mod tests {
         assert!(terminal.input_modes().bracketed_paste);
         match terminal.resize(40, 10) {
             Err(Error::Emulator { detail, screen }) => {
-                assert_eq!(detail, "an injected emulator fault");
+                assert!(
+                    detail.starts_with(concat!("an injected emulator fault (", file!(), ":")),
+                    "{detail}"
+                );
                 assert_eq!(screen.size(), (80, 24));
             }
             other => panic!("expected Error::Emulator, got {other:?}"),
@@ -8936,7 +9362,10 @@ mod tests {
             }
             match recorder.stop() {
                 Err(Error::Emulator { detail, .. }) => {
-                    assert_eq!(detail, "an injected emulator fault");
+                    assert!(
+                        detail.starts_with(concat!("an injected emulator fault (", file!(), ":")),
+                        "{detail}"
+                    );
                 }
                 other => {
                     panic!("frame first: {frame_first}: expected Error::Emulator, got {other:?}")
@@ -9009,8 +9438,11 @@ mod tests {
         fn bells(&self) -> (u64, u64) {
             self.inner.bells()
         }
-        fn printed(&self) -> u64 {
-            self.inner.printed()
+        fn drawn(&self) -> u64 {
+            self.inner.drawn()
+        }
+        fn has_shown(&self) -> bool {
+            self.inner.has_shown()
         }
         fn input_modes(&self) -> InputModes {
             self.inner.input_modes()
@@ -10621,7 +11053,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_later_child_with_the_same_number_is_not_the_terminals() {
-        use super::{ChildId, ChildState, Ending, Session};
+        use super::{ChildId, ChildState, Ending, Fate, Session};
 
         let (mut t, job) = program_with_a_job();
         let child = t.child_id.expect("a pid");
@@ -10636,14 +11068,26 @@ mod tests {
         assert_eq!(session.members, [], "the job {job} is another terminal's");
 
         t.child_id = Some(earlier);
+        assert!(t.program_ended(), "a wait would take it for its own");
         assert!(Ending::begin(&mut t).is_none(), "the drop would signal it");
         let error = t.signal(crate::Signal::Kill).expect_err("it is another's");
-        assert!(error.to_string().contains("already exited"), "{error}");
+        assert!(error.to_string().contains("has ended"), "{error}");
         assert_eq!(child.state(), ChildState::Running, "it was signalled");
 
-        // And the drop ends it, as the terminal's own again.
-        t.child_id = Some(child);
-        t.reaped_elsewhere = false;
+        // Nor is the other one's exit status this one's, once it has ended.
+        let own = |t: &mut crate::Terminal, child| {
+            t.child_id = Some(child);
+            t.reaped_elsewhere = false;
+        };
+        own(&mut t, child);
+        t.signal(crate::Signal::Kill).expect("it is the terminal's");
+        let limit = Instant::now() + Duration::from_secs(20);
+        assert!(matches!(t.fate_by(limit), Fate::Ended(_)), "it was killed");
+        own(&mut t, earlier);
+        assert!(matches!(t.fate_by(limit), Fate::Lost), "another's status");
+
+        // And the drop ends its job, as the terminal's own again.
+        own(&mut t, child);
     }
 
     /// Whoever waits for the program's exit is woken when its output ends
@@ -11669,7 +12113,7 @@ mod tests {
             (1, 2),
         ] {
             let err = check_size(cols, rows).expect_err(&format!("{cols}x{rows} must be refused"));
-            assert!(matches!(err, Error::Size(_)), "{cols}x{rows}: {err}");
+            assert!(matches!(err, Error::Size { .. }), "{cols}x{rows}: {err}");
         }
         for (cols, rows) in [(2, 2), (2, 8), (80, 24), (1000, 1000)] {
             assert!(
@@ -11754,7 +12198,7 @@ mod tests {
     fn mouse_in_grid_refuses_one_past_each_edge() {
         for (col, row) in [(20u16, 0), (0, 5), (20, 5), (u16::MAX, u16::MAX)] {
             let err = check_mouse_in_grid(col, row, 20, 5).unwrap_err();
-            assert!(matches!(err, Error::Input(_)), "got: {err}");
+            assert!(matches!(err, Error::Input { .. }), "got: {err}");
             let msg = err.to_string();
             assert!(msg.contains(&format!("({col}, {row})")), "{msg}");
             assert!(msg.contains("20x5"), "{msg}");

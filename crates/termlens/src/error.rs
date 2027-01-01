@@ -6,6 +6,7 @@
 //! (#251), so a step after the tests can render them into the pull request
 //! rather than leaving them in the log; see [`Error`].
 
+use std::panic::Location;
 use std::time::Duration;
 
 use crate::Screen;
@@ -17,8 +18,10 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 ///
 /// # What a failed test prints
 ///
-/// The first line of a failed wait ends with the file and line that called
-/// it. Mark a helper of your own `#[track_caller]` to name its caller there.
+/// The first line of an error from a [`Terminal`](crate::Terminal) ends with
+/// the file and line that called it: a wait, a key, a click or a resize, and
+/// all but an [`Io`](Error::Io) error. Mark a helper of your own
+/// `#[track_caller]` to name its caller there.
 ///
 /// `Debug` writes the same text as `Display`: the message, and under it the
 /// screen. So a test that ends in `?`, or that calls `unwrap()`, shows this
@@ -34,6 +37,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 ///
 /// The lines from `size:` on are a saved screen. `termlens render` and
 /// `termlens diff` read them as they are.
+///
+/// ["When a test fails"](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md)
+/// says what each message means, and what to do.
 ///
 /// # `TERMLENS_ARTIFACT_DIR`
 ///
@@ -61,6 +67,24 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// files stay where insta puts them. This repository's `report` action
 /// (`.github/actions/report`) renders that directory into a pull
 /// request's step summary.
+///
+/// # Matching a variant
+///
+/// Each variant but [`Io`](Error::Io) is `#[non_exhaustive]`, like the enum:
+/// write `..` in the pattern, and a field that a later release adds does not
+/// stop the test from compiling.
+///
+/// ```
+/// use termlens::{Error, Screen};
+///
+/// match Screen::parse("size: 4x1  cursor: 0,0\ntoo wide\n") {
+///     Err(Error::Parse { message, line, .. }) => {
+///         assert_eq!(line, Some(2));
+///         assert!(message.contains("wider than the 4 columns"), "{message}");
+///     }
+///     other => panic!("{other:?}"),
+/// }
+/// ```
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -71,6 +95,7 @@ pub enum Error {
         "{}\n--- screen at timeout ---\n{screen}",
         timed_out(.timeout, .waiting_for)
     )]
+    #[non_exhaustive]
     Timeout {
         /// Human description of what was awaited, and on its first line the
         /// file and line of the wait.
@@ -85,13 +110,21 @@ pub enum Error {
     /// terminal) while a wait's condition was still unmet. Waiting longer
     /// can never succeed, so this fails fast instead of burning the full
     /// timeout.
+    ///
+    /// The first line says what became of the program: `the program has
+    /// ended: exit code 3`, `the program has ended: killed by signal:
+    /// Segmentation fault`, or that it closed its terminal and is still
+    /// running (#996).
+    /// [`wait_exit`](crate::Terminal::wait_exit) still returns the status
+    /// afterwards.
     #[error(
         "{}\n--- final screen ---\n{screen}",
         terminal_closed(.waiting_for)
     )]
+    #[non_exhaustive]
     Eof {
-        /// Human description of what was awaited, and on its first line the
-        /// file and line of the wait.
+        /// Human description of what was awaited, and on its first line what
+        /// became of the program, and the file and line of the wait.
         waiting_for: String,
         /// The final screen contents.
         screen: Screen,
@@ -99,6 +132,7 @@ pub enum Error {
 
     /// Spawning the child process failed.
     #[error("failed to spawn `{command}`: {reason}")]
+    #[non_exhaustive]
     Spawn {
         /// The command line that failed to spawn.
         command: String,
@@ -107,8 +141,12 @@ pub enum Error {
     },
 
     /// A PTY control operation (open, resize, reader/writer setup) failed.
-    #[error("PTY error: {0}")]
-    Pty(String),
+    #[error("PTY error: {message}")]
+    #[non_exhaustive]
+    Pty {
+        /// What failed, and what the OS said.
+        message: String,
+    },
 
     /// An OS-level I/O error (e.g. while waiting on the child process).
     #[error("i/o error: {0}")]
@@ -116,8 +154,12 @@ pub enum Error {
 
     /// A terminal size argument is invalid and was rejected before anything
     /// was spawned or sent to the child.
-    #[error("invalid terminal size: {0}")]
-    Size(String),
+    #[error("invalid terminal size: {message}")]
+    #[non_exhaustive]
+    Size {
+        /// The size asked for, and the limit it breaks.
+        message: String,
+    },
 
     /// The VT emulator panicked while processing the child's output, so the
     /// grid stopped advancing at the screen embedded here.
@@ -136,8 +178,10 @@ pub enum Error {
         "the terminal emulator failed and the screen stopped advancing: {detail}\n\
          --- last screen before the failure ---\n{screen}"
     )]
+    #[non_exhaustive]
     Emulator {
-        /// The panic message from the emulator.
+        /// The panic message from the emulator, and on its first line the file
+        /// and line of the call that met it.
         detail: String,
         /// The last screen taken before the emulator failed.
         screen: Screen,
@@ -149,14 +193,24 @@ pub enum Error {
     /// keys), or a signal to a child that has already exited (it would do
     /// nothing, and once the child is reaped its pid may belong to someone
     /// else).
-    #[error("input not receivable: {0}")]
-    Input(String),
+    #[error("input not receivable: {message}")]
+    #[non_exhaustive]
+    Input {
+        /// What was sent, and why the child cannot receive it.
+        message: String,
+    },
 
     /// A saved screen could not be read back by [`Screen::parse`]: the text
-    /// is not the snapshot format of `docs/DESIGN.md` §3. The message names
-    /// the line.
-    #[error("could not parse a saved screen: {0}")]
-    Parse(String),
+    /// is not the snapshot format of `docs/DESIGN.md` §3.
+    #[error("could not parse a saved screen: {}", in_line(.line, .message))]
+    #[non_exhaustive]
+    Parse {
+        /// What is wrong there, and mostly what was expected.
+        message: String,
+        /// The line of the text it is about, the first being 1. `None` where
+        /// there is no line to name: for an empty text.
+        line: Option<usize>,
+    },
 
     /// Typed input could not be delivered: the child is gone and the OS
     /// tore the terminal down, or it stopped reading its input, or reads it
@@ -180,10 +234,14 @@ pub enum Error {
     /// what this error says (#590). A write the child released the terminal
     /// under is the exception: it fails as the terminal closes, and nothing
     /// can read what it had not written (#770).
+    ///
+    /// Of a program that has ended, the message says how it did, as
+    /// [`Error::Eof`] does.
     #[error("failed to send {what}\n--- screen at the failed write ---\n{screen}")]
+    #[non_exhaustive]
     Write {
-        /// What was being sent, which command it was going to, and why the
-        /// write failed.
+        /// What was being sent, which command it was going to, why the write
+        /// failed, and the file and line of the call.
         what: Box<str>,
         /// The screen when the write failed.
         screen: Screen,
@@ -229,7 +287,40 @@ fn terminal_closed(waiting_for: &str) -> String {
     }
 }
 
+/// The text of [`Error::Parse`], behind the number of its line.
+fn in_line(line: &Option<usize>, message: &str) -> String {
+    match line {
+        Some(line) => format!("line {line}: {message}"),
+        None => message.to_owned(),
+    }
+}
+
 impl Error {
+    pub(crate) fn pty(message: impl Into<String>) -> Self {
+        Error::Pty {
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn size(message: impl Into<String>) -> Self {
+        Error::Size {
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn input(message: impl Into<String>) -> Self {
+        Error::Input {
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn parse(line: impl Into<Option<usize>>, message: impl Into<String>) -> Self {
+        Error::Parse {
+            message: message.into(),
+            line: line.into(),
+        }
+    }
+
     /// The screen embedded in [`Error::Timeout`], [`Error::Eof`],
     /// [`Error::Emulator`] or [`Error::Write`], if any.
     #[must_use]
@@ -241,6 +332,32 @@ impl Error {
             | Error::Write { screen, .. } => Some(screen),
             _ => None,
         }
+    }
+
+    /// Adds the file and line of the call to the message, so that a test
+    /// ending in `?` says which of its calls it was (#995, #996). It goes at
+    /// the end of the first line: `wait_frame` can put a comparison of frames
+    /// below. [`Error::Io`] has no message of ours to add it to, and a spawn
+    /// and a parse that failed say what of.
+    pub(crate) fn placed(mut self, place: &Location<'_>) -> Self {
+        let add = |text: &mut String| {
+            let end = text.find('\n').unwrap_or(text.len());
+            text.insert_str(end, &format!(" ({}:{})", place.file(), place.line()));
+        };
+        match &mut self {
+            Error::Timeout { waiting_for, .. } | Error::Eof { waiting_for, .. } => add(waiting_for),
+            Error::Emulator { detail, .. } => add(detail),
+            Error::Pty { message } | Error::Size { message } | Error::Input { message } => {
+                add(message)
+            }
+            Error::Write { what, .. } => {
+                let mut text = std::mem::take(what).into_string();
+                add(&mut text);
+                *what = text.into();
+            }
+            Error::Io(_) | Error::Spawn { .. } | Error::Parse { .. } => {}
+        }
+        self
     }
 
     /// The `TERMLENS_ARTIFACT_DIR` hook (#251): every error that carries a

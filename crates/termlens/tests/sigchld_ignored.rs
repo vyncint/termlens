@@ -126,7 +126,7 @@ fn the_cases() -> termlens::Result<()> {
         other => panic!("the kernel reaped the child, so there is no status: {other:?}"),
     }
     match t.signal(Signal::Term) {
-        Err(Error::Input(message)) => assert!(message.contains("reaped"), "{message}"),
+        Err(Error::Input { message, .. }) => assert!(message.contains("reaped"), "{message}"),
         other => panic!("the pid may be another process's now: {other:?}"),
     }
     let took = timed_drop(t);
@@ -137,7 +137,11 @@ fn the_cases() -> termlens::Result<()> {
     // asked here: it may find the child still exiting, and rightly deliver.
     let mut t = sh("echo done")?;
     match t.wait_until(|_| false) {
-        Err(Error::Eof { .. }) => {}
+        // And it cannot say how the program ended, but why not (#996).
+        Err(Error::Eof { waiting_for, .. }) => assert!(
+            waiting_for.contains("the program has ended, and the kernel reaped it, because"),
+            "{waiting_for}"
+        ),
         other => panic!("the child exits and the terminal closes: {other:?}"),
     }
     let took = timed_drop(t);
