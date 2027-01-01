@@ -2995,9 +2995,12 @@ impl TerminalBuilder {
     /// `TERM=xterm-256color` and `SHELL=/bin/sh` (see [`spawn`](Self::spawn)).
     /// Nothing else, on any machine: a developer's exotic `LS_COLORS` should
     /// never change a snapshot, and neither should their login shell. A
-    /// hermetic environment is not a hermetic working directory, though: the
-    /// child still starts in the test process's directory unless
-    /// [`current_dir`](Self::current_dir) says otherwise.
+    /// hermetic environment is not a hermetic machine, though. The child
+    /// still starts in the test process's directory unless
+    /// [`current_dir`](Self::current_dir) says otherwise. And it finds the
+    /// home folder without `HOME` too, because the system knows it: a shell
+    /// writes its history there, and an application its settings. Set a
+    /// `HOME` for one that does.
     ///
     /// Clearing the environment removes `PATH` with everything else, so a
     /// bare program name has nothing to resolve against. [`spawn`](Self::spawn)

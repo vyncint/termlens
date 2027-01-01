@@ -10,4 +10,5 @@ mod highlight;
 mod keys;
 mod password;
 mod prints;
+mod remembers;
 mod sizes;

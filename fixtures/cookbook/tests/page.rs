@@ -14,7 +14,7 @@ mod page;
 const PAGE: &str = "docs/COOKBOOK.md";
 
 /// The headings of the page, in their order, and the file that each shows.
-const RECIPES: [(&str, &str); 9] = [
+const RECIPES: [(&str, &str); 10] = [
     ("## 1. A command that prints something and ends", "prints"),
     ("## 2. What a key changes", "keys"),
     ("## 3. A form: type, correct, send off", "form"),
@@ -24,9 +24,10 @@ const RECIPES: [(&str, &str); 9] = [
     ("## 7. A click on an entry", "click"),
     ("## 8. A screen with a clock or a spinner", "clock"),
     ("## 9. Quitting, Ctrl+C and a crash", "end"),
+    ("## 10. A program that remembers something", "remembers"),
 ];
 /// The one with a program of its own, which another page explains.
-const OTHER_LANGUAGE: &str = "## 10. A program that is not written in Rust";
+const OTHER_LANGUAGE: &str = "## 11. A program that is not written in Rust";
 
 #[test]
 fn every_test_on_the_page_is_a_file_that_runs_here() {
@@ -194,6 +195,28 @@ fn the_screen_with_the_clock() -> termlens::Result<()> {
         digits(&shown(RECIPES[7].0)),
         digits(screen.text().trim_end())
     );
+    Ok(())
+}
+
+#[test]
+fn the_screen_of_the_question_and_the_home_folder_it_finds() -> termlens::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut t = termlens::bin!(
+        "myapp",
+        args(["hello"]),
+        env("HOME", home.path()),
+        env("USERPROFILE", home.path())
+    )?;
+    t.wait_until(|s| s.contains("Who are you?"))?;
+    t.send_str("Ada\r")?;
+    t.wait_exit()?;
+    assert_shown(RECIPES[9].0, &t.screen());
+
+    // What goes wrong: with neither variable it finds a folder all the same.
+    // Nothing is written there.
+    let mut t = termlens::bin!("myapp", args(["--home"]))?;
+    t.wait_until(|s| s.contains("my home folder:"))?;
+    assert!(t.wait_exit()?.success());
     Ok(())
 }
 

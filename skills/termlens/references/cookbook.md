@@ -2,7 +2,7 @@
 
 <!-- A copy of docs/COOKBOOK.md, made by tools/skill.sh: change it there. -->
 
-Ten everyday jobs, each with a complete test to copy. The first nine test
+Eleven everyday jobs, each with a complete test to copy. The first ten test
 `myapp`, a small list of tasks:
 
 ```text
@@ -33,7 +33,8 @@ screens below are the ones it draws.
 | 7 | [a click on an entry](#7-a-click-on-an-entry) | a click that hits the row next to it |
 | 8 | [a screen with a clock or a spinner](#8-a-screen-with-a-clock-or-a-spinner) | everything else on it, without a red test each second |
 | 9 | [quitting, Ctrl+C and a crash](#9-quitting-ctrlc-and-a-crash) | a terminal that stays unusable afterwards |
-| 10 | [a program that is not written in Rust](#10-a-program-that-is-not-written-in-rust) | the same as above |
+| 10 | [a program that remembers something](#10-a-program-that-remembers-something) | what is lost after the end, and a test that used your own settings |
+| 11 | [a program that is not written in Rust](#11-a-program-that-is-not-written-in-rust) | the same as above |
 
 A larger example is [termlens-demo](https://github.com/vyncint/termlens-demo):
 a program with tabs, lists, a dialog and the mouse, and its tests.
@@ -413,7 +414,59 @@ mode and the alternate screen, and not what your program has switched on
 itself. If the mouse stays on, each of its movements types letters into the
 user's shell.
 
-## 10. A program that is not written in Rust
+## 10. A program that remembers something
+
+`myapp hello` asks who you are, and keeps the name in your home folder:
+
+```text
+Who are you? Ada
+Hello, Ada!
+```
+
+The next time it says "Welcome back, Ada!" and asks nothing. So the test starts
+it twice, with the same empty folder as its home:
+
+```rust
+use std::path::Path;
+
+use termlens::{Key, Terminal};
+
+/// Starts `myapp hello` with `home` as its home folder.
+fn hello(home: &Path) -> termlens::Result<Terminal> {
+    termlens::bin!(
+        "myapp",
+        args(["hello"]),
+        env("HOME", home),
+        env("USERPROFILE", home) // what Windows calls it
+    )
+}
+
+#[test]
+fn it_asks_for_the_name_only_once() -> termlens::Result<()> {
+    // Empty at first, and deleted at the end. The crate is `tempfile`.
+    let home = tempfile::tempdir()?;
+
+    let mut t = hello(home.path())?;
+    t.wait_until(|s| s.contains("Who are you?"))?;
+    t.send_str("Ada")?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("Hello, Ada!"))?;
+    assert!(t.wait_exit()?.success());
+
+    let mut t = hello(home.path())?;
+    t.wait_until(|s| s.contains("Welcome back, Ada!"))?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+```
+
+**What goes wrong most often:** the test works in your own home folder. `bin!`
+passes no `HOME` on, but the system knows the folder too, and most programs ask
+it then. So the test finds what you have saved and passes on your machine alone,
+or it writes into your settings. On Windows some programs ask only the system.
+Give such a one an option for the place of its settings.
+
+## 11. A program that is not written in Rust
 
 termlens starts any program. This one is `ask.py`:
 

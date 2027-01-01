@@ -34,7 +34,7 @@ program uses, or in which version.
 | You want to | Read |
 | --- | --- |
 | write your first test | the [Quick start](#quick-start): from an empty folder to a green test |
-| copy a test that is close to yours | the [cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md): ten everyday jobs, each with a complete test |
+| copy a test that is close to yours | the [cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md): eleven everyday jobs, each with a complete test |
 | test a program that is not written in Rust | [Test a program in any language](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md) |
 | understand why a test failed | [When a test fails](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md): every message, what it means and what to do |
 | look up a key, a colour, a default | the [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) |
@@ -200,6 +200,9 @@ What you will need next:
 - **`bin!` keeps your own variables away from the program.** It sees `TERM`,
   `SHELL` and what you set with `env`, so no `PATH` and no `HOME`.
   `Terminal::builder()` passes your variables on unless you call `env_clear()`.
+- **A program finds your home folder without `HOME` too,** because the system
+  knows it. If yours keeps settings or a history, give it a folder of its own:
+  `env("HOME", dir)`. Recipe 10 of the cookbook shows how.
 - **Tests can run at the same time,** as `cargo test` runs them. Each
   `Terminal` is a terminal of its own, with its own program. Only what the
   program itself shares is shared, such as a file that it writes.

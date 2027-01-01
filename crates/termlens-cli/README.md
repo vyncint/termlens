@@ -210,6 +210,10 @@ cleared except for `PATH`, and it gets `TERM=xterm-256color` and
 included. Options end at the first argument that does not begin with `-`, so
 `--` matters only for a program whose name does.
 
+A program finds your home folder without `HOME` too, because the system knows
+it. So a shell that you look at adds to your history, and an editor to its
+settings. `--env HOME=DIR` gives it another folder.
+
 `inspect --cwd DIR` runs the program in `DIR`, which must already exist. A
 relative `DIR` is taken from where termlens runs, and a relative program
 path such as `./demo` is found inside `DIR`, where the program runs.

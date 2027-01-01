@@ -92,9 +92,9 @@ The test passes your environment variables on to the program. If you call
 `env_clear()`, `PATH` is gone too, and you have to give the full path of the
 program.
 
-It has your home folder, too. A shell, an editor or a Python prompt keeps a
-history there, and a test that types into it adds to yours. Give such a program
-a folder of its own: `.env("HOME", dir)`.
+The program finds your home folder either way. A shell, an editor or a Python
+prompt keeps a history there, and a test that types into it adds to yours. Give
+such a program a folder of its own: `.env("HOME", dir)`.
 
 ## 4. Run it in CI
 

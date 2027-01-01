@@ -9,6 +9,7 @@
 //! `--miscount` is the mistake that `docs/WHEN-A-TEST-FAILS.md` shows.
 
 use std::io::{self, stdout, Write};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ratatui::crossterm::event::{
@@ -55,9 +56,15 @@ fn main() -> io::Result<()> {
             Ok(())
         }
         ["login"] => login(),
+        ["hello"] => hello(),
+        // Where `hello` keeps the name, for what the page says goes wrong.
+        ["--home"] => {
+            println!("my home folder: {}", home_folder()?.display());
+            Ok(())
+        }
         _ => {
             eprintln!("myapp: unknown command: {}", args.join(" "));
-            eprintln!("Try: myapp, myapp list, myapp login");
+            eprintln!("Try: myapp, myapp list, myapp login, myapp hello");
             std::process::exit(2);
         }
     }
@@ -90,6 +97,28 @@ fn login() -> io::Result<()> {
         println!("Wrong password.");
         std::process::exit(1);
     }
+}
+
+/// Ask for a name once, and remember it in the home folder.
+fn hello() -> io::Result<()> {
+    let file = home_folder()?.join(".myapp-name");
+    if let Ok(name) = std::fs::read_to_string(&file) {
+        println!("Welcome back, {name}!");
+        return Ok(());
+    }
+    print!("Who are you? ");
+    stdout().flush()?;
+    let mut name = String::new();
+    io::stdin().read_line(&mut name)?;
+    let name = name.trim_end();
+    std::fs::write(file, name)?;
+    println!("Hello, {name}!");
+    Ok(())
+}
+
+/// As most programs find it: by the variable, and else from the system.
+fn home_folder() -> io::Result<PathBuf> {
+    std::env::home_dir().ok_or_else(|| io::Error::other("there is no home folder"))
 }
 
 fn run(option: &str) -> io::Result<()> {

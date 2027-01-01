@@ -346,6 +346,12 @@ error of `spawn`. Before, a test could pass with it.
   who work on termlens itself were affected.
   [#1078](https://github.com/vyncint/termlens/issues/1078) says how to see it,
   and what may still bring the old lines back. (#1078)
+- The text of `termlens::bin!` said that nothing of your machine reaches the
+  program. But a program finds your home folder without `HOME` too, because the
+  system knows it. So a test of one that keeps settings there depended on those
+  of whoever ran it, and could change them. The documents say so now, and
+  recipe 10 of the cookbook tests such a program in a folder of its own.
+  (#1078)
 - On Windows, a program started with `answer_queries(false)` never showed
   anything: the console asks the terminal a question of its own before it
   starts the program, and that went unanswered too. termlens now answers the
