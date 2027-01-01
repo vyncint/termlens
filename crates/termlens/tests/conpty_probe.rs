@@ -624,9 +624,11 @@ const REPORTS: [&str; 5] = [
     "\x1b[<0;7;3m",
 ];
 
-/// A program that reads as many bytes as [`REPORTS`] have, and prints them.
-fn reader() -> Vec<String> {
-    let bytes = REPORTS.concat().len().to_string();
+const LETTERS: [&str; 5] = ["a", "b", "c", "d", "e"];
+
+/// A program that reads as many bytes as `typed` has, and prints them.
+fn reader(typed: &[&str]) -> Vec<String> {
+    let bytes = typed.concat().len().to_string();
     steps(&[
         "--raw-mode",
         "--raw",
@@ -639,51 +641,69 @@ fn reader() -> Vec<String> {
     ])
 }
 
-/// Type five mouse reports, each by itself or all at once, into a program
-/// that reads all their bytes.
-fn reports_into_a_reader(at_once: bool) -> io::Result<(Fate, String)> {
-    let run = Watched::start(&reader())?;
-    run.until("LR", 1)?;
-    if at_once {
-        run.type_in(REPORTS.concat().as_bytes())?;
+/// What became of `typed`, if the program had all its bytes only once as
+/// many `z` were typed behind them: lost if one of those stands in for it.
+fn late_or_lost(shown: &str) -> Fate {
+    if shown.contains('z') {
+        Fate::Lost
     } else {
-        for report in REPORTS {
-            run.type_in(report.as_bytes())?;
+        Fate::Late
+    }
+}
+
+/// Type `typed` into a program that reads all its bytes: in one write, or in
+/// a write for each, so far `apart`.
+fn into_a_reader(typed: &[&str], apart: Option<Duration>) -> io::Result<(Fate, String)> {
+    let run = Watched::start(&reader(typed))?;
+    run.until("LR", 1)?;
+    match apart {
+        None => run.type_in(typed.concat().as_bytes())?,
+        Some(apart) => {
+            for part in typed {
+                run.type_in(part.as_bytes())?;
+                let typed = Instant::now();
+                while typed.elapsed() < apart {
+                    std::hint::spin_loop();
+                }
+            }
         }
     }
     let mut fate = Fate::Taken;
     if !run.soon(SOON, |all| contains(all, b"all")) {
-        run.type_in("z".repeat(REPORTS.concat().len()).as_bytes())?;
+        run.type_in("z".repeat(typed.concat().len()).as_bytes())?;
         let heard = run.soon(SOON, |all| contains(all, b"all"));
-        fate = if heard { Fate::Lost } else { Fate::Stuck };
+        fate = if heard {
+            late_or_lost(&escape(&run.all()))
+        } else {
+            Fate::Stuck
+        };
     }
     let wire = escape(&run.all());
     run.close()?;
     Ok((fate, wire))
 }
 
-/// The same reports through termlens, a call for each.
-fn reports_through_termlens() -> io::Result<(Fate, String)> {
-    use termlens::MouseButton::{Left, Right};
-
+/// The same through termlens, a call for each.
+fn into_a_reader_through_termlens(typed: &[&str]) -> io::Result<(Fate, String)> {
     let mut t = termlens::Terminal::builder()
         .size(80, 24)
         .timeout(SOON)
-        .args(reader())
+        .args(reader(typed))
         .spawn(common::fixture_bin("emit"))
         .map_err(other)?;
     t.wait_until(|s| s.contains("LR")).map_err(other)?;
-    t.mouse_down(Left, 4, 2).map_err(other)?;
-    t.mouse_down(Right, 5, 2).map_err(other)?;
-    t.mouse_move(6, 2).map_err(other)?;
-    t.mouse_up(Right, 6, 2).map_err(other)?;
-    t.mouse_up(Left, 6, 2).map_err(other)?;
+    for part in typed {
+        t.send_str(part).map_err(other)?;
+    }
     let mut fate = Fate::Taken;
     if t.wait_until(|s| s.contains("all")).is_err() {
-        // What the program lacks it now gets, and it prints what it has.
-        let _ = t.send_str(&"z".repeat(REPORTS.concat().len()));
+        let _ = t.send_str(&"z".repeat(typed.concat().len()));
         let heard = t.wait_until(|s| s.contains("all")).is_ok();
-        fate = if heard { Fate::Lost } else { Fate::Stuck };
+        fate = if heard {
+            late_or_lost(&t.screen().row_text(0))
+        } else {
+            Fate::Stuck
+        };
     }
     Ok((fate, t.screen().row_text(0).trim_end().to_owned()))
 }
@@ -780,17 +800,22 @@ fn fates(
     }
 }
 
-/// Prints what becomes of what is typed: a key right behind the frame that
-/// answers a resize, and mouse reports one after another.
+/// For how long a scenario of typed input is tried again and again: one that
+/// has lost some, and the ones to hold beside it.
+const LONG: Duration = Duration::from_secs(60);
+const SHORT: Duration = Duration::from_secs(15);
+
+/// Prints what becomes of an Esc typed right behind the frame that answers a
+/// resize, and behind a question of the console's own.
 #[test]
-#[ignore = "diagnostic: counts the keys and mouse reports that arrive; run with --ignored --nocapture"]
-fn what_becomes_of_what_is_typed() {
+#[ignore = "diagnostic: counts the keys that arrive; run with --ignored --nocapture"]
+fn what_becomes_of_a_key_behind_a_resize() {
     const SIZES: &[(u16, u16)] = &[(60, 12), (40, 8), (100, 30)];
-    const LONG: Duration = Duration::from_secs(60);
-    const SHORT: Duration = Duration::from_secs(15);
     println!();
-    println!("what becomes of what is typed on {}", std::env::consts::OS);
-    common::fixture_bin("emit");
+    println!(
+        "what becomes of a key behind a resize on {}",
+        std::env::consts::OS
+    );
     common::fixture_bin("form-echo");
     let none = Duration::ZERO;
     for at_a_time in [1, 4] {
@@ -820,20 +845,35 @@ fn what_becomes_of_what_is_typed() {
             key_into_a_form("x", SIZES, none)
         });
     }
-    for at_a_time in [1, 4, 16] {
-        fates("five mouse reports, one by one", at_a_time, SHORT, || {
-            reports_into_a_reader(false)
-        });
-        fates("five mouse reports in one write", at_a_time, SHORT, || {
-            reports_into_a_reader(true)
-        });
-        let calls = "five mouse reports through termlens";
-        fates(calls, at_a_time, SHORT, reports_through_termlens);
-    }
-    let _busy = Busy::with(8);
-    for at_a_time in [4, 16] {
-        let calls = "five mouse reports through termlens, busy";
-        fates(calls, at_a_time, LONG, reports_through_termlens);
+}
+
+/// Prints what becomes of letters and of mouse reports that are typed one
+/// right behind the other.
+#[test]
+#[ignore = "diagnostic: counts the keys that arrive; run with --ignored --nocapture"]
+fn what_becomes_of_keys_typed_close_together() {
+    println!();
+    println!(
+        "what becomes of keys typed close together on {}",
+        std::env::consts::OS
+    );
+    common::fixture_bin("emit");
+    for (what, typed) in [("letters", LETTERS), ("mouse reports", REPORTS)] {
+        for at_a_time in [4, 16] {
+            let name = format!("five {what} in one write");
+            fates(&name, at_a_time, SHORT, || into_a_reader(&typed, None));
+            for apart in [0, 20, 100, 500] {
+                let name = format!("five {what}, a write for each, {apart} us apart");
+                let apart = Duration::from_micros(apart);
+                fates(&name, at_a_time, LONG / 2, || {
+                    into_a_reader(&typed, Some(apart))
+                });
+            }
+            let name = format!("five {what} through termlens, a call for each");
+            fates(&name, at_a_time, LONG, || {
+                into_a_reader_through_termlens(&typed)
+            });
+        }
     }
 }
 
