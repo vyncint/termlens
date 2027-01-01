@@ -1,6 +1,6 @@
 #[derive(Clone, Debug)]
 pub struct Row {
-    cells: Vec<super::Cell>,
+    cells: super::cells::Cells,
     /// How many blank cells [`trim`](Self::trim) has cut off the end.
     trimmed: usize,
     wrapped: bool,
@@ -9,7 +9,7 @@ pub struct Row {
 impl Row {
     pub fn new(cols: u16) -> Self {
         Self {
-            cells: vec![super::Cell::new(); usize::from(cols)],
+            cells: super::cells::Cells::new(vec![super::Cell::new(); usize::from(cols)]),
             trimmed: 0,
             wrapped: false,
         }
@@ -24,7 +24,7 @@ impl Row {
     }
 
     pub fn clear(&mut self, attrs: super::attrs::Attrs) {
-        for cell in &mut self.cells {
+        for cell in self.cells.iter_mut() {
             cell.clear(attrs);
         }
         self.wrapped = false;
@@ -37,6 +37,15 @@ impl Row {
 
     pub fn cells(&self) -> &[super::Cell] {
         &self.cells
+    }
+
+    /// The row as snapshots have it, which `make` makes of its cells when
+    /// they have changed since the last one.
+    pub fn shown(
+        &self,
+        make: impl FnOnce(&[super::Cell]) -> crate::screen::Row,
+    ) -> &std::sync::Arc<crate::screen::Row> {
+        self.cells.shown(make)
     }
 
     pub fn get(&self, col: u16) -> Option<&super::Cell> {
@@ -153,7 +162,8 @@ impl Row {
             .rev()
             .take_while(|c| **c == super::cell::Cell::DEFAULT)
             .count();
-        self.cells.truncate(self.cells.len() - excess);
+        let kept = self.cells.len() - excess;
+        self.cells.truncate(kept);
         self.cells.shrink_to_fit();
         self.trimmed = excess;
     }

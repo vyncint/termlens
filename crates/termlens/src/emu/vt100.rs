@@ -16,7 +16,7 @@ use crate::graphics::{
     kitty_cells, GraphicsAction, GraphicsPayload, GraphicsProtocol, GraphicsSeen, Placement,
     SixelExtent, HISTORY,
 };
-use crate::screen::{cursor_blinks, Cell, Color, MouseMode, RowLog, Screen, Style, TermState};
+use crate::screen::{cursor_blinks, Cell, Color, MouseMode, Row, RowLog, Screen, Style, TermState};
 use crate::Graphics;
 
 pub(crate) struct Vt100Emulator {
@@ -2489,11 +2489,8 @@ impl Emulator for Vt100Emulator {
         let unsupported_overflow = self.parser.callbacks().overflow();
         let (bells, visual_bells) = self.bells();
         let screen = self.parser.screen();
-        let (rows, cols) = size(screen);
-        let mut cells: Vec<Cell> = Vec::with_capacity(usize::from(rows) * usize::from(cols));
-        for row in screen.rows() {
-            convert_row(row, &mut cells);
-        }
+        let (_, cols) = size(screen);
+        let cells = screen.rows().map(|row| Arc::clone(shown(row))).collect();
         let (cursor_row, cursor_col) = self.cursor_position();
         let state = TermState {
             title: self.tracker.title(),
@@ -2519,13 +2516,10 @@ impl Emulator for Vt100Emulator {
             unsupported_overflow,
             visual_bells,
         };
-        Screen::from_parts(
+        Screen::from_rows(
             cols,
-            rows,
-            cursor_row,
-            cursor_col,
-            !screen.hide_cursor(),
             cells,
+            (cursor_row, cursor_col, !screen.hide_cursor()),
             state,
         )
     }
@@ -2857,8 +2851,7 @@ impl History {
             self.text
                 .push_back(restore_replacement(text.trim_end()).into());
             if let Some(cells) = &mut self.cells {
-                let mut converted = Vec::with_capacity(row.width());
-                convert_row(row, &mut converted);
+                let mut converted = convert_row(row.cells());
                 // The parser keeps a row without the blanks at its end.
                 converted.resize_with(row.width(), || {
                     Cell::new(String::new(), Style::default(), false, false)
@@ -2883,22 +2876,39 @@ impl History {
     }
 }
 
-/// Append a row's cells to `into`, which holds whole rows.
+/// `row` as a snapshot has it: converted once, and the same one until a cell
+/// of it is written.
+fn shown(row: &crate::vt::Row) -> &Arc<Row> {
+    let shown = row.shown(|cells| Row::new(convert_row(cells)));
+    // In termlens's own tests every snapshot reads the whole grid again: a
+    // change that went unnoticed would be an old line in a new screen.
+    #[cfg(test)]
+    assert_eq!(
+        **shown,
+        Row::new(convert_row(row.cells())),
+        "a row was written and the next snapshot has it as it was before"
+    );
+    shown
+}
+
+/// The cells of a row.
 ///
 /// A wide character's second column is painted in the leading cell's colours,
 /// so it carries the leading cell's style. vt100 leaves the placeholder
 /// unstyled, which split every highlight over CJK or emoji into two spans with
 /// a hole (#218).
-fn convert_row(row: &crate::vt::Row, into: &mut Vec<Cell>) {
-    for (col, cell) in row.cells().iter().enumerate() {
-        let converted = match into.last() {
-            Some(lead) if col > 0 && cell.is_wide_continuation() => {
+fn convert_row(row: &[crate::vt::Cell]) -> Vec<Cell> {
+    let mut cells: Vec<Cell> = Vec::with_capacity(row.len());
+    for cell in row {
+        let converted = match cells.last() {
+            Some(lead) if cell.is_wide_continuation() => {
                 Cell::new(String::new(), *lead.style(), false, true)
             }
             _ => convert_cell(cell),
         };
-        into.push(converted);
+        cells.push(converted);
     }
+    cells
 }
 
 /// Build a [`Cell`] from one of the emulator's.

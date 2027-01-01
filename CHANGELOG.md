@@ -112,6 +112,13 @@ reads that marker.
   rustdoc now says the predicate should depend on the frame alone, and that
   it can be asked about up to eight frames after the deadline, so it should
   be quick. (#990)
+- A wait looks at the screen after each read of the program's output, and a
+  look now costs what has changed since the last one, where it read every cell
+  again. One step of a test, a key and a wait for the picture that follows,
+  takes 0.1 ms instead of 3.1 at 80x24 in a debug build if two rows change, and
+  0.3 ms instead of 50 at 300x100; a picture that is drawn anew takes 1.2 ms
+  instead of 4.1, and 16 instead of 90. Screens that a test, `wait_frame` or a
+  recording keeps share the rows that are the same. (#1006)
 - The help of the `termlens` command is shorter, shows examples and fits a
   window of 80x24, where the main help had lines of 89 columns and `inspect
   --help` had 34 lines. The command's page is in a new order, with real

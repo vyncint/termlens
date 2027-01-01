@@ -8,6 +8,7 @@
 mod attrs;
 mod callbacks;
 mod cell;
+mod cells;
 mod grid;
 mod parser;
 mod perform;

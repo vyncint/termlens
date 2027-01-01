@@ -104,8 +104,9 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
 5. **Geometry is `(cols, rows)`, from 2 to 1000 per axis.** `size(0, 0)` and
    `size(1, 1)` are refused with `Error::Size`: one column panics the
    emulator on a double-width character and one row panics it on a line
-   that wraps. Grids past 1000 per axis are refused because every snapshot
-   costs one entry per cell. 80x24 is the default and is what you want.
+   that wraps. Grids past 1000 per axis are refused because a screen that is
+   drawn anew costs every snapshot one entry per cell. 80x24 is the default
+   and is what you want.
 
 6. **Two coordinate orders exist; do not mix them.** Everything that
    addresses a cell is **row-first**: `find` → `(row, col)`, `cell(row,

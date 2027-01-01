@@ -27,8 +27,8 @@ fresh random token for each run.
 - **Terminal dimensions are 2–1000 cells per axis.** At one column, a
   double-width character overflows the backend's arithmetic; at one row, a
   line that wraps does the same (a one-row terminal that scrolls by newline
-  is fine). Larger grids are refused because every snapshot costs one entry
-  per cell.
+  is fine). Larger grids are refused because a screen that is drawn anew costs
+  one entry per cell in every snapshot.
 
 ## Scrollback
 

@@ -10,6 +10,8 @@ mod colors;
 mod lookahead;
 mod picture;
 mod seq;
+#[cfg(test)]
+mod shared_rows;
 mod unhandled;
 mod vt100;
 
@@ -140,10 +142,9 @@ pub(crate) trait Emulator: Send {
     /// counted from the top margin under origin mode, where a `CUP` counts
     /// from it too (#689).
     ///
-    /// The query responder reads this rather than a snapshot: a snapshot
-    /// copies every cell, the history and the graphics log to answer with
-    /// two numbers, once per query, and an application that probes in a
-    /// batch waited seconds for the replies on a large grid (#618).
+    /// The query responder reads this rather than a snapshot, which it took
+    /// once per query to answer with two numbers: an application that probes
+    /// in a batch waited seconds for the replies on a large grid (#618).
     ///
     /// [`snapshot`]: Self::snapshot
     fn reported_position(&self) -> (u16, u16);

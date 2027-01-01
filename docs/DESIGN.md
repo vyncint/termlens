@@ -513,7 +513,7 @@ is.
   needs for every read, so once one costs 5 ms or more the next waits for
   as long as the last took, then looks at the screen as it is by then
   (#854): evaluating keeps to at most half the lock's time. At
-  1000x1000, about 90 ms a snapshot in release, that is what lets one
+  1000x1000, when a snapshot took about 90 ms in release, that let one
   full-screen paint be waited through in 1.7 s rather than 13, when the
   reader got one 8 KiB read in per snapshot, on a machine where the paint
   takes 0.95 s to arrive with no wait at all. So a wait costs under twice
@@ -1666,6 +1666,25 @@ upstream no longer arrives by itself. Three things keep that small:
 
 The licence is upstream's, MIT. Its notice is in the folder and in the
 published crate, whose licence field names it.
+
+### A snapshot reads the rows that have changed
+
+A wait looks at the screen after each read, and most reads change a row or
+two. So a snapshot takes over every row of the last one that nothing was
+written to since (#1006). Each row of the grid holds what the last snapshot
+made of it. A row that moves, with a line feed or an `IL`, takes that along, so
+nothing has to be found again by its place or its text.
+
+A row wrongly taken for unchanged would put an old line in a new screen, the
+worst mistake a snapshot can make. So no function that writes has to think of
+it. The cells of a row are private to `src/vt/cells.rs`, and the one way to
+change them drops what was made of them. In termlens's own unit tests each
+snapshot reads the whole grid again as well, and compares.
+
+A row of a `Screen` also keeps the text that the first search makes of it, for
+every screen that has the row. So the predicate of a wait reads the changed
+rows only, too. The history has a text of its own, and a row that goes there
+drops what a snapshot made of it.
 
 ### Blink, conceal and strikethrough
 

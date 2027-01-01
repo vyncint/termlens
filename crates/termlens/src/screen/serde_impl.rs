@@ -315,7 +315,6 @@ impl<'de> Visitor<'de> for Row {
 
 impl Serialize for Screen {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let width = usize::from(self.cols).max(1);
         Wire {
             format: JSON_FORMAT,
             cols: self.cols,
@@ -325,7 +324,7 @@ impl Serialize for Screen {
                 col: self.cursor_col,
                 visible: self.cursor_visible,
             },
-            cells: self.cells.chunks(width).collect(),
+            cells: self.cells.iter().map(|row| &***row).collect(),
             state: &self.state,
         }
         .serialize(serializer)
@@ -458,13 +457,11 @@ impl<'de> Deserialize<'de> for Screen {
                 wire.cursor.row, wire.cursor.col, wire.cols, wire.rows
             )));
         }
-        Ok(Screen::from_parts(
+        let rows = wire.cells.into_iter().map(super::Row::new).map(Arc::new);
+        Ok(Screen::from_rows(
             wire.cols,
-            wire.rows,
-            wire.cursor.row,
-            cursor_col,
-            wire.cursor.visible,
-            wire.cells.into_iter().flatten().collect(),
+            rows.collect(),
+            (wire.cursor.row, cursor_col, wire.cursor.visible),
             wire.state,
         ))
     }
