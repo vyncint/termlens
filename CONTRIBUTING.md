@@ -414,8 +414,10 @@ allowlist is a list on purpose, so that widening it is a visible decision.
 - **The public API is frozen.** 0.11.0 is the stability candidate
   ([docs/STABILITY.md](docs/STABILITY.md)): the `semver` job checks every
   PR against the last published release with the release type forced to
-  `patch`, so removing, renaming, re-typing or feature-gating a promised
-  item fails CI. If a change genuinely must break one, say so in the PR and
+  `patch`, so removing, renaming or feature-gating a promised item fails
+  CI. It does not see another type under the same name, which
+  `crates/termlens/tests/signatures.rs` does: a changed one does not compile
+  there, and a new function needs a line. If a change genuinely must break one, say so in the PR and
   a maintainer decides whether it becomes a new candidate — the `breaking`
   label, the pasted diagnostics and the `- **Breaking:**` CHANGELOG bullet
   are described in [docs/RELEASING.md](docs/RELEASING.md). Additive
