@@ -1,0 +1,304 @@
+//! Looks at one stream in both terminals, and says why they differ.
+
+use std::io;
+
+use crate::generate::Size;
+use crate::known::Known;
+use crate::picture::{Difference, Part, Picture};
+use crate::shrink::shrink;
+use crate::stream::Stream;
+
+/// A real xterm and termlens, or two stand-ins in a test.
+pub(crate) trait Terminals {
+    /// What both show after `stream`: xterm's picture first. `None` when
+    /// termlens names something in the stream that it does not carry out,
+    /// which it says by itself and nobody has to find.
+    fn show(&mut self, stream: &Stream, size: Size) -> io::Result<Option<(Picture, Picture)>>;
+
+    /// Starts over with an xterm that has shown nothing yet.
+    fn renew(&mut self);
+}
+
+/// A difference that is on no list.
+#[derive(Debug, Clone)]
+pub(crate) struct Finding {
+    /// As short as it gets.
+    pub(crate) stream: Stream,
+    pub(crate) size: Size,
+    pub(crate) xterm: Picture,
+    pub(crate) termlens: Picture,
+    pub(crate) differences: Vec<Difference>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Verdict {
+    /// Both show the same.
+    Same,
+    /// termlens does not claim to carry it out.
+    LeftOut,
+    /// They differ, and the list says why: by these entries.
+    Known(Vec<usize>),
+    New(Box<Finding>),
+    /// They differed, and do not in an xterm that has shown nothing else.
+    Unsteady(Stream, Size),
+}
+
+fn differences(
+    terminals: &mut impl Terminals,
+    stream: &Stream,
+    size: Size,
+) -> io::Result<Option<Vec<Difference>>> {
+    Ok(terminals
+        .show(stream, size)?
+        .map(|(xterm, termlens)| xterm.differences(&termlens)))
+}
+
+/// The part that is looked at first, of those that differ.
+fn first(differences: &[Difference]) -> Option<Part> {
+    differences.iter().map(|d| d.part).min()
+}
+
+/// Whether `entry` of the list is still true.
+pub(crate) fn still_there(terminals: &mut impl Terminals, entry: &Known) -> io::Result<bool> {
+    Ok(differences(terminals, &entry.stream, entry.size)?
+        .is_some_and(|all| all.iter().any(|d| entry.parts.contains(&d.part))))
+}
+
+/// Compares `stream`. If it differs, it is made shorter until only what
+/// brings the difference about is left, and the list is asked for that. What
+/// the list knows is then taken out of the stream, and the rest is compared
+/// again: a known difference must not hide a new one.
+pub(crate) fn examine(
+    terminals: &mut impl Terminals,
+    known: &[Known],
+    stream: &Stream,
+    size: Size,
+) -> io::Result<Verdict> {
+    let mut causes = Vec::new();
+    let mut stream = stream.clone();
+    loop {
+        let Some(found) = differences(terminals, &stream, size)? else {
+            return Ok(if causes.is_empty() {
+                Verdict::LeftOut
+            } else {
+                Verdict::Known(causes)
+            });
+        };
+        let Some(part) = first(&found) else {
+            return Ok(if causes.is_empty() {
+                Verdict::Same
+            } else {
+                Verdict::Known(causes)
+            });
+        };
+        let shortest = shrink(&stream, |shorter| {
+            Ok::<_, io::Error>(
+                differences(terminals, shorter, size)?
+                    .is_some_and(|all| all.iter().any(|d| d.part == part)),
+            )
+        })?;
+        let Some(cause) = known.iter().position(|k| k.explains(part, &shortest)) else {
+            return confirmed(terminals, shortest, size, part);
+        };
+        if !causes.contains(&cause) {
+            causes.push(cause);
+        }
+        let rest = known[cause].taken_out_of(&stream);
+        if rest == stream {
+            return Ok(Verdict::Known(causes));
+        }
+        stream = rest;
+    }
+}
+
+/// Looks once more, in an xterm that no other stream can have left anything
+/// in.
+fn confirmed(
+    terminals: &mut impl Terminals,
+    stream: Stream,
+    size: Size,
+    part: Part,
+) -> io::Result<Verdict> {
+    terminals.renew();
+    if let Some((xterm, termlens)) = terminals.show(&stream, size)? {
+        let differences = xterm.differences(&termlens);
+        if differences.iter().any(|d| d.part == part) {
+            return Ok(Verdict::New(Box::new(Finding {
+                stream,
+                size,
+                xterm,
+                termlens,
+                differences,
+            })));
+        }
+    }
+    Ok(Verdict::Unsteady(stream, size))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::picture::{Cell, History, Look};
+
+    const SIZE: Size = Size { cols: 4, rows: 2 };
+
+    /// Two terminals that know letters, `CSI n m` and nothing else, where
+    /// the second has the faults a test gives it.
+    struct Pair {
+        faults: fn(&Stream, &mut Picture),
+        shown: u32,
+        renewed: u32,
+    }
+
+    fn drawn(stream: &Stream) -> Picture {
+        let mut text: String = stream
+            .0
+            .iter()
+            .filter(|p| p.len() == 1 && p[0].is_ascii_lowercase())
+            .map(|p| char::from(p[0]))
+            .collect();
+        text.truncate(4);
+        let mut cells: Vec<Cell> = text
+            .bytes()
+            .map(|b| Cell {
+                code: b.into(),
+                look: Look::default(),
+            })
+            .collect();
+        cells.resize(
+            8,
+            Cell {
+                code: 0x20,
+                look: Look::default(),
+            },
+        );
+        Picture {
+            cols: 4,
+            rows: 2,
+            cells,
+            lines: vec![text, String::new()],
+            wrapped: vec![false; 2],
+            history: History::Unknown,
+            cursor: (1, 1),
+            reported: (1, 1),
+            modes: BTreeMap::new(),
+            shape: 2,
+            title: String::new(),
+        }
+    }
+
+    impl Terminals for Pair {
+        fn show(&mut self, stream: &Stream, _: Size) -> io::Result<Option<(Picture, Picture)>> {
+            self.shown += 1;
+            if stream.0.iter().any(|p| p == b"\x1b[?7l") {
+                return Ok(None);
+            }
+            let mut termlens = drawn(stream);
+            (self.faults)(stream, &mut termlens);
+            Ok(Some((drawn(stream), termlens)))
+        }
+
+        fn renew(&mut self) {
+            self.renewed += 1;
+        }
+    }
+
+    fn holds(stream: &Stream, piece: &[u8]) -> bool {
+        stream.0.iter().any(|p| p == piece)
+    }
+
+    /// A reset leaves the cursor; a faint letter moves it too, and is bold.
+    fn faults(stream: &Stream, picture: &mut Picture) {
+        if holds(stream, b"\x1bc") {
+            picture.cursor.0 = 2;
+        }
+        if holds(stream, b"\x1b[2m") && !picture.lines[0].is_empty() {
+            picture.cells[0].look.set("bold", true);
+        }
+    }
+
+    fn pair() -> Pair {
+        Pair {
+            faults,
+            shown: 0,
+            renewed: 0,
+        }
+    }
+
+    fn known() -> Vec<Known> {
+        crate::known::read(
+            "[reset]\nsize: 4x2\nstream: \\033c\nparts: cursor\nneeds: \\033c\n\
+             why: The cursor stays where it is.\n",
+        )
+        .unwrap()
+    }
+
+    fn examined(stream: &str) -> Verdict {
+        examine(&mut pair(), &known(), &Stream::read(stream).unwrap(), SIZE).unwrap()
+    }
+
+    #[test]
+    fn two_that_show_the_same_are_the_same() {
+        assert!(matches!(examined(r"ab\033[1m"), Verdict::Same));
+        assert!(matches!(examined(r"ab\033[?7l"), Verdict::LeftOut));
+    }
+
+    #[test]
+    fn a_new_difference_is_found_and_made_short() {
+        let Verdict::New(found) = examined(r"abc\033[1m\033[Hde\033[2m\033[K") else {
+            panic!("no new difference");
+        };
+        assert_eq!(found.stream.quoted(), r"a\033[2m");
+        assert_eq!(
+            found.differences[0].says,
+            "row 1, column 1 is plain in xterm, bold in termlens"
+        );
+    }
+
+    #[test]
+    fn a_known_difference_is_known_and_does_not_hide_a_new_one() {
+        let Verdict::Known(causes) = examined(r"abc\033[1m\033cd") else {
+            panic!("not the known difference");
+        };
+        assert_eq!(causes, [0]);
+        let Verdict::New(found) = examined(r"abc\033[1m\033cd\033[2m") else {
+            panic!("the known difference hid the new one");
+        };
+        assert_eq!(found.stream.quoted(), r"a\033[2m");
+    }
+
+    #[test]
+    fn an_entry_that_is_no_longer_true_is_seen() {
+        let entry = &known()[0];
+        assert!(still_there(&mut pair(), entry).unwrap());
+        let mut fixed = pair();
+        fixed.faults = |_, _| {};
+        assert!(!still_there(&mut fixed, entry).unwrap());
+        // Another difference in the same stream is not this one.
+        fixed.faults = |_, picture| picture.title = "x".to_owned();
+        assert!(!still_there(&mut fixed, entry).unwrap());
+    }
+
+    #[test]
+    fn what_a_new_xterm_does_not_show_again_is_no_finding() {
+        struct Leaks(Pair);
+        impl Terminals for Leaks {
+            fn show(&mut self, s: &Stream, z: Size) -> io::Result<Option<(Picture, Picture)>> {
+                self.0.faults = if self.0.renewed == 0 {
+                    faults
+                } else {
+                    |_, _| {}
+                };
+                self.0.show(s, z)
+            }
+            fn renew(&mut self) {
+                self.0.renew();
+            }
+        }
+        let stream = Stream::read(r"a\033[2m").unwrap();
+        let verdict = examine(&mut Leaks(pair()), &known(), &stream, SIZE).unwrap();
+        assert!(matches!(verdict, Verdict::Unsteady(..)), "{verdict:?}");
+    }
+}

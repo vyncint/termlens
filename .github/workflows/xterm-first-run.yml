@@ -1,6 +1,5 @@
-# Temporary: what does a real xterm answer on a runner, and how fast? The
-# comparison (#980) is designed from what this prints, and this file and its
-# script go away with the next commit that no longer needs them.
+# Temporary, for this branch alone: looks at what differs before the list of
+# known differences is written. Removed before the pull request.
 name: xterm-first-run
 
 on:
@@ -15,30 +14,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  measure:
-    name: measure
-    runs-on: ubuntu-latest
+  look:
+    name: look
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: What the image has already
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - name: Install xterm
+        run: sudo apt-get install -y --no-install-recommends xterm xvfb xauth xfonts-base
+      - name: One stream, and then another
         run: |
-          nproc; free -h | head -2
-          command -v xterm Xvfb xvfb-run xauth || true
-          dpkg -l | grep -E 'xterm|xvfb|xfonts-base|x11-utils|xauth' || true
-          apt-cache policy xterm xvfb
-      - name: Install without refreshing the package lists
-        run: time sudo apt-get install -y --no-install-recommends xterm xvfb xfonts-base
-        continue-on-error: true
-      - name: Refresh the package lists and install
+          time cargo build --locked -p xterm-compare
+          time tools/xterm-compare/run.sh --stream 'abc\033[1mdef\033[2;3Hx東\033[41m\033[K\033]2;hi\007' || true
+          time tools/xterm-compare/run.sh --stream 'abcdefghijklmnopqrstu\n\n\n\n\n\n\nb\033[?2004h\033[5 q' || true
+          time tools/xterm-compare/run.sh --stream 'ab\033c\033[?1049hcd' --size 80x24 || true
+      - name: The whole check
+        if: always()
         run: |
-          time sudo apt-get update
-          time sudo apt-get install -y --no-install-recommends xterm xvfb xfonts-base
-          xterm -version
-          dpkg -l | grep -E 'xterm|xvfb|xfonts-base|xauth'
-      - name: Ask xterm
-        env:
-          LC_ALL: C.UTF-8
-        run: xvfb-run -a -s '-screen 0 1280x1024x24 -nolisten tcp' python3 tools/xterm-first-run/measure.py run
+          time tools/xterm-compare/run.sh --seeds 1 --streams 3000

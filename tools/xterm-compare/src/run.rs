@@ -1,0 +1,580 @@
+//! The command: which streams are compared, by how many at a time, and what
+//! is printed.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::check::{examine, still_there, Finding, Terminals, Verdict};
+use crate::collect::collect;
+use crate::generate::{Generator, Size};
+use crate::known::{self, Known};
+use crate::lens::Lens;
+use crate::picture::Picture;
+use crate::relay;
+use crate::stream::Stream;
+use crate::xterm::Xterm;
+
+const USAGE: &str = "\
+usage: xterm-compare [OPTION]...
+
+Writes the same output to a real xterm and to termlens, and compares the two
+screens. Without an option it does what CI does: every known difference, the
+output that this repository's tests write, and random streams of fixed seeds.
+
+  --seed N         the first seed of the random streams (1)
+  --seeds N        how many seeds (4)
+  --streams N      how many random streams for each seed (5000)
+  --minutes N      random streams alone, one seed after another, for so long
+  --stream TEXT    this stream alone, in the escapes of printf, with both screens
+  --number N       the random stream that --seed and this number give, alone
+  --size CxR       the screen for --stream (20x6)
+  --termlens-only  with --stream or --number, and without an xterm
+  --workers N      how many xterms at a time (one for each processor)
+
+It ends with 0 when nothing differs but what known-differences.txt lists, with
+1 when something else does or an entry there is no longer true, and with 2 when
+it could not compare.
+";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Options {
+    seed: u64,
+    seeds: u64,
+    streams: u64,
+    minutes: Option<u64>,
+    stream: Option<String>,
+    number: Option<u64>,
+    size: Option<Size>,
+    termlens_only: bool,
+    workers: usize,
+}
+
+impl Options {
+    fn read(mut words: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut out = Self {
+            seed: 1,
+            seeds: 4,
+            streams: 5000,
+            minutes: None,
+            stream: None,
+            number: None,
+            size: None,
+            termlens_only: false,
+            workers: std::thread::available_parallelism().map_or(1, usize::from),
+        };
+        while let Some(word) = words.next() {
+            let mut value = || words.next().ok_or_else(|| format!("{word} needs a value"));
+            let number = |text: String| {
+                text.parse::<u64>()
+                    .map_err(|_| format!("{word}: `{text}` is no number"))
+            };
+            match word.as_str() {
+                "--seed" => out.seed = number(value()?)?,
+                "--seeds" => out.seeds = number(value()?)?,
+                "--streams" => out.streams = number(value()?)?,
+                "--minutes" => out.minutes = Some(number(value()?)?),
+                "--stream" => out.stream = Some(value()?),
+                "--number" => out.number = Some(number(value()?)?),
+                "--size" => out.size = Some(value()?.parse()?),
+                "--termlens-only" => out.termlens_only = true,
+                "--workers" => {
+                    out.workers = usize::try_from(number(value()?)?)
+                        .ok()
+                        .filter(|n| (1..=64).contains(n))
+                        .ok_or("--workers takes 1 to 64")?;
+                }
+                _ => return Err(format!("no option `{word}`")),
+            }
+        }
+        if out.termlens_only && out.stream.is_none() && out.number.is_none() {
+            return Err("--termlens-only goes with --stream or --number".to_owned());
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let done = match words.as_slice() {
+        ["--relay", socket] => relay::run(Path::new(socket)).map(|()| true),
+        ["--printer", socket] => relay::printer(Path::new(socket)).map(|()| true),
+        ["-h" | "--help"] => {
+            print!("{USAGE}");
+            Ok(true)
+        }
+        words => match Options::read(words.iter().map(|w| (*w).to_owned())) {
+            Ok(options) => command(&options),
+            Err(says) => Err(io::Error::other(format!("{says}\n\n{USAGE}"))),
+        },
+    };
+    match done {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("xterm-compare: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Where the sockets are, for as long as this lives.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("xterm-compare-{}", std::process::id()));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// How many xterms one worker keeps, each of another size. The streams take
+/// four sizes in turn, and a saved screen can have any.
+const KEPT: usize = 5;
+
+/// termlens, and an xterm of each size that was asked for.
+struct Real {
+    itself: PathBuf,
+    folder: PathBuf,
+    name: String,
+    lens: Lens,
+    /// The one that was used last is the last.
+    xterms: Vec<(Size, Xterm)>,
+}
+
+impl Real {
+    fn new(folder: &Path, name: &str) -> io::Result<Self> {
+        let itself = std::env::current_exe()?;
+        Ok(Self {
+            lens: Lens::new(&itself, folder, name)?,
+            itself,
+            folder: folder.to_owned(),
+            name: name.to_owned(),
+            xterms: Vec::new(),
+        })
+    }
+
+    fn xterm(&mut self, size: Size) -> io::Result<Xterm> {
+        if let Some(at) = self.xterms.iter().position(|(s, _)| *s == size) {
+            return Ok(self.xterms.remove(at).1);
+        }
+        if self.xterms.len() >= KEPT {
+            self.xterms.remove(0);
+        }
+        Xterm::start(&self.itself, &self.folder, &self.name, size)
+    }
+}
+
+impl Terminals for Real {
+    fn show(&mut self, stream: &Stream, size: Size) -> io::Result<Option<(Picture, Picture)>> {
+        let seen = self.lens.show(stream, size)?;
+        if !seen.unsupported.is_empty() {
+            return Ok(None);
+        }
+        // Out of the list while it is asked: one that did not answer is not
+        // asked again.
+        let mut xterm = self.xterm(size)?;
+        let picture = xterm.show(stream)?;
+        self.xterms.push((size, xterm));
+        Ok(Some((picture, seen.picture)))
+    }
+
+    fn renew(&mut self) {
+        self.xterms.clear();
+    }
+}
+
+/// One thing for a worker to do.
+enum Job {
+    /// An entry of the list, which must still be true.
+    Known(usize),
+    Stream {
+        from: String,
+        stream: Stream,
+        size: Size,
+    },
+    Random {
+        seed: u64,
+        number: u64,
+    },
+}
+
+enum Outcome {
+    StillThere,
+    Gone(usize),
+    Examined { from: String, verdict: Verdict },
+    Failed { from: String, says: String },
+}
+
+fn command(options: &Options) -> io::Result<bool> {
+    let known = known::read(crate::KNOWN_DIFFERENCES)
+        .map_err(|says| io::Error::other(format!("known-differences.txt: {says}")))?;
+    let folder = Folder::new()?;
+    let lens = Lens::new(&std::env::current_exe()?, &folder.0, "words")?;
+    let generator = Generator::new(|word| {
+        // The size a word is written for.
+        let size = Size { cols: 20, rows: 6 };
+        lens.show(word, size)
+            .map(|seen| seen.unsupported.is_empty())
+    })?;
+
+    if options.stream.is_some() || options.number.is_some() {
+        return one(options, &generator, &known, &folder.0);
+    }
+
+    let began = Instant::now();
+    let left_out = generator.left_out();
+    println!(
+        "{} words that termlens does not carry out are left out: {}",
+        left_out.len(),
+        left_out.join(" ")
+    );
+    let mut jobs: Box<dyn Iterator<Item = Job> + Send> = if let Some(minutes) = options.minutes {
+        let until = began + Duration::from_secs(60 * minutes);
+        let streams = options.streams;
+        let first = options.seed;
+        Box::new(
+            (first..)
+                .flat_map(move |seed| (0..streams).map(move |number| Job::Random { seed, number }))
+                .take_while(move |_| Instant::now() < until),
+        )
+    } else {
+        let collected = collect(crate::repository())?;
+        let (streams, seed) = (options.streams, options.seed);
+        Box::new(
+            (0..known.len())
+                .map(Job::Known)
+                .chain(collected.into_iter().map(|c| Job::Stream {
+                    from: c.from,
+                    stream: c.stream,
+                    size: c.size,
+                }))
+                .chain((seed..seed + options.seeds).flat_map(move |seed| {
+                    (0..streams).map(move |number| Job::Random { seed, number })
+                })),
+        )
+    };
+
+    let mut report = Report::new(&known, began);
+    let next = Mutex::new(&mut jobs);
+    let (sender, outcomes) = mpsc::channel();
+    std::thread::scope(|scope| {
+        for worker in 0..options.workers {
+            let sender = sender.clone();
+            let (next, known, generator, folder) = (&next, &known, &generator, &folder.0);
+            scope.spawn(move || {
+                let mut real = match Real::new(folder, &worker.to_string()) {
+                    Ok(real) => real,
+                    Err(e) => {
+                        let _ = sender.send(Outcome::Failed {
+                            from: "the start".to_owned(),
+                            says: e.to_string(),
+                        });
+                        return;
+                    }
+                };
+                loop {
+                    let job = next.lock().ok().and_then(|mut jobs| jobs.next());
+                    let Some(job) = job else { return };
+                    if sender.send(work(&mut real, known, generator, job)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        for outcome in outcomes {
+            report.take(outcome);
+            if report.failed >= MOST_FAILURES {
+                // The workers end at their next job.
+                break;
+            }
+        }
+    });
+    report.end()
+}
+
+/// After so many streams without an answer the rest would give none either.
+const MOST_FAILURES: u32 = 5;
+
+fn work(real: &mut Real, known: &[Known], generator: &Generator, job: Job) -> Outcome {
+    let (from, stream, size) = match job {
+        Job::Known(at) => {
+            let entry = &known[at];
+            return match twice(real, |real| still_there(real, entry)) {
+                Ok(true) => Outcome::StillThere,
+                Ok(false) => Outcome::Gone(at),
+                Err(e) => Outcome::Failed {
+                    from: format!("the known difference [{}]", entry.name),
+                    says: e.to_string(),
+                },
+            };
+        }
+        Job::Stream { from, stream, size } => (from, stream, size),
+        Job::Random { seed, number } => {
+            let (stream, size) = generator.stream(seed, number);
+            (format!("--seed {seed} --number {number}"), stream, size)
+        }
+    };
+    match twice(real, |real| examine(real, known, &stream, size)) {
+        Ok(verdict) => Outcome::Examined { from, verdict },
+        Err(e) => Outcome::Failed {
+            from: format!("{from}, {size}: '{}'", stream.quoted()),
+            says: e.to_string(),
+        },
+    }
+}
+
+/// Once more with a new xterm, when one did not answer.
+fn twice<T>(real: &mut Real, run: impl Fn(&mut Real) -> io::Result<T>) -> io::Result<T> {
+    run(real).or_else(|_| {
+        real.renew();
+        run(real)
+    })
+}
+
+/// One stream alone, with both screens.
+fn one(
+    options: &Options,
+    generator: &Generator,
+    known: &[Known],
+    folder: &Path,
+) -> io::Result<bool> {
+    let (stream, size) = match (&options.stream, options.number) {
+        (Some(text), _) => (
+            Stream::read(text).map_err(io::Error::other)?,
+            options.size.unwrap_or(Size { cols: 20, rows: 6 }),
+        ),
+        (None, number) => generator.stream(options.seed, number.unwrap_or(0)),
+    };
+    println!("{size}: '{}'", stream.quoted());
+    let mut real = Real::new(folder, "one")?;
+    if options.termlens_only {
+        let seen = real.lens.show(&stream, size)?;
+        print!("{}", seen.picture.drawn("termlens"));
+        for sequence in seen.unsupported {
+            println!("termlens does not carry out {sequence}");
+        }
+        return Ok(true);
+    }
+    let Some((xterm, termlens)) = real.show(&stream, size)? else {
+        let seen = real.lens.show(&stream, size)?;
+        println!("termlens does not carry out {}", seen.unsupported.join(" "));
+        return Ok(true);
+    };
+    print!("{}{}", xterm.drawn("xterm"), termlens.drawn("termlens"));
+    for difference in xterm.differences(&termlens) {
+        println!("{}: {}", difference.part.name(), difference.says);
+    }
+    match examine(&mut real, known, &stream, size)? {
+        Verdict::New(found) => {
+            print!("{}", new_difference(&found, "this stream"));
+            Ok(false)
+        }
+        Verdict::Known(causes) => {
+            for cause in causes {
+                println!("known: [{}] {}", known[cause].name, known[cause].why);
+            }
+            Ok(true)
+        }
+        Verdict::Unsteady(..) => {
+            println!("they differed once, and then no more");
+            Ok(false)
+        }
+        Verdict::Same | Verdict::LeftOut => {
+            println!("both show the same");
+            Ok(true)
+        }
+    }
+}
+
+/// What is said of a new difference.
+fn new_difference(found: &Finding, from: &str) -> String {
+    let quoted = found.stream.quoted();
+    let mut out = format!("\nA NEW DIFFERENCE, from {from}\n");
+    for difference in &found.differences {
+        out.push_str(&format!(
+            "  {}: {}\n",
+            difference.part.name(),
+            difference.says
+        ));
+    }
+    out.push_str(&format!(
+        "  the shortest stream that shows it, on {} cells:\n    printf '{quoted}'\n  \
+         to see it again:\n    \
+         cargo run -p xterm-compare -- --size {} --stream '{quoted}'\n",
+        found.size, found.size
+    ));
+    out.push_str(&found.xterm.drawn("  xterm"));
+    out.push_str(&found.termlens.drawn("  termlens"));
+    out
+}
+
+/// Counts what came out, and prints what is to be seen at once.
+struct Report<'a> {
+    known: &'a [Known],
+    began: Instant,
+    spoke: Instant,
+    /// On GitHub a line in this form is shown with the pull request.
+    on_github: bool,
+    same: u64,
+    left_out: u64,
+    /// How often each entry of the list was the cause.
+    causes: Vec<u64>,
+    gone: u32,
+    /// How often each new difference came up, by its shortest stream.
+    new: HashMap<(Stream, Size), u64>,
+    unsteady: u32,
+    failed: u32,
+}
+
+impl<'a> Report<'a> {
+    fn new(known: &'a [Known], began: Instant) -> Self {
+        Self {
+            known,
+            began,
+            spoke: began,
+            on_github: std::env::var_os("GITHUB_ACTIONS").is_some(),
+            same: 0,
+            left_out: 0,
+            causes: vec![0; known.len()],
+            gone: 0,
+            new: HashMap::new(),
+            unsteady: 0,
+            failed: 0,
+        }
+    }
+
+    fn error(&self, says: &str) {
+        println!("{}{says}", if self.on_github { "::error::" } else { "" });
+    }
+
+    fn take(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::StillThere => {}
+            Outcome::Gone(at) => {
+                self.gone += 1;
+                let entry = &self.known[at];
+                self.error(&format!(
+                    "[{}] in known-differences.txt is no longer true: on {} cells both show the \
+                     same for '{}'. Take the entry out.",
+                    entry.name,
+                    entry.size,
+                    entry.stream.quoted()
+                ));
+            }
+            Outcome::Failed { from, says } => {
+                self.failed += 1;
+                self.error(&format!("no comparison for {from}: {says}"));
+            }
+            Outcome::Examined { from, verdict } => match verdict {
+                Verdict::Same => self.same += 1,
+                Verdict::LeftOut => self.left_out += 1,
+                Verdict::Known(causes) => {
+                    for cause in causes {
+                        self.causes[cause] += 1;
+                    }
+                }
+                Verdict::New(found) => {
+                    let seen = self
+                        .new
+                        .entry((found.stream.clone(), found.size))
+                        .or_default();
+                    *seen += 1;
+                    if *seen == 1 {
+                        print!("{}", new_difference(&found, &from));
+                        self.error(&format!(
+                            "termlens and xterm differ for '{}' on {} cells: {}",
+                            found.stream.quoted(),
+                            found.size,
+                            found.differences[0].says
+                        ));
+                    }
+                }
+                Verdict::Unsteady(stream, size) => {
+                    self.unsteady += 1;
+                    println!(
+                        "\nUNSTEADY, from {from}: '{}' on {size} cells differed once, and not in \
+                         a new xterm",
+                        stream.quoted()
+                    );
+                }
+            },
+        }
+        if self.spoke.elapsed() > Duration::from_secs(30) {
+            self.spoke = Instant::now();
+            println!("{}", self.so_far());
+        }
+    }
+
+    fn so_far(&self) -> String {
+        let known: u64 = self.causes.iter().sum();
+        let new: u64 = self.new.values().sum();
+        format!(
+            "{} s: {} streams show the same in both. {known} times a known difference. {new} \
+             streams differ in {} new ways. {} streams hold something termlens does not carry out.",
+            self.began.elapsed().as_secs(),
+            self.same,
+            self.new.len(),
+            self.left_out
+        )
+    }
+
+    /// Whether all is as the list says.
+    fn end(self) -> io::Result<bool> {
+        println!("\n{}", self.so_far());
+        for (entry, count) in self.known.iter().zip(&self.causes) {
+            println!("  {count:6}  [{}]", entry.name);
+        }
+        let mut new: Vec<_> = self.new.iter().collect();
+        new.sort_by_key(|((stream, _), count)| (std::cmp::Reverse(**count), stream.quoted()));
+        for ((stream, size), count) in &new {
+            println!("  {count:6}  new: '{}' on {size}", stream.quoted());
+        }
+        if self.failed > 0 {
+            return Err(io::Error::other(format!(
+                "{} streams could not be compared; see above. This says nothing about termlens.",
+                self.failed
+            )));
+        }
+        Ok(new.is_empty() && self.gone == 0 && self.unsteady == 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(words: &[&str]) -> Result<Options, String> {
+        Options::read(words.iter().map(|w| (*w).to_owned()))
+    }
+
+    #[test]
+    fn options_read() {
+        let got = options(&["--seed", "9", "--stream", r"\033c", "--size", "8x3"]).unwrap();
+        assert_eq!(got.seed, 9);
+        assert_eq!(got.stream.as_deref(), Some(r"\033c"));
+        assert_eq!(got.size, Some(Size { cols: 8, rows: 3 }));
+        for (wrong, says) in [
+            (&["--sed", "9"][..], "no option `--sed`"),
+            (&["--seed"], "--seed needs a value"),
+            (&["--seed", "x"], "--seed: `x` is no number"),
+            (&["--workers", "0"], "--workers takes 1 to 64"),
+            (&["--termlens-only"], "goes with"),
+        ] {
+            let error = options(wrong).unwrap_err();
+            assert!(error.contains(says), "{error}");
+        }
+    }
+}

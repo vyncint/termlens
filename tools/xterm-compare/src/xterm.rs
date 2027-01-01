@@ -1,0 +1,282 @@
+//! One running xterm, asked for its picture of one stream after another.
+
+use std::io::{self, Read};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::ask::{self, Answer, END, FIRST_QUESTION};
+use crate::generate::Size;
+use crate::picture::{composed, Cell, History, Picture};
+use crate::relay::{self, LAST_QUESTION};
+use crate::stream::Stream;
+
+/// How long a program may take to start and to report.
+const START: Duration = Duration::from_secs(30);
+
+/// Between two printed rows. A control that no row can hold.
+const ROW_END: char = '\x1e';
+/// After everything a stream has printed. xterm hands its printer what it
+/// has only at a line end or at this one.
+const PRINT_END: u8 = b'\x0c';
+
+/// What makes xterm answer, and nothing else.
+const SETTINGS: [(&str, &str); 9] = [
+    // Reading the screen back is off unless this is set, since any program
+    // could do it.
+    ("allowWindowOps", "true"),
+    // All the marks on one character that it can keep. termlens keeps more.
+    ("combiningChars", "5"),
+    ("bellOnReset", "false"),
+    ("scrollBar", "false"),
+    // As many rows as termlens keeps.
+    ("saveLines", "1000"),
+    // Text only, and a wrapped row without its line end.
+    ("printAttributes", "0"),
+    ("printerNewLine", "false"),
+    ("printerFormFeed", "false"),
+    ("printerAutoClose", "false"),
+];
+
+pub(crate) struct Xterm {
+    child: Child,
+    relay: UnixStream,
+    printer: UnixStream,
+    size: Size,
+}
+
+impl Drop for Xterm {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Xterm {
+    /// Starts an xterm of this size. Its sockets go into `dir`, under `name`.
+    pub(crate) fn start(itself: &Path, dir: &Path, name: &str, size: Size) -> io::Result<Self> {
+        let Size { cols, rows } = size;
+        let socket = |what: &str| -> io::Result<(PathBuf, UnixListener)> {
+            let path = dir.join(format!("{name}-{cols}x{rows}.{what}"));
+            let _ = std::fs::remove_file(&path);
+            let listener = UnixListener::bind(&path)?;
+            Ok((path, listener))
+        };
+        let (relay_path, relay) = socket("relay")?;
+        let (printer_path, printer) = socket("printer")?;
+        let log = std::fs::File::create(dir.join(format!("{name}-{cols}x{rows}.log")))?;
+
+        let mut command = Command::new("xterm");
+        command.arg("-geometry").arg(format!("{cols}x{rows}"));
+        for (setting, value) in SETTINGS {
+            command
+                .arg("-xrm")
+                .arg(format!("XTerm.VT100.{setting}: {value}"));
+        }
+        command
+            .arg("-xrm")
+            .arg(format!(
+                "XTerm.VT100.printerCommand: '{}' --printer '{}'",
+                itself.display(),
+                printer_path.display()
+            ))
+            .arg("-e")
+            .arg(itself)
+            .arg("--relay")
+            .arg(&relay_path)
+            // What decides that it runs in UTF-8 mode.
+            .env("LC_ALL", "C.UTF-8")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log);
+        let mut child = command.spawn().map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot start xterm: {e}; is it installed?"),
+            )
+        })?;
+        let mut relay = accept(&relay, &mut child, "the program inside xterm")?;
+        // The printer starts with the first thing printed.
+        relay::exchange(
+            &mut relay,
+            &[
+                b"\x1b[5i".as_slice(),
+                &[PRINT_END],
+                b"\x1b[4i",
+                LAST_QUESTION,
+            ]
+            .concat(),
+        )?;
+        let printer = accept(&printer, &mut child, "xterm's printer")?;
+        let mut xterm = Self {
+            child,
+            relay,
+            printer,
+            size,
+        };
+        xterm.printed()?;
+        Ok(xterm)
+    }
+
+    /// What xterm shows after `stream`, as if it had just been started.
+    pub(crate) fn show(&mut self, stream: &Stream) -> io::Result<Picture> {
+        let bytes = [
+            CLEAN,
+            &stream.bytes(),
+            END,
+            FIRST_QUESTION,
+            &self.questions(),
+            LAST_QUESTION,
+        ]
+        .concat();
+        let answer = relay::exchange(&mut self.relay, &bytes)?;
+        let printed = self.printed()?;
+        self.picture(&answer, &printed)
+            .map_err(|says| io::Error::other(format!("xterm's answers do not read: {says}")))
+    }
+
+    /// Everything printed up to [`PRINT_END`].
+    fn printed(&mut self) -> io::Result<String> {
+        self.printer.set_read_timeout(Some(relay::PATIENCE))?;
+        let mut out = Vec::new();
+        let mut buffer = [0; 16 * 1024];
+        while !out.ends_with(&[PRINT_END]) {
+            match self.printer.read(&mut buffer)? {
+                0 => return Err(io::Error::other("xterm's printer ended")),
+                n => out.extend_from_slice(&buffer[..n]),
+            }
+        }
+        out.pop();
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    fn questions(&self) -> Vec<u8> {
+        let mut out = ask::common_questions();
+        // The cursor's place and its pending wrap, its shape, the title.
+        out.extend_from_slice(b"\x1b[1$w\x1bP$q q\x1b\\\x1b[21t");
+        // Sums that are the character alone, in 16 bits. Then no margins and
+        // no origin mode, which rectangles are counted from. That moves the
+        // cursor, which has been asked about.
+        out.extend_from_slice(b"\x1b[23#y\x1b[?6l\x1b[r");
+        let mut which = 0;
+        for row in 1..=self.size.rows {
+            for col in 1..=self.size.cols {
+                let cell = format!("{row};{col};{row};{col}");
+                out.extend_from_slice(format!("\x1b[{which};1;{cell}*y\x1b[{cell}#|").as_bytes());
+                which += 1;
+            }
+        }
+        // Each row on the printer, and then all pages: the history and the
+        // screen. What is between `CSI 5 i` and `CSI 4 i` goes there as it is.
+        for row in 1..=self.size.rows {
+            out.extend_from_slice(format!("\x1b[{row}H\x1b[?1i\x1b[5i{ROW_END}\x1b[4i").as_bytes());
+        }
+        out.extend_from_slice(b"\x1b[?11i\x1b[5i");
+        out.push(PRINT_END);
+        out.extend_from_slice(b"\x1b[4i");
+        out
+    }
+
+    fn picture(&self, answer: &[u8], printed: &str) -> Result<Picture, String> {
+        let answers = ask::answers(answer)?;
+        let Size { cols, rows } = self.size;
+        let count = usize::from(cols) * usize::from(rows);
+        let mut codes = vec![None; count];
+        let mut looks = Vec::with_capacity(count);
+        let mut cursor = None;
+        let mut shape = None;
+        let mut title = String::new();
+        for answer in &answers {
+            match answer {
+                Answer::Sum(which, sum) => {
+                    *codes.get_mut(*which).ok_or("a sum nobody asked for")? = Some(*sum);
+                }
+                Answer::Look(look) => looks.push(*look),
+                Answer::Cursor(row, col, _) => cursor = Some((*row, *col)),
+                Answer::Status(status) => {
+                    shape = status.strip_suffix(" q").and_then(|s| s.parse().ok());
+                }
+                Answer::Title(text) => title.clone_from(text),
+                Answer::Position(..) | Answer::Mode(..) => {}
+            }
+        }
+        if looks.len() != count {
+            return Err(format!("{} looks for {count} cells", looks.len()));
+        }
+        let cells = codes
+            .into_iter()
+            .zip(looks)
+            .map(|(code, look)| code.map(|code| Cell { code, look }))
+            .collect::<Option<Vec<Cell>>>()
+            .ok_or("a cell without its sum")?;
+
+        let mut parts = printed.split(ROW_END);
+        let mut lines = Vec::new();
+        let mut wrapped = Vec::new();
+        for _ in 0..rows {
+            let row = parts.next().ok_or("a row that was not printed")?;
+            let text = row.strip_suffix('\n');
+            wrapped.push(text.is_none());
+            lines.push(
+                composed(text.unwrap_or(row))
+                    .trim_end_matches(' ')
+                    .to_owned(),
+            );
+        }
+        let all = parts.next().ok_or("no pages were printed")?;
+        let modes = ask::modes(&answers);
+        let history = if modes.get("?1049").copied().unwrap_or(false) {
+            History::Unknown
+        } else {
+            History::Printed(composed(all))
+        };
+        Ok(Picture {
+            cols,
+            rows,
+            cells,
+            lines,
+            wrapped,
+            history,
+            cursor: cursor.ok_or("no answer to the cursor report")?,
+            reported: ask::position(&answers)?,
+            modes,
+            shape: shape.ok_or("no answer about the cursor's shape")?,
+            title,
+        })
+    }
+}
+
+/// Makes a used xterm like a new one. A full reset (`ESC c`) leaves three
+/// things: the cursor that was saved on the alternate screen, what is drawn
+/// there, and the title.
+const CLEAN: &[u8] = b"\x18\x1bc\x1b[?47h\x1b[2J\x1b7\x1b[?47l\x1b]2;\x1b\\\x1bc";
+
+/// The connection of a program that `child` starts.
+fn accept(from: &UnixListener, child: &mut Child, who: &str) -> io::Result<UnixStream> {
+    from.set_nonblocking(true)?;
+    let until = Instant::now() + START;
+    loop {
+        match from.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false)?;
+                return Ok(stream);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "xterm ended ({status}) before {who} reported; is there a display?"
+            )));
+        }
+        if Instant::now() > until {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{who} did not report within {} s", START.as_secs()),
+            ));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}

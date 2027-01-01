@@ -1,0 +1,20 @@
+[package]
+name = "xterm-compare"
+description = "Writes the same output to a real xterm and to termlens, and compares the two screens"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Raw mode, without unsafe code of our own.
+crossterm.workspace = true
+termlens = { path = "../../crates/termlens", default-features = false }
+# xterm stores `e` and a combining accent as the one character `é`.
+unicode-normalization.workspace = true
+
+[lints]
+workspace = true

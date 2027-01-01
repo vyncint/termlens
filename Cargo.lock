@@ -1957,6 +1957,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
+name = "xterm-compare"
+version = "0.11.16"
+dependencies = [
+ "crossterm",
+ "termlens",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
