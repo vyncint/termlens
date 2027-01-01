@@ -44,7 +44,7 @@ On this page:
 | --- | --- | --- |
 | ``timed out after 5s: the condition of `wait_until` never became true`` | What the test waited for did not come. | Compare your text with the screen, letter by letter. Is it cut off at the edge, or does it go on in the next row? `logical_text()` joins such rows. |
 | `… — note: 12 rows have scrolled off the top …` | The text may have been there, and has moved out of the window. | Look for it with `full_text()`. That has the rows above the window too. |
-| `… — note: the application queried the terminal (^[[?u) and received no answer …` | The program asked the terminal something, and may be waiting for the answer. | See [the questions that termlens leaves unanswered](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md#waits-frames-and-queries). |
+| `… — note: the application queried the terminal (^[[?u) and received no answer …` | The program asked the terminal something, and may be waiting for the answer. | See [the questions that termlens leaves unanswered](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#waits-frames-and-queries). |
 | ``… — note: the last thing the application wrote was `^[[?4m`, which termlens does not carry out …`` | This may be a question that termlens does not know. Often it is a harmless setting. | Look at the condition first. If the program does stand still there, it needs a way on without an answer. |
 | `… — note: the application left 3 bytes of input unread` | Your key has not been read. The program is busy with something else, or waits for something else. | Find out what keeps it busy. A longer timeout helps only if it does come back. |
 | `… — the program has drawn nothing since it was started` | The program has not begun to draw. | Does it wait for input before it draws anything? Then send that first. |
@@ -125,7 +125,8 @@ styles:                                              ← what is not plain text
 Swapped colours are usually the selected entry. `fg` is the colour of the text
 and `bg` the one behind it. The
 [cheat sheet](cheatsheet.md#colours-in-a-saved-screen) says which number is
-which colour.
+which colour, and [The format of a saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md) has all
+the rules.
 
 To see such a screen in colour, copy it from `size:` on into a file:
 
@@ -164,7 +165,7 @@ for i in $(seq 50); do cargo test --test tasks -- --test-threads=16 || break; do
 
 In CI you want to see the screen, and not only read about it. Set
 `TERMLENS_ARTIFACT_DIR` to a folder, and the
-[report action](https://github.com/vyncint/termlens/blob/main/.github/actions/report/README.md) shows what was written
+[report action](https://github.com/vyncint/termlens/blob/v0.11.16/.github/actions/report/README.md) shows what was written
 there:
 
 | | Prints the screen | Leaves a file |

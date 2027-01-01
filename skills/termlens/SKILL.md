@@ -145,7 +145,7 @@ On Windows, text, colours, cursor, keys and resize work. Frames, pictures, the
 mouse, focus and signals do not. Mark such a test
 `#[cfg_attr(windows, ignore = "…")]` with the reason, not the whole file. What
 termlens cannot do at all is in
-[LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md).
+[LIMITATIONS.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md).
 
 ## When a test fails
 

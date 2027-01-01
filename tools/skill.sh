@@ -42,6 +42,8 @@ COPIES = {
     "docs/WHEN-A-TEST-FAILS.md": "when-a-test-fails.md",
 }
 PUBLISHED = "https://github.com/vyncint/termlens/blob/main/"
+# Which release an address names is for tools/version.sh to say.
+REFERENCE = re.compile(r"(github\.com/vyncint/termlens/blob/)([^/\s]+)/([^)\s]+)")
 LINES, CHARACTERS = 300, 16_000
 
 faults = []
@@ -68,10 +70,13 @@ for page, name in COPIES.items():
     rest = re.sub(r"\]\(([^)\s]+)\)", lambda m: f"]({address(page, m[1])})", rest)
     note = f"<!-- A copy of {page}, made by tools/skill.sh: change it there. -->"
     copy = f"{title}\n\n{note}\n{rest}"
+    old = read(path) if os.path.exists(os.path.join(root, path)) else ""
+    named = {place: release for _, release, place in REFERENCE.findall(old)}
+    copy = REFERENCE.sub(lambda m: f"{m[1]}{named.get(m[3], m[2])}/{m[3]}", copy)
     if not check:
         with open(os.path.join(root, path), "w", encoding="utf-8") as file:
             file.write(copy)
-    elif not os.path.exists(os.path.join(root, path)) or read(path) != copy:
+    elif old != copy:
         faults.append(f"{path} is not a copy of {page}: run tools/skill.sh")
 
 core = read(f"{SKILL}/SKILL.md")

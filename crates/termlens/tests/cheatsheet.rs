@@ -38,10 +38,15 @@ fn cheatsheet_doc_and_links_exist() {
     let readme = read("README.md");
     let skill = read("skills/termlens/SKILL.md");
     // The address in full: crates.io shows the README, where a path would lead
-    // nowhere. The skill has a copy, which `tools/skill.sh` makes.
-    let address = "(https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md)";
+    // nowhere. Which release it names is for `tools/version.sh` to say. The
+    // skill has a copy, which `tools/skill.sh` makes.
     assert!(
-        readme.contains(address),
+        readme
+            .split("(https://github.com/vyncint/termlens/blob/")
+            .any(|address| address
+                .split(')')
+                .next()
+                .is_some_and(|rest| rest.ends_with("/docs/CHEATSHEET.md"))),
         "README.md should link docs/CHEATSHEET.md"
     );
     assert!(
