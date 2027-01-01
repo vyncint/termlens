@@ -17,12 +17,15 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 ///
 /// # What a failed test prints
 ///
+/// The first line of a failed wait ends with the file and line that called
+/// it. Mark a helper of your own `#[track_caller]` to name its caller there.
+///
 /// `Debug` writes the same text as `Display`: the message, and under it the
 /// screen. So a test that ends in `?`, or that calls `unwrap()`, shows this
 /// when it fails:
 ///
 /// ```text
-/// Error: timed out after 1s while waiting for the screen predicate to hold
+/// Error: timed out after 1s: the condition of `wait_until` never became true (tests/screen.rs:9)
 /// --- screen at timeout ---
 /// size: 40x2  cursor: 0,22
 /// What is your name? Ada
@@ -65,11 +68,12 @@ pub enum Error {
     /// the timeout is embedded and printed, so a CI log alone is enough to
     /// see what the application was actually showing.
     #[error(
-        "timed out after {timeout:?} while waiting for {waiting_for}\n\
-         --- screen at timeout ---\n{screen}"
+        "{}\n--- screen at timeout ---\n{screen}",
+        timed_out(.timeout, .waiting_for)
     )]
     Timeout {
-        /// Human description of what was awaited.
+        /// Human description of what was awaited, and on its first line the
+        /// file and line of the wait.
         waiting_for: String,
         /// The deadline that expired.
         timeout: Duration,
@@ -82,11 +86,12 @@ pub enum Error {
     /// can never succeed, so this fails fast instead of burning the full
     /// timeout.
     #[error(
-        "terminal closed (EOF) while waiting for {waiting_for}\n\
-         --- final screen ---\n{screen}"
+        "{}\n--- final screen ---\n{screen}",
+        terminal_closed(.waiting_for)
     )]
     Eof {
-        /// Human description of what was awaited.
+        /// Human description of what was awaited, and on its first line the
+        /// file and line of the wait.
         waiting_for: String,
         /// The final screen contents.
         screen: Screen,
@@ -191,6 +196,36 @@ pub enum Error {
 impl std::fmt::Debug for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self, f)
+    }
+}
+
+/// How `waiting_for` begins when what a wait awaited is the caller's closure,
+/// which no message can describe: it is called by the wait that was given it.
+pub(crate) const CONDITION_OF: &str = "the condition of `";
+
+/// Splits such a `waiting_for` behind the name of the wait.
+fn condition(waiting_for: &str) -> Option<(&str, &str)> {
+    let name = waiting_for.strip_prefix(CONDITION_OF)?.find('`')?;
+    Some(waiting_for.split_at(CONDITION_OF.len() + name + 1))
+}
+
+/// The first line of [`Error::Timeout`].
+fn timed_out(timeout: &Duration, waiting_for: &str) -> String {
+    match condition(waiting_for) {
+        Some((what, rest)) => {
+            format!("timed out after {timeout:?}: {what} never became true{rest}")
+        }
+        None => format!("timed out after {timeout:?} while waiting for {waiting_for}"),
+    }
+}
+
+/// The first line of [`Error::Eof`].
+fn terminal_closed(waiting_for: &str) -> String {
+    match condition(waiting_for) {
+        Some((what, rest)) => {
+            format!("terminal closed (EOF) before {what} became true{rest}")
+        }
+        None => format!("terminal closed (EOF) while waiting for {waiting_for}"),
     }
 }
 

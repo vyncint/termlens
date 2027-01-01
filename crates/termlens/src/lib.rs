@@ -155,10 +155,13 @@ pub use terminal::{
 pub trait SnapshotSource {
     /// The screen to snapshot. `after` is the predicate to wait for first;
     /// a [`Screen`] is already one instant, so it refuses one.
+    #[track_caller]
     fn screen_for_snapshot(self, after: Option<&mut dyn FnMut(&Screen) -> bool>) -> Result<Screen>;
 }
 
 impl SnapshotSource for &mut Terminal {
+    // So that a failed wait names the line of the macro.
+    #[track_caller]
     fn screen_for_snapshot(self, after: Option<&mut dyn FnMut(&Screen) -> bool>) -> Result<Screen> {
         match after {
             Some(predicate) => self.snapshot_after(|screen| predicate(screen)),

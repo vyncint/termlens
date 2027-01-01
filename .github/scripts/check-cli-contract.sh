@@ -226,6 +226,29 @@ contains "inspect --env= sets a variable"      "[eq]"  "$WORK/env-eq.snap"
 contains "inspect --env=K=a=b splits on the first =" "[b=c]" "$WORK/env-eq2.snap"
 expect "inspect --inherit-env=, a value on a bare flag" 2 "$BIN" inspect --inherit-env=nonsense true
 
+# --- the steps before the screen (#1034), done in the order written. The
+# program answers only the right name, after Enter.
+ask='printf "Name? "; read -r name; [ "$name" = Ada ] && echo "Hello, $name!"; read -r _'
+expect "inspect --wait --type --press"  0 \
+  "$BIN" inspect --size 40x4 --wait "Name?" --type Ada --press Enter --wait "Hello, Ada!" sh -c "$ask"
+contains "inspect shows the screen behind them" "Hello, Ada!" "$WORK/out"
+expect "inspect --wait= --type= --press="       0 \
+  "$BIN" inspect --size 40x4 --wait=Name --type=Ada --press=enter sh -c "$ask"
+contains "the last key's answer is on the screen" "Hello, Ada!" "$WORK/out"
+expect "inspect --wait, a text that never comes" 1 \
+  "$BIN" inspect --size 40x4 --timeout 1 --wait Goodbye sh -c "$ask"
+contains "the message names the text"          '--wait "Goodbye"' "$WORK/err"
+contains "the screen is under it"              "Name?"  "$WORK/err"
+if [ -s "$WORK/out" ]; then
+  printf '  FAIL  %-46s stdout carries a screen\n' "inspect, a failed --wait" >&2
+  status=1
+else
+  printf '  ok    %-46s nothing on stdout\n' "inspect, a failed --wait"
+fi
+expect "inspect --wait, an empty text"  2 "$BIN" inspect --wait "" true
+expect "inspect --press, no such key"   2 "$BIN" inspect --press NoSuchKey true
+expect "inspect --press, no code for it" 2 "$BIN" inspect --press Ctrl-1 true
+
 # --- a program that outlives the wait (#374, #479). The wait ends two ways,
 # so a still-running child has two trailers, and both must be stripped from
 # a saved screen that carries one -- `strip_inspect_trailer` names them,

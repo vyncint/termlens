@@ -34,6 +34,18 @@ reads that marker.
   and the `"file"` that the other graphics enums use (#984). It is still
   written as `"File"`, because 0.11.2 to 0.11.16 refuse a whole saved
   screen over the other one.
+- The `report` action installs the version of the `termlens` command that it
+  was released with, where it installed the newest one. An action pinned to a
+  commit or a tag now runs the same program every day. `cli-version: latest`
+  asks for the newest release. (#1010)
+- A failed wait names the file and line that called it at the end of its
+  first line, so a test with several waits that ends in `?` says which one
+  failed; with `assert_screen_snapshot!` it is the line of the macro, and a
+  helper marked `#[track_caller]` names its own caller. The two most common
+  messages are in plainer words: ``timed out after 1s: the condition of
+  `wait_until` never became true`` and ``terminal closed (EOF) before the
+  condition of `wait_until` became true``. They begin as before, with
+  `timed out after` and `terminal closed (EOF)`. (#995)
 - The `report` action heads each screen with the name of its test and what
   happened, such as `main_screen`: changed, where it showed the path of the
   file; the path now stands below. The first screen is open, and a `styles:`
@@ -58,6 +70,11 @@ reads that marker.
 
 ### Added
 
+- `termlens inspect` reaches a screen behind a key: `--wait TEXT`, `--press KEY`
+  and `--type TEXT` are done in the order in which they are written, and then
+  the screen is printed. If the text does not come or a key cannot be sent, the
+  exit code is 1, nothing goes to standard output, and the message and the
+  screen go to standard error. (#1034)
 - The README answers "which wait?" with a picture and a time line, states the
   three rules for race-free waits itself, and shows what to do with a screen
   that never stands still, a message that is visible only for a short time,
@@ -76,6 +93,9 @@ reads that marker.
 
 ### Fixed
 
+- The `report` action reads regular files only. A link named like a new
+  snapshot, `*.snap.new`, put the first line of the file it points at into the
+  log of the job. (#1010)
 - Corrected fourteen documentation inaccuracies and omissions across
   `README.md`, `skills/termlens/SKILL.md`, `docs/LIMITATIONS.md`,
   `docs/STABILITY.md`, and the rustdoc of `Screen` and `Terminal`

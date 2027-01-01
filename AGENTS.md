@@ -15,8 +15,9 @@ is the full contributor document and wins wherever the two disagree.
   internal trait, `graphics.rs` the inline-image capture and decoder.
 - `crates/termlens-cli/` — the `termlens` command (`inspect`, `diff`,
   `render`), published as `termlens-cli`. `crates/termlens/examples/inspect.rs`
-  mirrors `termlens inspect`, and `crates/termlens/tests/inspect.rs` checks the
-  two agree, so a change to one needs the other.
+  mirrors `termlens inspect` but for its `--wait`, `--press` and `--type`, and
+  `crates/termlens/tests/inspect.rs` checks the two agree, so any other change
+  to one needs the other.
 - `fixtures/` — deterministic terminal programs the integration suite spawns
   in real PTYs. Never published; `publish = false`.
 - `docs/DESIGN.md` — four layers, the wait-semantics contract, the snapshot

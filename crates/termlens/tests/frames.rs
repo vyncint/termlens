@@ -714,8 +714,10 @@ fn a_timeout_counts_only_the_frames_no_wait_was_offered() -> termlens::Result<()
             )
             .unwrap_err()
             .to_string();
-        let line = err.lines().next().unwrap_or_default().to_owned();
-        Ok((frames.len(), line))
+        // The line ends with where the wait was, after what it counts.
+        let line = err.lines().next().unwrap_or_default();
+        let line = line.rsplit_once(" (").map_or(line, |(said, _)| said);
+        Ok((frames.len(), line.to_owned()))
     }
     let burst = |frames: std::ops::RangeInclusive<u32>| -> String {
         frames

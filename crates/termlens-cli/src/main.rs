@@ -10,12 +10,14 @@
 //! which of the two a file is. `diff` and `render` take `-` for standard
 //! input, and `render --out PATH` writes there instead of to stdout.
 //!
-//! Exit codes: 0 done; `diff` exits 1 when the screens differ; 2 means the
-//! command itself could not run — bad arguments, an unreadable file, a
-//! program that could not be spawned. `inspect` is a viewer, not a gate:
-//! the program's own exit status is reported on stderr under the screen,
-//! not propagated — and the screen alone goes to stdout, so `inspect … >
-//! file` is a saved screen `diff` and `render` read back (#340).
+//! Exit codes: 0 done; `diff` exits 1 when the screens differ, and `inspect`
+//! when a text it was told to wait for never came or a key could not be
+//! sent; 2 means the command itself could not run — bad arguments, an
+//! unreadable file, a program that could not be spawned. `inspect` is a
+//! viewer, not a gate: the program's own exit status is reported on stderr
+//! under the screen, not propagated — and the screen alone goes to stdout,
+//! so `inspect … > file` is a saved screen `diff` and `render` read back
+//! (#340).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -27,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use termlens::{Screen, ScreenDiff, Terminal};
+use termlens::{Chord, Key, Screen, ScreenDiff, Terminal};
 
 const USAGE: &str = "\
 termlens runs a terminal program and shows its screen.
@@ -48,7 +50,8 @@ Examples:
 A screen is a file that `inspect` wrote, an insta .snap file, or - for
 standard input. `inspect` shows the program as it looks after its start.
 
-Exit code: 0 done, 1 `diff` found a difference, 2 termlens could not do it.
+Exit code: 0 done, 2 termlens could not do it, 1 `diff` found a difference, or
+a text that `inspect` waited for never came.
 
 All options: termlens inspect --help (or diff, or render)
 Guide: https://github.com/vyncint/termlens/tree/main/crates/termlens-cli";
@@ -57,26 +60,26 @@ const INSPECT_USAGE: &str = "\
 Runs a program, waits until it has drawn its screen, and prints that screen.
 
 Usage: termlens inspect [options] <program> [args]
-Example: termlens inspect --size 100x30 --env NO_COLOR=1 ./app --demo
+Example: termlens inspect --size 100x30 --wait Ready --press Down ./app --demo
 
   --size COLSxROWS    size of the window (80x24)
+  --wait TEXT         first wait until TEXT is on the screen
+  --press KEY         press a key: j, Enter, Esc, Space, Up, F5, Ctrl-c, Alt-x
+  --type TEXT         type TEXT, without Enter
   --ansi              in colour, to see what is selected (on a terminal)
   --idle MILLIS       quiet time after which the screen counts as drawn (300)
-  --timeout SECONDS   stop waiting after this time (5)
+  --timeout SECONDS   the longest that each wait takes (5)
   --cwd DIR           run it in this folder
   --env KEY=VALUE     set a variable; can be repeated
   --inherit-env       hand on all your variables (without it: only PATH)
   --                  end of the options
-A value can be attached with `=`, as in --size=100x30.
+A value can be attached with `=`, as in --size=100x30. --wait, --press and
+--type can be repeated, and are done in the order in which they are written.
 
 The screen goes to standard output, all else to standard error. In a file or a
-pipe, a list of colours and styles follows below the screen, for `diff` and
-`render`. \"still running (killed on exit)\" is normal for a full-screen program.
-
-Exit code: 0 the screen was printed, even if the program failed (the last line
-has the program's own exit code).
-Exit code 2 means inspect itself could not run: bad arguments, or a program
-that could not be started.";
+pipe, a list of colours and styles follows below it, for `diff` and `render`.
+Exit code: 0 the screen was printed, 1 a --wait, --press or --type failed.
+Exit code 2 means inspect itself could not run, for example bad arguments.";
 
 const DIFF_USAGE: &str = "\
 Prints what changed between two saved screens: the changed rows side by side,
@@ -1804,6 +1807,185 @@ fn shows_something(screen: &termlens::Screen) -> bool {
     (row, col) != (0, 0) || !screen.text().trim().is_empty()
 }
 
+/// Waits until the program has drawn its screen: something is on it, and the
+/// output has been quiet for `idle`, or has ended. Both within `timeout`.
+fn wait_drawn(t: &mut Terminal, idle: Duration, timeout: Duration) -> termlens::Result<()> {
+    let deadline = Instant::now() + timeout;
+    t.wait_until_for(shows_something, timeout)?;
+    t.wait_idle_for(idle, deadline.saturating_duration_since(Instant::now()))
+}
+
+/// Leaves the program `time`, or less if it ends: a wait for nothing.
+fn leave(t: &mut Terminal, time: Duration) {
+    let _ = t.wait_until_for(|_| false, time);
+}
+
+/// What `inspect` does with the program before it prints the screen, in the
+/// order in which the options are written (#1034).
+enum Step {
+    Wait(String),
+    /// The key, and how it was written.
+    Press(Press, String),
+    Type(String),
+}
+
+/// A key that `--press` names.
+#[derive(Debug, Clone, Copy)]
+enum Press {
+    Key(Key),
+    Chord(Chord),
+    /// The one combination that has bytes and neither of the two (#1022).
+    AltEnter,
+}
+
+/// How long an Esc is left alone. A terminal writes Alt with a key as Esc and
+/// the key, so one that follows at once is read as that.
+const AFTER_ESC: Duration = Duration::from_millis(50);
+
+/// The key that `spec` names: a character, or a name in capitals or not, with
+/// `Ctrl-`, `Alt-` and `Shift-` before it. What a terminal cannot send is
+/// refused here, before the program is started.
+fn parse_key(spec: &str) -> Result<Press, String> {
+    let (mut ctrl, mut alt, mut shift) = (false, false, false);
+    let mut name = spec;
+    while let Some((modifier, rest)) = name.split_once(['-', '+']).filter(|(_, r)| !r.is_empty()) {
+        match modifier.to_ascii_lowercase().as_str() {
+            "ctrl" => ctrl = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            _ => break,
+        }
+        name = rest;
+    }
+    let mut chars = name.chars();
+    let key = match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_control() => Key::Char(c),
+        _ => key_named(&name.to_ascii_lowercase()).ok_or_else(|| {
+            format!(
+                "bad --press {spec:?}, expected e.g. j, Enter, Esc, Tab, Space, Backspace, Up, \
+                 PageDown, F5, Ctrl-c, Alt-x or Shift-Up"
+            )
+        })?,
+    };
+    let moves = !matches!(
+        key,
+        Key::Char(_) | Key::Enter | Key::Esc | Key::Tab | Key::BackTab | Key::Backspace
+    );
+    Ok(match (key, ctrl, alt, shift) {
+        (key, false, false, false) => Press::Key(key),
+        (Key::Char(c), true, false, false)
+            if c.is_ascii_alphabetic() || " @[\\]^_?".contains(c) =>
+        {
+            Press::Key(Key::Ctrl(c))
+        }
+        (Key::Char(c), false, true, false) => Press::Key(Key::Alt(c)),
+        (Key::Tab, false, false, true) => Press::Key(Key::BackTab),
+        (Key::Enter, false, true, false) => Press::AltEnter,
+        (key, ..) if moves => {
+            let mut chord = if ctrl {
+                key.ctrl()
+            } else if alt {
+                key.alt()
+            } else {
+                key.shift()
+            };
+            if alt {
+                chord = chord.alt();
+            }
+            if shift {
+                chord = chord.shift();
+            }
+            Press::Chord(chord)
+        }
+        _ => {
+            return Err(format!(
+                "bad --press {spec:?}: a terminal has no code for this combination"
+            ))
+        }
+    })
+}
+
+/// The key with this name, which is in small letters.
+fn key_named(name: &str) -> Option<Key> {
+    if let Some(n) = name.strip_prefix('f').and_then(|n| n.parse().ok()) {
+        return (1..=12).contains(&n).then_some(Key::F(n));
+    }
+    Some(match name {
+        "space" => Key::Char(' '),
+        "enter" | "return" => Key::Enter,
+        "esc" | "escape" => Key::Esc,
+        "tab" => Key::Tab,
+        "backtab" => Key::BackTab,
+        "backspace" => Key::Backspace,
+        "insert" | "ins" => Key::Insert,
+        "delete" | "del" => Key::Delete,
+        "up" => Key::Up,
+        "down" => Key::Down,
+        "left" => Key::Left,
+        "right" => Key::Right,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "pageup" => Key::PageUp,
+        "pagedown" => Key::PageDown,
+        _ => return None,
+    })
+}
+
+/// Does `steps` in their order. The error is the message that says which of
+/// them failed, with the screen under it.
+fn take_steps(
+    t: &mut Terminal,
+    steps: &[Step],
+    idle: Duration,
+    timeout: Duration,
+) -> Result<(), String> {
+    // A key that comes before the program has set up its terminal is changed
+    // or lost, so the first one waits for a drawn screen, as the end does.
+    // What a `--wait` has found is drawn already.
+    if !matches!(steps.first(), None | Some(Step::Wait(_))) {
+        let _ = wait_drawn(t, idle, timeout);
+    }
+    for step in steps {
+        let (option, sent) = match step {
+            Step::Wait(text) => match t.wait_until(|screen| screen.contains(text)) {
+                Ok(_) => continue,
+                Err(termlens::Error::Timeout { screen, .. }) => {
+                    return Err(format!(
+                        "--wait {text:?}: the text did not appear within {timeout:?}\n\
+                         --- screen at timeout ---\n{screen}"
+                    ))
+                }
+                Err(termlens::Error::Eof { screen, .. }) => {
+                    return Err(format!(
+                        "--wait {text:?}: the program closed the terminal before the text \
+                         appeared\n--- final screen ---\n{screen}"
+                    ))
+                }
+                Err(e) => return Err(format!("--wait {text:?}: {e}")),
+            },
+            Step::Press(press, spec) => {
+                let sent = match *press {
+                    Press::Key(key) => t.send(key),
+                    Press::Chord(chord) => t.send(chord),
+                    Press::AltEnter => t.send_str("\x1b\r"),
+                };
+                if sent.is_ok() && matches!(press, Press::Key(Key::Esc)) {
+                    leave(t, AFTER_ESC);
+                }
+                (format!("--press {spec}"), sent)
+            }
+            Step::Type(text) => (format!("--type {text:?}"), t.send_str(text)),
+        };
+        sent.map_err(|e| format!("{option}: {e}"))?;
+    }
+    // Silence counts from the last output, and after a key that can be long
+    // ago: without this, the screen from before the key would count as drawn.
+    if !matches!(steps.last(), None | Some(Step::Wait(_))) {
+        leave(t, idle);
+    }
+    Ok(())
+}
+
 fn inspect(args: Vec<OsString>) -> ExitCode {
     // The library writes every screen-carrying error to
     // `TERMLENS_ARTIFACT_DIR`, which is right for a failing test. Here a
@@ -1822,6 +2004,7 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
     let mut ansi = false;
     let mut env = Vec::new();
     let mut cwd: Option<String> = None;
+    let mut steps = Vec::new();
 
     // Options come before the program; everything after it is the
     // program's own, however flag-like it looks.
@@ -1838,7 +2021,17 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
         // `--svg=1`; splitting it would apply the flag and drop the value.
         let (name, inline) = match flag.split_once('=') {
             Some((name, value))
-                if matches!(name, "--size" | "--timeout" | "--idle" | "--cwd" | "--env") =>
+                if matches!(
+                    name,
+                    "--size"
+                        | "--timeout"
+                        | "--idle"
+                        | "--cwd"
+                        | "--env"
+                        | "--wait"
+                        | "--press"
+                        | "--type"
+                ) =>
             {
                 (name, Some(value))
             }
@@ -1887,6 +2080,17 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
                 (!key.is_empty()).then(|| (key.to_owned(), value.to_owned()))
             })
             .map(|pair| env.push(pair)),
+            // An empty text is on every screen, so waiting for one waits for
+            // nothing: most likely a variable that is not set.
+            "--wait" => take(&mut args, "--wait", "TEXT", "Ready", |s| {
+                (!s.is_empty()).then(|| s.to_owned())
+            })
+            .map(|text| steps.push(Step::Wait(text))),
+            "--press" => take(&mut args, "--press", "KEY", "Enter", |s| Some(s.to_owned()))
+                .and_then(|spec| Ok((parse_key(&spec)?, spec)))
+                .map(|(press, spec)| steps.push(Step::Press(press, spec))),
+            "--type" => take(&mut args, "--type", "TEXT", "hello", |s| Some(s.to_owned()))
+                .map(|text| steps.push(Step::Type(text))),
             _ => Err(format!(
                 "unknown option {flag:?} (try `termlens inspect --help`)"
             )),
@@ -1979,6 +2183,13 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
         Err(termlens::Error::Timeout { .. }) => still_running.to_owned(),
         Err(e) => format!("--- waiting for the program failed: {e} ---"),
     };
+    // Nothing goes to stdout when a step fails: a screen other than the one
+    // that was asked for would be saved as if it were that one (#1034).
+    if let Err(message) = take_steps(&mut t, &steps, idle, timeout) {
+        let _ = fail(&message);
+        let _ = report(&reap(&mut t));
+        return ExitCode::from(1);
+    }
     // The silence window starts at the program's first output, not at its
     // spawn. `wait_idle_for` measures silence from the last byte, and before
     // the first byte that is the spawn — so a program slower than `idle` to
@@ -1989,20 +2200,12 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
     // for something to be silent *after* — or for the program to go, which
     // is `Eof` and keeps `inspect true` instant — and only then race the
     // exit against the silence, in whatever is left of the one deadline.
-    let deadline = Instant::now() + timeout;
-    let trailer = match t.wait_until_for(shows_something, timeout) {
-        Ok(()) => {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match t.wait_idle_for(idle, remaining) {
-                Ok(()) => reap(&mut t),
-                // Output never went silent for `idle`: the deadline ended it.
-                Err(termlens::Error::Timeout { .. }) => at_the_deadline.to_owned(),
-                Err(e) => format!("--- waiting for the program failed: {e} ---"),
-            }
-        }
+    let trailer = match wait_drawn(&mut t, idle, timeout) {
+        Ok(()) => reap(&mut t),
         // The program went without painting anything, as `true` does.
         Err(termlens::Error::Eof { .. }) => reap(&mut t),
-        // Nothing appeared before the deadline.
+        // Nothing appeared before the deadline, or the output never went
+        // silent for `idle`.
         Err(termlens::Error::Timeout { .. }) => at_the_deadline.to_owned(),
         Err(e) => format!("--- waiting for the program failed: {e} ---"),
     };
@@ -2020,10 +2223,155 @@ mod tests {
     use std::io::Read as _;
 
     use super::{
-        decode, json_body, open, read, read_bounded, rewrite, strip_inspect_trailer, Encoding,
-        Head, JsonText, NotText, Source, Utf16Text, Utf8Text, MAX_DEPTH, MAX_STRING,
+        decode, json_body, open, parse_key, read, read_bounded, rewrite, strip_inspect_trailer,
+        Encoding, Head, JsonText, NotText, Press, Source, Utf16Text, Utf8Text, MAX_DEPTH,
+        MAX_STRING,
     };
     use termlens::Screen;
+
+    /// What `--press` sends for `spec`, or why it refuses it.
+    fn pressed(spec: &str) -> Result<Vec<u8>, String> {
+        parse_key(spec).map(|press| match press {
+            Press::Key(key) => key.encode(),
+            Press::Chord(chord) => chord.encode(),
+            Press::AltEnter => b"\x1b\r".to_vec(),
+        })
+    }
+
+    /// Every key of `docs/CHEATSHEET.md` has a name here, and its small and
+    /// capital letters are the same but for the key that is a letter (#1034).
+    #[test]
+    fn every_key_of_the_cheat_sheet_has_a_name() {
+        let named: [(&str, &[u8]); 41] = [
+            ("j", b"j"),
+            ("J", b"J"),
+            ("-", b"-"),
+            ("+", b"+"),
+            ("\u{e9}", "\u{e9}".as_bytes()),
+            ("Space", b" "),
+            ("Enter", b"\r"),
+            ("Return", b"\r"),
+            ("Esc", b"\x1b"),
+            ("Escape", b"\x1b"),
+            ("Tab", b"\t"),
+            ("Shift-Tab", b"\x1b[Z"),
+            ("BackTab", b"\x1b[Z"),
+            ("Backspace", b"\x7f"),
+            ("Delete", b"\x1b[3~"),
+            ("Del", b"\x1b[3~"),
+            ("Insert", b"\x1b[2~"),
+            ("Ins", b"\x1b[2~"),
+            ("Up", b"\x1b[A"),
+            ("Down", b"\x1b[B"),
+            ("Right", b"\x1b[C"),
+            ("Left", b"\x1b[D"),
+            ("Home", b"\x1b[H"),
+            ("End", b"\x1b[F"),
+            ("PageUp", b"\x1b[5~"),
+            ("PageDown", b"\x1b[6~"),
+            ("F1", b"\x1bOP"),
+            ("F5", b"\x1b[15~"),
+            ("F12", b"\x1b[24~"),
+            ("Ctrl-c", b"\x03"),
+            ("Ctrl-Space", b"\0"),
+            ("Ctrl-]", b"\x1d"),
+            ("Alt-x", b"\x1bx"),
+            ("Alt-X", b"\x1bX"),
+            ("Alt--", b"\x1b-"),
+            ("Alt-Enter", b"\x1b\r"),
+            ("Ctrl-Right", b"\x1b[1;5C"),
+            ("Shift-Up", b"\x1b[1;2A"),
+            ("Alt-PageDown", b"\x1b[6;3~"),
+            ("Ctrl-Shift-F5", b"\x1b[15;6~"),
+            ("Ctrl-Alt-Shift-Delete", b"\x1b[3;8~"),
+        ];
+        for (spec, bytes) in named {
+            assert_eq!(pressed(spec).as_deref(), Ok(bytes), "{spec}");
+            // `Ctrl+c` is the other usual spelling.
+            if spec.len() > 2 && !spec.ends_with('-') {
+                let plus = spec.replace('-', "+");
+                assert_eq!(pressed(&plus).as_deref(), Ok(bytes), "{plus}");
+            }
+            if !spec.starts_with("Alt-") && spec.chars().count() > 1 {
+                for spec in [spec.to_lowercase(), spec.to_uppercase()] {
+                    assert_eq!(pressed(&spec).as_deref(), Ok(bytes), "{spec}");
+                }
+            }
+        }
+    }
+
+    /// The library panics for a combination that has no bytes, which is right
+    /// in a test and was a crash here: `--press Ctrl-1` ended with exit code
+    /// 101. Every combination is tried, and each is sent or refused.
+    #[test]
+    fn a_key_that_a_terminal_cannot_send_is_refused() {
+        let names = [
+            "Space",
+            "Enter",
+            "Esc",
+            "Tab",
+            "BackTab",
+            "Backspace",
+            "Insert",
+            "Delete",
+            "Up",
+            "Down",
+            "Left",
+            "Right",
+            "Home",
+            "End",
+            "PageUp",
+            "PageDown",
+            "F1",
+            "F12",
+            "\u{e9}",
+        ];
+        let keys = (' '..='~')
+            .map(String::from)
+            .chain(names.map(str::to_owned));
+        for key in keys {
+            for before in [
+                "",
+                "Ctrl-",
+                "Alt-",
+                "Shift-",
+                "Ctrl-Alt-",
+                "Ctrl-Shift-",
+                "Alt-Shift-",
+                "Ctrl-Alt-Shift-",
+            ] {
+                let spec = format!("{before}{key}");
+                match pressed(&spec) {
+                    Ok(bytes) => assert!(!bytes.is_empty(), "{spec}"),
+                    Err(message) => assert!(
+                        message.contains(&format!("{spec:?}: a terminal has no code for")),
+                        "{message}"
+                    ),
+                }
+            }
+        }
+        for spec in [
+            "Ctrl-1",
+            "Ctrl-Enter",
+            "Shift-Enter",
+            "Shift-a",
+            "Ctrl-Alt-a",
+        ] {
+            assert!(pressed(spec).is_err(), "{spec}");
+        }
+        for spec in [
+            "", "Foo", "F0", "F13", "F", "Ctrl-", "Ctrl-Foo", "Meta-x", "jj", "--", "\n", "\x1b",
+        ] {
+            // `F` alone is the letter.
+            match pressed(spec) {
+                Ok(bytes) => assert_eq!((spec, &*bytes), ("F", &b"F"[..])),
+                Err(message) => assert!(
+                    message.contains(&format!("bad --press {spec:?}, expected e.g. j, Enter")),
+                    "{message}"
+                ),
+            }
+        }
+    }
 
     /// `text` as UTF-16 behind its byte-order mark.
     fn utf16(text: &str, big_endian: bool) -> Vec<u8> {
