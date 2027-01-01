@@ -577,19 +577,23 @@ fn a_character_xml_forbids_in_a_cell_is_replaced() -> termlens::Result<()> {
 }
 
 /// A window title is the application's, and a C0 control in it went into
-/// the SVG's `<title>` as itself (#586).
+/// the SVG's `<title>` as itself (#586). So did DEL and the C1 controls.
 #[test]
 #[cfg_attr(
     all(windows, not(newer_conpty)),
     ignore = "Windows' own console rewrites the stream before termlens sees it, so the title under test is its rendering (#149)"
 )]
 fn a_control_character_in_the_title_is_replaced() -> termlens::Result<()> {
-    let mut t = emit(&["--raw", r"\e]0;a\x01b\aREADY", "--wait"])?;
+    let mut t = emit(&["--raw", r"\e]0;a\x01b\x7fc\xc2\x9bd\aREADY", "--wait"])?;
     t.wait_until(|s| s.contains("READY"))?;
     let screen = t.screen();
-    assert_eq!(screen.title(), "a\u{1}b", "the title holds it");
+    let title = "a\u{1}b\u{7f}c\u{9b}d";
+    assert_eq!(screen.title(), title, "the title holds them");
     let svg = screen.to_svg();
-    assert!(svg.contains(": a\u{fffd}b</title>"), "{svg}");
+    assert!(
+        svg.contains(": a\u{fffd}b\u{fffd}c\u{fffd}d</title>"),
+        "{svg}"
+    );
     assert_well_formed_xml(&svg);
     t.send(Key::Enter)?;
     t.wait_exit()?;

@@ -144,6 +144,40 @@ fn emit(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> ExitCode {
     }
 }
 
+/// What a JSON document is written through. DEL and the characters from U+0080
+/// to U+009F may stand in it as they are, in a window title for one, but a
+/// terminal that shows the document can act on them. So each is written out, as
+/// `\u009b`, and is read back as the same character. `serde_json` does that
+/// for the ones below U+0020, and hands on whole characters.
+struct WithoutControls<'a>(&'a mut dyn Write);
+
+impl Write for WithoutControls<'_> {
+    fn write(&mut self, json: &[u8]) -> io::Result<usize> {
+        let mut rest = json;
+        while let Some(at) = rest.iter().position(|byte| matches!(byte, 0x7f | 0xc2)) {
+            let (before, found) = rest.split_at(at);
+            self.0.write_all(before)?;
+            rest = match found {
+                [code @ 0x7f, after @ ..] | [0xc2, code @ 0x80..=0x9f, after @ ..] => {
+                    write!(self.0, "\\u{code:04x}")?;
+                    after
+                }
+                // A character from U+00A0 to U+00BF, which is shown.
+                _ => {
+                    self.0.write_all(&found[..1])?;
+                    &found[1..]
+                }
+            };
+        }
+        self.0.write_all(rest)?;
+        Ok(json.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 /// One diagnostic shape for every failure of the tool itself.
 fn fail(message: &str) -> ExitCode {
     // An error may quote a file's content, and an escape sequence in there
@@ -1452,7 +1486,7 @@ fn render(args: &[String]) -> ExitCode {
             // Pretty-printed and newline-terminated, the shape the corpus
             // commits: a saved screen a human diffs, and one `load` reads
             // back.
-            serde_json::to_writer_pretty(&mut *out, &screen)?;
+            serde_json::to_writer_pretty(WithoutControls(&mut *out), &screen)?;
             out.write_all(b"\n")
         } else {
             writeln!(out, "{}", screen.with_styles())

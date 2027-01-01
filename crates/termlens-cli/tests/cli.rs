@@ -634,6 +634,29 @@ fn render_json_writes_the_document_render_text_reads_back() -> termlens::Result<
     Ok(())
 }
 
+/// A window title can hold DEL and the characters from U+0080 to U+009F, and a
+/// terminal that shows the JSON could act on them. They are written out, as
+/// those below U+0020 are, and read back as they were.
+#[test]
+fn render_json_writes_every_control_character_out() {
+    let screen = Screen::parse("size: 4x1  cursor: hidden\n\u{a0}é\u{bf}漢\n").expect("a screen");
+    let mut saved = serde_json::to_value(&screen).expect("serialize");
+    let title = "\u{1b}a\u{7f}\u{80}b\u{9b}\u{9f}\u{a0}é\u{bf}";
+    saved["state"]["title"] = title.into();
+    let out = with_stdin(&["render", "--json", "-"], saved.to_string());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let document = String::from_utf8(out.stdout).expect("utf-8 JSON");
+    let written = "\"title\": \"\\u001ba\\u007f\\u0080b\\u009b\\u009f\u{a0}é\u{bf}\"";
+    assert!(document.contains(written), "{document}");
+    assert!(
+        !document.contains(|c: char| c.is_control() && c != '\n'),
+        "{document:?}"
+    );
+    let back: Screen = serde_json::from_str(&document).expect("a termlens Screen");
+    assert_eq!(back.title(), title);
+    assert_eq!(back.text(), screen.text());
+}
+
 /// JSON permits leading spaces, tabs and CRs as well as newlines (#786).
 /// Saved screens must render identically from a file and from stdin.
 #[test]

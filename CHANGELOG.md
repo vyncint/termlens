@@ -511,6 +511,10 @@ error of `spawn`. Before, a test could pass with it.
   a while. If the text was in the history meanwhile, `ESC 8` went to a row too
   far down. And a program that has saved nothing goes to the top left corner,
   also when a taller window has brought rows back from the history.
+- An SVG's `<title>` and the JSON of `termlens render --json` hold no DEL and no
+  character from U+0080 to U+009F any more, which a window title can have. The
+  SVG has U+FFFD there, as for the control characters below U+0020. The JSON
+  writes them out, as `\u009b`, and reads back the same.
 - A large repeat count (`CSI n b`) does no more than a few screens full of
   characters do. 400 times `CSI 65535 b`, 4 KB in one write, held up a wait of
   500 ms for 11.7 s in a debug build. Now it takes the emulator 0.1 s. The
