@@ -516,6 +516,10 @@ error of `spawn`. Before, a test could pass with it.
   a while. If the text was in the history meanwhile, `ESC 8` went to a row too
   far down. And a program that has saved nothing goes to the top left corner,
   also when a taller window has brought rows back from the history.
+- The comparison of two screens of different widths, `Screen::diff`, looks at
+  the styles in the part that both have, as it does at the text. So
+  `ScreenDiff::style_changes` has no row any more in which only the wider screen
+  goes on.
 - An SVG's `<title>` and the JSON of `termlens render --json` hold no DEL and no
   character from U+0080 to U+009F any more, which a window title can have. The
   SVG has U+FFFD there, as for the control characters below U+0020. The JSON
