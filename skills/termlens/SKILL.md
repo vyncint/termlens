@@ -166,9 +166,10 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
 12. **The grid is Unicode-aware; think in cells.** A double-width character
     (CJK, most emoji) occupies two cells: the leading one `is_wide()`, the
     next `is_wide_continuation()`. `find` reports real terminal columns.
-    `contains`, `find` and the `regex` methods fold both sides to NFC
-    (a pattern too: give its flags inline, `(?i)`) and search the **visible
-    screen only** — text that scrolled off is in `full_text()` (and
+    `contains` and `find` compare whole characters, both sides folded to
+    NFC: no `e` is found in `é`, and `⚠` finds `⚠️`. The `regex` methods
+    fold too (give a pattern's flags inline, `(?i)`). All of them search the
+    **visible screen only** — text that scrolled off is in `full_text()` (and
     `locate` says which region holds a needle), and a line that wrapped is
     two rows, so a needle spanning the wrap is found by `logical_text()`,
     not by `contains`. `find_all` lists every match; a volatile cell is
@@ -361,7 +362,7 @@ fn cells_styles_and_wide_characters() -> termlens::Result<()> {
     let mut t = termlens::bin!("myapp")?;
     let s = t.snapshot_after(|s| s.contains("Ready"))?;
 
-    // Text: visible screen, NFC-folded, trailing padding never matched.
+    // Text: visible screen, whole characters, trailing padding never matched.
     assert!(s.contains("Alpha") && s.contains("Beta"), "{s}");
     assert_eq!(s.find("Ready"), Some((23, 0)), "status line sits on the last row: {s}");
 
@@ -550,7 +551,7 @@ navigation and function keys: `Key::Right.ctrl()`, `Key::F(5).ctrl().shift()`
 
 | Accessor | Returns |
 |---|---|
-| `contains(&str)` / `find(&str)` / `find_all(&str)` | `bool` / `Option<(row, col)>` / `Vec<(row, col)>` — visible grid, NFC-folded |
+| `contains(&str)` / `find(&str)` / `find_all(&str)` | `bool` / `Option<(row, col)>` / `Vec<(row, col)>` — visible grid, whole characters, NFC-folded |
 | `locate(&str)` | `Option<Location>`: `Screen { row, col }` or `History { row, col }`, with `is_on_screen()`, `is_in_history()` and `col()` — and deliberately **no** `row()`: a grid row and a history row are different things, so match on the variant when the row matters |
 | `logical_text()` / `row_wrapped(row)` | wrapped rows joined back into lines / where the backend wrapped |
 | `find_by(\|&Cell\| bool)` | `Option<(row, col)>` |

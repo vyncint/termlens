@@ -643,20 +643,20 @@ fresh random token for each run.
   while the drop is hanging the program up is missed too (#835).
 - Exotic grapheme clusters render as the vt100 crate renders them; the
   unicode-torture fixture pins the current behaviour.
-- **Needle matching is NFC, then substring, not grapheme matching.**
-  `contains`, `find` and `mask_matching` fold both sides to NFC, as the
-  `regex` methods fold the row and the pattern's literal runs (#847),
-  which joins a base and a mark only where Unicode has a precomposed character
-  (`e` + U+0301 is `é`, so `contains("e")` misses it). Any other mark —
-  U+0353, Thai and Devanagari vowel signs — stays a character of its
-  own, so `contains("q")` is true on a screen showing only `q` with
-  U+0353 under it, and a mask covers that cell. A multi-row needle has to
-  include such a mark wherever its row ends in one, so `"q\nq"` is not
-  found over two of those rows (#726). A pattern that keeps a base and a
-  mark apart, under a quantifier (`e\u{301}?`) or in a class, cannot
-  match the one character NFC joins them into. Making the match
-  grapheme-shaped would change which needles match, so it is left for a
-  0.12 candidate.
+- **A needle matches whole cells, which is not always what a reader calls
+  one character.** `contains`, `find`, `locate` and `mask_matching` find no
+  `e` in `é`, and no consonant under a Thai vowel sign (#983). But a cell
+  holds one character that has a width and the marks behind it, and a flag
+  or a family emoji takes several cells, so its parts are found: the first
+  person of a family, or the first letter of a flag. A mark by itself is
+  found nowhere; `text().contains(..)` looks for code points.
+- **A pattern reads characters, not cells.** The `regex` methods fold the
+  row and the pattern's literal runs to NFC (#847) and compare what is then
+  there: `q` matches `q` with U+0353 under it, because Unicode has no single
+  character for the two, and a presentation selector (U+FE0F) has to be in
+  the pattern. A pattern that keeps a base and a mark apart, under a
+  quantifier (`e\u{301}?`) or in a class, cannot match the one character
+  that NFC joins them into.
 - **A saved text screen from before 0.11.7 can read a VS16 emoji a column
   too wide.** Releases up to 0.11.6 drew `⚠️` and other emoji with a
   presentation selector (U+FE0F) one column wide; later ones draw two,
