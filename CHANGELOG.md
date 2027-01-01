@@ -227,8 +227,9 @@ error of `spawn`. Before, a test could pass with it.
   has a whole workflow and the same for your own PC. CI runs the whole suite
   of termlens with each of the two. (#978)
 - A wait that runs out on Windows says so if the console itself never sent a
-  byte. The program has then not started, and the empty screen is not your
-  test's fault. (#978)
+  byte. The program has then not started, and the empty screen is not its
+  fault. In the first four seconds the advice is to wait longer, and after
+  that to run the test again. (#978)
 - The README begins with a table of what one may want to do and where it is
   described, and `docs/README.md` is an index of all documents. Every long
   page begins with links to its sections. The pages on crates.io and docs.rs,

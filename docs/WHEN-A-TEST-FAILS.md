@@ -102,6 +102,7 @@ that end in `.snap.new`, and `cargo insta accept` takes all of them.
 | `invalid terminal size: …` | A size below 2 or above 1,000. | Columns come first: `size(80, 24)`. |
 | `could not parse a saved screen: line 2: …` | What was given to `Screen::parse` or to the `termlens` command is not a saved screen. | Copy it again, from `size:` to the last line. |
 | `the terminal emulator failed and the screen stopped advancing: …` | This is a fault of termlens, and not of your program. | Please [report it](https://github.com/vyncint/termlens/issues), with the message. |
+| `… — note: the Windows console has sent nothing yet …` | On Windows a console stands between your program and termlens. It had not started when the wait ran out, and so your program had not either. | Give the wait more time. On a busy machine a console can need two seconds to start, or more. |
 | `… — note: the Windows console has sent nothing at all …` | On Windows a console stands between your program and termlens. This one did not start, and so your program did not either. | Run the test again. It happens when many tests start at once, so fewer at a time help: `cargo test -- --test-threads=2` |
 
 ## How to read a saved screen

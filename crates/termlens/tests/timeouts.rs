@@ -272,7 +272,11 @@ fn a_failed_wait_names_the_line_that_called_it() -> termlens::Result<()> {
 #[cfg(feature = "regex")]
 #[test]
 fn a_failed_pattern_wait_names_the_line_that_called_it() {
-    let mut t = slow_app(&["--wait"]);
+    let mut t = slow_app(&["up", "--wait"]);
+    // Before that, a Windows console may not have started, and the message
+    // has a note on it.
+    t.wait_until_for(|s| s.contains("up"), Duration::from_secs(30))
+        .expect("it is drawn");
     let never = regex::Regex::new("never").expect("a pattern");
     for (result, line) in [
         (t.wait_until_matches(&never), line!()),
