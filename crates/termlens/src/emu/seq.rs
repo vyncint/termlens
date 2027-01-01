@@ -1259,6 +1259,9 @@ pub(crate) struct SeqTracker {
     /// a resize compares two readings of it to learn whether the application
     /// drew anything in between, an identical repaint included (#788).
     printed_count: u64,
+    /// Whether one of those was not a space, and so could be seen. Never
+    /// reset either (#988).
+    printed_text: bool,
     /// True while the application has focus reporting (mode 1004) enabled.
     /// Tracked here because vt100 does not model 1004 at all — the same
     /// reason the window title is tracked here.
@@ -1474,6 +1477,7 @@ impl SeqTracker {
             capture,
             frame_printable: 0,
             printed_count: 0,
+            printed_text: false,
             focus_events: false,
             mouse_tracking: 0,
             mouse_protocol: MouseMode::None,
@@ -2015,6 +2019,11 @@ impl SeqTracker {
     /// Printable characters written since the tracker was made.
     pub(crate) fn printed_count(&self) -> u64 {
         self.printed_count
+    }
+
+    /// Whether a character other than a space was ever written.
+    pub(crate) fn printed_text(&self) -> bool {
+        self.printed_text
     }
 
     /// Whether `b` is the body of an OSC string past [`OSC_CAPTURE_MAX`],
@@ -3556,6 +3565,7 @@ impl SeqTracker {
                     if printable && self.utf8_remaining == 0 {
                         self.frame_printable = self.frame_printable.saturating_add(1);
                         self.printed_count = self.printed_count.saturating_add(1);
+                        self.printed_text |= b != b' ';
                     }
                     // Text written inside an `OSC 8` span is that link's
                     // label. Bytes rather than characters here, so a
@@ -6112,6 +6122,19 @@ mod tests {
         );
         t.feed(b"x");
         assert_eq!(t.printed_count(), 4);
+    }
+
+    /// Blanks are counted and cannot be seen; the first other character can,
+    /// and stays on record (#988).
+    #[test]
+    fn a_space_is_printed_and_is_no_text() {
+        let mut t = fed(b"\x1b[?25l  \r\n \x1b]0;title\x07");
+        assert_eq!((t.printed_count(), t.printed_text()), (3, false));
+        t.feed("\u{e9}".as_bytes());
+        assert!(t.printed_text());
+        t.feed(b"\x1bc ");
+        assert!(t.printed_text());
+        assert!(fed(b"x").printed_text());
     }
 
     /// The three spellings vt100 reads as "erase the saved lines" are all

@@ -1881,6 +1881,8 @@ struct EmuState {
     /// that it can be read without calling into an emulator that may since
     /// have panicked.
     drawn: u64,
+    /// The same of its [`has_shown`](Emulator::has_shown).
+    shown: bool,
     /// The generation in which [`has_drawn`](EmuState::has_drawn) last found
     /// the screen of a new terminal.
     untouched_in: Option<u64>,
@@ -1954,11 +1956,12 @@ impl EmuState {
         } = responder;
         let emu_snapshot = emu.snapshot();
         let last_input_modes = emu.input_modes();
-        let drawn = emu.drawn();
+        let (drawn, shown) = (emu.drawn(), emu.has_shown());
         Self {
             emu,
             last_input_modes,
             drawn,
+            shown,
             untouched_in: None,
             last_activity: Instant::now(),
             eof: false,
@@ -2343,13 +2346,14 @@ impl EmuState {
         self.emu_panic.is_none() && self.emu.in_sync_update()
     }
 
-    /// Whether the application has drawn anything since it was started
-    /// (#988): written a printable character or shown an image, whatever
-    /// became of it since, or coloured a cell or moved the cursor away from
-    /// the top left, as they are now. A title, a mode or a clear draws
-    /// nothing.
+    /// Whether the application has drawn anything that can be seen since it
+    /// was started (#988): a character other than a space or an image,
+    /// whatever became of it since, or a coloured cell, or the cursor away
+    /// from the top left and not hidden, as they are now. A title, a mode or
+    /// a clear draws nothing. Windows' own console carries a clear out by
+    /// painting every row, and leaves a hidden cursor on the last one.
     fn has_drawn(&mut self) -> bool {
-        if self.drawn > 0 {
+        if self.shown {
             return true;
         }
         if self.untouched_in != Some(self.generation) {
@@ -4268,6 +4272,7 @@ fn reader_loop(
                     // last call that returned. The count of what it drew too.
                     state.last_input_modes = state.emu.input_modes();
                     state.drawn = state.emu.drawn();
+                    state.shown = state.emu.has_shown();
                     offset += processed.consumed;
                     state.since_frame = state
                         .since_frame
@@ -6302,8 +6307,9 @@ impl Terminal {
     /// from before the call counts: on a terminal left alone for longer than
     /// `quiet`, the wait returns at once.
     ///
-    /// And it does not begin before the program has drawn something: a
-    /// character, a colour, an image, or the cursor moved from the top left.
+    /// And it does not begin before the program has drawn something that can
+    /// be seen: a character, a colour, an image, or the cursor moved from the
+    /// top left. Blanks, a clear and a hidden cursor are nothing.
     /// So a program that is slow to start is waited for, and not taken for
     /// one with a blank screen. One that has ended without drawing is not
     /// waited for.
@@ -6565,8 +6571,9 @@ impl Terminal {
     /// from before the call counts: on a screen that has held still for
     /// longer than `quiet`, the wait returns at once.
     ///
-    /// And it does not begin before the program has drawn something: a
-    /// character, a colour, an image, or the cursor moved from the top left.
+    /// And it does not begin before the program has drawn something that can
+    /// be seen: a character, a colour, an image, or the cursor moved from the
+    /// top left. Blanks, a clear and a hidden cursor are nothing.
     /// So a program that is slow to start is waited for, and not taken for
     /// one with a blank screen. One that has ended without drawing is not
     /// waited for.
@@ -8432,6 +8439,9 @@ mod tests {
         fn drawn(&self) -> u64 {
             0
         }
+        fn has_shown(&self) -> bool {
+            false
+        }
         fn input_modes(&self) -> InputModes {
             InputModes {
                 mouse: crate::MouseMode::None,
@@ -8532,6 +8542,10 @@ mod tests {
         fn drawn(&self) -> u64 {
             self.called();
             self.inner.drawn()
+        }
+        fn has_shown(&self) -> bool {
+            self.called();
+            self.inner.has_shown()
         }
         fn input_modes(&self) -> InputModes {
             self.called();
@@ -8826,6 +8840,9 @@ mod tests {
         }
         fn drawn(&self) -> u64 {
             self.inner.drawn()
+        }
+        fn has_shown(&self) -> bool {
+            self.inner.has_shown()
         }
         fn input_modes(&self) -> InputModes {
             self.inner.input_modes()

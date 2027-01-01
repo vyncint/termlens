@@ -926,10 +926,11 @@ impl Screen {
     }
 
     /// Whether nothing is to be seen on it but what a new terminal shows: no
-    /// text, no colour or attribute, and the cursor at the top left.
+    /// text, no colour or attribute, and the cursor at the top left or
+    /// hidden, wherever it is then.
     pub(crate) fn is_untouched(&self) -> bool {
         let blank = Style::default();
-        (self.cursor_row, self.cursor_col) == (0, 0)
+        (!self.cursor_visible || (self.cursor_row, self.cursor_col) == (0, 0))
             && self
                 .cells
                 .iter()
@@ -3065,13 +3066,17 @@ mod tests {
     }
 
     /// A new terminal's screen, and one thing at a time on it: text, a colour,
-    /// an attribute, a cursor elsewhere. A hidden cursor at the top left is
-    /// nothing to see (#988).
+    /// an attribute, a cursor elsewhere. A hidden cursor is nothing to see,
+    /// wherever it is (#988).
     #[test]
     fn only_a_screen_with_nothing_on_it_is_untouched() {
         let untouched = |text: &str| Screen::parse(text).unwrap().is_untouched();
         assert!(untouched("size: 4x2  cursor: 0,0\n\n"));
         assert!(untouched("size: 4x2  cursor: hidden\n\n"));
+        let mut hidden = Screen::parse("size: 4x2  cursor: 1,2\n\n").unwrap();
+        assert!(!hidden.is_untouched());
+        hidden.cursor_visible = false;
+        assert!(hidden.is_untouched());
         for touched in [
             "size: 4x2  cursor: 0,0\n\n   E",
             "size: 4x2  cursor: 0,1\n\n",

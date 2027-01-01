@@ -194,10 +194,11 @@ fn an_answer_in_pieces_is_waited_for_to_its_end() {
 /// of delays gave a blank one, every time.
 #[test]
 fn a_program_is_waited_for_until_it_has_drawn_something() {
-    const SHOW_NOTHING: [&str; 3] = [
+    const SHOW_NOTHING: [&str; 4] = [
         "",
         r"\e[?1049h\e[2J\e[H",
         r"\e]0;title\a\e[?25l\e[?2004h\a\e[3;3H\e[H",
+        r"\e[?25l  \r\n  \e[3;3H",
     ];
     let mut cases: Vec<Box<dyn FnOnce() -> termlens::Result<()> + Send>> = Vec::new();
     for first in SHOW_NOTHING {
@@ -219,39 +220,51 @@ fn a_program_is_waited_for_until_it_has_drawn_something() {
 }
 
 /// A program that draws nothing and keeps running is never done, and the
-/// message says why. What it had set besides makes no difference.
+/// message says why. What it had set besides makes no difference, and nor
+/// does what nobody can see: blanks, and where a hidden cursor is. For a
+/// clear that comes once the console has begun to paint, the one that is part
+/// of Windows paints every row, and leaves the hidden cursor on the last.
 #[test]
-fn a_program_that_draws_nothing_is_named_as_the_reason() -> termlens::Result<()> {
-    let shows_nothing: &[&str] = if cfg!(windows) {
-        // ConPTY passes no image on (#149).
-        &["", r"\e]0;title\a\e[?25l\e[?1049h\e[2J"]
-    } else {
-        &[
-            "",
-            r"\e]0;title\a\e[?25l\e[?1049h\e[2J",
-            // Uploaded and not placed, then placed before the upload ended.
-            r"\e_Ga=t,i=1,f=24,s=1,v=1;AAAA\e\\",
-            r"\e_Ga=t,i=1,f=24,s=2,v=1,m=1;AAAA\e\\\e_Ga=p,i=1,C=1\e\\",
-        ]
-    };
+fn a_program_that_draws_nothing_is_named_as_the_reason() {
+    let shows_nothing: &[&str] = &[
+        "",
+        r"\e]0;title\a\e[?25l\e[?1049h\e[2J",
+        r"\e[?25l  \r\n  \e[3;3H",
+        // Uploaded and not placed, then placed before the upload ended.
+        // ConPTY passes neither on (#149).
+        r"\e_Ga=t,i=1,f=24,s=1,v=1;AAAA\e\\",
+        r"\e_Ga=t,i=1,f=24,s=2,v=1,m=1;AAAA\e\\\e_Ga=p,i=1,C=1\e\\",
+    ];
+    let shows_nothing = &shows_nothing[..if cfg!(windows) { 3 } else { 5 }];
+    let mut cases: Vec<Box<dyn FnOnce() -> termlens::Result<()> + Send>> = Vec::new();
     for first in shows_nothing {
-        for (name, settle) in SETTLES_FOR {
-            let mut t = emit(&["--raw", first, "--wait"])?;
-            let quiet = Duration::from_millis(50);
-            match settle(&mut t, quiet, Duration::from_millis(400)) {
-                Err(error @ Error::Timeout { .. }) => assert!(
-                    error.to_string().contains(NOTHING_DRAWN),
-                    "{name}, {first:?}: {error}"
-                ),
-                other => panic!("{name}, {first:?}: nothing was drawn: {other:?}"),
+        for delay in ["0ms", "300ms"] {
+            for (name, settle) in SETTLES_FOR {
+                cases.push(Box::new(move || {
+                    let first = format!(r"{first}\a");
+                    let what = format!("{name}, {first:?} after {delay}");
+                    let mut t = emit(&["--sleep", delay, "--raw", &first, "--wait"])?;
+                    let quiet = Duration::from_millis(50);
+                    match settle(&mut t, quiet, Duration::from_secs(1)) {
+                        Err(error @ Error::Timeout { .. }) => {
+                            assert!(error.to_string().contains(NOTHING_DRAWN), "{what}: {error}");
+                        }
+                        other => {
+                            let cursor = t.screen().cursor();
+                            panic!("{what}: nothing was drawn: {other:?}, cursor {cursor:?}");
+                        }
+                    }
+                    t.wait_until(|s| s.bells() > 0)?;
+                    // The next thing it draws ends the wait: here the newline
+                    // that the terminal echoes, and the end of the program.
+                    t.send(Key::Enter)?;
+                    settle(&mut t, quiet, Duration::from_secs(30))?;
+                    Ok(())
+                }));
             }
-            // The next thing it draws ends the wait: here the newline that
-            // the terminal echoes, and the end of the program.
-            t.send(Key::Enter)?;
-            settle(&mut t, quiet, Duration::from_secs(30))?;
         }
     }
-    Ok(())
+    all_at_once(cases);
 }
 
 /// The reason is given only where it is one.
@@ -270,8 +283,8 @@ fn a_program_that_has_drawn_is_not_said_to_have_drawn_nothing() -> termlens::Res
 }
 
 /// What counts as drawn is whatever can be seen: a coloured cell, a cursor
-/// that is not where it began, a line feed, blanks. Also when the wait has
-/// looked before that, and found nothing.
+/// that is not where it began, also after a line feed or blanks. Also when
+/// the wait has looked before that, and found nothing.
 #[test]
 fn whatever_can_be_seen_counts_as_drawn() {
     let mut cases: Vec<Box<dyn FnOnce() -> termlens::Result<()> + Send>> = Vec::new();

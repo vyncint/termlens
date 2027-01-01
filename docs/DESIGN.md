@@ -707,13 +707,15 @@ is.
 - **And it does not begin before the program has drawn something** (#988).
   The screen of a new terminal holds still as well, so a program that took
   longer than `quiet` to its first text was recorded blank. Drawn means what
-  can be seen: a character printed or an image shown at any time, a coloured
-  cell, or the cursor away from the top left. A title, a mode or a clear is
-  nothing drawn. Once the program has ended the wait does not ask, and EOF
-  ends it as before. A timeout says "the program has drawn nothing since it
-  was started". Of the 38 places in 21 public projects that settle
-  (2026-12-22), none depended on ending before the first drawing, and two
-  asserted on a screen from before an input.
+  can be seen: a character other than a space printed or an image shown at
+  any time, a coloured cell, or the cursor away from the top left and not
+  hidden. A title, a mode, a clear or blanks are nothing drawn: the console
+  that is part of Windows carries a clear out by painting every row, and
+  leaves a hidden cursor on the last one. Once the program has ended the wait
+  does not ask, and EOF ends it as before. A timeout says "the program has
+  drawn nothing since it was started". Of the 38 places in 21 public projects
+  that settle (2026-12-22), none depended on ending before the first drawing,
+  and two asserted on a screen from before an input.
 - `wait_exit()` — polls `try_wait` on a capped backoff ladder (1→20ms),
   then waits until the screen shows all that the child wrote. EOF says so,
   right after the exit where nothing else has the PTY open. A descendant

@@ -234,6 +234,11 @@ pub(crate) trait Emulator: Send {
     /// (#788).
     fn drawn(&self) -> u64;
 
+    /// Whether any of that could be seen: a character other than a space, or
+    /// an image. Blanks in the colours of a new terminal are what a program
+    /// or a console paints to clear the screen, and nobody sees them (#988).
+    fn has_shown(&self) -> bool;
+
     /// The input-affecting modes the application has currently set.
     fn input_modes(&self) -> InputModes;
 

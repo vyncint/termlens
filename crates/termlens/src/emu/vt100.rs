@@ -2879,6 +2879,10 @@ impl Emulator for Vt100Emulator {
         self.tracker.printed_count() + self.images_shown
     }
 
+    fn has_shown(&self) -> bool {
+        self.tracker.printed_text() || self.images_shown > 0
+    }
+
     fn input_modes(&self) -> InputModes {
         let screen = self.parser.screen();
         InputModes {
