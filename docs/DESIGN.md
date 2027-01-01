@@ -371,10 +371,11 @@ two ways to start it:
 Both give the child the same:
 
 - **Resolution** finds the same file by the same rules. `./x` and `../x`
-  are looked up in the working directory alone. Any other relative name is
-  searched for along the child's `PATH`, each entry taken from the working
-  directory. A candidate must pass `access(X_OK)` and must not be a
-  directory. `argv[0]` is the name as given.
+  are looked up in the working directory alone, and a bare name along the
+  child's `PATH`, each entry taken from the working directory. There a
+  candidate must pass `access(X_OK)` and must not be a directory. `sub/x` is
+  looked up in the working directory first and then along `PATH` (#592).
+  `argv[0]` is the name as given.
 - **The working directory** is the test process's unless the builder names
   one, and a child is never started anywhere else. portable-pty gives way
   to the child's `HOME` when the directory it is handed is not there; here
@@ -395,7 +396,13 @@ Both give the child the same:
   closes exactly what portable-pty closed, and a failed one still has std's
   pipe to report through.
 - **A script without a `#!` line** is run by `/bin/sh`, as in every shell.
-  The kernel does not execute such a file.
+  The kernel does not execute such a file (`ENOEXEC`). Nor does it execute
+  an empty one or a program for another processor, and the C library's
+  `execvp` hands those to the shell too: a binary then ended in a syntax
+  error, and an empty file with exit code 0. So termlens looks at the
+  beginning of the file (#1002). The shell gets it only when it is not empty,
+  has no NUL byte in its first line, as every binary has, and names no other
+  interpreter.
 
 A unit test in `spawn.rs` starts one probe each way, and once through
 portable-pty, and requires the same answers about argv[0], signals,
@@ -427,7 +434,8 @@ build, on Linux with glibc 2.43:
 The error names the culprit where the kernel's errno would point at the
 wrong file. `ENOENT` for a script that is plainly there means a missing
 `#!` interpreter, which is named. For a binary it means a missing loader.
-`EACCES` from an interpreter that cannot be run names the interpreter.
+`EACCES` from an interpreter that cannot be run names the interpreter, and
+for a file without its executable bit says that.
 `EACCES` for a path that is not a regular file says what the path is, a
 directory (#839) or a named pipe, and such a path is never opened to look
 for a `#!` line: opening a named pipe waits for a writer, and the spawn
@@ -474,12 +482,12 @@ unchanged:
 - a process whose children the kernel reaps, because SIGCHLD is ignored
   or carries `SA_NOCLDWAIT`, where only the `fork` is left. std panics when
   it cannot reap a failed exec, and every wait fails there anyway;
-- a program that does not resolve. portable-pty's diagnosis is what
-  termlens has always reported, word for word. A name with a directory part
-  (`target/debug/app`) is the exception: it is a file in the working
-  directory however that file stands, so its exec reports the OS's reason,
-  `EACCES` or `ENOENT`, rather than a PATH search that was never the place
-  to look (#631);
+- a bare name that is not on `PATH`. portable-pty's diagnosis is what
+  termlens has always reported, word for word. Any other name is a file,
+  however that file stands, so its exec reports the OS's reason. Until then
+  `target/debug/app` was said to be missing from `PATH`, which was never the
+  place to look (#631), and a file behind a locked directory not to exist
+  (#1002);
 - a slave that cannot be named or opened.
 
 These are the old behaviour, not new risk. On Windows ConPTY reports a

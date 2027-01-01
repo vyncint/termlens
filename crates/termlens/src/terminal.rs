@@ -3174,8 +3174,9 @@ impl TerminalBuilder {
     /// [`current_dir`](Self::current_dir), a bare program name under
     /// [`env_clear`](Self::env_clear) with no `PATH` to resolve it) or the
     /// program cannot be executed, with the reason the OS gave (on Unix a
-    /// missing `#!` interpreter is named); [`Error::Size`] when the configured
-    /// [`size`](Self::size) has a dimension below 2 or past the
+    /// missing `#!` interpreter is named, and a file that is empty or built
+    /// for another processor is said to be that); [`Error::Size`] when the
+    /// configured [`size`](Self::size) has a dimension below 2 or past the
     /// 1000-per-axis limit; [`Error::Pty`] when the PTY cannot be opened.
     pub fn spawn(self, program: impl AsRef<OsStr>) -> Result<Terminal> {
         let program = program.as_ref();

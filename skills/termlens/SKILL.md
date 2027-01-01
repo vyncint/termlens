@@ -491,6 +491,7 @@ to `termlens render`. (Before 0.11.16, a test that failed through `?` or
 | ``input not receivable: cannot deliver Term to `…`: it already exited (wait_exit has its status)`` | `signal` came after the child had ended by itself, so nothing was left to shut down | wait for what the app draws while it runs, then signal; `wait_exit()` says how it ended |
 | `failed to spawn \`sh\`: \`sh\` is a bare program name and env_clear() removed PATH` | bare program name under `env_clear` | absolute path, `bin!`, or `.env("PATH", …)` |
 | ``failed to spawn `./x`: cannot execute …: its #! interpreter "…" does not exist`` | the script's `#!` line names a file that is not there, or with `is not an executable file` one that cannot be run; a `\r` at the end of the quoted name means CRLF line endings | install the interpreter, point the `#!` line at one that exists, or save the script with LF endings |
+| ``failed to spawn `./x`: cannot execute …: Exec format error (os error 8); the file is empty``, or `… it was built for another processor or system, or it is damaged` | the file is no program for this machine; up to 0.11.16 the shell was given it, and an empty one exited with 0 | build it again, for this machine |
 | `invalid terminal size: a terminal needs at least 2 columns and 2 rows` | geometry below 2x2 (past 1000 has its own message) | rule 5 |
 | `the terminal emulator failed and the screen stopped advancing` (`Error::Emulator`) | a bug in the emulation, not in your app | report it to termlens with the detail it names |
 

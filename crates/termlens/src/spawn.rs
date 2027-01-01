@@ -23,8 +23,8 @@
 //! release that changes its own spawn fails there rather than drifting apart
 //! from this one unseen.
 //!
-//! Whatever neither way can take goes to the PTY layer unchanged: a program
-//! that does not resolve (the PTY layer says why, in the words termlens has
+//! Whatever neither way can take goes to the PTY layer unchanged: a bare name
+//! that is not on `PATH` (the PTY layer says so, in the words termlens has
 //! always reported), a slave device that cannot be named or opened, and,
 //! where only the `fork` is left, a process whose children the kernel reaps
 //! (std would panic reporting a failure). Windows always goes there, because
@@ -225,18 +225,32 @@ mod unix {
             Ok(start) => run(start, file, &tty, &slave, fork),
             Err(nul) => Some(Err(io::Error::new(io::ErrorKind::InvalidInput, nul))),
         };
-        let mut started = start(&file, &argv)?;
+        let error = match start(&file, &argv)? {
+            Ok(child) => return Some(Ok(child)),
+            Err(error) => error,
+        };
         // A script without a `#!` line is nothing the kernel can execute.
         // `execvp` hands such a file to the shell, as every shell does, and
-        // neither `posix_spawn` nor `execve` does that by itself.
-        if matches!(&started, Err(error) if error.raw_os_error() == Some(libc::ENOEXEC)) {
+        // neither `posix_spawn` nor `execve` does that by itself. `execvp`
+        // does it with a binary too, one built for another processor for
+        // example, and with an empty file, which then ran and exited with 0
+        // (#1002).
+        if error.raw_os_error() == Some(libc::ENOEXEC) && is_for_the_shell(&file) {
             let through_the_shell: Vec<&OsStr> = [OsStr::new(SHELL), file.as_os_str()]
                 .into_iter()
                 .chain(argv[1..].iter().copied())
                 .collect();
-            started = start(Path::new(SHELL), &through_the_shell)?;
+            return Some(
+                start(Path::new(SHELL), &through_the_shell)?.map_err(|shell| {
+                    format!(
+                        "cannot execute {}: {error}; it has no #! line, and {SHELL}, which \
+                         reads such a file, cannot be started: {shell}",
+                        file.display()
+                    )
+                }),
+            );
         }
-        Some(started.map_err(|error| explain(&error, &file, dir)))
+        Some(Err(explain(&error, &file, dir)))
     }
 
     /// Start one file on the slave, which is called `tty`, whichever way this
@@ -418,27 +432,29 @@ mod unix {
         })
     }
 
-    /// The file to execute for `program` run in `dir`, or `None` for the PTY
-    /// layer to say why there is none.
+    /// The file to execute for `program` run in `dir`, or `None` for a bare
+    /// name that is not on PATH, for the PTY layer to say so.
     ///
-    /// The PTY layer's rules, with one change: a name with a directory part
+    /// The PTY layer's rules, with two changes. A name with a directory part
     /// is a path from `dir` first, as `execvp` and `std::process::Command`
     /// take it. The PTY layer searched PATH for `target/debug/app`, never
     /// the directory the test runs in (#592); PATH is still searched after,
-    /// so nothing it found stops being found.
+    /// so nothing it found stops being found. And such a name, or an absolute
+    /// one, is that file also when it cannot run, so that its exec says why.
+    /// The PTY layer said "it does not exist" of a file in a directory that
+    /// may not be entered (#1002).
     fn resolve(program: &OsStr, dir: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
         let program = Path::new(program);
         let runnable = |file: &Path| !file.is_dir() && executable(file);
         if program.is_absolute() {
-            return runnable(program).then(|| program.to_owned());
+            return Some(program.to_owned());
         }
         // `./x` and `../x` are looked up in `dir` alone.
         if matches!(
             program.components().next(),
             Some(Component::CurDir | Component::ParentDir)
         ) {
-            let file = dir.join(program);
-            return runnable(&file).then_some(file);
+            return Some(dir.join(program));
         }
         // Each PATH entry taken relative to `dir`.
         let along_path = || {
@@ -514,6 +530,9 @@ mod unix {
             },
             Some(libc::EACCES) => match no_regular_file(program) {
                 Some(kind) => format!("cannot execute {shown}: it is {kind}"),
+                None if program.is_file() && !executable(program) => {
+                    format!("cannot execute {shown}: it is not executable: {error}")
+                }
                 None => match interpreter(program) {
                     Ok(Some(interpreter)) if !runnable(dir, &interpreter) => format!(
                         "cannot execute {shown}: its #! interpreter {interpreter:?} is not \
@@ -522,11 +541,32 @@ mod unix {
                     _ => format!("cannot execute {shown}: {error}"),
                 },
             },
+            Some(libc::ENOEXEC) => match head(program) {
+                Ok(head) if head.is_empty() => {
+                    format!("cannot execute {shown}: {error}; the file is empty")
+                }
+                Ok(head) => match named_interpreter(&head) {
+                    Some(interpreter) => format!(
+                        "cannot execute {shown}: {error}; its #! interpreter {interpreter:?} \
+                         is no program for this system, or the #! line is too long"
+                    ),
+                    None => format!(
+                        "cannot execute {shown}: {error}; it was built for another processor \
+                         or system, or it is damaged"
+                    ),
+                },
+                Err(_) => format!("cannot execute {shown}: {error}"),
+            },
+            // What macOS says of a program for another processor, and of a
+            // damaged one.
+            #[cfg(target_os = "macos")]
+            Some(libc::EBADARCH | libc::EBADEXEC | libc::EBADMACHO | libc::ESHLIBVERS) => {
+                format!("cannot execute {shown}: {error}")
+            }
             Some(
                 libc::ENOENT
                 | libc::E2BIG
                 | libc::ETXTBSY
-                | libc::ENOEXEC
                 | libc::EISDIR
                 | libc::ENOTDIR
                 | libc::ELOOP
@@ -568,13 +608,8 @@ mod unix {
         present(dir, interpreter) && file.is_file() && executable(&file)
     }
 
-    /// What a script's `#!` line names, read the way the kernel reads it:
-    /// the first word after `#!` on the first line, ended by a space, a tab
-    /// or a NUL, and on macOS by a `#` as well. A `\r` stays part of the
-    /// name, which is why a script saved with CRLF line endings cannot run.
-    /// `Ok(None)` for a file that is not a script, and `Err` for one that
-    /// cannot be read, which may be either.
-    fn interpreter(file: &Path) -> io::Result<Option<PathBuf>> {
+    /// The beginning of `file`, as much as any kernel looks at.
+    fn head(file: &Path) -> io::Result<Vec<u8>> {
         let mut head = Vec::with_capacity(512);
         // Without waiting, should a named pipe have taken the file's place
         // since it was looked at: this runs under the lifecycle lock (#951).
@@ -584,9 +619,34 @@ mod unix {
             .open(file)?
             .take(512)
             .read_to_end(&mut head)?;
-        let Some(rest) = head.strip_prefix(b"#!") else {
-            return Ok(None);
-        };
+        Ok(head)
+    }
+
+    /// Whether a file that the kernel does not execute is text for the shell
+    /// to read. Not an empty one, as an interrupted build leaves it, nor one
+    /// with a NUL byte in its first line, as every binary has; bash draws the
+    /// line there as well. And not a script that names another interpreter.
+    fn is_for_the_shell(file: &Path) -> bool {
+        head(file).is_ok_and(|head| {
+            let first_line = head.split(|&b| b == b'\n').next().unwrap_or_default();
+            !head.is_empty()
+                && !first_line.contains(&b'\0')
+                && named_interpreter(&head).is_none_or(|name| name.as_os_str().is_empty())
+        })
+    }
+
+    /// The interpreter a script names, `Ok(None)` for a file that is not a
+    /// script, and `Err` for one that cannot be read, which may be either.
+    fn interpreter(file: &Path) -> io::Result<Option<PathBuf>> {
+        head(file).map(|head| named_interpreter(&head))
+    }
+
+    /// What a script's `#!` line names, read the way the kernel reads it:
+    /// the first word after `#!` on the first line, ended by a space, a tab
+    /// or a NUL, and on macOS by a `#` as well. A `\r` stays part of the
+    /// name, which is why a script saved with CRLF line endings cannot run.
+    fn named_interpreter(head: &[u8]) -> Option<PathBuf> {
+        let rest = head.strip_prefix(b"#!")?;
         let line_end =
             |b: &u8| matches!(b, b'\n' | b'\0') || (cfg!(target_os = "macos") && *b == b'#');
         let line = rest.split(line_end).next().unwrap_or_default();
@@ -594,7 +654,7 @@ mod unix {
             .split(|&b| b == b' ' || b == b'\t')
             .find(|word| !word.is_empty())
             .unwrap_or_default();
-        Ok(Some(PathBuf::from(OsStr::from_bytes(name))))
+        Some(PathBuf::from(OsStr::from_bytes(name)))
     }
 }
 

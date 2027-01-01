@@ -166,23 +166,162 @@ fn a_script_whose_interpreter_cannot_run_fails_to_spawn_and_names_it() -> termle
 /// refuses to execute it, and it is the C library's `execvp` that hands such
 /// a file to `/bin/sh`. `posix_spawn` and `execve` do not, so termlens has to
 /// (#1003).
+///
+/// It may carry data behind its last line, as a self-extracting archive does.
 #[cfg(unix)]
 #[test]
 fn a_script_without_an_interpreter_line_is_run_by_the_shell() -> termlens::Result<()> {
     let dir = helper_dir("no-interpreter-line")?;
-    common::write_script(
-        &dir.join("script"),
-        "echo \"ran as $0 with $# arguments: $1, $2\"\nread _\nexit 7\n",
+    let script = r#"echo "ran as $0 with $# arguments: $1, $2"\nread _\nexit 7\n"#;
+    write_bytes(&dir.join("script"), script);
+    write_bytes(&dir.join("archive"), &format!(r"{script}\000\001\000"));
+    for name in ["./script", "./archive"] {
+        let mut t = Terminal::builder()
+            .timeout(Duration::from_secs(10))
+            .size(250, 5)
+            .current_dir(&dir)
+            .args(["one", "two words"])
+            .spawn(name)?;
+        t.wait_until(|s| s.contains(&format!("{name} with 2 arguments: one, two words")))?;
+        t.send(Key::Enter)?;
+        assert_eq!(t.wait_exit()?.code(), Some(7), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Write an executable file whose bytes are spelled as `printf` spells them
+/// (`\177ELF`), for the reason that `common::write_script` gives.
+#[cfg(unix)]
+fn write_bytes(path: &std::path::Path, spelled: &str) {
+    let status = std::process::Command::new("sh")
+        .args(["-c", r#"printf "$2" > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .arg(spelled)
+        .status()
+        .expect("sh runs");
+    assert!(status.success(), "writing {} failed", path.display());
+}
+
+/// The reason `spawn` gives for a program that cannot run. That it starts is
+/// a failure of the test, which shows what became of it.
+#[cfg(unix)]
+fn refusal(builder: termlens::TerminalBuilder, program: impl AsRef<std::ffi::OsStr>) -> String {
+    let program = program.as_ref();
+    match builder.timeout(Duration::from_secs(10)).spawn(program) {
+        Err(Error::Spawn { reason, .. }) => reason,
+        Err(other) => panic!("{program:?}: not a spawn error: {other}"),
+        Ok(mut t) => {
+            let status = t.wait_exit();
+            panic!("{program:?} started: {status:?}\n{}", t.screen())
+        }
+    }
+}
+
+/// A file that this machine cannot execute does not start (#1002). The
+/// C library hands whatever the kernel does not know to the shell, binaries
+/// too. So a program built for another processor "started" and ended with a
+/// syntax error of the shell. An empty one, as an interrupted build leaves
+/// it, even ended with exit code 0, and a test that asked no more passed.
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_no_program_for_this_machine_does_not_start() -> termlens::Result<()> {
+    let dir = helper_dir("no-program")?;
+    // The header of a 64-bit ELF program for a processor that nobody made.
+    // (A real one may run here after all, through qemu.)
+    let zeros = |n: usize| r"\000".repeat(n);
+    let foreign = format!(
+        r"\177ELF\002\001\001{}\002\000\177\177\001{}",
+        zeros(9),
+        zeros(43)
     );
-    let mut t = Terminal::builder()
-        .timeout(Duration::from_secs(10))
-        .size(200, 5)
-        .current_dir(&dir)
-        .args(["one", "two words"])
-        .spawn("./script")?;
-    t.wait_until(|s| s.contains("script with 2 arguments: one, two words"))?;
-    t.send(Key::Enter)?;
-    assert_eq!(t.wait_exit()?.code(), Some(7));
+    write_bytes(&dir.join("foreign"), &foreign);
+    write_bytes(&dir.join("empty"), "");
+    write_bytes(
+        &dir.join("script"),
+        &format!("#!{}\\necho ran\\n", dir.join("empty").display()),
+    );
+    for (name, hint) in [
+        ("foreign", "built for another processor"),
+        ("empty", "the file is empty"),
+        ("script", "its #! interpreter"),
+    ] {
+        let in_dir = || Terminal::builder().current_dir(&dir);
+        let mut reasons = vec![
+            refusal(in_dir(), format!("./{name}")),
+            refusal(Terminal::builder().env("PATH", &dir), name),
+        ];
+        for program in common::each_way(&dir.join(name)) {
+            reasons.push(refusal(in_dir(), &program.name));
+        }
+        for reason in reasons {
+            assert!(
+                reason.starts_with("cannot execute ")
+                    && reason.contains("Exec format error")
+                    && reason.contains(hint),
+                "{name}: {reason}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A program that is there is not said to be missing (#1002). For `./x` and
+/// for an absolute path the PTY layer's own search came first, which takes
+/// whatever it cannot look at for "does not exist": a file behind a directory
+/// that may not be entered, or a link that leads to itself.
+#[cfg(unix)]
+#[test]
+fn a_program_that_cannot_be_reached_says_what_the_system_says() -> termlens::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = helper_dir("unreachable")?;
+    let mode = |name: &str, mode| {
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(mode))
+    };
+    std::fs::create_dir_all(dir.join("sub/locked"))?;
+    for name in ["sub/locked/prog", "sub/plain"] {
+        common::write_script(&dir.join(name), "#!/bin/sh\necho unreachable\n");
+    }
+    mode("sub/plain", 0o644)?;
+    mode("sub/locked", 0o600)?;
+    std::os::unix::fs::symlink("loop", dir.join("sub/loop"))?;
+    // Root may enter every directory.
+    let root = std::fs::metadata(dir.join("sub/locked/prog")).is_ok();
+
+    // In the words of this system, which differ a little.
+    let says = |errno| std::io::Error::from_raw_os_error(errno).to_string();
+    for (name, expected) in [
+        ("sub/locked/prog", says(libc::EACCES)),
+        ("sub/loop", says(libc::ELOOP)),
+        (
+            "sub/plain",
+            format!("it is not executable: {}", says(libc::EACCES)),
+        ),
+        ("sub/locked", "it is a directory".to_owned()),
+        ("sub/missing", says(libc::ENOENT)),
+    ] {
+        if root && name == "sub/locked/prog" {
+            eprintln!("run as root, so {name} can be reached and says nothing here");
+            continue;
+        }
+        for program in [
+            name.to_owned(),
+            format!("./{name}"),
+            format!("sub/../{name}"),
+            dir.join(name).display().to_string(),
+        ] {
+            let reason = refusal(Terminal::builder().current_dir(&dir), &program);
+            assert!(
+                reason.starts_with(&format!("cannot execute {}", dir.display()))
+                    && reason.ends_with(&expected)
+                    && (name == "sub/plain" || !reason.contains("not executable")),
+                "{program}: {reason}"
+            );
+        }
+    }
+    mode("sub/locked", 0o755)?;
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

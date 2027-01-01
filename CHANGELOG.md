@@ -99,6 +99,15 @@ reads that marker.
   there asks for memory now, on any system. (#1003)
 - On musl, a script without a `#!` line runs. `/bin/sh` reads it, as on every
   other system, where `spawn` gave `Exec format error`. (#1003)
+- A file that is no program for this machine is an error of `spawn`. An empty
+  file, as an interrupted build leaves it, "started" and exited with code 0,
+  so a test that asked no more passed. A program built for another processor
+  "started" and ended in a syntax error of the shell. Both now say `Exec
+  format error` and why. A script without a `#!` line still runs. (#1002)
+- `spawn` no longer says "it does not exist" of a program that is there. With
+  `./x` or an absolute path it did so when a directory on the way may not be
+  entered, and when the path is a link to itself. The error now has the
+  system's own reason, as with `sub/x` since 0.11.8. (#1002)
 - In a test process that ignores `SIGCHLD`, a program that cannot be executed
   is an error of `spawn` on Linux with glibc 2.34 or newer. It looked like a
   program that had started and died. (#1003)
