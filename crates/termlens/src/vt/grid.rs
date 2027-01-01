@@ -1,12 +1,9 @@
-use crate::term::BufWrite as _;
-use alloc::{string::String, vec::Vec};
-
 #[derive(Clone, Debug)]
 pub struct Grid {
     size: Size,
     pos: Pos,
     saved_pos: Pos,
-    rows: Vec<crate::row::Row>,
+    rows: Vec<super::row::Row>,
     scroll_top: u16,
     scroll_bottom: u16,
     origin_mode: bool,
@@ -16,7 +13,7 @@ pub struct Grid {
 
 #[derive(Clone, Debug)]
 struct ScrollbackState {
-    rows: alloc::collections::VecDeque<crate::row::Row>,
+    rows: std::collections::VecDeque<super::row::Row>,
     capacity: usize,
     offset: usize,
     /// The number of rows of scrollback there *would* be if the scrollback
@@ -35,7 +32,7 @@ impl Grid {
         let scrollback = match scrollback {
             Scrollback::Disabled => None,
             Scrollback::Enabled { capacity } => Some(ScrollbackState {
-                rows: alloc::collections::VecDeque::new(),
+                rows: std::collections::VecDeque::new(),
                 capacity,
                 offset: 0,
                 unbounded_len: 0,
@@ -57,7 +54,7 @@ impl Grid {
     pub fn allocate_rows(&mut self) {
         if self.rows.is_empty() {
             self.rows.resize_with(usize::from(self.size.rows()), || {
-                crate::row::Row::new(self.size.cols())
+                super::row::Row::new(self.size.cols())
             });
         }
     }
@@ -80,7 +77,7 @@ impl Grid {
 
     pub fn set_size<F>(&mut self, size: Size, on_row: F)
     where
-        F: FnMut(&crate::row::Row),
+        F: FnMut(&super::row::Row),
     {
         if size == self.size {
             return;
@@ -94,7 +91,7 @@ impl Grid {
             scrollback.offset = 0;
         }
 
-        let new_row = || crate::row::Row::new(size.cols());
+        let new_row = || super::row::Row::new(size.cols());
         let diff = self.size.rows().abs_diff(size.rows());
         // `rows` might be empty if this is the alternate screen and the rows
         // haven't been allocated (Self::allocate_rows) yet.
@@ -138,7 +135,7 @@ impl Grid {
             row.wrap(false);
         }
         for row in &mut self.rows {
-            row.resize(size.cols(), crate::Cell::new());
+            row.resize(size.cols(), super::Cell::new());
         }
 
         // Maintain the cursor position relative to the bottom-left corner of
@@ -193,7 +190,7 @@ impl Grid {
         self.origin_mode = self.saved_origin_mode;
     }
 
-    pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
+    pub fn visible_rows(&self) -> impl Iterator<Item = &super::row::Row> {
         self.scrollback
             .as_ref()
             .map(|s| s.rows.iter().skip(s.rows.len() - s.offset))
@@ -203,41 +200,41 @@ impl Grid {
             .take(self.rows.len())
     }
 
-    pub fn drawing_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
+    pub fn drawing_rows(&self) -> impl Iterator<Item = &super::row::Row> {
         self.rows.iter()
     }
 
-    pub fn drawing_rows_mut(&mut self) -> impl Iterator<Item = &mut crate::row::Row> {
+    pub fn drawing_rows_mut(&mut self) -> impl Iterator<Item = &mut super::row::Row> {
         self.rows.iter_mut()
     }
 
-    pub fn visible_row(&self, row: u16) -> Option<&crate::row::Row> {
+    pub fn visible_row(&self, row: u16) -> Option<&super::row::Row> {
         self.visible_rows().nth(usize::from(row))
     }
 
-    pub fn drawing_row(&self, row: u16) -> Option<&crate::row::Row> {
+    pub fn drawing_row(&self, row: u16) -> Option<&super::row::Row> {
         self.drawing_rows().nth(usize::from(row))
     }
 
-    pub fn drawing_row_mut(&mut self, row: u16) -> Option<&mut crate::row::Row> {
+    pub fn drawing_row_mut(&mut self, row: u16) -> Option<&mut super::row::Row> {
         self.drawing_rows_mut().nth(usize::from(row))
     }
 
-    pub fn current_row_mut(&mut self) -> &mut crate::row::Row {
+    pub fn current_row_mut(&mut self) -> &mut super::row::Row {
         self.drawing_row_mut(self.pos.row)
             // we assume self.pos.row is always valid
             .unwrap()
     }
 
-    pub fn visible_cell(&self, pos: Pos) -> Option<&crate::Cell> {
+    pub fn visible_cell(&self, pos: Pos) -> Option<&super::Cell> {
         self.visible_row(pos.row).and_then(|r| r.get(pos.col))
     }
 
-    pub fn drawing_cell(&self, pos: Pos) -> Option<&crate::Cell> {
+    pub fn drawing_cell(&self, pos: Pos) -> Option<&super::Cell> {
         self.drawing_row(pos.row).and_then(|r| r.get(pos.col))
     }
 
-    pub fn drawing_cell_mut(&mut self, pos: Pos) -> Option<&mut crate::Cell> {
+    pub fn drawing_cell_mut(&mut self, pos: Pos) -> Option<&mut super::Cell> {
         self.drawing_row_mut(pos.row)
             .and_then(|r| r.get_mut(pos.col))
     }
@@ -250,10 +247,6 @@ impl Grid {
         self.scrollback.as_ref().map_or(0, |s| s.rows.len())
     }
 
-    pub fn scrollback(&self) -> usize {
-        self.scrollback.as_ref().map_or(0, |s| s.offset)
-    }
-
     /// Ensures every visible row of scrollback is at least the width of the
     /// screen.
     fn grow_visible_scrollback(scrollback: &mut ScrollbackState, size: Size) {
@@ -264,7 +257,7 @@ impl Grid {
             .skip(scrollback_len - scrollback.offset)
             .take(size.rows().into())
             .for_each(|row| {
-                row.grow(size.cols(), crate::cell::Cell::new());
+                row.grow(size.cols(), super::cell::Cell::new());
             });
     }
 
@@ -291,245 +284,13 @@ impl Grid {
         }
     }
 
-    pub fn write_contents_formatted(&self, contents: &mut String) -> crate::attrs::Attrs {
-        crate::term::ClearAttrs.write_buf(contents);
-        crate::term::ClearScreen.write_buf(contents);
-
-        let mut prev_attrs = crate::attrs::Attrs::default();
-        let mut prev_pos = Pos::default();
-        let mut wrapping = false;
-
-        for (i, row) in self.visible_rows().enumerate() {
-            // we limit the number of cols to a u16 (see Size), so
-            // visible_rows() can never return more rows than will fit
-            let i = i.try_into().unwrap();
-            let (new_pos, new_attrs) = row.write_contents_formatted(
-                contents,
-                0,
-                self.size.cols(),
-                i,
-                wrapping,
-                Some(prev_pos),
-                Some(prev_attrs),
-            );
-            prev_pos = new_pos;
-            prev_attrs = new_attrs;
-            wrapping = row.wrapped();
-        }
-
-        self.write_cursor_position_formatted(contents, Some(prev_pos), Some(prev_attrs));
-
-        prev_attrs
-    }
-
-    pub fn write_contents_formatted_basic(
-        &self,
-        writer: &mut impl alloc::fmt::Write,
-        range: crate::capture::BasicFormattedCaptureRange<'_>,
-    ) -> alloc::fmt::Result {
-        fn write<'a>(
-            rows: impl Iterator<Item = &'a crate::row::Row>,
-            writer: &mut impl alloc::fmt::Write,
-            state: &mut crate::capture::BasicFormattedCaptureState,
-        ) -> alloc::fmt::Result {
-            rows.map(crate::capture::RowContents)
-                .try_for_each(|row| row.write_formatted_basic(writer, state))
-        }
-        match range {
-            crate::capture::BasicFormattedCaptureRange::Full(state) => {
-                if let Some(scrollback) = &self.scrollback {
-                    write(scrollback.rows.iter(), writer, state)?;
-                }
-                write(self.rows.iter(), writer, state)
-            }
-            crate::capture::BasicFormattedCaptureRange::Visible => write(
-                self.visible_rows(),
-                writer,
-                &mut crate::capture::BasicFormattedCaptureState::new(),
-            ),
-        }
-    }
-
-    pub fn write_contents_diff(
-        &self,
-        contents: &mut String,
-        prev: &Self,
-        mut prev_attrs: crate::attrs::Attrs,
-    ) -> crate::attrs::Attrs {
-        let mut prev_pos = prev.pos;
-        let mut wrapping = false;
-        let mut prev_wrapping = false;
-        for (i, (row, prev_row)) in self.visible_rows().zip(prev.visible_rows()).enumerate() {
-            // we limit the number of cols to a u16 (see Size), so
-            // visible_rows() can never return more rows than will fit
-            let i = i.try_into().unwrap();
-            let (new_pos, new_attrs) = row.write_contents_diff(
-                contents,
-                prev_row,
-                0,
-                self.size.cols(),
-                i,
-                wrapping,
-                prev_wrapping,
-                prev_pos,
-                prev_attrs,
-            );
-            prev_pos = new_pos;
-            prev_attrs = new_attrs;
-            wrapping = row.wrapped();
-            prev_wrapping = prev_row.wrapped();
-        }
-
-        self.write_cursor_position_formatted(contents, Some(prev_pos), Some(prev_attrs));
-
-        prev_attrs
-    }
-
-    pub fn write_cursor_position_formatted(
-        &self,
-        contents: &mut String,
-        prev_pos: Option<Pos>,
-        prev_attrs: Option<crate::attrs::Attrs>,
-    ) {
-        let prev_attrs = prev_attrs.unwrap_or_default();
-        // writing a character to the last column of a row doesn't wrap the
-        // cursor immediately - it waits until the next character is actually
-        // drawn. it is only possible for the cursor to have this kind of
-        // position after drawing a character though, so if we end in this
-        // position, we need to redraw the character at the end of the row.
-        if prev_pos != Some(self.pos) && self.pos.col >= self.size.cols() {
-            let mut pos = Pos {
-                row: self.pos.row,
-                col: self.size.cols() - 1,
-            };
-            if self
-                .drawing_cell(pos)
-                // we assume self.pos.row is always valid, and self.size.cols
-                // - 1 is always a valid column
-                .unwrap()
-                .is_wide_continuation()
-            {
-                pos.col = self.size.cols() - 2;
-            }
-            let cell =
-                // we assume self.pos.row is always valid, and self.size.cols
-                // - 2 must be a valid column because self.size.cols - 1 is
-                // always valid and we just checked that the cell at
-                // self.size.cols - 1 is a wide continuation character, which
-                // means that the first half of the wide character must be
-                // before it
-                self.drawing_cell(pos).unwrap();
-            if cell.has_contents() {
-                if let Some(prev_pos) = prev_pos {
-                    crate::term::MoveFromTo::new(prev_pos, pos).write_buf(contents);
-                } else {
-                    crate::term::MoveTo::new(pos).write_buf(contents);
-                }
-                cell.attrs().write_escape_code_diff(contents, &prev_attrs);
-                contents.push_str(cell.contents());
-                prev_attrs.write_escape_code_diff(contents, cell.attrs());
-            } else {
-                // if the cell doesn't have contents, we can't have gotten
-                // here by drawing a character in the last column. this means
-                // that as far as i'm aware, we have to have reached here from
-                // a newline when we were already after the end of an earlier
-                // row. in the case where we are already after the end of an
-                // earlier row, we can just write a few newlines, otherwise we
-                // also need to do the same as above to get ourselves to after
-                // the end of a row.
-                let mut found = false;
-                for i in (0..self.pos.row).rev() {
-                    pos.row = i;
-                    pos.col = self.size.cols() - 1;
-                    if self
-                        .drawing_cell(pos)
-                        // i is always less than self.pos.row, which we assume
-                        // to be always valid, so it must also be valid.
-                        // self.size.cols - 1 is always a valid col.
-                        .unwrap()
-                        .is_wide_continuation()
-                    {
-                        pos.col = self.size.cols() - 2;
-                    }
-                    let cell = self
-                        .drawing_cell(pos)
-                        // i is always less than self.pos.row, which we assume
-                        // to be always valid, so it must also be valid.
-                        // self.size.cols - 2 is valid because self.size.cols
-                        // - 1 is always valid, and col gets set to
-                        // self.size.cols - 2 when the cell at self.size.cols
-                        // - 1 is a wide continuation character, meaning that
-                        // the first half of the wide character must be before
-                        // it
-                        .unwrap();
-                    if cell.has_contents() {
-                        if let Some(prev_pos) = prev_pos {
-                            if prev_pos.row != i || prev_pos.col < self.size.cols() {
-                                crate::term::MoveFromTo::new(prev_pos, pos).write_buf(contents);
-                                cell.attrs().write_escape_code_diff(contents, &prev_attrs);
-                                contents.push_str(cell.contents());
-                                prev_attrs.write_escape_code_diff(contents, cell.attrs());
-                            }
-                        } else {
-                            crate::term::MoveTo::new(pos).write_buf(contents);
-                            cell.attrs().write_escape_code_diff(contents, &prev_attrs);
-                            contents.push_str(cell.contents());
-                            prev_attrs.write_escape_code_diff(contents, cell.attrs());
-                        }
-                        contents.push_str(&"\n".repeat(usize::from(self.pos.row - i)));
-                        found = true;
-                        break;
-                    }
-                }
-
-                // this can happen if you get the cursor off the end of a row,
-                // and then do something to clear the end of the current row
-                // without moving the cursor (IL, DL, ED, EL, etc). we know
-                // there can't be something in the last column because we
-                // would have caught that above, so it should be safe to
-                // overwrite it.
-                if !found {
-                    pos = Pos {
-                        row: self.pos.row,
-                        col: self.size.cols() - 1,
-                    };
-                    if let Some(prev_pos) = prev_pos {
-                        crate::term::MoveFromTo::new(prev_pos, pos).write_buf(contents);
-                    } else {
-                        crate::term::MoveTo::new(pos).write_buf(contents);
-                    }
-                    contents.push(' ');
-                    // we know that the cell has no contents, but it still may
-                    // have drawing attributes (background color, etc)
-                    let end_cell = self
-                        .drawing_cell(pos)
-                        // we assume self.pos.row is always valid, and
-                        // self.size.cols - 1 is always a valid column
-                        .unwrap();
-                    end_cell
-                        .attrs()
-                        .write_escape_code_diff(contents, &prev_attrs);
-                    crate::term::SaveCursor.write_buf(contents);
-                    crate::term::Backspace.write_buf(contents);
-                    crate::term::EraseChar::new(1).write_buf(contents);
-                    crate::term::RestoreCursor.write_buf(contents);
-                    prev_attrs.write_escape_code_diff(contents, end_cell.attrs());
-                }
-            }
-        } else if let Some(prev_pos) = prev_pos {
-            crate::term::MoveFromTo::new(prev_pos, self.pos).write_buf(contents);
-        } else {
-            crate::term::MoveTo::new(self.pos).write_buf(contents);
-        }
-    }
-
-    pub fn erase_all(&mut self, attrs: crate::attrs::Attrs) {
+    pub fn erase_all(&mut self, attrs: super::attrs::Attrs) {
         for row in self.drawing_rows_mut() {
             row.clear(attrs);
         }
     }
 
-    pub fn erase_all_forward(&mut self, attrs: crate::attrs::Attrs) {
+    pub fn erase_all_forward(&mut self, attrs: super::attrs::Attrs) {
         let pos = self.pos;
         for row in self.drawing_rows_mut().skip(usize::from(pos.row) + 1) {
             row.clear(attrs);
@@ -538,7 +299,7 @@ impl Grid {
         self.erase_row_forward(attrs);
     }
 
-    pub fn erase_all_backward(&mut self, attrs: crate::attrs::Attrs) {
+    pub fn erase_all_backward(&mut self, attrs: super::attrs::Attrs) {
         let pos = self.pos;
         for row in self.drawing_rows_mut().take(usize::from(pos.row)) {
             row.clear(attrs);
@@ -549,7 +310,7 @@ impl Grid {
 
     pub fn erase_all_scrollback<F>(&mut self, mut on_row: F)
     where
-        F: FnMut(&crate::row::Row),
+        F: FnMut(&super::row::Row),
     {
         if let Some(scrollback) = &mut self.scrollback {
             for row in scrollback.rows.drain(..) {
@@ -560,11 +321,11 @@ impl Grid {
         }
     }
 
-    pub fn erase_row(&mut self, attrs: crate::attrs::Attrs) {
+    pub fn erase_row(&mut self, attrs: super::attrs::Attrs) {
         self.current_row_mut().clear(attrs);
     }
 
-    pub fn erase_row_forward(&mut self, attrs: crate::attrs::Attrs) {
+    pub fn erase_row_forward(&mut self, attrs: super::attrs::Attrs) {
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -573,7 +334,7 @@ impl Grid {
         }
     }
 
-    pub fn erase_row_backward(&mut self, attrs: crate::attrs::Attrs) {
+    pub fn erase_row_backward(&mut self, attrs: super::attrs::Attrs) {
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -595,7 +356,7 @@ impl Grid {
         row.remove(pos.col..pos.col.saturating_add(count).min(size.cols()));
     }
 
-    pub fn erase_cells(&mut self, count: u16, attrs: crate::attrs::Attrs) {
+    pub fn erase_cells(&mut self, count: u16, attrs: super::attrs::Attrs) {
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -637,7 +398,7 @@ impl Grid {
 
     pub fn scroll_up<F>(&mut self, count: u16, mut on_row: F)
     where
-        F: FnMut(&crate::row::Row),
+        F: FnMut(&super::row::Row),
     {
         // This can be true even when `self.scrollback` is `None`; it controls
         // whether we call the `on_row` callback.
@@ -649,7 +410,7 @@ impl Grid {
 
         // Number of to-be-removed rows.
         let num_removed = count.min(num_between);
-        let new_row = || crate::row::Row::new(self.size.cols());
+        let new_row = || super::row::Row::new(self.size.cols());
 
         if let Some(scrollback) = self.scrollback.as_mut().filter(|_| scrollback_enabled) {
             scrollback.unbounded_len = scrollback.unbounded_len.saturating_add(num_removed);
@@ -748,7 +509,7 @@ impl Grid {
 
     pub fn row_inc_scroll<F>(&mut self, count: u16, on_row: F) -> u16
     where
-        F: FnMut(&crate::row::Row),
+        F: FnMut(&super::row::Row),
     {
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
@@ -808,7 +569,7 @@ impl Grid {
 
     pub fn col_wrap<F>(&mut self, width: u16, wrap: bool, on_row: F)
     where
-        F: FnMut(&crate::row::Row),
+        F: FnMut(&super::row::Row),
     {
         if self.pos.col <= self.size.cols() - width {
             // we haven't reached the end of the row yet

@@ -54,6 +54,12 @@ What the project does continuously, enforced by required CI on every change:
 - **Dependency policy** (`cargo-deny` job): RUSTSEC advisories, yanked
   crates, license allowlist, and crates.io-only sources — on every PR, with
   weekly grouped Dependabot updates and Dependabot alerts enabled.
+- **The emulator is a copy, and termlens watches the original.** The library
+  carries the source of the crate `vt100` 0.18.1 in `crates/termlens/src/vt`,
+  so `cargo audit` in your project does not report an advisory about that
+  crate. termlens keeps the crate as a dependency of its tests for this
+  reason: an advisory turns the `cargo-deny` job red, and Dependabot proposes
+  each new version, which a test then compares with the copy.
 - **Workflow security** (`zizmor` job at `--persona=pedantic`): every
   GitHub Action is pinned to a full commit SHA, checkouts don't persist
   credentials, the workflow token is read-only by default with write scopes

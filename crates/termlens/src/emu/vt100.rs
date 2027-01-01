@@ -22,7 +22,7 @@ use crate::Graphics;
 pub(crate) struct Vt100Emulator {
     /// Built with the callback set that records what vt100 could not
     /// render, so a snapshot can say so (`emu/unhandled.rs`).
-    parser: ::vt100::Parser<Unhandled>,
+    parser: crate::vt::Parser<Unhandled>,
     tracker: SeqTracker,
     /// Carries blink, conceal and strikethrough, which vt100 drops. See
     /// `emu/shadow.rs` for why this is a second parser rather than
@@ -211,7 +211,7 @@ impl Vt100Emulator {
         styled_history: bool,
     ) -> Self {
         Self {
-            parser: ::vt100::Parser::new_with_callbacks(
+            parser: crate::vt::Parser::new_with_callbacks(
                 nz(rows),
                 nz(cols),
                 scrollback_len,
@@ -1031,7 +1031,7 @@ impl Vt100Emulator {
                 if prev > 0
                     && screen
                         .cell(row, prev)
-                        .is_some_and(::vt100::Cell::is_wide_continuation) =>
+                        .is_some_and(crate::vt::Cell::is_wide_continuation) =>
             {
                 Some(prev - 1)
             }
@@ -1108,7 +1108,7 @@ impl Vt100Emulator {
             || usize::from(col) + width > usize::from(cols)
             || !screen
                 .cell(row, col)
-                .is_some_and(::vt100::Cell::is_wide_continuation)
+                .is_some_and(crate::vt::Cell::is_wide_continuation)
         {
             return;
         }
@@ -1633,7 +1633,8 @@ impl Vt100Emulator {
     /// the colour pair, screen.c 1096 and 863), and vt100 does not (#818).
     fn colours_in_force(&self) -> bool {
         let screen = self.parser.screen();
-        screen.fgcolor() != ::vt100::Color::Default || screen.bgcolor() != ::vt100::Color::Default
+        screen.fgcolor() != crate::vt::Color::Default
+            || screen.bgcolor() != crate::vt::Color::Default
     }
 
     /// Whether a line feed now scrolls a row in that must be filled: the
@@ -1818,13 +1819,13 @@ fn widens(contents: &str) -> bool {
 
 /// The SGR that sets the primary parser's attributes to the colours `fg`
 /// and `bg` alone, from a reset, as vt100 reads them back.
-fn colours_sgr(fg: ::vt100::Color, bg: ::vt100::Color) -> String {
+fn colours_sgr(fg: crate::vt::Color, bg: crate::vt::Color) -> String {
     let mut sgr = String::from("\x1b[0");
     for (color, base) in [(fg, 38), (bg, 48)] {
         match color {
-            ::vt100::Color::Default => {}
-            ::vt100::Color::Idx(i) => sgr.push_str(&format!(";{base};5;{i}")),
-            ::vt100::Color::Rgb(r, g, b) => sgr.push_str(&format!(";{base};2;{r};{g};{b}")),
+            crate::vt::Color::Default => {}
+            crate::vt::Color::Idx(i) => sgr.push_str(&format!(";{base};5;{i}")),
+            crate::vt::Color::Rgb(r, g, b) => sgr.push_str(&format!(";{base};2;{r};{g};{b}")),
         }
     }
     sgr.push('m');
@@ -1834,12 +1835,12 @@ fn colours_sgr(fg: ::vt100::Color, bg: ::vt100::Color) -> String {
 /// The SGR that sets `cell`'s attributes on the primary parser, from a
 /// reset: vt100's own reading of each, so the cell drawn with it is the
 /// cell it was.
-fn primary_sgr(cell: &::vt100::Cell) -> String {
+fn primary_sgr(cell: &crate::vt::Cell) -> String {
     let mut sgr = String::from("\x1b[0");
-    let color = |sgr: &mut String, color: ::vt100::Color, base: u8| match color {
-        ::vt100::Color::Default => {}
-        ::vt100::Color::Idx(i) => sgr.push_str(&format!(";{base};5;{i}")),
-        ::vt100::Color::Rgb(r, g, b) => sgr.push_str(&format!(";{base};2;{r};{g};{b}")),
+    let color = |sgr: &mut String, color: crate::vt::Color, base: u8| match color {
+        crate::vt::Color::Default => {}
+        crate::vt::Color::Idx(i) => sgr.push_str(&format!(";{base};5;{i}")),
+        crate::vt::Color::Rgb(r, g, b) => sgr.push_str(&format!(";{base};2;{r};{g};{b}")),
     };
     color(&mut sgr, cell.fgcolor(), 38);
     color(&mut sgr, cell.bgcolor(), 48);
@@ -1871,13 +1872,13 @@ fn decom(on: bool) -> &'static [u8] {
 /// The last character of `row`, when the row's last column holds one: its
 /// column, the one before the last for a wide character's second half, and
 /// its cell. `None` for a blank last column.
-fn last_drawn(screen: &::vt100::Screen, row: u16) -> Option<(u16, &::vt100::Cell)> {
+fn last_drawn(screen: &crate::vt::Screen, row: u16) -> Option<(u16, &crate::vt::Cell)> {
     let (_, cols) = size(screen);
     let last = cols - 1;
     let col = if last > 0
         && screen
             .cell(row, last)
-            .is_some_and(::vt100::Cell::is_wide_continuation)
+            .is_some_and(crate::vt::Cell::is_wide_continuation)
     {
         last - 1
     } else {
@@ -1898,13 +1899,13 @@ fn last_drawn(screen: &::vt100::Screen, row: u16) -> Option<(u16, &::vt100::Cell
 /// `Row::insert` leaves it a blank in the character's own attributes. One
 /// whose first half is left of `at` is the character the cursor splits,
 /// which the insert repairs as its own (#822).
-fn pushed_past_margin(screen: &::vt100::Screen, row: u16, at: u16, n: u16) -> Option<u16> {
+fn pushed_past_margin(screen: &crate::vt::Screen, row: u16, at: u16, n: u16) -> Option<u16> {
     let (_, cols) = size(screen);
     let out = cols - n.min(cols.saturating_sub(at));
     (out > at
         && screen
             .cell(row, out)
-            .is_some_and(::vt100::Cell::is_wide_continuation))
+            .is_some_and(crate::vt::Cell::is_wide_continuation))
     .then(|| out - 1)
 }
 
@@ -1918,7 +1919,7 @@ fn pushed_past_margin(screen: &::vt100::Screen, row: u16, at: u16, n: u16) -> Op
 /// `Row::erase` blanks them in the attributes they had (#930). An erase of
 /// whole rows splits nothing.
 fn split_by_erase(
-    screen: &::vt100::Screen,
+    screen: &crate::vt::Screen,
     row: u16,
     col: u16,
     b: u8,
@@ -1935,7 +1936,7 @@ fn split_by_erase(
     let second_half = |col| {
         screen
             .cell(row, col)
-            .is_some_and(::vt100::Cell::is_wide_continuation)
+            .is_some_and(crate::vt::Cell::is_wide_continuation)
     };
     [
         first.checked_sub(1).filter(|_| second_half(first)),
@@ -2018,7 +2019,7 @@ impl Vt100Emulator {
                 let splits = at > 0
                     && screen
                         .cell(row, at)
-                        .is_some_and(::vt100::Cell::is_wide_continuation);
+                        .is_some_and(crate::vt::Cell::is_wide_continuation);
                 let pushed = pushed_past_margin(screen, row, at, n);
                 if splits || pending || pushed.is_some() {
                     self.feed(CSI_IGNORED);
@@ -2053,7 +2054,7 @@ impl Vt100Emulator {
                 let wide_continuation = |col| {
                     screen
                         .cell(row, col)
-                        .is_some_and(::vt100::Cell::is_wide_continuation)
+                        .is_some_and(crate::vt::Cell::is_wide_continuation)
                 };
                 let splits = at > 0 && wide_continuation(at);
                 // The column after the range, where the second half of a
@@ -3082,7 +3083,7 @@ const SOFT_RESET_REPLAY: &[u8] = b"\x1b[?1l\x1b[?25h\x1b[0m\x1b[r\x1b[?6l\x1b7";
 /// Build a [`Cell`] from the primary grid cell and its shadow counterpart,
 /// whose bold/italic/underline flags are this cell's
 /// blink/conceal/strikethrough (see `emu/shadow.rs`).
-fn convert_cell(cell: &::vt100::Cell, shadow: Option<&::vt100::Cell>) -> Cell {
+fn convert_cell(cell: &crate::vt::Cell, shadow: Option<&crate::vt::Cell>) -> Cell {
     let style = Style {
         fg: convert_color(cell.fgcolor()),
         bg: convert_color(cell.bgcolor()),
@@ -3091,9 +3092,9 @@ fn convert_cell(cell: &::vt100::Cell, shadow: Option<&::vt100::Cell>) -> Cell {
         italic: cell.italic(),
         underline: cell.underline(),
         reverse: cell.inverse(),
-        blink: shadow.is_some_and(::vt100::Cell::bold),
-        conceal: shadow.is_some_and(::vt100::Cell::italic),
-        strikethrough: shadow.is_some_and(::vt100::Cell::underline),
+        blink: shadow.is_some_and(crate::vt::Cell::bold),
+        conceal: shadow.is_some_and(crate::vt::Cell::italic),
+        strikethrough: shadow.is_some_and(crate::vt::Cell::underline),
     };
     Cell::new(
         restore_replacement(cell.contents()).into_owned(),
@@ -3152,11 +3153,11 @@ pub(super) fn restore_replacement(text: &str) -> Cow<'_, str> {
     }
 }
 
-fn convert_color(color: ::vt100::Color) -> Color {
+fn convert_color(color: crate::vt::Color) -> Color {
     match color {
-        ::vt100::Color::Default => Color::Default,
-        ::vt100::Color::Idx(i) => Color::Indexed(i),
-        ::vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+        crate::vt::Color::Default => Color::Default,
+        crate::vt::Color::Idx(i) => Color::Indexed(i),
+        crate::vt::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
     }
 }
 
@@ -3168,7 +3169,7 @@ pub(super) fn nz(n: u16) -> NonZeroU16 {
 }
 
 /// The screen's `(rows, cols)` as plain numbers.
-fn size(screen: &::vt100::Screen) -> (u16, u16) {
+fn size(screen: &crate::vt::Screen) -> (u16, u16) {
     let (rows, cols) = screen.size();
     (rows.get(), cols.get())
 }
@@ -3229,8 +3230,8 @@ fn resized_save(
 /// grid's on display, so the caller puts the main grid on display first
 /// (`set_size`, with [`SHOW_MAIN_GRID`]); with the alternate one still up,
 /// the main grid behind it is resized as vt100 resizes it.
-pub(super) fn resize_as_xterm<CB: ::vt100::Callbacks>(
-    parser: &mut ::vt100::Parser<CB>,
+pub(super) fn resize_as_xterm<CB: crate::vt::Callbacks>(
+    parser: &mut crate::vt::Parser<CB>,
     rows: u16,
     cols: u16,
 ) {
@@ -3248,6 +3249,21 @@ pub(super) fn resize_as_xterm<CB: ::vt100::Callbacks>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vt::upstream;
+
+    /// [`resize_as_xterm`] for the published crate, which the tests that name
+    /// raw vt100 compare with.
+    fn resize_raw_as_xterm(parser: &mut ::vt100::Parser, rows: u16, cols: u16) {
+        let old_rows = parser.screen().size().0.get();
+        if rows > old_rows && !parser.screen().alternate_screen() {
+            let held = u16::try_from(parser.screen().scrollback_len()).unwrap_or(u16::MAX);
+            if held < rows - old_rows {
+                parser.set_size(nz(old_rows + held), nz(cols));
+                parser.screen_mut().clear_scrollback();
+            }
+        }
+        parser.set_size(nz(rows), nz(cols));
+    }
 
     /// Feed a whole stream, looping across frame-boundary stops.
     fn feed_all(emu: &mut Vt100Emulator, bytes: &[u8]) {
@@ -5688,7 +5704,7 @@ mod tests {
         // screen's width now is the wrong one to read it at.
         fn reference(parser: &mut ::vt100::Parser) -> Vec<String> {
             let screen = parser.screen_mut();
-            let (rows, _) = size(screen);
+            let rows = screen.size().0.get();
             let len = screen.scrollback_len();
             let mut lines = Vec::new();
             let mut i = 0;
@@ -5749,7 +5765,7 @@ mod tests {
                     if alternate {
                         raw.process(SHOW_MAIN_GRID);
                     }
-                    resize_as_xterm(&mut raw, rows, cols);
+                    resize_raw_as_xterm(&mut raw, rows, cols);
                     if alternate {
                         raw.process(SHOW_ALTERNATE_GRID);
                     }
@@ -8146,8 +8162,8 @@ mod tests {
                 );
                 for col in 0..20 {
                     assert_eq!(
-                        ours.cell(row, col),
-                        raw.screen().cell(row, col),
+                        ours.cell(row, col).map(upstream::ours),
+                        raw.screen().cell(row, col).map(upstream::theirs),
                         "{stream:?}"
                     );
                 }

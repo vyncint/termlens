@@ -26,9 +26,8 @@
 //! carriers are blink, conceal and strikethrough, the cursor, whose
 //! position counts only while it is shown, and the size.
 
-use ::vt100::{Cell, Screen};
-
 use crate::screen::same_cursor;
+use crate::vt::{Cell, Screen};
 
 /// How many rows a change was found in are watched at every read.
 pub(super) const HOT_ROWS: usize = 4;

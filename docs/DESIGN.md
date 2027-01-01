@@ -11,7 +11,7 @@ flowchart TB
   test["test code"]
   l4["4 · assertions<br/>wait_until / wait_frame / wait_idle / wait_exit · Screen queries · insta snapshots"]
   l3["3 · Screen<br/>immutable Arc-backed grid snapshots · Cell · Style · cursor · title & modes — termlens's own types"]
-  l2["2 · emulator<br/>internal trait: bytes in · snapshots out · open sequence or update · modes · resize<br/>backend: vt100"]
+  l2["2 · emulator<br/>internal trait: bytes in · snapshots out · open sequence or update · modes · resize<br/>the source of vt100"]
   l1["1 · PTY<br/>portable-pty · reader thread · resize TIOCSWINSZ → SIGWINCH · lifecycle lock"]
   app["child app<br/>spawned in the PTY, unmodified"]
 
@@ -1562,8 +1562,11 @@ the grid cannot.
 
 ## 4. Emulator abstraction — why
 
-`vt100` is the first backend: small, pure, battle-tested by its own suite.
-But it is an implementation detail:
+The emulator is `vt100`, by Jesse Luehrs: small, pure, battle-tested by its
+own suite. Until 0.11 it was a dependency. Since 0.12 its source is part of
+termlens, as the private module `src/vt`, and **`vt100` in these documents
+means that copy** unless they say "the crate". It is an implementation
+detail:
 
 - Public types (`Screen`, `Cell`, `Style`, `Color`, `MouseMode`) are
   termlens's own. vt100 types never appear in the API, so swapping the
@@ -1622,6 +1625,33 @@ But it is an implementation detail:
   that extends into new columns with the default pattern while leaving
   existing stops alone.
 
+### Why the source is copied
+
+A patched copy was considered for the three attributes below, and rejected:
+3,950 lines of someone else's code carried permanently, in a crate whose value
+is being reviewable, to hold an 80-line patch. What changed is that a
+dependency began to cost users something:
+
+- **It kept termlens out of projects** (#987). The crate asks for
+  `unicode-width` 0.2.2. `ratatui` 0.29 allows 0.2.0 only, and a lock file
+  holds one 0.2.x, so `cargo add --dev termlens` failed in every project on
+  that version of `ratatui`. termlens could not change what the crate asks
+  for.
+
+What it costs: about 3,100 lines are termlens's to keep now, and a repair
+upstream no longer arrives by itself. Three things keep that small:
+
+- The folder's first commit is the crate's source, byte for byte, and
+  `src/vt/README.md` lists what was changed since and how to see it.
+- The crate stays a dev-dependency. Dependabot proposes each new version, and
+  a test (`src/vt/upstream.rs`) feeds both the same bytes and compares all
+  that they show, so a new version says by itself what it changed.
+- What termlens never called was left out, so there is nothing to keep that
+  nothing uses.
+
+The licence is upstream's, MIT. Its notice is in the folder and in the
+published crate, whose licence field names it.
+
 ### The attribute shadow
 
 vt100's `Attrs` (0.16 through 0.18) is `{ fgcolor, bgcolor, mode: u8 }` and its SGR
@@ -1633,10 +1663,9 @@ secret in clear**, because the two renderings are identical in the grid and
 `with_styles()` cannot break the tie either. It is the one place in this
 crate where a green test certifies the bug it was written to catch.
 
-Upstream is the right home for the fix — three spare bits are sitting in
-`mode: u8` — but 0.18.1 still drops all three, `Attrs` has no
-public setter reachable from `Callbacks::unhandled_csi`, and a published
-crate cannot carry a `[patch.crates.io]`. So the three attributes are
+The crate drops all three, `Attrs` has no public setter reachable from
+`Callbacks::unhandled_csi`, and a published crate cannot carry a
+`[patch.crates.io]`. So the three attributes are
 recovered from **a second `vt100::Parser` fed the same byte stream with
 only SGR sequences rewritten**, so that three attributes vt100 does keep
 act as carriers for the three it drops (`5`/`6`→`1`, `8`→`3`, `9`→`4`, with
@@ -1673,10 +1702,7 @@ while a colour is in force, which costs a stream of plain text nothing.
 Note what this deliberately is *not*: nothing here attributes styles to
 cells by hand. vt100 does the attribution, twice — so there is no second
 cursor, no duplicated wrap, scroll-region or alternate-screen logic, and
-nothing to diverge quietly. The alternative considered and rejected was
-vendoring a patched vt100: 3,950 lines of someone else's code carried
-permanently, in a crate whose value is being reviewable, to hold an
-80-line patch. The rewriter's one real trap is that the `5` in `38;5;196`
+nothing to diverge quietly. The rewriter's one real trap is that the `5` in `38;5;196`
 selects palette mode rather than blink, so extended-colour parameters are
 stepped over in the semicolon and colon forms and in the mixed one, where
 the form and its values are the next parameter (`38;5:196`), and a form

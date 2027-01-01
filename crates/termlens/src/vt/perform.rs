@@ -1,20 +1,15 @@
-use alloc::vec::Vec;
-
-const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
-const CLIPBOARD_SELECTOR: &[u8] = b"cpqs01234567";
-
-impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
+impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
     fn print(&mut self, c: char) {
-        if c == '\u{fffd}' || ('\u{80}'..'\u{a0}').contains(&c) {
-            self.callbacks.unhandled_char(&mut self.screen, c);
-        } else {
+        // Nothing is drawn for U+FFFD or a C1 control.
+        if c != '\u{fffd}' && !('\u{80}'..'\u{a0}').contains(&c) {
             self.text(c);
         }
     }
 
     fn execute(&mut self, b: u8) {
         match b {
-            7 => self.callbacks.audible_bell(&mut self.screen),
+            // the tracker counts the bells
+            7 => {}
             8 => self.bs(),
             9 => self.tab(),
             10 => self.lf(),
@@ -40,8 +35,8 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
             match b {
                 b'7' => self.decsc(),
                 b'8' => self.decrc(),
-                b'=' => self.deckpam(),
-                b'>' => self.deckpnm(),
+                // the keypad's modes, which nothing here reads
+                b'=' | b'>' => {}
                 b'M' => self.ri(),
                 b'c' => self.ris(),
                 b'g' => self.callbacks.visual_bell(&mut self.screen),
@@ -169,27 +164,11 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bel_terminated: bool) {
         match params {
-            [b"0", s] => {
-                self.callbacks.set_window_icon_name(&mut self.screen, s);
-                self.callbacks.set_window_title(&mut self.screen, s);
-            }
-            [b"1", s] => {
+            [b"0" | b"1", s] => {
                 self.callbacks.set_window_icon_name(&mut self.screen, s);
             }
-            [b"2", s] => {
-                self.callbacks.set_window_title(&mut self.screen, s);
-            }
-            [b"52", ty, data] => match (ty.iter().all(|c| CLIPBOARD_SELECTOR.contains(c)), *data) {
-                (true, b"?") => {
-                    self.callbacks.paste_from_clipboard(&mut self.screen, ty);
-                }
-                (true, data) if data.iter().all(|c| BASE64.contains(c)) => {
-                    self.callbacks.copy_to_clipboard(&mut self.screen, ty, data);
-                }
-                _ => {
-                    self.callbacks.unhandled_osc(&mut self.screen, params);
-                }
-            },
+            // the title is the tracker's
+            [b"2", _] => {}
             _ => {
                 self.callbacks.unhandled_osc(&mut self.screen, params);
             }
@@ -217,7 +196,7 @@ fn canonicalize_params_2(params: &vte::Params, default1: u16, default2: u16) -> 
     (first, second)
 }
 
-fn canonicalize_params_decstbm(params: &vte::Params, size: crate::grid::Size) -> (u16, u16) {
+fn canonicalize_params_decstbm(params: &vte::Params, size: super::grid::Size) -> (u16, u16) {
     let mut iter = params.iter();
     let top = iter.next().map_or(0, |x| *x.first().unwrap_or(&0));
     let top = if top == 0 { 1 } else { top };

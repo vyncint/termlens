@@ -85,6 +85,15 @@ reads that marker.
   `mask_rect` with a backwards range, and `mask_matching` and
   `mask_matches` with a fill that is not one column wide. `send` and
   `send_after` now document their panic. (#999)
+- `cargo add --dev termlens` works in a project with `ratatui` 0.29. It ended
+  in ``failed to select a version for `unicode-width` ``, because that version
+  of `ratatui` allows `unicode-width` 0.2.0 only and the crate `vt100`, which
+  termlens draws its screens with, asks for 0.2.2. termlens now carries the
+  source of `vt100` 0.18.1, by Jesse Luehrs and under MIT, as a private module,
+  and takes any `unicode-width` 0.2. The library's licence field therefore
+  reads `(MIT OR Apache-2.0) AND MIT`. If your `Cargo.toml` has the lines
+  `[profile.dev.package.vt100]`, take them out: Cargo warns that they match
+  nothing, and `[profile.dev.package.termlens]` alone is as fast. (#987)
 
 ## [0.11.16] - 2026-12-23
 

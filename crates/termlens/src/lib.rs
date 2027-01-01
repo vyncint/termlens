@@ -124,6 +124,9 @@ mod spawn;
 mod stillness;
 mod terminal;
 mod utf8;
+// `pub` as upstream wrote it, so that the two are easy to compare.
+#[allow(unreachable_pub)]
+mod vt;
 mod wait;
 mod width;
 

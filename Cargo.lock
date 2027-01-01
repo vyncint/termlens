@@ -1535,6 +1535,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-width",
  "vt100",
+ "vte",
 ]
 
 [[package]]

@@ -9,6 +9,10 @@ backend, not the design, was the limit: blink/conceal/strikethrough (the
 shadow), mouse modes collapsing into one value, and exotic grapheme
 clusters rendering however the backend renders them.
 
+Since 0.12 termlens carries the source of `vt100` instead of depending on the
+crate (#987). That decision is in [DESIGN.md](DESIGN.md) §4. The comparison
+stands as it was measured.
+
 ## The candidates
 
 | | `vt100` 0.18.1 | `alacritty_terminal` 0.26.0 | `wezterm-term` |
@@ -78,10 +82,6 @@ would survive any swap unchanged:
 
 ## What would reopen the question
 
-- **vt100 gains blink, conceal and strikethrough** (three spare bits in
-  `mode: u8`, an 80-line patch): `emu/shadow.rs` deletes and
-  `convert_cell` reads the flags. This is the outcome to watch for, and
-  the module header says so.
 - **A candidate appears that is published, tracks all three attributes,
   can be driven headless without an event loop, and reports the
   sequences it does not handle.** Then the comparison is worth re-running

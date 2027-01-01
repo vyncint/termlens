@@ -1,30 +1,11 @@
 /// A parser for terminal output which produces an in-memory representation of
 /// the terminal contents.
-pub struct Parser<CB: crate::Callbacks = ()> {
+pub struct Parser<CB: super::Callbacks = ()> {
     parser: vte::Parser,
-    screen: crate::screen::WrappedScreen<CB>,
+    screen: super::screen::WrappedScreen<CB>,
 }
 
 impl Parser {
-    /// The default number of rows used when creating a parser with
-    /// [`Parser::default`].
-    ///
-    /// The value of this constant is 24.
-    // `unwrap` is not `const` in this crate's MSRV.
-    pub const DEFAULT_ROWS: core::num::NonZeroU16 = match core::num::NonZeroU16::new(24) {
-        Some(n) => n,
-        None => unreachable!(),
-    };
-
-    /// The default number of columns used when creating a parser with
-    /// [`Parser::default`].
-    ///
-    /// The value of this constant is 80.
-    pub const DEFAULT_COLS: core::num::NonZeroU16 = match core::num::NonZeroU16::new(80) {
-        Some(n) => n,
-        None => unreachable!(),
-    };
-
     /// Creates a new terminal parser of the given size and with the given
     /// amount of scrollback.
     #[must_use]
@@ -37,10 +18,10 @@ impl Parser {
     }
 }
 
-impl<CB: crate::Callbacks> Parser<CB> {
+impl<CB: super::Callbacks> Parser<CB> {
     /// Creates a new terminal parser of the given size and with the given
     /// amount of scrollback. Terminal events will be reported via method
-    /// calls on the provided [`Callbacks`](crate::Callbacks) implementation.
+    /// calls on the provided [`Callbacks`](super::Callbacks) implementation.
     pub fn new_with_callbacks(
         rows: core::num::NonZeroU16,
         cols: core::num::NonZeroU16,
@@ -48,10 +29,10 @@ impl<CB: crate::Callbacks> Parser<CB> {
         callbacks: CB,
     ) -> Self {
         let screen =
-            crate::screen::Screen::new(crate::grid::Size { rows, cols }, scrollback_capacity);
+            super::screen::Screen::new(super::grid::Size { rows, cols }, scrollback_capacity);
         Self {
             parser: vte::Parser::new(),
-            screen: crate::screen::WrappedScreen { screen, callbacks },
+            screen: super::screen::WrappedScreen { screen, callbacks },
         }
     }
 
@@ -100,83 +81,34 @@ impl<CB: crate::Callbacks> Parser<CB> {
     /// closely match the behavior of a real terminal emulator that this parser
     /// might be mirroring.
     ///
-    /// [`on_scroll`]: crate::Callbacks::on_scroll
+    /// [`on_scroll`]: super::Callbacks::on_scroll
     pub fn set_size(&mut self, rows: core::num::NonZeroU16, cols: core::num::NonZeroU16) {
         self.screen.set_size_with_cb(rows, cols);
     }
 
-    /// Returns a reference to a [`Screen`](crate::Screen) object containing
+    /// Returns a reference to a [`Screen`](super::Screen) object containing
     /// the terminal state.
     #[must_use]
-    pub fn screen(&self) -> &crate::Screen {
+    pub fn screen(&self) -> &super::Screen {
         &self.screen.screen
     }
 
-    /// Returns a mutable reference to a [`Screen`](crate::Screen) object
+    /// Returns a mutable reference to a [`Screen`](super::Screen) object
     /// containing the terminal state.
     #[must_use]
-    pub fn screen_mut(&mut self) -> &mut crate::Screen {
+    pub fn screen_mut(&mut self) -> &mut super::Screen {
         &mut self.screen.screen
     }
 
-    /// Returns a reference to the [`Callbacks`](crate::Callbacks) state object
+    /// Returns a reference to the [`Callbacks`](super::Callbacks) state object
     /// passed into the constructor.
     pub fn callbacks(&self) -> &CB {
         &self.screen.callbacks
     }
 
-    /// Returns a mutable reference to the [`Callbacks`](crate::Callbacks)
+    /// Returns a mutable reference to the [`Callbacks`](super::Callbacks)
     /// state object passed into the constructor.
     pub fn callbacks_mut(&mut self) -> &mut CB {
         &mut self.screen.callbacks
-    }
-
-    /// Returns mutable references to both the [screen](Self::screen_mut) and
-    /// [callbacks](Self::callbacks_mut).
-    pub fn screen_and_callbacks_mut(&mut self) -> (&mut crate::Screen, &mut CB) {
-        (&mut self.screen.screen, &mut self.screen.callbacks)
-    }
-}
-
-impl Default for Parser {
-    /// Returns a parser with dimensions 80x24 and no scrollback.
-    fn default() -> Self {
-        Self::new(Self::DEFAULT_ROWS, Self::DEFAULT_COLS, 0)
-    }
-}
-
-#[cfg(feature = "std")]
-impl std::io::Write for Parser {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.process(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[cfg(feature = "embedded-io")]
-impl embedded_io::ErrorType for Parser {
-    type Error = core::convert::Infallible;
-}
-
-#[cfg(feature = "embedded-io")]
-impl embedded_io::Write for Parser {
-    fn write(&mut self, buf: &[u8]) -> core::result::Result<usize, Self::Error> {
-        self.process(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> core::result::Result<(), Self::Error> {
-        Ok(())
-    }
-}
-
-#[cfg(feature = "embedded-io")]
-impl embedded_io::WriteReady for Parser {
-    fn write_ready(&mut self) -> core::result::Result<bool, Self::Error> {
-        Ok(true)
     }
 }

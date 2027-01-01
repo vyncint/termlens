@@ -2746,13 +2746,11 @@ impl TerminalBuilder {
     /// either; a deliberately huge grid is a known trade-off rather than a
     /// surprise, and past 1000 per axis it stops being a trade-off — hence
     /// the limit. A suite need not run with `--release` to leave the debug
-    /// column behind, though: Cargo can optimize single dependencies, in
+    /// column behind, though: Cargo can optimize a single dependency, in
     /// the `Cargo.toml` of the workspace root —
     ///
     /// ```toml
     /// [profile.dev.package.termlens]
-    /// opt-level = 3
-    /// [profile.dev.package.vt100]
     /// opt-level = 3
     /// ```
     ///

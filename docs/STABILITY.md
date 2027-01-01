@@ -45,7 +45,7 @@ required check; the `windows` workflow re-runs the probe on demand. The
 [LIMITATIONS.md](LIMITATIONS.md) carries the user-facing list. A change to what
 ConPTY does is a change to this section, not a bug in termlens.
 
-## 2. Backend — `vt100` stays, and so does the shadow parser (#150)
+## 2. Backend — `vt100` stays, its source inside termlens (#150, #987)
 
 **The question.** Does the emulator behind the `Emulator` trait stay
 `vt100`, or move to `wezterm-term` or `alacritty_terminal` — which would
@@ -72,9 +72,17 @@ debug assertion on every snapshot. What the backend does not do, termlens
 does in front of it — character sets, tab stops, insert mode, the
 unsupported-sequence record — on the same staged stream, which is why the
 shadow keeps its shape. The trait remains the swap point, and BACKENDS.md
-names what would reopen the question: upstream vt100 gaining the three
-attributes (the shadow deletes), or a candidate that is published, tracks
-all three, and can be driven headless without an event loop.
+names what would reopen the question: a candidate that is published, tracks
+all three attributes, and can be driven headless without an event loop.
+
+**What changed in 0.12 (January 2027).** termlens carries the source of
+`vt100` 0.18.1 as a private module and no longer depends on the crate. The
+comparison still says `vt100`; what it did not weigh is what a dependency
+decides for the projects that use termlens. The crate asks for a
+`unicode-width` that `ratatui` 0.29 does not allow, so termlens could not be
+added beside it (#987). [DESIGN.md](DESIGN.md) §4 has the reasons and the
+cost, and [SECURITY.md](../SECURITY.md) says who watches the crate's releases.
+Nothing public changes with it, since no type of `vt100` was ever in the API.
 
 ## 3. Styled history — a knob, off by default (#146)
 
@@ -223,9 +231,10 @@ nothing else is delegated:
 - the `Serialize`/`Deserialize` impls follow **`serde`** 1.x. The JSON
   *shape* does not: it is termlens's, format-numbered above;
 - character display widths follow **`unicode-width`** in the version
-  resolved by the consumer's lockfile (for example, 1,029 characters
-  changed width between `unicode-width` 0.2.2 and 0.2.3, so a `cargo
-  update` can change a saved snapshot without a new termlens release).
+  resolved by the consumer's lockfile, which may be any 0.2 (for example,
+  1,029 characters changed width between `unicode-width` 0.2.2 and 0.2.3, so
+  a `cargo update` can change a saved snapshot without a new termlens
+  release).
 
 ### Not promised
 

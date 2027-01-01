@@ -218,7 +218,7 @@ impl ColorNormalizer {
 
 /// A parallel `vt100::Parser` carrying blink, conceal and strikethrough.
 pub(super) struct AttrShadow {
-    parser: ::vt100::Parser,
+    parser: crate::vt::Parser,
     state: State,
     /// Bytes held back while this might be a plain SGR. Always emitted in
     /// the end — rewritten if it is one, verbatim if it is not — so the
@@ -240,7 +240,7 @@ impl AttrShadow {
     /// shadow must get the same rows back or the two grids diverge.
     pub(super) fn new(rows: u16, cols: u16, scrollback: usize) -> Self {
         Self {
-            parser: ::vt100::Parser::new(
+            parser: crate::vt::Parser::new(
                 super::vt100::nz(rows),
                 super::vt100::nz(cols),
                 scrollback,
@@ -265,12 +265,12 @@ impl AttrShadow {
 
     /// The shadow cell at `(row, col)`, whose bold/italic/underline flags are
     /// the primary's blink/conceal/strikethrough.
-    pub(super) fn cell(&self, row: u16, col: u16) -> Option<&::vt100::Cell> {
+    pub(super) fn cell(&self, row: u16, col: u16) -> Option<&crate::vt::Cell> {
         self.parser.screen().cell(row, col)
     }
 
     /// The shadow's screen, for a copy of the picture (`emu/picture.rs`).
-    pub(super) fn screen(&self) -> &::vt100::Screen {
+    pub(super) fn screen(&self) -> &crate::vt::Screen {
         self.parser.screen()
     }
 
@@ -970,7 +970,7 @@ mod tests {
             &b"\x1b[1;2\x1b[31mA"[..],
         ] {
             let mut primary =
-                ::vt100::Parser::new(super::super::vt100::nz(4), super::super::vt100::nz(20), 0);
+                crate::vt::Parser::new(super::super::vt100::nz(4), super::super::vt100::nz(20), 0);
             let mut shadow = AttrShadow::new(4, 20, 0);
             primary.process(payload);
             shadow.feed(payload);
@@ -1299,7 +1299,7 @@ mod tests {
         seq.extend_from_slice(b";3;\x070mX");
         let italic = |bytes: &[u8]| {
             let mut parser =
-                ::vt100::Parser::new(super::super::vt100::nz(2), super::super::vt100::nz(10), 0);
+                crate::vt::Parser::new(super::super::vt100::nz(2), super::super::vt100::nz(10), 0);
             parser.process(bytes);
             parser.screen().cell(0, 0).unwrap().italic()
         };
@@ -1345,10 +1345,10 @@ mod tests {
         let mut shadow = AttrShadow::new(2, 10, 0);
         shadow.feed(b"\x1b[8");
         // Mid-sequence: nothing applied yet, exactly as the primary sees it.
-        assert!(!shadow.cell(0, 0).is_some_and(::vt100::Cell::italic));
+        assert!(!shadow.cell(0, 0).is_some_and(crate::vt::Cell::italic));
         shadow.feed(b"mX");
         assert!(
-            shadow.cell(0, 0).is_some_and(::vt100::Cell::italic),
+            shadow.cell(0, 0).is_some_and(crate::vt::Cell::italic),
             "the conceal carrier must survive a chunk boundary"
         );
     }
@@ -1391,7 +1391,7 @@ mod tests {
         let mut shadow = AttrShadow::new(2, 10, 0);
         shadow.feed(b"ab\x1b[8\r");
         shadow.feed(b"mX");
-        assert!(shadow.cell(0, 0).is_some_and(::vt100::Cell::italic));
+        assert!(shadow.cell(0, 0).is_some_and(crate::vt::Cell::italic));
         assert_eq!(shadow.contents(), "Xb");
     }
 }

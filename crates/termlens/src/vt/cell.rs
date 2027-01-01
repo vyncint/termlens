@@ -12,7 +12,7 @@ const LEN_BITS: u8 = 0b0001_1111;
 pub struct Cell {
     contents: [u8; CONTENT_BYTES],
     len: u8,
-    attrs: crate::attrs::Attrs,
+    attrs: super::attrs::Attrs,
 }
 const _: () = assert!(core::mem::size_of::<Cell>() == 32);
 
@@ -36,7 +36,7 @@ impl Cell {
         Self {
             contents: [0; CONTENT_BYTES],
             len: 0,
-            attrs: crate::attrs::Attrs::new(),
+            attrs: super::attrs::Attrs::new(),
         }
     }
 
@@ -44,7 +44,7 @@ impl Cell {
         usize::from(self.len & LEN_BITS)
     }
 
-    pub(crate) fn set(&mut self, c: char, a: crate::attrs::Attrs) {
+    pub(crate) fn set(&mut self, c: char, a: super::attrs::Attrs) {
         self.len = 0;
         self.append_char(0, c);
         // if we're setting a single character, we can just look at that one
@@ -67,7 +67,7 @@ impl Cell {
         self.append_char(self.len(), c);
     }
 
-    pub(crate) fn set_contents(&mut self, s: &str, a: crate::attrs::Attrs) {
+    pub(crate) fn set_contents(&mut self, s: &str, a: super::attrs::Attrs) {
         let mut chars = s.chars();
         let Some(c) = chars.next() else {
             return;
@@ -91,7 +91,7 @@ impl Cell {
         }
     }
 
-    pub(crate) fn clear(&mut self, attrs: crate::attrs::Attrs) {
+    pub(crate) fn clear(&mut self, attrs: super::attrs::Attrs) {
         self.len = 0;
         self.attrs = attrs;
     }
@@ -144,19 +144,19 @@ impl Cell {
         }
     }
 
-    pub(crate) fn attrs(&self) -> &crate::attrs::Attrs {
+    pub(crate) fn attrs(&self) -> &super::attrs::Attrs {
         &self.attrs
     }
 
     /// Returns the foreground color of the cell.
     #[must_use]
-    pub fn fgcolor(&self) -> crate::Color {
+    pub fn fgcolor(&self) -> super::Color {
         self.attrs.fgcolor
     }
 
     /// Returns the background color of the cell.
     #[must_use]
-    pub fn bgcolor(&self) -> crate::Color {
+    pub fn bgcolor(&self) -> super::Color {
         self.attrs.bgcolor
     }
 

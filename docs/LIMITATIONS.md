@@ -295,13 +295,11 @@ fresh random token for each run.
   behind the returned picture can be, the repaints that may not settle,
   and the 20 ms between whole-picture comparisons at 300x300 — are
   reader speed, not rules, and a project need not run its tests with
-  `--release` to lift them. Cargo can optimize single dependencies: in
+  `--release` to lift them. Cargo can optimize a single dependency: in
   the `Cargo.toml` of the workspace root,
 
   ```toml
   [profile.dev.package.termlens]
-  opt-level = 3
-  [profile.dev.package.vt100]
   opt-level = 3
   ```
 
@@ -641,8 +639,15 @@ fresh random token for each run.
   jobs before the drop (`kill %1`, or `exit` twice at a bash prompt), or
   start the shell without job control. On Linux, a first job started
   while the drop is hanging the program up is missed too (#835).
-- Exotic grapheme clusters render as the vt100 crate renders them; the
-  unicode-torture fixture pins the current behaviour.
+- Exotic grapheme clusters render as the emulator renders them, whose source
+  is that of the crate `vt100`; the unicode-torture fixture pins the current
+  behaviour.
+- **How wide a character is depends on the `unicode-width` in your lock
+  file**, and termlens takes any 0.2. `ratatui` 0.29 allows 0.2.0 only, where
+  1,487 characters have another width than in 0.2.3: the trigrams ☰ to ☷
+  (U+2630 to U+2637), for example, take one column there and two since 0.2.2.
+  The program and termlens then use the same version and agree. A saved
+  screen with such a character can change when the version does (#987).
 - **Needle matching is NFC, then substring, not grapheme matching.**
   `contains`, `find` and `mask_matching` fold both sides to NFC, as the
   `regex` methods fold the row and the pattern's literal runs (#847),

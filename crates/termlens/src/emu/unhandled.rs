@@ -35,7 +35,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use vt100::Callbacks;
+use crate::vt::Callbacks;
 
 /// Distinct shapes kept before the record only counts.
 pub(super) const MAX_UNSUPPORTED: usize = 32;
@@ -506,11 +506,11 @@ fn sgr_honoured(params: &[&[u16]]) -> bool {
 }
 
 impl Callbacks for Unhandled {
-    fn visual_bell(&mut self, _: &mut vt100::Screen) {
+    fn visual_bell(&mut self, _: &mut crate::vt::Screen) {
         self.visual_bells = self.visual_bells.saturating_add(1);
     }
 
-    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+    fn on_scroll(&mut self, alternate_screen: bool) {
         // The alternate screen keeps no history: every row it scrolls off
         // arrives here, and none of them is the main screen's.
         if !alternate_screen {
@@ -518,7 +518,7 @@ impl Callbacks for Unhandled {
         }
     }
 
-    fn set_window_icon_name(&mut self, _: &mut vt100::Screen, name: &[u8]) {
+    fn set_window_icon_name(&mut self, _: &mut crate::vt::Screen, name: &[u8]) {
         // `OSC 1 ; name` sets the icon name, which nothing models, and
         // vt100 hands its two-operand form here rather than to
         // `unhandled_osc`, so it was listed nowhere (#760). The icon half
@@ -530,13 +530,13 @@ impl Callbacks for Unhandled {
         }
     }
 
-    fn resize(&mut self, _: &mut vt100::Screen, (rows, cols): (u16, u16)) {
+    fn resize(&mut self, _: &mut crate::vt::Screen, (rows, cols): (u16, u16)) {
         // The grid's size is the test's to set, so the request is not
         // honoured — and that is exactly what makes it worth recording.
         self.record(format!("^[[8;{rows};{cols}t"));
     }
 
-    fn unhandled_control(&mut self, _: &mut vt100::Screen, b: u8) {
+    fn unhandled_control(&mut self, _: &mut crate::vt::Screen, b: u8) {
         // SO and SI are the locking shifts the tracker handles.
         if matches!(b, 0x0e | 0x0f) {
             return;
@@ -548,7 +548,13 @@ impl Callbacks for Unhandled {
         });
     }
 
-    fn unhandled_escape(&mut self, _: &mut vt100::Screen, i1: Option<u8>, i2: Option<u8>, b: u8) {
+    fn unhandled_escape(
+        &mut self,
+        _: &mut crate::vt::Screen,
+        i1: Option<u8>,
+        i2: Option<u8>,
+        b: u8,
+    ) {
         // Designations (`ESC ( 0` …), HTS, SS2/SS3: the tracker's. And ST
         // (`ESC \`), which is not a sequence of its own but the terminator
         // of the OSC, DCS or APC string that came before it — the string
@@ -576,7 +582,7 @@ impl Callbacks for Unhandled {
 
     fn unhandled_csi(
         &mut self,
-        _: &mut vt100::Screen,
+        _: &mut crate::vt::Screen,
         i1: Option<u8>,
         i2: Option<u8>,
         params: &[&[u16]],
@@ -687,7 +693,7 @@ impl Callbacks for Unhandled {
         self.record(csi_shape([i1, i2], &params_text(params, omitted), c));
     }
 
-    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+    fn unhandled_osc(&mut self, _: &mut crate::vt::Screen, params: &[&[u8]]) {
         // Links and the clipboard are the tracker's in every form. The
         // colour and palette codes are the tracker's only as questions —
         // the responder answers `10;?` and `11;?` and names `4;n;?` in a
@@ -747,8 +753,8 @@ impl Callbacks for Unhandled {
 mod tests {
     use super::*;
 
-    fn fed(bytes: &[u8]) -> vt100::Parser<Unhandled> {
-        let mut parser = vt100::Parser::new_with_callbacks(
+    fn fed(bytes: &[u8]) -> crate::vt::Parser<Unhandled> {
+        let mut parser = crate::vt::Parser::new_with_callbacks(
             super::super::vt100::nz(4),
             super::super::vt100::nz(20),
             0,
@@ -774,7 +780,7 @@ mod tests {
     /// screen keeps no history, and its rows are none of the main one's.
     #[test]
     fn the_rows_a_full_history_drops_are_counted_and_the_alternate_screens_are_not() {
-        let mut parser = vt100::Parser::new_with_callbacks(
+        let mut parser = crate::vt::Parser::new_with_callbacks(
             super::super::vt100::nz(2),
             super::super::vt100::nz(10),
             2,
@@ -909,7 +915,7 @@ mod tests {
     fn an_icon_name_is_listed_on_the_trackers_word() {
         /// One `OSC` ended by BEL, the word given before the BEL when
         /// `icon`, then what the emulator does after a feed.
-        fn osc(parser: &mut vt100::Parser<Unhandled>, body: &[u8], icon: bool) {
+        fn osc(parser: &mut crate::vt::Parser<Unhandled>, body: &[u8], icon: bool) {
             parser.process(&[b"\x1b]", body].concat());
             if icon {
                 parser.callbacks_mut().expect_icon_name();

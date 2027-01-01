@@ -1,5 +1,4 @@
-use crate::term::BufWrite as _;
-use alloc::string::String;
+use super::term::BufWrite as _;
 
 /// Represents a foreground or background color for cells.
 #[derive(Eq, PartialEq, Debug, Copy, Clone, Default)]
@@ -113,14 +112,14 @@ impl Attrs {
 
     pub fn write_escape_code_diff_fmt(
         &self,
-        writer: &mut impl alloc::fmt::Write,
+        writer: &mut impl std::fmt::Write,
         other: &Self,
-    ) -> alloc::fmt::Result {
+    ) -> std::fmt::Result {
         if self != other && self == &Self::default() {
-            return crate::term::ClearAttrs.write_fmt(writer);
+            return super::term::ClearAttrs.write_fmt(writer);
         }
 
-        let attrs = crate::term::Attrs::default();
+        let attrs = super::term::Attrs::default();
 
         let attrs = if self.fgcolor == other.fgcolor {
             attrs
@@ -136,9 +135,9 @@ impl Attrs {
             attrs
         } else {
             attrs.intensity(match self.intensity() {
-                0 => crate::term::Intensity::Normal,
-                TEXT_MODE_BOLD => crate::term::Intensity::Bold,
-                TEXT_MODE_DIM => crate::term::Intensity::Dim,
+                0 => super::term::Intensity::Normal,
+                TEXT_MODE_BOLD => super::term::Intensity::Bold,
+                TEXT_MODE_DIM => super::term::Intensity::Dim,
                 _ => unreachable!(),
             })
         };
