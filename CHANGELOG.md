@@ -39,6 +39,21 @@ not on `PATH`.
 [docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md)
 shows what to write instead.
 
+### Security
+
+- On Windows, the console of a terminal is no longer looked for in the current
+  folder. When a process opened its first terminal, a `conpty.dll` in that
+  folder was loaded, and its code ran. `termlens inspect` opens a terminal too.
+  So it was enough to run that command, with any program, in a folder that came
+  from somebody else and held such a file. The console is looked for in the
+  folder of the running program, in those of Windows and in those on `PATH`.
+  This concerns all versions before 0.12.0, on Windows only. (#1085)
+- On Windows, an argument for a batch file such as `npm.cmd` can no longer start
+  a command of its own. Windows' shell runs such a file, and it took an `&` in
+  an argument for the end of the command: what stood behind it ran as the next
+  one. This matters for a test that passes on text from somebody else. It
+  concerns all versions before 0.12.0, on Windows only. (#1088)
+
 ### Changed
 
 - **Breaking:** the quiet time of `wait_idle`, `wait_stable`, `snapshot_after`
