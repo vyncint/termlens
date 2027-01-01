@@ -128,6 +128,7 @@ mod tests {
         assert_eq!(columns("\u{1f44d}\u{1f3fd}"), 4);
         // The selector on a letter changes nothing.
         assert_eq!(columns("a\u{fe0f}"), 1);
+        assert_eq!(columns("ab\u{fe0f}"), 2);
         assert!(cell_is_wide("\u{26a0}\u{fe0f}"));
         assert!(!cell_is_wide("\u{26a0}"));
         assert!(cell_is_wide("\u{6f22}"));

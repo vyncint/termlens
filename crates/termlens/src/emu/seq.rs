@@ -5357,6 +5357,20 @@ mod tests {
         assert_eq!(drawn(b"\x1b)0\x0e\x1bc\x1b)0q"), "q");
     }
 
+    /// `ESC 8` brings back each of the four sets, and which one is in use.
+    #[test]
+    fn a_restore_brings_all_four_sets_back() {
+        for stream in [
+            "\x1b(0\x1b7\x1b(B\x1b8q",
+            "\x1b)0\x1b7\x1b)B\x1b8\x0eq",
+            "\x1b*0\x1b7\x1b*B\x1b8\x1bNq",
+            "\x1b+0\x1b7\x1b+B\x1b8\x1bOq",
+            "\x1b)0\x0e\x1b7\x0f\x1b8q",
+        ] {
+            assert_eq!(drawn(stream.as_bytes()), "\u{2500}", "{stream:?}");
+        }
+    }
+
     /// Only a byte in ground state is a character: the same bytes inside an
     /// OSC title, a CSI parameter or a DCS payload must pass untouched.
     #[test]
