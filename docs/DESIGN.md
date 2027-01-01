@@ -1186,7 +1186,8 @@ sends nothing after it loses no time.
 
 That is for a program in raw mode. Before a program has switched to it, the terminal
 collects whole lines, and Linux calls nothing unread. So a test waits for the first screen
-before it types.
+before it types. And it is for the program that reads from this terminal. If that is tmux
+or `script`, which hands the input on to another one, the two can still come together there.
 
 Alt with a key is one input, so no test needs two of them for it. And some programs
 themselves wait for more after an `Esc`: Neovim for 50 ms, vim for 100, those made with

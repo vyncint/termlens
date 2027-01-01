@@ -1250,10 +1250,13 @@ fn inspect_keeps_an_esc_and_the_next_key_apart() {
 #[test]
 fn inspect_leaves_an_esc_alone_for_longer_than_half_a_second() {
     let emit = emit();
-    let program = [&*emit, "--raw-mode", "Go? ", "--read", "2", "--wait"];
-    let keys = ["--press", "Esc", "--press", "x"];
+    // Nothing else here takes half a second: no quiet time is waited for, and the
+    // program ends by itself.
+    let program = [&*emit, "--raw-mode", "Go? ", "--read", "2"];
+    let first = ["--idle", "1", "--wait", "Go?"];
+    let keys = ["--press", "Esc", "--press", "x", "--wait", "Ex"];
     let begun = std::time::Instant::now();
-    let (code, out, err) = inspected(&[&keys[..], &program].concat());
+    let (code, out, err) = inspected(&[&first[..], &keys, &program].concat());
     let took = begun.elapsed();
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(out.contains("Go? Ex"), "{out}{err}");

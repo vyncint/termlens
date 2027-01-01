@@ -537,9 +537,9 @@ shows what to write instead.
   same. And with Microsoft's newer console on Windows, which asks one after a
   resize, the Esc was lost. What follows now waits until the program has read
   the Esc. On Linux, which says when that is, the two calls together take less
-  than 0.1 ms. Elsewhere they take 50 ms. Some programs themselves wait for more
-  after an Esc, such as vim and those made with Node.js. For those there is
-  `send_after`, as before. (#978)
+  than 0.1 ms, and 150 ms if the program does not read it. Elsewhere they take 50
+  ms. Some programs themselves wait for more after an Esc, such as vim and those
+  made with Node.js. For those there is `send_after`, as before. (#978)
 - The documentation said that with Windows' own console no test learns that a
   program has the mouse on, and that the focus does not reach one. Since Windows
   Server 2025 both work. `docs/LIMITATIONS.md` says now what each method gives
