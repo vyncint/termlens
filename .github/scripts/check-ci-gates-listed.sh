@@ -24,6 +24,8 @@ plumbing=(
   "Read MSRV from Cargo.toml"
   "Assert the MSRV toolchain is the one in use"
   "Read the breaking label as it is now"
+  "Note when the tests begin"
+  "The tests have left the home folder alone"
   "Audit .github at pedantic level"
   "Install xterm"
   "Fetch the tag of this version"
