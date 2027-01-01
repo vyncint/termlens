@@ -409,9 +409,8 @@ fn leaving_the_alternate_screen_after_a_taller_resize_keeps_the_row_that_scrolle
 
 /// Wider and shorter, then back, over a soft-wrapped line: the rows the
 /// first resize pushed into history were widened when they were copied,
-/// which cleared the wrap — in the primary grid only, so the second resize
-/// pulled different rows back into it and into the attribute shadow, and a
-/// debug build panicked on the next snapshot (#620).
+/// which cleared the wrap, and the second resize pulled them back without it
+/// (#620).
 #[test]
 #[cfg_attr(
     windows,

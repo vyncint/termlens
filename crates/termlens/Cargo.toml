@@ -15,7 +15,9 @@ exclude = ["tests/"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# termlens itself is under either licence, as the workspace says. The source of
+# the crate `vt100` in `src/vt` is under MIT alone, and its notice is there.
+license = "(MIT OR Apache-2.0) AND MIT"
 repository.workspace = true
 authors.workspace = true
 
@@ -50,12 +52,12 @@ serde = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 portable-pty.workspace = true
-vt100.workspace = true
+vte.workspace = true
 thiserror.workspace = true
 unicode-normalization.workspace = true
 # Insert mode reserves room for a printable run with `ICH`, sized in columns;
-# a wide character counts twice, and this is what says so (#261). Already in
-# the tree through vt100.
+# a wide character counts twice, and this is what says so (#261). The grid
+# (`src/vt`) lays characters out with it too.
 unicode-width.workspace = true
 insta = { workspace = true, optional = true }
 miniz_oxide = { workspace = true, optional = true }
@@ -71,6 +73,7 @@ filedescriptor.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+vt100.workspace = true
 insta.workspace = true
 anyhow.workspace = true
 # `tests/record.rs` reads an asciicast event back as JSON whatever features

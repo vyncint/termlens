@@ -1,0 +1,16 @@
+[package]
+name = "speed"
+description = "measures what a test waits for in termlens: a step, a look at the screen, output taken in"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+termlens = { path = "../../crates/termlens" }
+
+[lints]
+workspace = true

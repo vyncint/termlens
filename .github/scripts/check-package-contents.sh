@@ -15,6 +15,8 @@
 # tarball is such a copy, and the texts sat only at the repository root, which
 # no package includes. Each crate directory links `LICENSE-MIT` and
 # `LICENSE-APACHE` to the root's; `cargo package` stores the files themselves.
+# The library also carries the source of the crate `vt100`, by another author
+# and under MIT, whose notice has to travel with it (#987).
 #
 # `cargo package --list` reads the manifest and the tree only, so it works on
 # a release commit whose library version is not on crates.io yet.
@@ -26,6 +28,10 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 fail=0
 for crate in termlens termlens-cli; do
+  licences="LICENSE-MIT LICENSE-APACHE"
+  if [ "$crate" = termlens ]; then
+    licences="$licences src/vt/LICENSE"
+  fi
   listed="$(cargo package --list --allow-dirty -p "$crate")"
   shipped="$(printf '%s\n' "$listed" | grep '^tests/' || true)"
   if [ -n "$shipped" ]; then
@@ -36,9 +42,9 @@ for crate in termlens termlens-cli; do
     count="$(printf '%s\n' "$listed" | wc -l | tr -d ' ')"
     echo "package contents: $crate ships no tests/ ($count files)"
   fi
-  for licence in LICENSE-MIT LICENSE-APACHE; do
+  for licence in $licences; do
     if ! grep -Fxq "$licence" <<<"$listed"; then
-      echo "::error::package contents: $crate does not ship $licence; link it in crates/$crate/ to the root's" >&2
+      echo "::error::package contents: $crate does not ship $licence, which its licence asks for" >&2
       fail=1
     fi
   done

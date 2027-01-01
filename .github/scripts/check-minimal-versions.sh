@@ -15,9 +15,8 @@
 # red. Dev-dependencies are left out, since no consumer builds them.
 #
 # All of them are pinned at once, so a requirement below what another
-# dependency asks for (vt100 wants unicode-width 0.2.2) does not resolve.
-# Raise it to that: no consumer can have a lower one, and until it is raised
-# nothing here is tested.
+# dependency asks for does not resolve. Raise it to that: no consumer can have
+# a lower one, and until it is raised nothing here is tested.
 #
 # Usage: check-minimal-versions.sh [workspace root]
 set -euo pipefail

@@ -603,8 +603,8 @@ pub(crate) enum SeqEvent {
     /// vt100 has no arm for either; xterm's `CASE_IND` is `xtermIndex`,
     /// which is what a line feed does, scrolling at the bottom margin, and
     /// `CASE_NEL` is that and a carriage return (charproc.c 5430 and 5449).
-    /// The emulator takes the escape from vt100 and feeds both parsers the
-    /// line feed, as it draws `REP`'s characters (#816).
+    /// The emulator takes the escape from vt100 and feeds it the line feed,
+    /// as it draws `REP`'s characters (#816).
     Index { next_line: bool },
     /// `SU` or `SD` (`CSI S`, `CSI T`) completed, in a form vt100 carries
     /// out. vt100 fills the rows each brings in with default cells; xterm
@@ -627,7 +627,7 @@ pub(crate) enum SeqEvent {
     /// A character above U+00FF arrived inside an escape and ended it,
     /// with no effect and nothing drawn (#931) — see [`PassingChar`]. vte
     /// ignores such a character there and goes on with the escape, so the
-    /// emulator ends the escape in both parsers.
+    /// emulator ends the escape for it.
     GivenUp,
     /// `DECSC` (`ESC 7`) completed. vt100 saves the rendition in one slot
     /// for both screens, where xterm keeps a cursor save per screen
@@ -2018,16 +2018,15 @@ impl SeqTracker {
     }
 
     /// Whether `b` is the body of an OSC string past [`OSC_CAPTURE_MAX`],
-    /// which this tracker drops and the parsers must not be given either.
+    /// which this tracker drops and the parser must not be given either.
     ///
-    /// vte keeps an OSC string whole until its terminator, in each of the
-    /// emulator's two parsers, so a child that never terminated one grew
-    /// the test process by twice the body (#694). Withholding the bytes this
-    /// tracker drops leaves the parsers the same capped string the title is
-    /// read from, while the terminators — BEL, the ESC of an ST, CAN and
-    /// SUB — still reach them, so the string ends in all three at the same
-    /// byte. A C0 control in the body is withheld too, which changes nothing:
-    /// vte ignores it there.
+    /// vte keeps an OSC string whole until its terminator, so a child that
+    /// never terminated one grew the test process with the body (#694).
+    /// Withholding the bytes this tracker drops leaves the parser the same
+    /// capped string the title is read from, while the terminators — BEL,
+    /// the ESC of an ST, CAN and SUB — still reach it, so the string ends in
+    /// both at the same byte. A C0 control in the body is withheld too, which
+    /// changes nothing: vte ignores it there.
     ///
     /// And whether `b` is a 0x9C byte inside a DCS-class string, which
     /// vte reads as ST in a DCS's data, as a raw byte: “ (`e2 80 9c`), М
