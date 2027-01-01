@@ -448,7 +448,8 @@ impl Watched {
     /// Wait until `text` has come `times` times.
     fn until(&self, text: &str, times: usize) -> io::Result<()> {
         let asked = Instant::now();
-        while asked.elapsed() < CASE_DEADLINE {
+        // On a busy Windows Server 2022 one write takes half a second.
+        while asked.elapsed() < CASE_DEADLINE * 9 {
             let all: Vec<u8> = self.so_far().into_iter().flat_map(|read| read.1).collect();
             if count(&all, text.as_bytes()) >= times {
                 return Ok(());
@@ -684,7 +685,7 @@ struct Exits {
 impl Exits {
     /// `runs` programs, four at a time, as tests run side by side.
     fn of(runs: usize) -> io::Result<Self> {
-        let mut program = drawing('a', "end-a", true);
+        let mut program = drawing('a', "end-a", false);
         program.push("last words".to_owned());
         let each = || -> io::Result<Self> {
             let mut exits = Self::default();
@@ -732,8 +733,8 @@ impl Exits {
 
 /// Prints how long the gaps between the reads of one drawing are, and how
 /// long after the exit of a program the last of its output comes: on a quiet
-/// machine, and on one whose processors are all busy twice over. The pauses
-/// termlens allows for (`console.rs`) rest on these figures.
+/// machine, and on one whose processors are all busy, once and twice over.
+/// The times termlens allows for (`console.rs`) rest on these figures.
 #[test]
 #[ignore = "diagnostic: measures how the console hands output on; run with --ignored --nocapture"]
 fn how_long_the_console_takes() -> io::Result<()> {
@@ -744,7 +745,7 @@ fn how_long_the_console_takes() -> io::Result<()> {
         std::env::consts::OS
     );
     common::fixture_bin("emit");
-    for busy in [0, processors * 2] {
+    for busy in [0, processors, processors * 2] {
         println!();
         println!("with {busy} busy threads");
         let _busy = Busy::with(busy);
