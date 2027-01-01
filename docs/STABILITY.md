@@ -31,7 +31,7 @@ sequences through each and counts those that arrive as they were written:
 
 | Console | Windows Server 2022 | Windows Server 2025 | Windows 11 on ARM |
 | --- | :-: | :-: | :-: |
-| the one that ships with Windows | 7 | 5 | not measured |
+| the one that ships with Windows | 7 | 5 | 5 |
 | Microsoft's newer one, 1.25.261218001 | 21 | 21 | 21 |
 
 Windows' own draws the output on a screen of its own and sends its drawing.
@@ -42,6 +42,14 @@ link ids of its own) and reorders one: a DEC 2026 bracket closes *before* the
 content it wrapped. On Server 2022 it lets the OSC 11 query and the focus
 mode sets pass, which makes the two more. The newer one sends the output as
 it was written.
+
+The program that sends the twenty-one reads no input. A program that does has
+its mouse modes passed on, and was measured by itself (`what_becomes_of_the_mouse`):
+
+| Does a test learn that the program has the mouse, and do clicks arrive? | own, Server 2022 | own, Server 2025 and Windows 11 | the newer one |
+| --- | :-: | :-: | :-: |
+| a program with crossterm, which asks with a console call | no | yes | yes |
+| one that writes the modes and reads escape sequences | yes | yes | yes |
 
 Both say something for themselves first and do not start the child until
 their questions are answered. And on both a child's exit is not EOF on the
@@ -54,12 +62,13 @@ are in [DESIGN.md](DESIGN.md) §1.
 - **With Windows' own**, for what survives its drawing: the grid (text,
   cells, styles, cursor, wide characters, box drawing, title, links by URL,
   clipboard, bracketed paste, cursor shape, bell, the alternate screen),
-  resize, typed input, `wait_until`, `wait_stable`, `snapshot_after`,
-  `wait_exit` and `bin!`. Not for `wait_frame`, `frame_timings`, `record`,
-  graphics, the responder's outbound claims (`Graphics`, `background_rgb`,
-  `foreground_rgb`, `cell_size`), `mouse_mode(s)`, `focus_events` and link
-  ids. CI holds this on Server 2025. The console of Server 2022 does not tell
-  the alternate screen either.
+  resize, typed input, the mouse, `wait_until`, `wait_stable`,
+  `snapshot_after`, `wait_exit` and `bin!`. Not for `wait_frame`,
+  `frame_timings`, `record`, graphics, the responder's outbound claims
+  (`Graphics`, `background_rgb`, `foreground_rgb`, `cell_size`),
+  `focus_events` and link ids. CI holds this on Server 2025. The console of
+  Server 2022 tells neither the alternate screen nor the mouse of a program
+  with crossterm.
 - **With the newer one**, for all of that. termlens knows it by its first
   words and not by its files, so a later Windows that comes with it is
   supported in the same way (#978).

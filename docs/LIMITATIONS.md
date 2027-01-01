@@ -575,9 +575,6 @@ get it. This is decision 1 of [STABILITY.md](STABILITY.md), and
   - What `answer_queries` was told to answer: `Graphics`, `background_rgb`,
     `foreground_rgb` and `cell_size`. The console answers DA1, OSC 10/11,
     XTGETTCAP and DECRQM itself.
-  - `mouse_mode` and `mouse_modes`. The console passes the modes on only
-    while the application reads its input as escape sequences, and one that
-    uses crossterm does not.
   - `focus_events`. On Server 2025 the console keeps the application's
     request back and makes one of its own, so this is true from the start.
   - `unsupported`, and the ids of links. The console drops what it does not
@@ -592,6 +589,13 @@ get it. This is decision 1 of [STABILITY.md](STABILITY.md), and
     and colours written with colons (`38:2::10:20:30`). That console shows
     what is on the alternate screen and does not say that it is one, so the
     method is false all the time. The console of Server 2025 has all three.
+  - On Windows Server 2022 also the mouse of an application that uses
+    crossterm. The application asks for it with a console call, and that
+    console does not pass it on: `mouse_mode` stays `None`, and `click`, `drag`
+    and `scroll` refuse to send. A report that the test writes itself still
+    arrives: `send_str("\x1b[<0;11;6M\x1b[<0;11;6m")` is a click at column 10,
+    row 5. An application that writes the mouse modes itself, and reads its
+    input as escape sequences, has the mouse there too.
 - **With Microsoft's newer console: what Linux and macOS have, without what
   Windows has not.** It sends the output as the application wrote it, with
   frames, pictures, modes and questions. The next point is what remains.
@@ -609,6 +613,15 @@ get it. This is decision 1 of [STABILITY.md](STABILITY.md), and
     until the rest of it is written.
   - A typed tab that is echoed as a tab: the console echoes spaces. And
     crossterm has no paste event there, so a paste arrives as keys.
+  - Every cell of a `drag`, for an application that uses crossterm. The
+    console puts moves of the mouse together that the application has not read
+    yet. So it can hear the press, a move to the last cell and the release,
+    and nothing of the cells on the way. If those matter, use `mouse_down`,
+    `mouse_move` and `mouse_up`, and wait for the effect of each move.
+  - The three mouse modes that crossterm asks for. On Windows the console asks
+    in its place, and for `CSI ? 1003 h` alone. `mouse_mode` is `AnyMotion` as
+    on Linux and macOS, but `mouse_modes` has one mode where it has three
+    there, and so has a screen saved as JSON.
   - Typed control characters from U+0080 to U+009F. Windows' own console
     drops them all on Server 2025. On Server 2022 it takes five of them,
     U+0090, U+0098 and U+009D to U+009F, for the start of a control string,

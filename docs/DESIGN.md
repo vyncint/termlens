@@ -539,15 +539,16 @@ are two:
 
 Measured with `tests/conpty_probe.rs`, twenty-one sequences in: Windows' own
 sends five on verbatim on Windows Server 2025 and seven on 2022, and the
-newer one all twenty-one on both. What Windows' own does with the others:
+newer one all twenty-one on both. Windows 11 (build 26200) does what Server
+2025 does. What Windows' own does with the others:
 
 - **Eaten:** DA1, OSC 10/11, XTGETTCAP, DECRQM, mouse and focus mode sets,
   kitty and sixel payloads, HTS/TBC. The responder never sees the question,
   so the answers it is configured to give — `Graphics`, `background_rgb`,
   `cell_size` — cannot reach the child. Server 2022 passes the OSC 11 query
-  and the focus mode sets on, the two it has more. On either, mouse mode sets
-  pass while the child reads its input as escape sequences
-  (`ENABLE_VIRTUAL_TERMINAL_INPUT`), which crossterm does not do.
+  and the focus mode sets on, the two it has more. Mouse mode sets do pass
+  while the child reads its input as escape sequences
+  (`ENABLE_VIRTUAL_TERMINAL_INPUT`), on either.
 - **Reordered:** a DEC 2026 update arrives as `?2026h ?2026l` *then* the
   content. A frame is the bracket, so `wait_frame` sees frames that never
   contain what was drawn. Screen assertions yes, frame assertions no.
@@ -566,6 +567,7 @@ the child until they are answered**, so what comes first is the console's:
 | behind a hard reset | on Server 2025 `?9001h ?1004h`; then its screen again | `?1004h ?9001h` |
 | behind the child's `?1004l` | nothing | `?1004h` |
 | after a resize | its screen again | where its cursor is; and it asks `CSI 6 n` once the child asks it for the size or the cursor |
+| when the child asks for the mouse with `SetConsoleMode` | on Server 2025 `?1003;1006h`, and `?1003;1006l` once it gives it back | the same |
 | when it is closed | on Server 2025 `?9001l ?1004l` | `?1004l ?9001l` |
 
 - **`CSI c` at the start tells the newer one.** Windows' own never asks it,
@@ -588,6 +590,12 @@ the child until they are answered**, so what comes first is the console's:
   itself. So there `focus_events()` is true from the first byte whatever the
   child did, and it stays so: `focus_in` would refuse a child that did ask.
 
+- **The mouse of a program with crossterm is the console's word.** crossterm
+  writes no mode on Windows. It sets `ENABLE_MOUSE_INPUT`, and the console
+  turns that into `?1003;1006h`, except Windows' own on Server 2022. There
+  `click` refuses, as termlens cannot tell such a program from one without
+  the mouse.
+
 **Child exit is not EOF**, on either console. The output pipe stays open until
 the console is closed, whoever has exited. Every liveness decision reads EOF
 off the master on Unix, so on Windows the reaped child plus a grace is the
@@ -600,7 +608,10 @@ of five inputs, a call for each, and on 2022 in none of 43,319. In one write
 it never did, nor where the child reads events (`ReadConsoleInput`, as
 crossterm does) and not text. termlens cannot see it, so the tests that send
 several inputs in a row and need the last one are skipped there. The newer
-one held back nothing in 341,249 rounds.
+one held back nothing in 341,249 rounds. A mouse report becomes an event in
+the console's input, which puts moves together that the child has not read:
+of a drag over three cells a program with crossterm read the last one. One
+that reads escape sequences gets a report for each cell.
 
 **Each console gets the time it needs, and no more.** Windows' own draws when
 it gets to it, so a pause is longer there, its last drawing comes after the

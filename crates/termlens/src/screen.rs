@@ -1152,10 +1152,12 @@ impl Screen {
     /// application that enabled `?1002` and `?1003` from one that enabled
     /// `?1003` alone — see [`mouse_modes`](Self::mouse_modes).
     ///
-    /// On Windows this needs Microsoft's newer console
-    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
-    /// Windows' own passes the request on only from an application that reads
-    /// its input as escape sequences, which crossterm does not do there.
+    /// On Windows an application with crossterm asks the console for the
+    /// mouse, and the console asks the terminal. The result is the same,
+    /// [`MouseMode::AnyMotion`]. Only Windows' own console on Windows Server
+    /// 2022 does not ask, and this stays [`MouseMode::None`] there. With
+    /// Microsoft's newer console it works on that Windows too
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)).
     #[must_use]
     pub fn mouse_mode(&self) -> MouseMode {
         self.state.mouse
@@ -1171,6 +1173,10 @@ impl Screen {
     /// `DECRQM` answers each tracking mode from this same set, so an
     /// application that probes `?1002` while `?1003` is also on is told
     /// "set" rather than "not recognized".
+    ///
+    /// For an application with crossterm the set has three modes on Linux and
+    /// macOS. On Windows it has one, [`MouseMode::AnyMotion`], because there
+    /// the console asks in the application's place.
     #[must_use]
     pub fn mouse_modes(&self) -> MouseModes {
         self.state.mouse_modes

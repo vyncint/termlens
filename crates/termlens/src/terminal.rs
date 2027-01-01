@@ -5230,6 +5230,12 @@ impl Terminal {
     /// no release at all, so a drag cannot be expressed and this is a
     /// typed error rather than a misleading half-gesture.
     ///
+    /// On Windows the console puts moves together that the application has
+    /// not read yet, so one with crossterm can hear the press, the last cell
+    /// and the release alone. If the cells on the way matter, use
+    /// [`mouse_down`](Self::mouse_down), [`mouse_move`](Self::mouse_move) and
+    /// [`mouse_up`](Self::mouse_up), and wait for the effect of each move.
+    ///
     /// # Errors
     ///
     /// [`Error::Write`] when the child is gone (checked first, as on

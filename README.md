@@ -40,7 +40,7 @@ program uses, or in which version.
 | look up a key, a colour, a default | the [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) |
 | look up a method | [docs.rs](https://docs.rs/termlens) |
 | know whether something can be tested, also on Windows | [Limitations](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md) |
-| test frames, pictures or the mouse on Windows | the [conpty action](https://github.com/vyncint/termlens/blob/main/.github/actions/conpty/README.md): one line in a workflow, and the same for your own PC |
+| test frames or pictures on Windows | the [conpty action](https://github.com/vyncint/termlens/blob/main/.github/actions/conpty/README.md): one line in a workflow, and the same for your own PC |
 | know what each line of a saved screen means | [The format of a saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md) |
 | look at a program from the command line | the [`termlens` command](https://github.com/vyncint/termlens/blob/v0.11.16/crates/termlens-cli/README.md) |
 | see the screens of a failed run on GitHub | the [report action](https://github.com/vyncint/termlens/blob/v0.11.16/.github/actions/report/README.md) |
@@ -585,7 +585,8 @@ passes the output on as the application wrote it.
 | --- | :-: | :-: | :-: | :-: |
 | Screens: text, styles, cursor, title, links, resize, typed input, `wait_until` / `wait_stable` / `snapshot_after`, `bin!` | ✔ | ✔ | ✔ | ✔ |
 | Frames: `wait_frame`, `frame_timings`, `record` | ✔ | ✔ | — | ✔ |
-| Graphics, mouse modes, focus events, and answers to what the application asks the terminal | ✔ | ✔ | — | ✔ |
+| The mouse: `mouse_mode`, `click`, `drag`, `scroll` | ✔ | ✔ | ✔, but not on Windows Server 2022 | ✔ |
+| Graphics, focus events, and answers to what the application asks the terminal | ✔ | ✔ | — | ✔ |
 | `Terminal::signal` | ✔ | ✔ | — | — |
 
 In a GitHub workflow one line brings the newer console. Put it before the step

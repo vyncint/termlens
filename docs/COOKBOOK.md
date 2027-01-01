@@ -308,10 +308,11 @@ fn a_click_selects_a_task() -> termlens::Result<()> {
 gives the row first, and `click` takes the column first. Swapped, this test
 would click on `Call Ada`.
 
-**On Windows** this test needs
-[Microsoft's newer console](../.github/actions/conpty/README.md). With the one
-that Windows has, no test learns that the program asks for the mouse, and the
-first wait runs out.
+**On Windows Server 2022** this test needs
+[Microsoft's newer console](../.github/actions/conpty/README.md). The one that
+Windows has there does not say that the program asks for the mouse, and the
+first wait runs out. On Windows Server 2025 and a current Windows 11 the test
+runs as it is.
 
 ## 8. A screen with a clock or a spinner
 

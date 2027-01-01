@@ -17,7 +17,8 @@ wrote it. This action puts it on PATH, and termlens uses it from then on.
 | bracketed paste, cursor shape, clipboard writes, the bell | ✔ | ✔ |
 | finished frames: `wait_frame`, `frame_timings`, `record` | — | ✔ |
 | pictures: sixel and kitty graphics | — | ✔ |
-| mouse modes, and whether the program asked for focus events | — | ✔ |
+| the mouse | ✔, but not on Windows Server 2022 | ✔ |
+| whether the program asked for focus events | — | ✔ |
 | what the program asks the terminal, and the answers it gets | — | ✔ |
 | sequences termlens does not know: `unsupported()` | — | ✔ |
 
@@ -93,7 +94,7 @@ On a PC with an ARM processor, take `win-arm64` and `arm64` in place of
 | What does "the Windows console has sent nothing at all" mean? | The console never started, and so neither did the program. That is a [known fault](../../../docs/LIMITATIONS.md#windows) on a very busy machine. Run the test again |
 | Does termlens download anything by itself? | No. Neither the crate nor the command contains the files or fetches them |
 | How do I know it is the right file? | The action holds the package's SHA-256 and stops if the download differs |
-| Will my snapshots differ? | A screen's text and colours should not. What can differ is what Windows' own console swallows, such as the mouse modes in a screen saved as JSON |
+| Will my snapshots differ? | A screen's text and colours should not. What can differ is what Windows' own console swallows or switches on itself, such as the focus events in a screen saved as JSON |
 
 ## Details
 

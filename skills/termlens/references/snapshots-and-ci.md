@@ -69,10 +69,10 @@ reason:
 ## On Windows
 
 There a console stands between the program and the test. The one that Windows
-has passes on text, colours, the cursor, keys and the size. It loses frames,
-pictures, the mouse, focus and what the program asks the terminal. Microsoft's
-newer one passes everything on. This line brings it. Put it before the step
-that runs the tests:
+has passes on text, colours, the cursor, keys, the size and the mouse. It
+loses frames, pictures, focus and what the program asks the terminal, and on
+Windows Server 2022 the mouse. Microsoft's newer one passes everything on. This
+line brings it. Put it before the step that runs the tests:
 
 ```yaml
 - uses: vyncint/termlens/.github/actions/conpty@main

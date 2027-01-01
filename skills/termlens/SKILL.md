@@ -141,8 +141,9 @@ enough that the program pauses after drawing it, even for a millisecond.
 13. **See each test fail once.** Change the program, or the text you wait for,
     and run it. A test that stays green checks nothing.
 
-On Windows, text, colours, cursor, keys and resize work. Frames, pictures, the
-mouse and focus need Microsoft's newer console:
+On Windows, text, colours, cursor, keys, resize and the mouse work. Frames,
+pictures and focus need Microsoft's newer console, and on Windows Server 2022
+the mouse does too:
 [one line in the workflow](references/snapshots-and-ci.md#on-windows) brings it.
 Signals do not exist there. Mark a test that cannot run
 `#[cfg_attr(windows, ignore = "…")]` with the reason, not the whole file. What

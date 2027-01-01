@@ -20,8 +20,8 @@ reads that marker.
 ### In short
 
 **New:** a wait returns the screen it accepted, and a failed one names its line
-in your test. On Windows, tests can have complete frames, pictures and the
-mouse, with Microsoft's newer console and one line in GitHub Actions.
+in your test. On Windows, tests can have complete frames and pictures, with
+Microsoft's newer console and one line in GitHub Actions.
 
 **Look at your snapshots if you** save screens as SVG or JSON on Windows. A
 title that the program never set is gone from them.
@@ -204,12 +204,13 @@ error of `spawn`. Before, a test could pass with it.
 
 - **Windows with Microsoft's newer console.** The console that ships with
   Windows draws a program's output again before a test sees it. Frames,
-  pictures, mouse modes and the program's questions get lost there. Microsoft
-  publishes a newer one that sends the output on as it is, and termlens works
-  with it once its folder is on PATH. `wait_frame`, `record`, `graphics`,
-  `mouse_modes`, `focus_events`, `unsupported` and the answers to the
-  program's questions then work as on Linux and macOS. In GitHub Actions one
-  line does that: `uses: vyncint/termlens/.github/actions/conpty@v0.12.0`.
+  pictures and the program's questions get lost there. Microsoft publishes a
+  newer one that sends the output on as it is, and termlens works with it once
+  its folder is on PATH. `wait_frame`, `record`, `graphics`, `focus_events`,
+  `unsupported` and the answers to the program's questions then work as on
+  Linux and macOS, and on Windows Server 2022 so does the mouse. In GitHub
+  Actions one line does that:
+  `uses: vyncint/termlens/.github/actions/conpty@v0.12.0`.
   [The action's page](https://github.com/vyncint/termlens/blob/main/.github/actions/conpty/README.md)
   has a whole workflow and the same for your own PC. CI runs the whole suite
   of termlens with each of the two. (#978)
@@ -276,6 +277,11 @@ error of `spawn`. Before, a test could pass with it.
   then got the rest of the answer as typed text. With Microsoft's newer console
   on Windows, which asks such a question after a resize, the key was lost. The
   answer now waits until the Esc has been read, 50 ms at the most. (#978)
+- The documentation said that with Windows' own console no test learns that a
+  program has the mouse on. Since Windows Server 2025 a test does, and `click`,
+  `drag` and `scroll` reach the program. `docs/LIMITATIONS.md` says what
+  remains on Windows: Server 2022, the cells that a `drag` crosses, and the
+  set that `mouse_modes` returns. (#978)
 - The sides of a box are unbroken lines in a screen drawn as SVG or HTML. Each
   row was higher than a line character, so every side was a dashed line. An
   SVG row is 16 px high now, and was 18. (#1019)

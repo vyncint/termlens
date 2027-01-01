@@ -64,7 +64,7 @@ On this page:
 
 | You see | What happened | What to do |
 | --- | --- | --- |
-| `input not receivable: the application has not enabled mouse tracking …` | The click came before the program had asked for the mouse, or it never asks. | Wait for it first: `t.wait_until(\|s\| s.mouse_mode() != MouseMode::None)?` |
+| `input not receivable: the application has not enabled mouse tracking …` | The click came before the program had asked for the mouse, or it never asks. On Windows Server 2022 it can be Windows' own console, which does not say so for a program with crossterm. | Wait for it first: `t.wait_until(\|s\| s.mouse_mode() != MouseMode::None)?` |
 | `input not receivable: mouse at (50, 2) is outside the 40x5 grid …` | Mostly, column and row are the wrong way round. | The mouse takes the column first: `click(col, row)`. |
 | ``failed to send literal text to `myapp`: the application is not reading its input …`` | The program stopped reading, and the terminal holds no more of your input. | Wait for what the program shows when it is ready for input, and send then. |
 
