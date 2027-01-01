@@ -164,6 +164,11 @@ shows what to write instead.
 
 ### Added
 
+- `docs/WHEN-A-TEST-FAILS.md` says for each message what happened and what to
+  do. It also explains a saved screen part by part, helps with a test that
+  fails only now and then, and lists which failures leave a file for the
+  report. Tests provoke the failures and compare the messages with the page.
+  (#1021)
 - The README and the start page on docs.rs begin with a picture of a program
   and five lines of a test. The README also explains its first saved screen
   part by part, and shows a failed test as two pictures. termlens draws them

@@ -1,7 +1,10 @@
 //! Holds `docs/COOKBOOK.md` to this package. Its tests are the files in
 //! `tests/recipes/`, word for word, so what a reader copies is what CI runs.
 //! Its screens are what `myapp` draws. And what it says goes wrong does go
-//! wrong, where `myapp` can show it.
+//! wrong, where `myapp` can show it. The two screens of `myapp` in
+//! `docs/WHEN-A-TEST-FAILS.md` are held to it here as well.
+
+use std::time::Duration;
 
 use termlens::{Key, MouseMode, Screen, Terminal};
 
@@ -172,4 +175,43 @@ fn the_screen_with_the_clock() -> termlens::Result<()> {
         digits(screen.text().trim_end())
     );
     Ok(())
+}
+
+const FAILURES: &str = "docs/WHEN-A-TEST-FAILS.md";
+
+/// A wait that gives up, as the page prints it.
+#[test]
+fn the_failure_on_the_page_about_failures() -> termlens::Result<()> {
+    let mut t = termlens::bin!("myapp", args(["--miscount"]), size(50, 8))?;
+    t.wait_until(|s| s.contains("q quit"))?;
+    t.send(Key::Down)?;
+    t.send(Key::Char('d'))?;
+    t.wait_until(|s| s.contains("(done)"))?;
+    let error = t
+        .wait_until_for(|s| s.contains("2 open"), Duration::from_millis(100))
+        .expect_err("it counts wrong");
+
+    // The time it was given, and the place of the wait, are the page's own.
+    let shown = &page::blocks(FAILURES, "# When a test fails", "text")[0];
+    let (first, rest) = shown.split_once('\n').expect("more than one line");
+    let printed = format!("Error: {error}");
+    let (first_printed, rest_printed) = printed.split_once('\n').expect("the screen");
+    let first = first.replace("after 5s", "after 100ms");
+    let without_place = |line: &str| line.rsplit_once(" (").map(|(text, _)| text.to_owned());
+    assert_eq!(without_place(&first), without_place(first_printed));
+    assert!(first.ends_with(" (tests/tasks.rs:9)"), "{first}");
+    assert_eq!(rest.trim_end(), rest_printed.trim_end());
+    Ok(())
+}
+
+/// The screen that the page explains, without its notes.
+#[test]
+fn the_saved_screen_on_the_page_about_failures() {
+    let explained = &page::blocks(FAILURES, "## How to read a saved screen", "text")[0];
+    let without_notes: Vec<&str> = explained
+        .lines()
+        .map(|line| line.split('\u{2190}').next().unwrap_or_default().trim_end())
+        .collect();
+    assert_ne!(without_notes.join("\n"), explained.trim_end(), "no notes");
+    assert_eq!(without_notes.join("\n"), shown(RECIPES[4].0));
 }

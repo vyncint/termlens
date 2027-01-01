@@ -110,6 +110,8 @@
 //! Ten complete tests to copy, from a command that prints something to a
 //! crash, are in the
 //! [cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md).
+//! What a failed test prints, what it means and what to do are in
+//! ["When a test fails"](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md).
 //! Keys, coordinate orders, colour numbers, environment variables and defaults
 //! are on one page, the
 //! [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md).

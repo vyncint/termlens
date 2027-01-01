@@ -190,6 +190,10 @@ deadline, and the error says what it waited for and shows the screen that was
 there instead. There is no snapshot to review. Correct the program, or the text
 in the test.
 
+**["When a test fails"](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md)
+has all messages,** each with its reason and what to do. It also explains a
+saved screen, and helps with a test that fails only now and then.
+
 ## How it works
 
 ```mermaid
@@ -612,6 +616,7 @@ Other agents take the same file — a Cursor rule, or a reference from
 | [docs/COOKBOOK.md](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md) | ten everyday jobs, each with a complete test to copy |
 | [termlens-demo](https://github.com/vyncint/termlens-demo) | a larger example: a program with tabs, lists, a dialog and the mouse, and its tests |
 | [docs/ANY-LANGUAGE.md](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md) | test a program in any language: Python, Go, C or anything else |
+| [docs/WHEN-A-TEST-FAILS.md](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md) | what each message means and what to do, how to read a saved screen, and a test that fails now and then |
 | [docs/CHEATSHEET.md](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) | keys, coordinates, colours, environment variables and defaults on one page |
 | [docs/DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md) | the four layers, wait semantics and the three rules, the snapshot text format, why the emulator is where it is |
 | [docs/STABILITY.md](https://github.com/vyncint/termlens/blob/main/docs/STABILITY.md) | what 1.0 means, and what the promise covers |

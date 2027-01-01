@@ -1,0 +1,455 @@
+//! Holds `docs/WHEN-A-TEST-FAILS.md` to what termlens prints (#1021). Every
+//! row of its tables is named word for word here, beside the failure it is
+//! about, and what it quotes has to be what the error says.
+
+#![cfg(feature = "insta")]
+
+use std::time::Duration;
+
+use termlens::{Screen, Terminal};
+
+mod common;
+use common::page::{assert_reads, Table};
+
+const PAGE: &str = "docs/WHEN-A-TEST-FAILS.md";
+
+/// How long the waits here are given that are meant to fail.
+const SOON: Duration = Duration::from_millis(300);
+
+fn builder() -> termlens::TerminalBuilder {
+    Terminal::builder()
+        .size(40, 5)
+        .timeout(Duration::from_secs(30))
+}
+
+fn emit(steps: &[&str]) -> termlens::Result<Terminal> {
+    common::spawn_emit(builder(), steps)
+}
+
+/// A program that has drawn `up`, after `steps`.
+fn up(steps: &[&str]) -> termlens::Result<Terminal> {
+    let mut t = emit(&[&["up"], steps, &["--wait"]].concat())?;
+    t.wait_until(|s| s.contains("up"))?;
+    Ok(t)
+}
+
+fn sh(script: &str) -> termlens::Result<Terminal> {
+    builder().args(["-c", script]).spawn("sh")
+}
+
+/// The next row, which begins with `cell`: its failure is `outcome`, and it
+/// reads like the cell. The time, the signal and the program of the page are
+/// examples.
+#[track_caller]
+fn row<T: std::fmt::Debug>(table: &mut Table, cell: &str, outcome: termlens::Result<T>) {
+    let named = table.next();
+    assert_eq!(named[0], cell, "{PAGE}: another row");
+    let error = outcome.expect_err(cell).to_string();
+    let cell = cell
+        .replace("after 5s", "after 300ms")
+        .replace("Segmentation fault", "Terminated")
+        .replace("/bin/zsh", "/no/such/shell")
+        .replace("`myapp`", "`…`");
+    assert_reads(&cell, &error);
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "the console of Windows answers and repaints by itself"
+)]
+fn the_time_ran_out() -> termlens::Result<()> {
+    let mut table = Table::under(PAGE, "### The time ran out");
+
+    let mut t = up(&[])?;
+    row(
+        &mut table,
+        "``timed out after 5s: the condition of `wait_until` never became true``",
+        t.wait_until_for(|s| s.contains("Up"), SOON),
+    );
+
+    let mut t = sh("seq 16; read _")?;
+    t.wait_until(|s| s.contains("16"))?;
+    row(
+        &mut table,
+        "`… — note: 12 rows have scrolled off the top …`",
+        t.wait_until_for(|s| s.contains("\n3\n"), SOON),
+    );
+    assert!(t.screen().full_text().contains("\n3\n"));
+
+    let mut t = up(&["--csi", "?u"])?;
+    row(
+        &mut table,
+        "`… — note: the application queried the terminal (^[[?u) and received no answer …`",
+        t.wait_until_for(|_| false, SOON),
+    );
+
+    let mut t = up(&["--csi", "?4m"])?;
+    row(
+        &mut table,
+        "``… — note: the last thing the application wrote was `^[[?4m`, which termlens does \
+         not carry out …``",
+        t.wait_until_for(|_| false, SOON),
+    );
+
+    let mut t = sh("echo up; sleep 60")?;
+    t.wait_until(|s| s.contains("up"))?;
+    t.send_str("jj\n")?;
+    row(
+        &mut table,
+        "`… — note: the application left 3 bytes of input unread`",
+        t.wait_until_for(|_| false, SOON),
+    );
+
+    row(
+        &mut table,
+        "`… — the program has drawn nothing since it was started`",
+        builder().spawn("cat")?.snapshot_after_for(|_| true, SOON),
+    );
+
+    let mut t = sh("while :; do for c in a b c d; do printf \"\\r$c\"; sleep 0.02; done; done")?;
+    t.wait_until(|s| s.contains("a"))?;
+    row(
+        &mut table,
+        "`timed out after … while waiting for the screen to hold still for 100ms`",
+        t.snapshot_after_for(|_| true, SOON),
+    );
+
+    let mut t = up(&[])?;
+    row(
+        &mut table,
+        "`… — no output has been read since the resize …`",
+        t.resize_and_wait_for(60, 10, |_| true, SOON),
+    );
+    row(
+        &mut table,
+        "`… but the application never emitted a DEC 2026 synchronized update …`",
+        t.wait_frame_for(|_| true, SOON),
+    );
+    table.end();
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)] // Windows has no signals.
+fn the_program_had_ended() -> termlens::Result<()> {
+    let mut table = Table::under(PAGE, "### The program had ended");
+
+    let mut t = emit(&["bye", "--exit", "1"])?;
+    row(
+        &mut table,
+        "``terminal closed (EOF) before the condition of `wait_until` became true — the \
+         program has ended: exit code 1``",
+        t.wait_until(|s| s.contains("Bye")),
+    );
+
+    // Not by a crash, which would leave a report on the machine.
+    let mut t = up(&[])?;
+    t.signal(termlens::Signal::Term)?;
+    row(
+        &mut table,
+        "`… — the program has ended: killed by signal: Segmentation fault`",
+        t.wait_until(|_| false),
+    );
+
+    let mut t = emit(&["bye", "--exit", "7"])?;
+    t.wait_until(|_| false).expect_err("it ends");
+    row(
+        &mut table,
+        "``failed to send Char('x') to `myapp`: the program has ended: exit code 7``",
+        t.send(termlens::Key::Char('x')),
+    );
+    table.end();
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "its console has a mouse and a queue of its own")]
+fn a_key_or_a_click_did_not_arrive() -> termlens::Result<()> {
+    let mut table = Table::under(PAGE, "### A key or a click did not arrive");
+    row(
+        &mut table,
+        "`input not receivable: the application has not enabled mouse tracking …`",
+        up(&[])?.click(1, 1),
+    );
+    row(
+        &mut table,
+        "`input not receivable: mouse at (50, 2) is outside the 40x5 grid …`",
+        up(&["--csi", "?1000h"])?.click(50, 2),
+    );
+
+    let mut t = builder()
+        .timeout(SOON)
+        .args(["-c", "stty raw; echo up; sleep 60"])
+        .spawn("sh")?;
+    t.wait_until_for(|s| s.contains("up"), Duration::from_secs(30))?;
+    let line = "x".repeat(4096);
+    let full = (0..200).find_map(|_| t.send_str(&line).err());
+    row(
+        &mut table,
+        "``failed to send literal text to `myapp`: the application is not reading its input …``",
+        full.map_or(Ok(()), Err),
+    );
+    table.end();
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "it says the same in other words")]
+fn the_program_did_not_start() -> termlens::Result<()> {
+    let mut table = Table::under(PAGE, "### The program did not start");
+    row(
+        &mut table,
+        "`failed to spawn …: Unable to spawn … because it does not exist`",
+        builder().spawn("./myapp"),
+    );
+    row(
+        &mut table,
+        "``failed to spawn `git status`: …``",
+        builder().spawn("git status"),
+    );
+    row(
+        &mut table,
+        "``failed to spawn `python3`: `python3` is a bare program name and env_clear() \
+         removed PATH …``",
+        builder().env_clear().spawn("python3"),
+    );
+    table.end();
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)] // Windows has no signals, and no `#!`.
+fn rarer_messages() -> termlens::Result<()> {
+    let mut table = Table::under(PAGE, "### Rarer messages");
+
+    let helper = "`… — the program has ended: exit code 3, and something it started still has \
+                  the terminal open`";
+    if cfg!(target_os = "linux") {
+        let mut t = sh("sh -c 'trap \"\" HUP; echo up; sleep 60 2>/dev/null' & read _; exit 3")?;
+        t.wait_until(|s| s.contains("up"))?;
+        t.send(termlens::Key::Enter)?;
+        // The wait can come before the end. Then it does not know of it yet.
+        let mut outcome = t.wait_until_for(|_| false, SOON);
+        for _ in 0..100 {
+            match &outcome {
+                Err(error) if !error.to_string().contains("has ended") => {
+                    outcome = t.wait_until_for(|_| false, SOON);
+                }
+                _ => break,
+            }
+        }
+        row(&mut table, helper, outcome);
+    } else {
+        // On macOS the end of a program takes the terminal from its helpers.
+        assert_eq!(table.next()[0], helper);
+    }
+
+    let mut t = up(&["--csi", "?2026h"])?;
+    row(
+        &mut table,
+        "`… — the application is inside an unfinished DEC 2026 synchronized update …`",
+        t.snapshot_after_for(|_| true, SOON),
+    );
+
+    let mut t = up(&["--csi", "?2026h", "one", "--csi", "?2026l"])?;
+    t.wait_frame(|s| s.contains("one"))?;
+    row(
+        &mut table,
+        "`… — the application has not completed a repaint since the frame this terminal last \
+         returned …`",
+        t.wait_frame_for(|_| true, SOON),
+    );
+
+    // It takes 1000 bytes every 20 ms, so the 200,000 need four seconds.
+    let slow = ["up", "--loop", "--skip", "1000", "--sleep", "20ms"];
+    let steps = [&["--raw-mode"][..], &slow].concat();
+    let mut t = common::spawn_emit(builder().timeout(Duration::from_secs(2)), &steps)?;
+    t.wait_until_for(|s| s.contains("up"), Duration::from_secs(30))?;
+    row(
+        &mut table,
+        "``failed to send literal text to `myapp`: the application is reading its input more \
+         slowly than the deadline allows …``",
+        t.send_str(&"x".repeat(200_000)),
+    );
+
+    let mut t = sh("stty raw; echo up; sleep 0.3")?;
+    t.wait_until(|s| s.contains("up"))?;
+    row(
+        &mut table,
+        "`…; this write of 200000 bytes had not finished …`",
+        t.send_str(&"x".repeat(200_000)),
+    );
+
+    row(
+        &mut table,
+        "`input not receivable: the application enabled button-event mouse tracking …`",
+        up(&["--csi", "?1002h"])?.mouse_move(1, 1),
+    );
+    row(
+        &mut table,
+        "`input not receivable: the application has not enabled focus reporting …`",
+        up(&[])?.focus_in(),
+    );
+
+    let mut t = emit(&["bye"])?;
+    t.wait_exit()?;
+    row(
+        &mut table,
+        "``input not receivable: cannot deliver Term to `myapp`: the program has ended: exit \
+         code 0``",
+        t.signal(termlens::Signal::Term),
+    );
+
+    let dir = std::env::temp_dir().join(format!("termlens-rarer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir)?;
+    let script = dir.join("script");
+    common::write_script(&script, "#!/no/such/shell\n");
+    row(
+        &mut table,
+        "`failed to spawn …: cannot execute …: its #! interpreter \"/bin/zsh\" does not exist`",
+        builder().spawn(script.to_str().expect("a UTF-8 path")),
+    );
+    let plain = dir.join("plain");
+    std::fs::write(&plain, "no program")?;
+    row(
+        &mut table,
+        "`failed to spawn …: … is not executable …`",
+        builder().spawn(plain.to_str().expect("a UTF-8 path")),
+    );
+    row(
+        &mut table,
+        "`failed to spawn …: current_dir(…) is not an existing directory`",
+        builder().current_dir(dir.join("no-folder")).spawn("sh"),
+    );
+    std::fs::remove_dir_all(&dir)?;
+
+    row(
+        &mut table,
+        "`invalid terminal size: …`",
+        builder().size(1, 24).spawn("sh"),
+    );
+    row(
+        &mut table,
+        "`could not parse a saved screen: line 2: …`",
+        Screen::parse("size: 4x1  cursor: 0,0\ntoo wide\n"),
+    );
+
+    // No output is known that makes it fail, so this is compared with the
+    // place the message comes from.
+    let named = table.next();
+    let says = "the terminal emulator failed and the screen stopped advancing: ";
+    assert_eq!(named[0], format!("`{says}…`"));
+    let source = common::page::read("crates/termlens/src/error.rs");
+    assert!(source.contains(&format!("\"{says}{{detail}}")));
+    table.end();
+    Ok(())
+}
+
+/// Set for a run of this binary in which [`a_failure_of_its_own`] fails.
+const FAILURE: &str = "TERMLENS_FAILS_WITH";
+
+/// Fails in one of the three ways of the page's last table, in the run that
+/// the test below starts, and passes in every other.
+#[test]
+fn a_failure_of_its_own() -> termlens::Result<()> {
+    let Ok(way) = std::env::var(FAILURE) else {
+        return Ok(());
+    };
+    let screen = Screen::parse("size: 9x2  cursor: 0,0\nthe end\n").expect("a screen");
+    match way.as_str() {
+        "wait" => {
+            let mut t = emit(&["the end", "--wait"])?;
+            t.wait_until_for(|_| false, SOON)?;
+        }
+        "snapshot" => {
+            let mut settings = insta::Settings::clone_current();
+            settings.set_snapshot_path(std::env::var("TERMLENS_ARTIFACT_DIR").unwrap());
+            let _in_force = settings.bind_to_scope();
+            termlens::assert_screen_snapshot!(&screen);
+        }
+        "assert" => assert!(screen.contains("The end"), "{screen}"),
+        "plain" => assert!(screen.contains("The end")),
+        _ => panic!("no such way: {way}"),
+    }
+    Ok(())
+}
+
+/// What a test that fails in this way prints, and the files it leaves.
+fn failure(way: &str, update: Option<&str>) -> std::io::Result<(String, Vec<String>)> {
+    let name = format!("termlens-fails-{way}-{}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir)?;
+    let mut run = common::rerun_self(&["emit"])?;
+    run.args(["--exact", "a_failure_of_its_own", "--nocapture"])
+        .env(FAILURE, way)
+        .env("TERMLENS_ARTIFACT_DIR", &dir)
+        .env("CI", "true")
+        .env_remove("INSTA_UPDATE")
+        .env_remove("INSTA_FORCE_PASS");
+    if let Some(update) = update {
+        run.env("INSTA_UPDATE", update);
+    }
+    let out = run.output()?;
+    assert!(!out.status.success(), "{way} is meant to fail");
+    let files = std::fs::read_dir(&dir)?
+        .map(|file| file.map(|file| file.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    std::fs::remove_dir_all(&dir)?;
+    let printed = [out.stdout, out.stderr].map(|text| String::from_utf8_lossy(&text).into_owned());
+    Ok((printed.concat(), files))
+}
+
+#[test]
+fn a_screen_that_is_not_the_saved_one() -> std::io::Result<()> {
+    let mut table = Table::under(PAGE, "### The screen is not the saved one");
+    let named = table.next();
+    assert_eq!(named[0], "`snapshot assertion for '…' failed …`");
+    let (printed, _) = failure("snapshot", None)?;
+    let says = printed
+        .lines()
+        .find(|line| line.contains("snapshot assertion for"));
+    assert_reads(&named[0], says.unwrap_or(&printed));
+    table.end();
+    Ok(())
+}
+
+#[test]
+fn which_failures_leave_a_file() -> std::io::Result<()> {
+    let mut table = Table::under(PAGE, "## Which failures leave a file");
+    let shows = |printed: &str| printed.contains("size: ") && printed.contains("the end");
+
+    let named = table.next();
+    assert_eq!(named[0], "a wait that fails, or a key that cannot be sent");
+    assert_eq!(named[2], "yes, in `TERMLENS_ARTIFACT_DIR`");
+    let (printed, files) = failure("wait", None)?;
+    assert!(shows(&printed), "{printed}");
+    assert_eq!(files.len(), 1, "{files:?}");
+
+    let named = table.next();
+    assert_eq!(named[0], "a screen that is not the saved one");
+    assert!(named[2].ends_with("In CI only with `INSTA_UPDATE=new`"));
+    let (printed, files) = failure("snapshot", None)?;
+    assert!(shows(&printed), "{printed}");
+    assert_eq!(files, [""; 0], "{printed}");
+    let (printed, files) = failure("snapshot", Some("new"))?;
+    assert!(shows(&printed), "{printed}");
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0].ends_with(".snap.new"), "{files:?}");
+
+    let named = table.next();
+    assert_eq!(named[0], "a plain `assert!`");
+    assert!(
+        named[1].ends_with("`assert!(…, \"{screen}\")`"),
+        "{named:?}"
+    );
+    for (way, shown) in [("plain", false), ("assert", true)] {
+        let (printed, files) = failure(way, None)?;
+        assert_eq!(shows(&printed), shown, "{way}: {printed}");
+        assert_eq!(files, [""; 0], "{way}");
+    }
+    table.end();
+    Ok(())
+}
