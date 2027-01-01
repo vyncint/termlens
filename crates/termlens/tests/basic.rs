@@ -255,6 +255,59 @@ fn columns_and_lines_are_not_inherited_but_can_be_set() -> termlens::Result<()> 
     Ok(())
 }
 
+/// The program has the variables of the test process, and is looked for with
+/// them. On Windows it had the values of the registry wherever there is one:
+/// `PATH`, and the folder for temporary files. So what a step of a workflow put
+/// on `PATH` was not found, and a name alone was found in the current folder.
+///
+/// The run that spawns has a `PATH` and a `TMP` of its own, and stands in the
+/// folder of the program.
+#[test]
+fn the_variables_and_the_path_are_those_of_the_test_process() -> termlens::Result<()> {
+    const NAME: &str = "the_variables_and_the_path_are_those_of_the_test_process";
+    const CHILD: &str = "TERMLENS_VARIABLES_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let emit = common::fixture_bin("emit");
+        let folder = emit.parent().expect("a file is in a folder");
+        let out = common::rerun_self(&["emit"])?
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("PATH", folder)
+            .env("TMP", "its own")
+            .current_dir(folder)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{}\n{stdout}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return Ok(());
+    }
+    let builder = || {
+        Terminal::builder()
+            .size(40, 10)
+            .timeout(Duration::from_secs(30))
+            .args(["tmp=", "--env", "TMP", " .", "--wait"])
+    };
+    let drawn = |t: termlens::Result<Terminal>| {
+        let mut t = t?;
+        t.wait_until(|s| s.contains("tmp=its own ."))?;
+        t.send(Key::Enter)?;
+        t.wait_exit()
+    };
+    drawn(builder().spawn("emit"))?;
+
+    // On `PATH` alone, and the file is right here. A path finds it.
+    let file = format!("emit{}", std::env::consts::EXE_SUFFIX);
+    let here = builder().env("PATH", "nowhere").spawn(&file);
+    let here = here.unwrap_err().to_string();
+    assert!(here.contains("there is no program `emit"), "{here}");
+    drawn(builder().env("PATH", "nowhere").spawn("./emit"))?;
+    Ok(())
+}
+
 #[test]
 fn explicit_term_overrides_the_default() -> termlens::Result<()> {
     let mut t = common::spawn_emit(

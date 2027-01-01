@@ -1113,14 +1113,13 @@ fn inspect_asks_about_a_quoted_command_line() -> termlens::Result<()> {
     let emit = common::fixture_bin("emit");
     let path = emit.parent().expect("a directory");
     let path = path.to_str().expect("utf-8 path");
-    // Without `.exe`: on Windows the PTY layer's PATH lookup replaces whatever
-    // follows the last dot, so `emit.exe --exit 0` would run `emit.EXE`.
-    let quoted = "emit --exit 0";
+    // On Windows the PTY layer took `emit.exe --exit 0` for `emit.exe`.
+    let quoted = format!("emit{} --exit 0", std::env::consts::EXE_SUFFIX);
     let mut t = termlens::bin!(
         "termlens",
         size(200, 12),
         env("PATH", path),
-        args(["inspect", quoted])
+        args(["inspect", &quoted])
     )?;
     assert_eq!(t.wait_exit()?.code(), Some(2), "{}", t.screen());
     let hint = format!("did you mean `termlens inspect {quoted}`, without the quotes?");

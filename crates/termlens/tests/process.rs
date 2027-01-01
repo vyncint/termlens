@@ -1744,6 +1744,130 @@ fn a_bare_name_is_found_along_path_however_it_is_spelled() -> termlens::Result<(
     Ok(())
 }
 
+/// `npm` and many others are batch files on Windows, each beside a script of
+/// the same name for other systems. The PTY layer tried to start that one.
+///
+/// `npm` is in `C:\Program Files\nodejs`, and Windows did not find such a file
+/// when an argument had a blank too. It never found one in the second folder.
+#[cfg(windows)]
+#[test]
+fn a_batch_file_is_started_by_its_name_alone() -> termlens::Result<()> {
+    for name in ["termlens (x86)", "termlens-r&d,1"] {
+        let folder = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(folder.join("greet"), "#!/bin/sh\necho hello $1\n")?;
+        std::fs::write(
+            folder.join("greet.cmd"),
+            "@echo good morning, %~1 and %~2.\r\n@set /p line=\r\n@exit /b 3\r\n",
+        )?;
+        let greeted = |args: [&str; 2], says: &str| {
+            let mut t = Terminal::builder()
+                .timeout(Duration::from_secs(30))
+                .env("PATH", &folder)
+                .args(args)
+                .spawn("greet")?;
+            t.wait_until(|s| s.contains(says))?;
+            t.send(Key::Enter)?;
+            t.wait_exit()
+        };
+        for (args, says) in [
+            (["dear", "you"], "good morning, dear and you."),
+            (["dear reader", "you"], "good morning, dear reader and you."),
+            (["dear", "all of you"], "good morning, dear and all of you."),
+        ] {
+            assert_eq!(greeted(args, says)?.code(), Some(3), "{args:?}");
+        }
+        // As docs/LIMITATIONS.md says: the `&` ends the command, and `rem` is another.
+        greeted(["you", "me&rem"], "good morning, you and me.")?;
+        std::fs::remove_dir_all(&folder)?;
+    }
+    Ok(())
+}
+
+/// A program for another processor is an error, whose reason says so. Windows
+/// can show a box for it and wait for a click, and `spawn` waited with it. A
+/// program that is started has the setting of the test process all the same.
+///
+/// The setting belongs to the process, so this runs itself again, and once more
+/// in a terminal.
+#[cfg(windows)]
+#[test]
+fn no_box_waits_for_a_click() -> termlens::Result<()> {
+    const NAME: &str = "no_box_waits_for_a_click";
+    const ROLE: &str = "TERMLENS_TEST_BOX";
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetErrorMode() -> u32;
+        fn SetErrorMode(mode: u32) -> u32;
+    }
+    let again = ["--exact", NAME, "--nocapture", "--test-threads=1"];
+    match std::env::var(ROLE).as_deref() {
+        Ok("in the terminal") => {
+            // SAFETY: a question without an argument.
+            #[allow(unsafe_code)]
+            let mode = unsafe { GetErrorMode() };
+            println!("the program's setting is {mode}.");
+            return Ok(());
+        }
+        Ok(_) => {
+            // SAFETY: a number. 0 allows every box, as at a desk.
+            #[allow(unsafe_code)]
+            unsafe {
+                SetErrorMode(0)
+            };
+        }
+        Err(_) => {
+            let mut boxes = common::rerun_self(&["emit"])?
+                .args(again)
+                .env(ROLE, "with boxes")
+                .spawn()?;
+            let begun = Instant::now();
+            while boxes.try_wait()?.is_none() {
+                if begun.elapsed() > Duration::from_secs(60) {
+                    boxes.kill()?;
+                    panic!("Windows shows a box, and `spawn` waits for a click");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(boxes.wait()?.success(), "it says why above");
+            return Ok(());
+        }
+    }
+
+    let mut program = std::fs::read(common::fixture_bin("emit"))?;
+    // The header names the place of the mark, and behind it is the processor.
+    let mark = u32::from_le_bytes(program[60..64].try_into().expect("four bytes")) as usize;
+    // ARM64 and Itanium. This Windows knows both and runs neither.
+    let other: u16 = if cfg!(target_arch = "x86_64") {
+        0xAA64
+    } else {
+        0x0200
+    };
+    program[mark + 4..mark + 6].copy_from_slice(&other.to_le_bytes());
+    let file = std::env::temp_dir().join(format!("termlens-other-{}.exe", std::process::id()));
+    std::fs::write(&file, program)?;
+    let refused = Terminal::builder().spawn(&file);
+    std::fs::remove_file(&file)?;
+    let reason = refused.expect_err("it is no program for here").to_string();
+    for says in [
+        format!("cannot execute {}: ", file.display()),
+        " (os error ".to_owned(),
+        "; it was built for another processor".to_owned(),
+    ] {
+        assert!(reason.contains(&says), "{reason}");
+    }
+    assert!(!reason.contains("CreateProcess"), "{reason}");
+
+    let mut t = Terminal::builder()
+        .timeout(Duration::from_secs(30))
+        .env(ROLE, "in the terminal")
+        .args(again)
+        .spawn(std::env::current_exe()?)?;
+    t.wait_until(|s| s.contains("the program's setting is 0."))?;
+    t.wait_exit()?;
+    Ok(())
+}
+
 /// How long `wait_exit` waits once the program is gone depends on the
 /// console (#978). Windows' own may still have to draw what the program wrote
 /// last, and gets half a second. Microsoft's newer one has passed all of it

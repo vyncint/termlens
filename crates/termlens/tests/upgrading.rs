@@ -185,6 +185,17 @@ fn what_a_run_shows() -> termlens::Result<()> {
     ]);
     assert_eq!(t.screen().title(), "");
     page.row(&[
+        "on Windows, a program has the variables that stand in the registry, such as `PATH`, \
+         whatever the test process has",
+        "It has those of the test process, as on the other systems.",
+    ]);
+    page.row(&[
+        "on Windows, `.spawn(\"myapp.exe\")` starts a file in the folder of the package",
+        "`.spawn(\"./myapp.exe\")`: a name alone is looked for on `PATH`.",
+    ]);
+    // `the_variables_and_the_path_are_those_of_the_test_process`, in
+    // `basic.rs`, has both, in a test process with variables of its own.
+    page.row(&[
         "the line number is cut out of the text of `Error::Parse`",
         "`Error::Parse { line, .. }` has it, as an `Option<usize>`.",
     ]);

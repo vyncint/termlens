@@ -35,7 +35,7 @@ use crate::keys::{mouse_legacy, mouse_sgr, mouse_urxvt, mouse_utf8};
 use crate::output::Polled;
 use crate::output::{left_to_read, Output, ReadOnly};
 use crate::screen::{MouseMode, Screen};
-use crate::spawn::{spawn_child, PtyChild};
+use crate::spawn::{prepare, spawn_child, PtyChild};
 use crate::stillness::{Silence, Watch};
 use crate::wait::{
     deadline_after, next_backoff, Check, Expired, Monitor, Owed, INITIAL_BACKOFF, POLL_CAP,
@@ -2830,7 +2830,8 @@ impl TerminalBuilder {
     /// ```
     ///
     /// For a program of your own package [`bin!`](crate::bin) is shorter: it knows the
-    /// path.
+    /// path. A name alone, such as `git`, is looked for on `PATH`. On Windows a name and
+    /// a path can leave `.exe` out.
     ///
     /// # What the program finds
     ///
@@ -2863,25 +2864,6 @@ impl TerminalBuilder {
         // builder should fail on its own terms, not as a PTY-layer
         // diagnostic about something else.
         self.validate(&command_desc, program)?;
-
-        // The lifecycle lock is held across openpty → spawn → slave close, so
-        // no concurrent Terminal teardown can revoke our fresh PTY device.
-        // `open_pty` takes it, retries under it, and hands it back still held,
-        // and `Opening` closes what this opened under it however this ends.
-        let (pair, lifecycle) = open_pty(PtySize {
-            rows: self.rows,
-            cols: self.cols,
-            // So TIOCGWINSZ agrees with the escape replies instead of
-            // contradicting them. Zero when no cell size was declared,
-            // which is what a real terminal reports when it has none.
-            pixel_width: pixel_span(self.cols, self.cell_size.map(|(w, _)| w)),
-            pixel_height: pixel_span(self.rows, self.cell_size.map(|(_, h)| h)),
-        })?;
-        let mut opening = Opening {
-            pair: Some(pair),
-            writer: None,
-            lifecycle: Some(lifecycle),
-        };
 
         let mut cmd = CommandBuilder::new(program);
         cmd.args(&self.args);
@@ -2927,6 +2909,31 @@ impl TerminalBuilder {
             env.push(("SHELL".into(), "/bin/sh".into()));
         }
         env.extend(self.envs.iter().cloned());
+        let refused = |reason: String| Error::Spawn {
+            command: command_desc.clone(),
+            // A path can hold anything, and the PTY layer writes lines.
+            reason: on_one_line(&reason),
+        };
+        prepare(&mut cmd, self.env_clear, &env).map_err(refused)?;
+
+        // The lifecycle lock is held across openpty → spawn → slave close, so
+        // no concurrent Terminal teardown can revoke our fresh PTY device.
+        // `open_pty` takes it, retries under it, and hands it back still held,
+        // and `Opening` closes what this opened under it however this ends.
+        let (pair, lifecycle) = open_pty(PtySize {
+            rows: self.rows,
+            cols: self.cols,
+            // So TIOCGWINSZ agrees with the escape replies instead of
+            // contradicting them. Zero when no cell size was declared,
+            // which is what a real terminal reports when it has none.
+            pixel_width: pixel_span(self.cols, self.cell_size.map(|(w, _)| w)),
+            pixel_height: pixel_span(self.rows, self.cell_size.map(|(_, h)| h)),
+        })?;
+        let mut opening = Opening {
+            pair: Some(pair),
+            writer: None,
+            lifecycle: Some(lifecycle),
+        };
 
         // Attach the reader thread BEFORE spawning the child: a program that
         // writes and exits within its first millisecond must find a drain
@@ -3070,13 +3077,7 @@ impl TerminalBuilder {
             })
             .map_err(Error::Io)?;
 
-        let child = spawn_child(opening.pair(), cmd, self.env_clear, &env).map_err(|reason| {
-            Error::Spawn {
-                command: command_desc.clone(),
-                // A path can hold anything, and the PTY layer writes lines.
-                reason: on_one_line(&reason),
-            }
-        })?;
+        let child = spawn_child(opening.pair(), cmd, self.env_clear, &env).map_err(refused)?;
 
         Ok(Terminal {
             #[cfg(unix)]
@@ -3250,9 +3251,10 @@ impl TerminalBuilder {
     /// # }
     /// ```
     ///
-    /// A relative folder counts from the folder of the test process. On Unix a program
-    /// given with a relative path, such as `./myapp`, is then looked for inside `dir`. A
-    /// program given by its name alone is looked for on `PATH`.
+    /// A relative folder counts from the folder of the test process. A program given
+    /// with a relative path, such as `./myapp`, is looked for inside `dir`, and on
+    /// Windows in the folder of the test process. One given by its name alone is looked
+    /// for on `PATH`.
     ///
     /// If the folder does not exist, [`spawn`](Self::spawn) fails with
     /// [`Error::Spawn`].
