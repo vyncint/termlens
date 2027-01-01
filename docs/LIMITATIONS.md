@@ -33,6 +33,7 @@ On this page:
 | a stop by a signal | yes, not on Windows | `signal(Signal::Term)` |
 | pictures (sixel, kitty) | [partly](#pictures) | what the program sent, and its pixels with the feature `decode`. They are not drawn into the screen |
 | single frames of an animation | if the program [marks them](#waiting) | `wait_frame`, `record`. The marks are called synchronized updates, or DEC 2026 |
+| a recording of a whole run, to play it | only if the program marks its frames | `record`. Of any other program, a wait that fails leaves the last screen |
 | an overline, the kind and the colour of an underline | [no](#colours-and-styles) | a cell does not know them |
 | how it looks on your screen: font, theme, the exact shade | no | termlens is a terminal of its own. It knows the number of a colour, and no pixels |
 
@@ -304,8 +305,9 @@ timeout names the last thing the program wrote.
 termlens keeps what a program sends as a sixel or kitty picture. It draws
 nothing of it into the screen.
 
-- **You have to ask for it.** Without `graphics()` and `cell_size()` termlens
-  says, truthfully, that it shows no pictures.
+- **Say first that pictures are possible.** Most programs ask the terminal, and
+  send none if it says no. termlens says yes once the test has set `graphics()`
+  and `cell_size()`. What a program sends without asking is kept in any case.
 - **How a picture looks over the text cannot be tested.** What can be tested is
   the picture itself, with the feature `decode`, and where the cursor is after
   it.

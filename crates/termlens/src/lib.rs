@@ -14,9 +14,10 @@
 //! # fn main() -> termlens::Result<()> {
 //! let mut t = Terminal::builder()
 //!     .size(80, 24)
-//!     .args(["-c", r#"read name; echo "Hello, $name"; read line"#])
+//!     .args(["-c", r#"echo "Your name?"; read name; echo "Hello, $name"; read line"#])
 //!     .spawn("sh")?;
 //!
+//! t.wait_until(|s| s.contains("Your name?"))?; // first the program, then the keys
 //! t.send_str("Ada")?;
 //! t.send(Key::Enter)?;
 //! let screen = t.wait_until(|s| s.contains("Hello, Ada"))?;

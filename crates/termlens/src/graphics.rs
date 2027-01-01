@@ -585,10 +585,11 @@ impl GraphicsPayload {
 ///
 /// ```no_run
 /// # #[cfg(feature = "decode")]
-/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # fn main() -> termlens::Result<()> {
 /// # let mut t = termlens::Terminal::builder().spawn("true")?;
 /// let s = t.wait_until(|s| !s.graphics().is_empty())?;
-/// let picture = s.graphics().last().expect("one picture").decode()?;
+/// // The error is one of its own, and not `termlens::Error`, so there is no `?` here.
+/// let picture = s.graphics().last().expect("one picture").decode().expect("its pixels");
 /// assert_eq!(picture.pixel(0, 0), Some([0x21, 0x6e, 0x39, 0xff]), "dark green in the corner");
 /// # Ok(())
 /// # }

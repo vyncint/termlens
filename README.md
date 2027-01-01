@@ -179,8 +179,9 @@ flowchart LR
 ```
 
 **[The cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md)
-has eleven more tests to copy:** keys, a form, a password, colours, another size,
-the mouse, a clock, a crash, kept settings, a program in another language.
+has eleven more tests to copy:** a command that prints and ends, keys, a form, a
+password, colours, another size, the mouse, a clock, a crash, kept settings, and
+a program in another language.
 
 What you will need next:
 
@@ -227,9 +228,9 @@ the open tasks, which nobody had thought of testing:
 is right: the new screen, or the saved one.
 
 **The text that a wait looks for does not come.** Then the wait fails at its
-deadline, and the error says what it waited for and shows the screen that was
-there instead. There is no snapshot to review. Correct the program, or the text
-in the test.
+deadline. The error names its line in your test, and shows the screen that was
+there instead, with its colours. There is no snapshot to review. Correct the
+program, or the text in the test.
 
 **["When a test fails"](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md)
 has all messages,** each with its reason and what to do. It also explains a
@@ -310,6 +311,9 @@ flowchart TD
   q -->|"that it redraws<br/>after a resize"| resize["resize_and_wait(…)"]
   q -->|"that it ended"| exit["wait_exit()"]
 ```
+
+A program that draws the same picture again and again stands still too: what
+counts is whether the picture changes.
 
 The choice matters because a program draws a screen piece by piece. Here one
 draws three lines, 40 ms apart:
@@ -434,7 +438,7 @@ included.
 | Question | Accessors |
 | --- | --- |
 | What does the user see? | `text()`, `row_text(row)`, `cell(row, col)`, `contains`, `find`, `find_all`; with `regex`: `matches`, `find_match`, `wait_until_matches` |
-| Is it styled as claimed? | `cell(row, col).unwrap().style()` — colours, bold/dim, italic, underline, reverse, **blink**, **conceal**, **strikethrough**; `find_all_styled("beta", \|c\| c.style().reverse)` finds a text in one style (which `beta` is the selected one), `runs_where(\|c\| c.style().bold)` the stretches a style covers, with their text |
+| Is it styled as claimed? | `cell(row, col).unwrap().style()` — colours, bold/dim, italic, underline, reverse, **blink**, **conceal**, **strikethrough**; `find_all_styled("beta", \|c\| c.style().reverse)` finds each `beta` that is highlighted, and none in plain text; `runs_where(\|c\| c.style().bold)` finds everything bold, and has its text |
 | Where is the cursor, and what shape? | `cursor()`, `cursor_visible()`, `cursor_shape()`, `cursor_blink()` |
 | Which modes did the application turn on? | `alternate_screen()`, `bracketed_paste()`, `mouse_mode()`, `focus_events()`, `application_cursor()`, `insert_mode()`, `line_wrap()` |
 | What did it tell the terminal besides the text? | `title()`, `clipboard()` (what it copied, with `OSC 52`), `links()` (`OSC 8`) |
