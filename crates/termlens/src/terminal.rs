@@ -776,7 +776,11 @@ pub(crate) fn open_pty(size: PtySize) -> Result<(PtyPair, LifecycleGuard)> {
     let mut last = String::new();
     for attempt in 0..PTY_OPEN_ATTEMPTS {
         let lifecycle = pty_lifecycle_guard();
-        match pty.openpty(size) {
+        #[cfg(windows)]
+        let opened = crate::library_folders::open_terminal(|| pty.openpty(size));
+        #[cfg(not(windows))]
+        let opened = pty.openpty(size);
+        match opened {
             Ok(pair) => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 edit_lines_as_utf8(pair.master.as_ref());

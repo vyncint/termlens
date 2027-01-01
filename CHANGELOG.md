@@ -520,6 +520,9 @@ shows what to write instead.
 - A test built for 32-bit Windows ended in its first `spawn`, with an access
   violation and without a word. `spawn` now returns `Error::Pty`, which says to
   build for 64 bits.
+- On Windows, the console of a terminal is looked for in the folder of the
+  running program, in those of Windows and in those on `PATH`, as the
+  documentation says, and no longer in the current folder.
 - On Windows, a program started with `answer_queries(false)` never showed
   anything: the console asks the terminal a question of its own before it
   starts the program, and that went unanswered too. termlens now answers the
