@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Temporary, for the branch alone: breaks one rule of the emulator at a time,
+and says whether the comparison with xterm notices.
+
+mistakes.py check           each mistake applies, and the library compiles
+mistakes.py run PART PARTS  builds and runs the comparison for each
+"""
+import re
+import subprocess
+import sys
+import time
+
+VT = "crates/termlens/src/vt/"
+EMU = "crates/termlens/src/emu/"
+
+# The rule, the file, what is there, what is put there instead.
+MISTAKES = [
+    ("margins: RI and SD scroll the region alone", VT + "grid.rs",
+     """        let between =
+            &mut self.rows[usize::from(self.scroll_top)..=usize::from(self.scroll_bottom)];
+        let num_between = between.len();
+        let num_removed = usize::from(count).min(num_between);
+        between.rotate_right(num_removed);""",
+     """        let between =
+            &mut self.rows[..=usize::from(self.scroll_bottom)];
+        let num_between = between.len();
+        let num_removed = usize::from(count).min(num_between);
+        between.rotate_right(num_removed);"""),
+    ("margins: IL pushes rows out at the bottom margin", VT + "grid.rs",
+     """        if count == 0 {
+            return;
+        }
+        if !(self.scroll_top..=self.scroll_bottom).contains(&self.pos.row) {
+            return;
+        }
+        let between = &mut self.rows[usize::from(self.pos.row)..=usize::from(self.scroll_bottom)];""",
+     """        if count == 0 {
+            return;
+        }
+        if !(self.scroll_top..=self.scroll_bottom).contains(&self.pos.row) {
+            return;
+        }
+        let between = &mut self.rows[usize::from(self.pos.row)..];"""),
+    ("margins: CUU from below the region stops at its top", EMU + "vt100.rs",
+     "let min = if row < top { 0 } else { top };",
+     "let min = if row < top || row > bottom { 0 } else { top };"),
+    ("origin mode: CUP stays above the bottom margin", VT + "grid.rs",
+     "self.row_clamp_bottom(self.origin_mode);",
+     "self.row_clamp_bottom(false);"),
+    ("origin mode: a cursor report counts from the top margin", EMU + "seq.rs",
+     """        if frame.origin {
+            frame.top
+        } else {
+            0
+        }""",
+     "        frame.top * 0"),
+    ("origin mode: DECRC restores it", EMU + "seq.rs",
+     "frame.origin = frame.saved_origin;",
+     "frame.origin = false;"),
+    ("wraps: a row that goes on in the next is marked", VT + "grid.rs",
+     ".wrap(wrap && prev_pos.row + 1 == new_pos.row);",
+     ".wrap(wrap && prev_pos.row + 1 == new_pos.row && scrolled == 0);"),
+    ("wraps: a character past the bottom margin scrolls", VT + "grid.rs",
+     "let scrolled = self.row_inc_scroll(1, on_row);",
+     "let scrolled = { let _ = on_row; self.row_inc_clamp(1); 0 };"),
+    ("wide characters: drawing over one half clears the other", VT + "screen.rs",
+     "next_cell.set(' ', attrs);",
+     "next_cell.set('?', attrs);"),
+    ("wide characters: one that does not fit goes to the next row", VT + "grid.rs",
+     "if self.pos.col <= self.size.cols() - width {",
+     "if self.pos.col <= self.size.cols() - width.min(1) {"),
+    ("marks: an accent joins the letter before it", VT + "screen.rs",
+     """                .unwrap()
+                .append(c);""",
+     """                .unwrap()
+                .append(' ');"""),
+    ("tabs: CBT goes to the nearest stop on the left", EMU + "seq.rs",
+     "match (0..at).rev().find(|&c| self.stops[usize::from(c)]) {",
+     "match (0..at.saturating_sub(1)).rev().find(|&c| self.stops[usize::from(c)]) {"),
+    ("tabs: RIS puts the stops back", EMU + "seq.rs",
+     "                    self.tabs.reset();\n",
+     ""),
+    ("insert mode: DECSTR ends it", EMU + "seq.rs",
+     """        self.cursor_style = None;
+        self.insert_mode = false;
+        let frame""",
+     """        self.cursor_style = None;
+        let frame"""),
+    ("erases: ED fills with the colour in force", VT + "grid.rs",
+     """        for row in self.drawing_rows_mut().skip(usize::from(pos.row) + 1) {
+            row.clear(attrs);""",
+     """        for row in self.drawing_rows_mut().skip(usize::from(pos.row) + 1) {
+            let _ = attrs;
+            row.reset();"""),
+    ("erases: EL 1 takes the cursor's own cell too", VT + "grid.rs",
+     "for col in 0..=pos.col.min(size.cols() - 1) {",
+     "for col in 0..pos.col.min(size.cols() - 1) {"),
+    ("edits: DCH stops at the end of the row", VT + "grid.rs",
+     "row.remove(pos.col..pos.col.saturating_add(count).min(size.cols()));",
+     "row.remove(pos.col..pos.col.saturating_add(count.min(5)).min(size.cols()));"),
+    ("scrolls: SD fills with the colour in force", EMU + "vt100.rs",
+     "            b'T' => self.fill_rows(top, top + count.min(region) - 1),\n",
+     "            b'T' => {}\n"),
+    ("scrolls: rows of a region that begins at the top are kept", VT + "grid.rs",
+     "let scrollback_enabled = self.scroll_top == 0;",
+     "let scrollback_enabled = self.scroll_top == 0 && self.scroll_bottom + 1 == self.size.rows();"),
+    ("resets: RIS puts the cursor's shape back", EMU + "seq.rs",
+     """                    self.cursor_style = None;
+                    self.reset_charsets();""",
+     "                    self.reset_charsets();"),
+    ("resets: DECSTR ends the margins", EMU + "seq.rs",
+     """        let frame = self.frame_mut();
+        *frame = ScreenFrame::default();""",
+     """        let frame = self.frame_mut();
+        let (top, bottom) = (frame.top, frame.bottom);
+        *frame = ScreenFrame::default();
+        (frame.top, frame.bottom) = (top, bottom);"""),
+    ("alternate screen: ?1049h clears it", VT + "screen.rs",
+     "                    self.screen.alternate_grid.clear();\n",
+     ""),
+    ("alternate screen: ?1049l puts the cursor back", VT + "screen.rs",
+     """                    screen.exit_alternate_grid();
+                    self.decrc();""",
+     "                    screen.exit_alternate_grid();"),
+    ("attributes: SGR 22 ends dim", VT + "attrs.rs",
+     """    pub fn set_normal_intensity(&mut self) {
+        self.mode &= !TEXT_MODE_INTENSITY;""",
+     """    pub fn set_normal_intensity(&mut self) {
+        self.mode &= !TEXT_MODE_BOLD;"""),
+    ("colours: SGR 100 to 107 are the bright ones", VT + "screen.rs",
+     "screen.attrs.bgcolor = super::Color::Idx(to_u8!(*n) - 92);",
+     "screen.attrs.bgcolor = super::Color::Idx(to_u8!(*n) - 100);"),
+    ("colours: SGR 38;2 takes red, green and blue in this order", VT + "screen.rs",
+     "screen.attrs.fgcolor = super::Color::Rgb(r, g, b);",
+     "screen.attrs.fgcolor = super::Color::Rgb(b, g, r);"),
+    ("character sets: DECRC restores the one in use", EMU + "seq.rs",
+     "                self.shifted_out = saved.shifted_out;\n",
+     "                let _ = saved.shifted_out;\n"),
+    ("character sets: one glyph of the line drawing set", EMU + "seq.rs",
+     "b'v' => \"\\u{2534}\", // ┴",
+     "b'v' => \"\\u{2533}\", // ┳"),
+    ("titles: OSC 0 sets the title", EMU + "seq.rs",
+     """                        .strip_prefix(b"0;")
+                        .or_else(|| content.strip_prefix(b"2;"))""",
+     """                        .strip_prefix(b"2;")"""),
+    ("repeats: REP draws as many as it says", VT + "screen.rs",
+     "            for _ in 0..count {\n                self.text(c);",
+     "            for _ in 0..count.min(3) {\n                self.text(c);"),
+]
+
+
+def text_of(path):
+    with open(path, encoding="utf-8") as file:
+        return file.read()
+
+
+def write(path, text):
+    with open(path, "w", encoding="utf-8") as file:
+        file.write(text)
+
+
+def with_mistake(path, old, new, run):
+    before = text_of(path)
+    found = before.count(old)
+    if found != 1:
+        return f"found {found} times"
+    write(path, before.replace(old, new))
+    try:
+        return run()
+    finally:
+        write(path, before)
+
+
+def check():
+    bad = 0
+    for rule, path, old, new in MISTAKES:
+        def compiles():
+            done = subprocess.run(
+                ["cargo", "check", "--quiet", "--locked", "-p", "termlens", "--no-default-features"],
+                capture_output=True, text=True)
+            return "" if done.returncode == 0 else done.stderr
+        says = with_mistake(path, old, new, compiles)
+        print(f"{'ok ' if not says else 'BAD'} {rule}")
+        if says:
+            bad += 1
+            print(says[:1500])
+    print(f"{len(MISTAKES)} mistakes, {bad} that do not work")
+    return bad
+
+
+def run(part, parts):
+    missed = 0
+    for rule, path, old, new in MISTAKES[part::parts]:
+        def compared():
+            built = subprocess.run(
+                ["cargo", "build", "--quiet", "--locked", "--release", "-p", "xterm-compare"],
+                capture_output=True, text=True)
+            if built.returncode:
+                return None, 0.0, built.stderr
+            began = time.time()
+            done = subprocess.run(
+                ["tools/xterm-compare/run.sh", "--seeds", "2", "--at-most", "1"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            return done.returncode, time.time() - began, done.stdout
+        status, took, said = with_mistake(path, old, new, compared)
+        red = status == 1 and "A NEW DIFFERENCE" in said
+        missed += not red
+        first = re.search(r"A NEW DIFFERENCE, from (.*)\n(.*)\n", said)
+        stream = re.search(r"printf '(.*)'\n", said)
+        gone = len(re.findall(r"is no longer true", said))
+        print(f"{'RED   ' if red else 'MISSED'} exit {status} after {took:5.1f} s: {rule}", flush=True)
+        if first and stream:
+            print(f"         {first[1]}\n         '{stream[1]}'\n         {first[2].strip()}", flush=True)
+        else:
+            print(said[-3000:], flush=True)
+        if gone:
+            print(f"         {gone} entries of the list no longer true", flush=True)
+    print(f"{missed} not noticed")
+    return missed
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["check"]:
+        sys.exit(1 if check() else 0)
+    sys.exit(1 if run(int(sys.argv[2]), int(sys.argv[3])) else 0)

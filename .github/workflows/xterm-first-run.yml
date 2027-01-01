@@ -1,5 +1,6 @@
-# Temporary, for this branch alone: looks at what differs before the list of
-# known differences is written. Removed before the pull request.
+# Temporary, for this branch alone: proves that the comparison with xterm
+# notices a mistake, and searches for differences for a longer time. Removed
+# before the pull request.
 name: xterm-first-run
 
 on:
@@ -15,10 +16,10 @@ concurrency:
 
 jobs:
   look:
-    name: look
+    name: as the job will be
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    steps:
+    steps: &steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -27,14 +28,31 @@ jobs:
           toolchain: stable
       - name: Install xterm
         run: sudo apt-get install -y --no-install-recommends xterm xvfb xauth xfonts-base
-      - name: As a debug build
+      - name: Compare
+        env:
+          PART: ${{ matrix.part }}
+          WHAT: ${{ github.job }}
         run: |
-          time cargo build --locked --quiet -p xterm-compare
-          time timeout 600 tools/xterm-compare/run.sh --seed 1 --seeds 1 --streams 5000 --at-most 400 || true
-      - name: As a release build
-        run: |
-          time cargo build --locked --quiet --release -p xterm-compare
-          show() { timeout 600 xvfb-run -a -s '-screen 0 1280x1024x24 -nolisten tcp' target/release/xterm-compare "$@"; }
-          time show --seed 1 --seeds 1 --streams 5000 --at-most 400 > again.txt || true
-          tail -50 again.txt | grep ' s: '
-          time show --seed 2 --seeds 2 --streams 10000 --at-most 400
+          case "$WHAT" in
+            look) time tools/xterm-compare/run.sh --seeds 2 --at-most 400 ;;
+            search) time tools/xterm-compare/run.sh --seed "${PART}000" --minutes 30 --at-most 1000 ;;
+            mistakes) time python3 -I tools/xterm-compare/mistakes.py run "$PART" 3 ;;
+          esac
+  mistakes:
+    name: mistakes ${{ matrix.part }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2]
+    steps: *steps
+  search:
+    name: search ${{ matrix.part }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [7, 8]
+    steps: *steps
