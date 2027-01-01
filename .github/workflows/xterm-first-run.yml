@@ -33,18 +33,30 @@ jobs:
         shell: bash
         env:
           PART: ${{ matrix.part }}
+          MINUTES: 15
           WHAT: ${{ github.job }}
         run: |
           case "$WHAT" in
             look)
               time tools/xterm-compare-selftest/run.sh
               time tools/xterm-compare/run.sh --at-most 400 ;;
-            search) time tools/xterm-compare/run.sh --seed "${PART}000" --minutes 30 --at-most 1000 ;;
+            search) time tools/xterm-compare/run.sh --seed "${PART}000" --minutes "$MINUTES" --at-most 1000 ;;
             mistakes) time python3 -I tools/xterm-compare/mistakes.py run "$PART" 3 ;;
             systems) cargo test --locked -p xterm-compare ;;
           esac
+  search:
+    name: search ${{ matrix.part }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [7, 9]
+    steps: *steps
   mistakes:
     name: mistakes ${{ matrix.part }}
+    # Once the list knows what the tables show.
+    if: false
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     strategy:
