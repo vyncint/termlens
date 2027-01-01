@@ -1,6 +1,6 @@
-# Temporary, for this branch alone: proves that the comparison with xterm
-# notices a mistake, and searches for differences for a longer time. Removed
-# before the pull request.
+# Temporary, for this branch alone: runs the job that ci.yml will have, proves
+# that it notices a mistake, and searches for differences for a longer time.
+# Removed before the pull request.
 name: xterm-first-run
 
 on:
@@ -18,7 +18,7 @@ jobs:
   look:
     name: as the job will be
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps: &steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,16 +27,21 @@ jobs:
         with:
           toolchain: stable
       - name: Install xterm
-        run: sudo apt-get install -y --no-install-recommends xterm xvfb xauth xfonts-base
+        if: runner.os == 'Linux'
+        run: tools/xterm-compare/install-xterm.sh
       - name: Compare
+        shell: bash
         env:
           PART: ${{ matrix.part }}
           WHAT: ${{ github.job }}
         run: |
           case "$WHAT" in
-            look) time tools/xterm-compare/run.sh --seeds 2 --at-most 400 ;;
+            look)
+              time tools/xterm-compare-selftest/run.sh
+              time tools/xterm-compare/run.sh --at-most 400 ;;
             search) time tools/xterm-compare/run.sh --seed "${PART}000" --minutes 30 --at-most 1000 ;;
             mistakes) time python3 -I tools/xterm-compare/mistakes.py run "$PART" 3 ;;
+            systems) cargo test --locked -p xterm-compare ;;
           esac
   mistakes:
     name: mistakes ${{ matrix.part }}
@@ -47,12 +52,12 @@ jobs:
       matrix:
         part: [0, 1, 2]
     steps: *steps
-  search:
-    name: search ${{ matrix.part }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 45
+  systems:
+    name: tests of the tool on ${{ matrix.part }}
+    runs-on: ${{ matrix.part }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        part: [7, 8]
+        part: [macos-latest, windows-latest]
     steps: *steps

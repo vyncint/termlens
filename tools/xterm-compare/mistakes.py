@@ -143,9 +143,9 @@ MISTAKES = [
      """                        .strip_prefix(b"0;")
                         .or_else(|| content.strip_prefix(b"2;"))""",
      """                        .strip_prefix(b"2;")"""),
-    ("repeats: REP draws as many as it says", VT + "screen.rs",
-     "            for _ in 0..count {\n                self.text(c);",
-     "            for _ in 0..count.min(3) {\n                self.text(c);"),
+    ("repeats: REP draws as many as it says", EMU + "vt100.rs",
+     "self.draw_repeated(glyph, count);",
+     "self.draw_repeated(glyph, count.min(3));"),
 ]
 
 
@@ -199,7 +199,7 @@ def run(part, parts):
                 return None, 0.0, built.stderr
             began = time.time()
             done = subprocess.run(
-                ["tools/xterm-compare/run.sh", "--seeds", "2", "--at-most", "1"],
+                ["tools/xterm-compare/run.sh", "--at-most", "1"],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             return done.returncode, time.time() - began, done.stdout
         status, took, said = with_mistake(path, old, new, compared)
@@ -211,6 +211,9 @@ def run(part, parts):
         print(f"{'RED   ' if red else 'MISSED'} exit {status} after {took:5.1f} s: {rule}", flush=True)
         if first and stream:
             print(f"         {first[1]}\n         '{stream[1]}'\n         {first[2].strip()}", flush=True)
+            if "EL 1 takes" in rule:
+                # For the README, which shows what such a message looks like.
+                print(said[said.index("A NEW DIFFERENCE"):], flush=True)
         else:
             print(said[-3000:], flush=True)
         if gone:
