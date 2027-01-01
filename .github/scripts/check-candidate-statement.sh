@@ -4,36 +4,38 @@
 # say the same thing in the same words. Three hand-maintained copies of one
 # promise drift; this makes the promise checked rather than maintained.
 # The canonical text is the paragraph in docs/STABILITY.md that opens with
-# the bold "0.11.0 is the stability candidate" and ends at the blank line.
+# the bold "X.Y.Z is the stability candidate" and ends at the blank line.
+#
+# Its link may differ in one thing: the README is published, so it names the
+# documents of its own release (tools/version.sh), and the two others do not.
+#
+# usage: .github/scripts/check-candidate-statement.sh [ROOT]
 set -euo pipefail
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$root"
+cd "${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 
-statement="$(awk '
-  /^\*\*0\.11\.0 is the stability candidate\*\*/ { on = 1 }
-  on && /^$/ { exit }
-  on { print }
-' docs/STABILITY.md)"
-
-if [ -z "$statement" ]; then
-  echo "::error::docs/STABILITY.md has no stability-candidate statement"
-  exit 1
-fi
-
-status=0
-for doc in README.md CHANGELOG.md; do
-  if python3 - "$doc" "$statement" <<'PY'
+python3 - <<'PY'
+import re
 import sys
-doc, statement = sys.argv[1], sys.argv[2]
-sys.exit(0 if statement in open(doc, encoding="utf-8").read() else 1)
+
+
+def read(path):
+    with open(path, encoding="utf-8") as file:
+        return re.sub(r"(/vyncint/termlens/blob)/(?:main|v[\d.]+)/", r"\1/", file.read())
+
+
+found = re.search(r"^\*\*[\d.]+ is the stability candidate\*\*.*?(?=^$|\Z)", read("docs/STABILITY.md"), re.M | re.S)
+if not found:
+    sys.exit("::error::docs/STABILITY.md has no stability-candidate statement")
+statement = found[0].rstrip("\n")
+
+faults = 0
+for path in ("README.md", "CHANGELOG.md"):
+    if statement in read(path):
+        print(f"candidate statement: {path} carries it ({statement.count(chr(10)) + 1} lines)")
+    else:
+        faults += 1
+        print(f"::error::{path} does not carry the stability-candidate statement in the same words as docs/STABILITY.md:")
+        print(re.sub("^", "  ", statement, flags=re.M))
+sys.exit(1 if faults else 0)
 PY
-  then
-    echo "candidate statement: $doc carries it verbatim ($(printf '%s\n' "$statement" | wc -l | tr -d ' ') lines)"
-  else
-    echo "::error::$doc does not carry the stability-candidate statement in the same words as docs/STABILITY.md:"
-    printf '%s\n' "$statement" | sed 's/^/  /'
-    status=1
-  fi
-done
-exit "$status"

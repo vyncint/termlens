@@ -4,6 +4,13 @@ Condensed architecture notes. This document is the contract for anything
 touching wait semantics, the snapshot format, or the emulator boundary —
 change those only with a matching change here.
 
+On this page:
+[1. Four layers](#1-four-layers) · [2. Wait semantics](#2-wait-semantics) ·
+[3. Snapshot text format (spec)](#3-snapshot-text-format-spec) ·
+[4. Why the emulator sits behind a trait](#4-emulator-abstraction--why) ·
+[5. Environment policy](#5-environment-policy) ·
+[6. Input encoding](#6-input-encoding)
+
 ## 1. Four layers
 
 ```mermaid

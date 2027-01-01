@@ -18,14 +18,47 @@ termlens starts the program in a pseudo-terminal (PTY), the same interface that
 a terminal window gives it. It draws the output on a screen in memory, as a
 terminal would. A test waits for what should be on that screen, checks it, and
 compares it with a saved one: what a user would *see*, not the bytes that
-produced it. The program can be
+produced it.
+
+The program can be
 [written in any language](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md).
+A test starts the finished program, so it does not matter which libraries the
+program uses, or in which version.
 
 [![CI](https://github.com/vyncint/termlens/actions/workflows/ci.yml/badge.svg)](https://github.com/vyncint/termlens/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/termlens.svg)](https://crates.io/crates/termlens)
 [![docs.rs](https://img.shields.io/docsrs/termlens)](https://docs.rs/termlens)
 [![MSRV](https://img.shields.io/badge/MSRV-1.85-blue)](#stability-and-versioning)
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+
+| You want to | Read |
+| --- | --- |
+| write your first test | the [Quick start](#quick-start): from an empty folder to a green test |
+| copy a test that is close to yours | the [cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md): ten everyday jobs, each with a complete test |
+| test a program that is not written in Rust | [Test a program in any language](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md) |
+| understand why a test failed | [When a test fails](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md): every message, what it means and what to do |
+| look up a key, a colour, a default | the [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) |
+| look up a method | [docs.rs](https://docs.rs/termlens) |
+| know whether something can be tested, also on Windows | [Limitations](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md) |
+| look at a program from the command line | the [`termlens` command](https://github.com/vyncint/termlens/blob/v0.11.16/crates/termlens-cli/README.md) |
+| see the screens of a failed run on GitHub | the [report action](https://github.com/vyncint/termlens/blob/v0.11.16/.github/actions/report/README.md) |
+| let a coding agent write the tests | the [skill](#for-coding-agents) |
+| move to a new version | [Upgrading](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md): what to change, before and now. Everything that is new is in the [changelog](https://github.com/vyncint/termlens/blob/v0.11.16/CHANGELOG.md) |
+| know what stays the same between versions | [Stability](https://github.com/vyncint/termlens/blob/v0.11.16/docs/STABILITY.md) |
+| see a larger example | [termlens-demo](https://github.com/vyncint/termlens-demo): a program with tabs, lists, a dialog and the mouse, and its tests |
+| work on termlens itself | [Contributing](#contributing) and [Design](https://github.com/vyncint/termlens/blob/v0.11.16/docs/DESIGN.md) |
+
+**On this page:**
+[Why](#why) · [Quick start](#quick-start) ·
+[When a test fails](#when-a-test-fails) · [How it works](#how-it-works) ·
+[Waiting without flakes](#waiting-without-flakes) ·
+[Snapshots that survive volatile content](#snapshots-that-survive-volatile-content) ·
+[What a test can see](#what-a-test-can-see) ·
+[Command line and CI](#command-line-and-ci) · [Comparison](#comparison) ·
+[Platform support](#platform-support) ·
+[Stability and versioning](#stability-and-versioning) ·
+[Limitations](#limitations) · [For coding agents](#for-coding-agents) ·
+[Contributing](#contributing) · [License](#license)
 
 Ratatui's [snapshot-testing recipe](https://ratatui.rs/recipes/testing/snapshots/)
 includes a termlens example for testing a compiled application through a PTY.
@@ -165,6 +198,9 @@ What you will need next:
 - **`bin!` keeps your own variables away from the program.** It sees `TERM`,
   `SHELL` and what you set with `env`, so no `PATH` and no `HOME`.
   `Terminal::builder()` passes your variables on unless you call `env_clear()`.
+- **Tests can run at the same time,** as `cargo test` runs them. Each
+  `Terminal` is a terminal of its own, with its own program. Only what the
+  program itself shares is shared, such as a file that it writes.
 - **A test may end while the program is still running.** The program is stopped
   with it.
 
@@ -249,7 +285,7 @@ There are four layers:
   reader waits, so everything in it belongs to one moment.
 
 How each of them works, and why, is in
-[docs/DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md).
+[docs/DESIGN.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/DESIGN.md).
 
 ## Waiting without flakes
 
@@ -332,7 +368,7 @@ line discipline's read buffer holds, it says "at least" that many.
 On a large screen, `wait_stable` and its siblings have limits in a debug build
 that a release build does not have. A screen that is repainted all the time may
 never come to rest, and a picture shown briefly between two others may be
-missed. [docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md)
+missed. [docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md)
 has the figures. You need not run your tests with `--release` for that: Cargo can
 optimize a single dependency, in the `Cargo.toml` of the workspace root:
 
@@ -458,7 +494,7 @@ termlens render --svg failing.snap       # a saved screen as SVG, HTML, ANSI, JS
 termlens render --svg --out shot.svg -   # …to a file, from a screen on stdin
 ```
 
-[The command's page](https://github.com/vyncint/termlens/blob/main/crates/termlens-cli/README.md)
+[The command's page](https://github.com/vyncint/termlens/blob/v0.11.16/crates/termlens-cli/README.md)
 has examples with their output, every option and how to read a saved screen.
 
 In CI, set `TERMLENS_ARTIFACT_DIR` on the test step and every screen a
@@ -485,7 +521,7 @@ snapshots are not rendered):
 
 The screens are text on the run's summary page, and coloured pictures (SVG,
 HTML) in a download on the same page.
-[The action's page](https://github.com/vyncint/termlens/blob/main/.github/actions/report/README.md)
+[The action's page](https://github.com/vyncint/termlens/blob/v0.11.16/.github/actions/report/README.md)
 shows what you get, a whole workflow and where to click.
 
 The report step cannot see the test step's `env:`, so it is told the
@@ -549,17 +585,17 @@ that, so what termlens claims on Windows is what survives the re-render.
 The whole suite runs on `windows-latest` as a required check; each test the
 platform cannot honour is `#[cfg_attr(windows, ignore = "…")]` with the
 reason. The measurement is `tests/conpty_probe.rs`; the decision is
-[docs/STABILITY.md](https://github.com/vyncint/termlens/blob/main/docs/STABILITY.md) §1.
+[docs/STABILITY.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/STABILITY.md) §1.
 
 ## Stability and versioning
 
 **0.11.0 is the stability candidate**: from that release no promised item
 changes incompatibly before 1.0. A change that must break one ships as a
 new candidate (0.12.0) with a migration table and restarts the observation
-window of the [1.0 readiness criteria](https://github.com/vyncint/termlens/blob/main/docs/STABILITY.md#the-10-readiness-criteria);
+window of the [1.0 readiness criteria](https://github.com/vyncint/termlens/blob/v0.11.16/docs/STABILITY.md#the-10-readiness-criteria);
 a patch release does not. 1.0 follows those criteria, not a date.
 
-[docs/STABILITY.md](https://github.com/vyncint/termlens/blob/main/docs/STABILITY.md)
+[docs/STABILITY.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/STABILITY.md)
 says what is promised, and which test checks each part:
 
 - the documented public API, with every supported set of features
@@ -578,7 +614,7 @@ ratatui does. They are not part of the published crate.
 ## Limitations
 
 The short list; the full one, with the reason behind each entry, is
-[docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md).
+[docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md).
 
 - Terminal dimensions are 2–1000 cells per axis.
 - `wait_frame` needs the application to bracket repaints in DEC 2026
@@ -599,7 +635,7 @@ The short list; the full one, with the reason behind each entry, is
 An agent without help writes terminal tests with the same mistakes each time:
 it sleeps instead of waiting, it saves a screen that is half drawn, and it
 gives the row where the column belongs. The folder
-[`skills/termlens`](https://github.com/vyncint/termlens/tree/main/skills/termlens)
+[`skills/termlens`](https://github.com/vyncint/termlens/tree/v0.11.16/skills/termlens)
 teaches it better. It has the rules with their reasons, ten complete tests,
 every message with its remedy, and all methods. CI compiles each example.
 
@@ -613,24 +649,6 @@ mkdir -p ~/.claude && curl -sSL https://github.com/vyncint/termlens/archive/refs
 Other agents take the same folder. Put it where yours looks for skills, or name
 its `SKILL.md` in the file with your instructions, such as `AGENTS.md` or
 `.github/copilot-instructions.md`.
-
-## Documentation
-
-| | |
-| --- | --- |
-| [docs/COOKBOOK.md](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md) | ten everyday jobs, each with a complete test to copy |
-| [termlens-demo](https://github.com/vyncint/termlens-demo) | a larger example: a program with tabs, lists, a dialog and the mouse, and its tests |
-| [docs/ANY-LANGUAGE.md](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md) | test a program in any language: Python, Go, C or anything else |
-| [docs/WHEN-A-TEST-FAILS.md](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md) | what each message means and what to do, how to read a saved screen, and a test that fails now and then |
-| [docs/CHEATSHEET.md](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) | keys, coordinates, colours, environment variables and defaults on one page |
-| [docs/DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md) | the four layers, wait semantics and the three rules, the snapshot text format, why the emulator is where it is |
-| [docs/STABILITY.md](https://github.com/vyncint/termlens/blob/main/docs/STABILITY.md) | what 1.0 means, and what the promise covers |
-| [docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md) | what to change in your tests for a new version: before and now |
-| [docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md) | everything termlens does not model or claim, with reasons |
-| [docs/BACKENDS.md](https://github.com/vyncint/termlens/blob/main/docs/BACKENDS.md) | the emulator comparison behind keeping `vt100` |
-| [skills/termlens](https://github.com/vyncint/termlens/tree/main/skills/termlens) | the skill for coding agents: rules, recipes, messages, all methods |
-| [CHANGELOG.md](https://github.com/vyncint/termlens/blob/main/CHANGELOG.md) | every release, breaking changes under **Changed** / **Removed** |
-| [docs.rs](https://docs.rs/termlens) | the API reference |
 
 ## Contributing
 
@@ -647,8 +665,8 @@ usage questions go to [Discussions Q&A](https://github.com/vyncint/termlens/disc
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](https://github.com/vyncint/termlens/blob/main/LICENSE-APACHE) or
-[MIT license](https://github.com/vyncint/termlens/blob/main/LICENSE-MIT) at your option. Unless you explicitly state
+Licensed under either of [Apache License, Version 2.0](https://github.com/vyncint/termlens/blob/v0.11.16/LICENSE-APACHE) or
+[MIT license](https://github.com/vyncint/termlens/blob/v0.11.16/LICENSE-MIT) at your option. Unless you explicitly state
 otherwise, any contribution intentionally submitted for inclusion in the
 work by you, as defined in the Apache-2.0 license, shall be dual licensed as
 above, without any additional terms or conditions.

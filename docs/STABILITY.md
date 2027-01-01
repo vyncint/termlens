@@ -13,6 +13,13 @@ means something.
 Decided in 0.10 (September 2026). The issue each was decided in links
 back here.
 
+On this page:
+[1. Windows](#1-windows--screen-assertions-yes-frame-assertions-no-149) ·
+[2. Backend](#2-backend--vt100-stays-its-source-inside-termlens-150-987) ·
+[3. Styled history](#3-styled-history--a-knob-off-by-default-146) ·
+[What the promise covers](#what-the-promise-covers) ·
+[The 1.0 readiness criteria](#the-10-readiness-criteria)
+
 ## 1. Windows — screen assertions yes, frame assertions no (#149)
 
 **The question.** Does termlens run on Windows, and if so which of

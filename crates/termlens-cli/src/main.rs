@@ -54,7 +54,7 @@ Exit code: 0 done, 2 termlens could not do it, 1 `diff` found a difference, or
 a text that `inspect` waited for never came.
 
 All options: termlens inspect --help (or diff, or render)
-Guide: https://github.com/vyncint/termlens/tree/main/crates/termlens-cli";
+Guide: https://github.com/vyncint/termlens/tree/v0.11.16/crates/termlens-cli";
 
 const INSPECT_USAGE: &str = "\
 Runs a program, waits until it has drawn its screen, and prints that screen.

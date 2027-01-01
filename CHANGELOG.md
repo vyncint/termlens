@@ -170,6 +170,12 @@ shows what to write instead.
 
 ### Added
 
+- The README begins with a table of what one may want to do and where it is
+  described, and `docs/README.md` is an index of all documents. Every long
+  page begins with links to its sections. The pages on crates.io and docs.rs,
+  `termlens --help` and the agent skill link the documents of their own
+  release, where they linked the ones on `main`, which can describe something
+  that is not released yet. (#1031)
 - `docs/WHEN-A-TEST-FAILS.md` says for each message what happened and what to
   do. It also explains a saved screen part by part, helps with a test that
   fails only now and then, and lists which failures leave a file for the

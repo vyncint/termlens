@@ -8,6 +8,11 @@ between two saved screens, and turns one into a picture.
 cargo install termlens-cli --locked
 ```
 
+On this page:
+[Three examples](#three-examples) · [All options](#all-options) ·
+[How to read the output](#how-to-read-the-output) · [In CI](#in-ci) ·
+[Details](#details)
+
 ## Three examples
 
 `todo.sh` is a small full-screen program. It shows a list with one selected
@@ -162,7 +167,7 @@ with `1` on a difference, so the step fails and shows what changed:
 ```
 
 For tests written with the library, the
-[report action](https://github.com/vyncint/termlens/blob/main/.github/actions/report/README.md)
+[report action](https://github.com/vyncint/termlens/blob/v0.11.16/.github/actions/report/README.md)
 in this repository uses this command to put the screens of failed tests on the
 run's summary page.
 

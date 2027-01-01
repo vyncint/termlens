@@ -10,6 +10,16 @@ change from your editor into `main`.
 > [launchbound](https://github.com/vyncint/launchbound),
 > [reconverge](https://github.com/vyncint/reconverge). Learn it once.
 
+On this page:
+[Where to start](#where-to-start) · [1. Dev setup](#1-dev-setup) ·
+[2. Project layout](#2-project-layout) ·
+[3. Testing policy](#3-testing-policy) ·
+[4. Commit conventions](#4-commit-conventions) ·
+[5. Sign-off (DCO)](#5-developer-certificate-of-origin-dco) ·
+[6. AI tooling policy](#6-ai-tooling-policy) · [7. PR flow](#7-pr-flow) ·
+[8. Release process](#8-release-process) ·
+[9. Documents that everybody can read](#9-documents-that-everybody-can-read)
+
 ## Where to start
 
 - New here? The [`good first issue`](https://github.com/vyncint/termlens/labels/good%20first%20issue)
@@ -63,7 +73,8 @@ cargo build -p termlens-cli                              # then the CLI's docume
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 .github/scripts/check-candidate-statement.sh              # README, CHANGELOG and STABILITY state the candidate in the same words
-.github/scripts/check-report-pin.sh                       # the three report@v refs and the version the action installs agree with the workspace version
+tools/version.sh --check                                  # the version is the same wherever a reader copies it, and the published texts link the documents of their own release; without --check it puts them right
+.github/scripts/check-contents.sh                         # every page is in docs/README.md, a long one begins with its contents, and a link to a heading leads to one
 .github/scripts/check-package-contents.sh                 # neither published crate ships its tests/, which cannot pass outside the workspace, and both ship LICENSE-MIT and LICENSE-APACHE, the library the licence of `vt100` too
 cargo package -p termlens -p termlens-cli --locked --allow-dirty   # both crates build from what crates.io gets, the command against the library beside it
 .github/scripts/check-unsafe-blocks.sh                    # SECURITY.md's audited unsafe block count matches the codebase, and there is no other unsafe code
@@ -81,7 +92,9 @@ cargo clippy --workspace --all-targets --all-features --target x86_64-pc-windows
 cargo clippy --workspace --all-targets --all-features --target x86_64-unknown-illumos -- -D warnings   # …and illumos (#748), likewise: `rustup target add x86_64-unknown-illumos` once
 tools/semver-gate-selftest/run.sh                       # the semver gate can fail (cargo install cargo-semver-checks)…
 tools/link-gate-selftest/run.sh                         # …and so can the link gate, with no extra tooling
-tools/report-pin-gate-selftest/run.sh                   # …and the report-pin gate, likewise
+tools/version-selftest/run.sh                           # …and the check of the version fails an old copy, one that is gone, and the address of a released page on `main`
+tools/contents-gate-selftest/run.sh                     # …and the contents gate fails a page that the index leaves out, and a link to a heading that is gone
+tools/candidate-gate-selftest/run.sh                    # …and the candidate gate fails another word, number or link, and lets the README name its own release
 tools/attribution-gate-selftest/run.sh                  # …and the AI-attribution gate, likewise
 tools/dco-gate-selftest/run.sh                          # …and the DCO gate, its one-commit squash exemption included
 tools/preflight-selftest/run.sh                         # …and the runner accounts for each gate it runs, failures included
@@ -141,6 +154,8 @@ cargo insta review            # inspect and accept/reject each diff
   each recipe on that page is a file in its `tests/recipes/`, word for word.
   Change the file first, then copy it into the page. The pictures in
   `docs/images` show the same program, and `tools/pictures.sh` draws them.
+- `docs/README.md` — the index of all documents, for users and for
+  contributors. A new page joins it.
 - `docs/DESIGN.md` — the architecture in four layers, wait semantics, and the
   snapshot format spec. **Read this before touching `wait.rs`,
   `stillness.rs`, `intake.rs`, `output.rs`, `terminal.rs`, or the
@@ -160,6 +175,10 @@ cargo insta review            # inspect and accept/reject each diff
   compiled by `.github/scripts/check-skill-snippets.sh`. Run it after you have
   changed one. The README's Quick start is followed for real, by
   `.github/scripts/check-quick-start.sh`.
+- The READMEs of the two crates, the comments in their source and the skill
+  are published, so their links name the documents of their own release and not
+  `main`. A page that the last release did not have is linked on `main` until
+  the next one. `tools/version.sh` puts each address right.
 - `tools/` — contributor tooling. `preflight.sh` runs §1's gate list in
   order, one line per gate (`--fast` for fmt, clippy and the tests), and
   each `*-selftest/run.sh` proves that a gate — or the runner itself — goes
@@ -385,7 +404,12 @@ pseudo-terminal. Seven rules for everything that users read:
 
 `.github/scripts/check-prose.sh` counts the words of the documents in its list
 and fails above 45 in a sentence or 120 in a paragraph. It is there for the
-monsters, not for style. A new document for users joins the list.
+monsters, not for style. A new document for users joins the list, and the table
+in [docs/README.md](docs/README.md).
+
+A document of more than 150 lines begins with links to its sections. A link to
+a heading breaks without a word when somebody rewrites the heading.
+`.github/scripts/check-contents.sh` finds both mistakes.
 
 ### The changelog
 
