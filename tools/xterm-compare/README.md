@@ -16,7 +16,7 @@ tools/xterm-compare/run.sh
 ```
 
 No window opens, since xterm gets an X server of its own that draws to no
-screen. The run takes about three minutes on four processors.
+screen. The run takes about a minute on four processors.
 
 | To | Options of `run.sh` |
 | --- | --- |
