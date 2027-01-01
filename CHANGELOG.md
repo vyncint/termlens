@@ -17,6 +17,16 @@ reads that marker.
 
 ## [Unreleased]
 
+### In short
+
+**New:** a wait returns the screen it accepted, and a failed one names its line
+in your test.
+
+**Look at your tests if they** match on `Error`, end a helper function with a
+wait, or look for a letter without the mark on it.
+[docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md)
+shows what to write instead.
+
 ### Changed
 
 - **Breaking:** a needle matches whole characters. `contains`, `find`,
@@ -168,6 +178,9 @@ reads that marker.
 - A cheat sheet (`docs/CHEATSHEET.md`) covering keys, coordinate orders,
   colour numbers, environment variables and defaults on one page, backed by
   integration tests and linked from `README.md`, `docs.rs` and `SKILL.md`. (#1022)
+- `docs/UPGRADING.md` shows what to change in your tests for a new version,
+  before and now, and the notes of a release begin with a part "In short": what
+  is new, and when to look at your snapshots and tests. (#1030)
 - A page that shows how to test a program written in any language, with a
   Python program as the example. CI follows it. `termlens inspect` also asks
   whether you meant a command without quotes when you pass a whole command
