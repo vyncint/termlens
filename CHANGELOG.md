@@ -360,6 +360,11 @@ error of `spawn`. Before, a test could pass with it.
   has become wider, `logical_text` has no gap between the two rows. Both can
   give another answer now, and the `wrapped` of a screen saved as JSON with
   them: look at the difference, then accept the new one. (#994)
+- A large repeat count (`CSI n b`) does no more than a few screens full of
+  characters do. 400 times `CSI 65535 b`, 4 KB in one write, held up a wait of
+  500 ms for 11.7 s in a debug build. Now it takes the emulator 0.1 s. The
+  screen, the history and the number of rows that scrolled off are the same.
+  (#997)
 - `GraphicsPayload::cells()` has the one side that an application gives a kitty
   image, with 0 for the other: `c=4` alone is `Some((4, 0))`. It was `None`, and
   `c=4,r=0`, which asks kitty for the same, was not. With neither side it is

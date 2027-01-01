@@ -410,7 +410,6 @@ impl Vt100Emulator {
         // What the emulator told the record of a CSI this feed carried ends
         // here, taken or not.
         self.parser.callbacks_mut().settle();
-        self.capture_scrolled_rows();
     }
 
     /// Feed the end of what the grid is fed, and note whether that put a
@@ -599,19 +598,23 @@ impl Vt100Emulator {
     /// Rows that scrolled since the last capture exist only in vt100's
     /// history, and the sequence is about to discard it. The feed is split
     /// at its final byte: everything before goes first — one write can carry
-    /// lines and the reset together — and the capture that feed runs takes
-    /// those rows. The final byte follows alone, and the capture its feed
-    /// runs is told the history starts over (#391).
+    /// lines and the reset together — and those rows are taken. The final
+    /// byte follows alone, and the capture after it is told the history
+    /// starts over (#391).
     fn feed_history_reset(&mut self, before: &[u8], last: &[u8]) {
         self.feed_staged(before);
+        self.capture_scrolled_rows();
         self.history_reset = true;
         self.feed(last);
+        self.capture_scrolled_rows();
     }
 
     /// Copy any rows that have scrolled off since the last call.
     ///
-    /// Here, once per read that scrolled, rather than in `snapshot`, which
-    /// runs far more often: on every wait evaluation of a chatty stream.
+    /// At the end of each read, rather than in `snapshot`, which runs far more
+    /// often: on every wait evaluation of a chatty stream. And not for each
+    /// piece that a read is fed in, since most of the rows can be dropped
+    /// again by then (#997).
     fn capture_scrolled_rows(&mut self) {
         let evicted = self.parser.callbacks_mut().take_evicted();
         let len = self.parser.screen().scrollback_len();
@@ -656,9 +659,13 @@ impl Vt100Emulator {
     /// Draw `glyph` `count` times at the cursor, as `REP` does, in the
     /// attributes in force.
     fn draw_repeated(&mut self, glyph: char, count: u16) {
-        let mut one = [0; 4];
-        let run = glyph.encode_utf8(&mut one).repeat(usize::from(count));
-        self.feed(run.as_bytes());
+        // As in the text that the grid is fed.
+        let glyph = if glyph == char::REPLACEMENT_CHARACTER {
+            STAND_IN
+        } else {
+            glyph
+        };
+        self.parser.repeat(glyph, count);
     }
 }
 
@@ -850,6 +857,7 @@ impl Emulator for Vt100Emulator {
                 } else {
                     self.feed_staged(&bytes[fed..=i]);
                 }
+                self.capture_scrolled_rows();
                 return Processed {
                     consumed: i + 1,
                     stop: Some(stop),
@@ -857,6 +865,7 @@ impl Emulator for Vt100Emulator {
             }
         }
         self.feed_staged(&bytes[fed..]);
+        self.capture_scrolled_rows();
         Processed {
             consumed: bytes.len(),
             stop: None,
@@ -1235,7 +1244,7 @@ const REPLACEMENT: &str = "\u{FFFD}";
 /// internal use like this, never for interchange, so no application has any
 /// business emitting one — and vt100 draws it as an ordinary width-1 cell.
 /// The snapshot puts U+FFFD back wherever it appears.
-const STAND_IN: &str = "\u{FDD0}";
+const STAND_IN: char = '\u{FDD0}';
 
 /// `bytes` with every encoded U+FFFD swapped for the stand-in, allocating
 /// only when there is one to swap. A stop never falls inside a character,
@@ -1247,7 +1256,8 @@ fn stand_in_for_replacement(bytes: &[u8]) -> Cow<'_, [u8]> {
     if !bytes.contains(&from[0]) || !bytes.windows(from.len()).any(|window| window == from) {
         return Cow::Borrowed(bytes);
     }
-    let to = STAND_IN.as_bytes();
+    let mut to = [0; 4];
+    let to = STAND_IN.encode_utf8(&mut to).as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -4231,6 +4241,56 @@ mod tests {
                 style.bold && style.blink && style.fg == Color::Indexed(1),
                 "column {col}: {style:?}"
             );
+        }
+    }
+
+    /// A count of `REP` may ask for many screens full. Most of that is not
+    /// drawn (#997), and all of it has to look as if it was: the screen, the
+    /// history with its colours, and how many rows are gone. In one read and
+    /// in two, cut at every place.
+    #[test]
+    fn a_large_repeat_count_leaves_what_the_characters_leave() {
+        let all = |bytes: &str, cut: usize, history: usize| {
+            let mut emu = Vt100Emulator::new(3, 5, history, crate::graphics::DEFAULT_CAPTURE, true);
+            feed_all(&mut emu, &bytes.as_bytes()[..cut]);
+            feed_all(&mut emu, &bytes.as_bytes()[cut..]);
+            let s = emu.snapshot();
+            assert!(s.unsupported().is_empty(), "{bytes:?}");
+            let kept: Vec<Cell> = (0..s.scrollback_rows())
+                .flat_map(|row| (0..5).map(move |col| (row, col)))
+                .map(|(row, col)| s.scrollback_cell(row, col).expect("a cell").clone())
+                .collect();
+            (observed(&emu), kept, s.rows_scrolled_off())
+        };
+        for c in ["x", "\u{6f22}", "\u{FFFD}", "\x1b(0q", "e\u{301}"] {
+            // What the count repeats.
+            let one = match c {
+                "e\u{301}" => "e",
+                _ => c.trim_start_matches("\x1b(0"),
+            };
+            for (before, after) in [
+                ("", ""),
+                ("\x1b[44m1\r\n2\r\n3\r\n4", "\x1b[mz"),
+                ("\x1b[4habcdefgh\x1b[2;2H", "z\x1b[4l\r\nend"),
+                ("1\r\n2\r\n3\x1b[1;2r", "\r\nz"),
+                ("1\r\n2\r\n3\x1b[2;3r\x1b[3H", "z"),
+                // The saved lines erased, or a reset, in the same read.
+                ("1\r\n2\r\n3\r\n4\x1b[3J", "z"),
+                ("1\r\n2\r\n3\r\n4\x1bc", "z"),
+                ("1\r\n2\r\n3\r\n4", "\x1b[3Jz"),
+                ("1\r\n2\r\n3\r\n4", "\x1bcz"),
+                ("1\r\n2\r\n3\r\n4\x1b[?1049h", "\x1b[?1049lz"),
+            ] {
+                for (count, history) in [(40, 4), (65_535, 4), (300, 0), (62, 40), (301, 40)] {
+                    let short = format!("{before}{c}\x1b[{count}b{after}");
+                    let long = format!("{before}{c}{}{after}", one.repeat(count));
+                    let expected = all(&long, 0, history);
+                    for (cut, _) in short.char_indices() {
+                        let seen = all(&short, cut, history);
+                        assert!(seen == expected, "{short:?} cut at {cut}: {seen:?}");
+                    }
+                }
+            }
         }
     }
 

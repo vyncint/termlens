@@ -34,6 +34,11 @@ impl<CB: super::Callbacks> Parser<CB> {
         self.screen.draw_run();
     }
 
+    /// Draws `c` `count` times at the cursor, as `\e[<count>b` does.
+    pub fn repeat(&mut self, c: char, count: u16) {
+        self.screen.repeat(c, count);
+    }
+
     /// Resizes the terminal.
     ///
     /// When the screen height is decreased, this function does the following:

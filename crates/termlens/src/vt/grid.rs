@@ -461,6 +461,34 @@ impl Grid {
         between.rotate_left(num_removed);
     }
 
+    /// Scrolls the region by `count` more rows, for a character that is drawn
+    /// again and again and has filled the region. Each row that leaves it is
+    /// then like the last one that did, and so is each that comes in: only the
+    /// history changes.
+    ///
+    /// Below the region nothing scrolls. There the cursor starts the last row
+    /// of the screen again and again.
+    pub fn scroll_alike<F>(&mut self, count: usize, mut on_row: F)
+    where
+        F: FnMut(&super::row::Row),
+    {
+        if count == 0 || self.scroll_top > 0 || self.pos.row != self.scroll_bottom {
+            return;
+        }
+        let mut dropped = count;
+        if let Some(scrollback) = &mut self.scrollback {
+            let (rows, capacity) = (&mut scrollback.rows, scrollback.capacity);
+            dropped = (rows.len() + count).saturating_sub(capacity);
+            if let Some(last) = rows.back().cloned() {
+                rows.drain(..dropped.min(rows.len()));
+                rows.extend(std::iter::repeat_n(last, count.min(capacity)));
+            }
+        }
+        for _ in 0..dropped {
+            on_row(&self.rows[0]);
+        }
+    }
+
     pub fn scroll_down(&mut self, count: u16, blank: super::Cell) {
         self.bring_in_above(self.scroll_top, count, blank);
     }

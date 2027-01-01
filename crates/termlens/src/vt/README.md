@@ -68,6 +68,8 @@ section 4 says why termlens carries a copy.
   again, so a snapshot reads only what has changed.
 - Characters one column wide are put by as they come, and `draw_run` draws them
   together as far as they fit into a row. The crate draws one after the other.
+- `repeat` draws a character as often as `CSI n b` says, which the crate does one
+  by one. Rows that would only push one like them off the screen are counted.
 - `rows` gives the rows on the screen, and `scrollback_from` those of the
   history. The crate shows its history only through a view that has to be moved,
   and moving it widens the rows in it.

@@ -290,6 +290,98 @@ fn origin_mode_counts_rows_from_the_top_margin() {
     }
 }
 
+/// How many rows went, and which of them from the alternate screen.
+#[derive(Default)]
+struct Dropped([usize; 2]);
+
+impl super::Callbacks for Dropped {
+    fn on_scroll(&mut self, alternate_screen: bool) {
+        self.0[usize::from(alternate_screen)] += 1;
+    }
+}
+
+/// `REP` draws a character as if it came so often (`CASE_REP`, charproc.c
+/// 6152), however many rows that fills.
+#[test]
+fn a_repeated_character_leaves_what_as_many_leave() {
+    let nz = |n| NonZeroU16::new(n).expect("a size above 0");
+    let all = |screen: &Screen| {
+        let row = |row: &super::Row| (row.cells().to_vec(), row.wrapped(), row.width());
+        (
+            screen.rows().map(row).collect::<Vec<_>>(),
+            screen.scrollback_from(0).map(row).collect::<Vec<_>>(),
+            (screen.cursor_position(), screen.wrap_next()),
+        )
+    };
+    for (rows, cols) in [(1, 1), (1, 3), (2, 2), (3, 1), (4, 3), (4, 5)] {
+        // Every row is full, and two are in the history.
+        let old = ('A'..='Z').cycle().take(usize::from((rows + 2) * cols));
+        let old = old.collect::<String>();
+        for begun in [
+            "",
+            "\x1b[H\x1b[44m",
+            "\x1b[2;2H\x1b[4h",
+            "\x1b[2;3r",
+            "\x1b[2;3r\x1b[2;2H",
+            "\x1b[1;2r\x1b[2H",
+            "\x1b[1;2r\x1b[9H",
+            "\x1b[1;2r\x1b[9H\x1b[4h",
+            "\x1b[?1049h",
+            // Without line wrap, where there is such a mode.
+            "\x1b[2;2H\x1b[?7l",
+        ] {
+            for c in ['x', '\u{6f22}'] {
+                let new = |history| {
+                    let callbacks = Dropped::default();
+                    let mut parser =
+                        Parser::new_with_callbacks(nz(rows), nz(cols), history, callbacks);
+                    parser.process(format!("{old}{begun}").as_bytes());
+                    parser
+                };
+                for history in [0, 3] {
+                    let mut written = new(history);
+                    for count in 1..=(2 * rows + 5) * cols {
+                        written.process(c.to_string().as_bytes());
+                        let mut repeated = new(history);
+                        repeated.repeat(c, count);
+                        let what = format!("{rows}x{cols} {begun:?} {c} {count} {history}");
+                        assert!(all(repeated.screen()) == all(written.screen()), "{what}");
+                        let dropped = [&repeated, &written].map(|p| p.callbacks().0);
+                        assert_eq!(dropped[0], dropped[1], "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One that has no column of its own is not repeated at all.
+#[test]
+fn a_mark_is_not_repeated() {
+    let mut parser = after(2, 5, &[Feed("e\u{301}")]);
+    parser.repeat('\u{301}', 3);
+    assert_eq!(text(parser.screen()), "e\u{301}|");
+    assert_eq!(parser.screen().cursor_position(), (0, 1));
+}
+
+/// And it takes no more time than to fill the screen a few times.
+#[test]
+fn a_repeated_character_is_not_drawn_more_often_than_the_screen_shows() {
+    let nz = |n| NonZeroU16::new(n).expect("a size above 0");
+    let size = super::grid::Size {
+        rows: nz(4),
+        cols: nz(5),
+    };
+    let mut screen = super::screen::WrappedScreen {
+        screen: Screen::new(size, 0),
+        callbacks: Dropped::default(),
+        run: Vec::new(),
+    };
+    screen.repeat('x', u16::MAX);
+    assert!(screen.run.capacity() <= 64, "{}", screen.run.capacity());
+    assert_eq!(screen.callbacks.0, [65_535 / 5 - 4, 0]);
+}
+
 /// The sequences that were handed over, as they came.
 #[derive(Default)]
 struct HandedOver(Vec<String>);

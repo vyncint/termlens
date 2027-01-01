@@ -526,10 +526,36 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
     // CSI b (REP - Repeat last printed character)
     pub(crate) fn rep(&mut self, count: u16) {
         if let Some(c) = self.screen.last_char {
-            for _ in 0..count {
-                self.text(c);
-            }
+            self.repeat(c, count);
         }
+    }
+
+    /// Draws `c` `count` times, as if it came so often.
+    ///
+    /// A few bytes can ask for many screens full of it. After a while each row
+    /// that leaves the screen is like the one that comes in, and the rest of
+    /// them are counted and not drawn (#997).
+    pub fn repeat(&mut self, c: char, count: u16) {
+        let Some(width @ 1..) = self.screen.calculate_width(c) else {
+            return;
+        };
+        let size = self.screen.grid().size();
+        let (rows, in_row) = (usize::from(size.rows()), usize::from(size.cols() / width));
+        let count = usize::from(count);
+        // The cursor's row, the rows down to the bottom margin, and as many as
+        // it takes to scroll by the whole region and one row more. The last
+        // row that has left the region then has come in with nothing but `c`.
+        let enough = (2 * rows + 1) * in_row;
+        let alike = count.saturating_sub(enough) / in_row;
+        let drawn = std::iter::repeat_n(c, count - alike * in_row);
+        if is_narrow(c) {
+            self.run.extend(drawn);
+            self.draw_run();
+        } else {
+            drawn.for_each(|c| self.text(c));
+        }
+        let on_row = Self::on_row(&self.screen, &mut self.callbacks);
+        self.screen.grid_mut().scroll_alike(alike, on_row);
     }
 
     // CSI H
