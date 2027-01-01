@@ -271,7 +271,8 @@ why: A soft reset ends all attributes, and xterm forgets dim, strikethrough
 size: 20x6
 stream: \033[?47h\033[1m\0337\033c\033[?47h\0338a
 parts: text look cursor
-needs: \033c \0337|\033[s|\033[?*1049h \0338|\033[u <switch>
+needs: \033c \0337|\033[s|\033[?*1048h|\033[?*1049h
+  \0338|\033[u|\033[?*1048l <switch>
 with: <letter> <wide> <move> <switch> \033[*m
 why: A reset forgets the saved cursor, and xterm forgets only the one of the
   main screen.
