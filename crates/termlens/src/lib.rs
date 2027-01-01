@@ -98,6 +98,8 @@ mod graphics;
 mod intake;
 mod keys;
 #[cfg(windows)]
+mod library_folders;
+#[cfg(windows)]
 mod no_box;
 mod output;
 mod screen;
