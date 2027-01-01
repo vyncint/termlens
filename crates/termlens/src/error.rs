@@ -38,6 +38,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// The lines from `size:` on are a saved screen. `termlens render` and
 /// `termlens diff` read them as they are.
 ///
+/// ["When a test fails"](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md)
+/// says what each message means, and what to do.
+///
 /// # `TERMLENS_ARTIFACT_DIR`
 ///
 /// Every variant that carries a [`Screen`] prints it, so a CI log shows

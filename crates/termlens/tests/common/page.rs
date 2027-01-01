@@ -33,6 +33,48 @@ pub(crate) fn section(page: &str, heading: &str) -> Vec<String> {
     lines
 }
 
+/// The code blocks of `page` under `heading` that are marked as `language`.
+pub(crate) fn blocks(page: &str, heading: &str, language: &str) -> Vec<String> {
+    let fence = format!("```{language}");
+    let mut blocks = Vec::new();
+    let mut lines = section(page, heading).into_iter();
+    while let Some(line) = lines.next() {
+        if !line.starts_with("```") {
+            continue;
+        }
+        let block = lines.by_ref().take_while(|line| line != "```");
+        let block: String = block.map(|line| line + "\n").collect();
+        if line == fence {
+            blocks.push(block);
+        }
+    }
+    blocks
+}
+
+/// Checks that the first line of `text` reads like the first code of `cell`,
+/// in which `…` stands for a part that is left out. Behind it can only be the
+/// place of the call.
+#[track_caller]
+pub(crate) fn assert_reads(cell: &str, text: &str) {
+    let text = text.lines().next().unwrap_or_default();
+    let ticks = cell.bytes().take_while(|&b| b == b'`').count();
+    assert!(ticks > 0, "no code at the start of {cell}");
+    let fence = &cell[..ticks];
+    let code = cell[ticks..].split(fence).next().unwrap_or_default();
+    let mut rest = text;
+    for (n, part) in code.split('…').map(str::trim).enumerate() {
+        let at = rest.find(part);
+        let at = at.unwrap_or_else(|| panic!("{code}\n  no {part:?} in\n{text}"));
+        assert!(n > 0 || at == 0, "{code}\n  not the start of\n{text}");
+        rest = &rest[at + part.len()..];
+    }
+    let whole = rest.is_empty() || rest.starts_with(" (");
+    assert!(
+        whole || code.ends_with('…'),
+        "{code}\n  leaves out {rest:?}"
+    );
+}
+
 /// The rows of one table of a page that no check has named yet.
 pub(crate) struct Table {
     page: String,

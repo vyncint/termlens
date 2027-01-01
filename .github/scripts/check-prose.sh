@@ -26,7 +26,8 @@ paragraph=120
 if [ $# -eq 0 ]; then
   cd "$(dirname "${BASH_SOURCE[0]}")/../.."
   set -- README.md crates/termlens-cli/README.md .github/actions/report/README.md \
-    docs/ANY-LANGUAGE.md docs/CHEATSHEET.md docs/UPGRADING.md
+    docs/ANY-LANGUAGE.md docs/CHEATSHEET.md docs/COOKBOOK.md docs/UPGRADING.md \
+    docs/WHEN-A-TEST-FAILS.md
 fi
 
 SENTENCE=$sentence PARAGRAPH=$paragraph python3 - "$@" <<'PY'

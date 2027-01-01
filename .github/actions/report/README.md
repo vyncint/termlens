@@ -59,6 +59,9 @@ others open with a click:
 pictures are in the `termlens-report` download under **Artifacts**, on the same
 page: one `.svg` and one `.html` for each screen.
 
+What the message of a failed test means, and what to do, is in
+[When a test fails](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md).
+
 **Check the text summary as well as the pictures.** SVG and HTML leave
 SGR 8 text blank. The summary, test errors and ANSI renderings still
 contain the hidden characters. GitHub may mask a secret in the job log

@@ -368,10 +368,10 @@ jobs:
             || { echo "::error::the msrv job is not running rustc ${MSRV}"; exit 1; }
       # --all-targets: tests and examples compile against the same floor,
       # so they are part of the claim. Passes at 1.85 today without a bump.
-      # The one exclusion is the ratatui fixture: ratatui 0.30 needs 1.88,
-      # and a fixture's floor is not the library's (#252). Its own
-      # `rust-version` says so, and the `test` job builds it on stable.
-      - run: cargo check --workspace --exclude ratatui-app --locked --all-targets
+      # The two exclusions are the ratatui fixtures: ratatui 0.30 needs 1.88,
+      # and a fixture's floor is not the library's (#252). Their own
+      # `rust-version` says so, and the `test` job builds them on stable.
+      - run: cargo check --workspace --exclude ratatui-app --exclude cookbook --locked --all-targets
         env:
           RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.msrv }}
       # --all-targets does not enable optional features, so `decode`, `regex`
@@ -562,6 +562,9 @@ jobs:
       - run: .github/scripts/check-quick-start.sh
       # The page about programs in other languages, followed the same way (#1024).
       - run: .github/scripts/check-any-language.sh
+      # The pictures in the README are screens of a program in `fixtures/`,
+      # so a change of the program must not leave an old picture (#1019).
+      - run: tools/pictures.sh --check
 
   # Single stable job name for branch protection: require this one check and
   # matrix/job changes never break the required-checks configuration.
