@@ -57,6 +57,20 @@ fn row<T: std::fmt::Debug>(table: &mut Table, cell: &str, outcome: termlens::Res
     assert_reads(&cell, &error);
 }
 
+/// The next row, which begins with `cell` and is about a failure that cannot
+/// be brought about here. So the text is held to the place that it comes from.
+#[track_caller]
+fn row_of_source(table: &mut Table, cell: &str, file: &str, says: &str) {
+    assert_eq!(table.next()[0], cell, "{PAGE}: another row");
+    let source = common::page::read(&format!("crates/termlens/src/{file}"));
+    // A text goes on in the next line behind a backslash.
+    let source: Vec<&str> = source.split("\\\n").map(str::trim_start).collect();
+    assert!(
+        source.concat().contains(says),
+        "{file} no longer says {says:?}"
+    );
+}
+
 #[test]
 #[cfg_attr(
     windows,
@@ -70,6 +84,11 @@ fn the_time_ran_out() -> termlens::Result<()> {
         &mut table,
         "``timed out after 5s: the condition of `wait_until` never became true``",
         t.wait_until_for(|s| s.contains("Up"), SOON),
+    );
+    row(
+        &mut table,
+        "``timed out after 5s while waiting for `myapp` to exit``",
+        t.wait_exit_for(SOON),
     );
 
     let mut t = sh("seq 16; read _")?;
@@ -214,6 +233,11 @@ fn the_program_did_not_start() -> termlens::Result<()> {
     let mut table = Table::under(PAGE, "### The program did not start");
     row(
         &mut table,
+        "``failed to spawn `myapp`: there is no program `myapp` on PATH …``",
+        builder().spawn("termlens-has-no-such-program"),
+    );
+    row(
+        &mut table,
         "`failed to spawn …: cannot execute …: No such file or directory …`",
         builder().spawn("./myapp"),
     );
@@ -233,9 +257,89 @@ fn the_program_did_not_start() -> termlens::Result<()> {
 }
 
 #[test]
-#[cfg(unix)] // Windows has no signals, and no `#!`.
-fn rarer_messages() -> termlens::Result<()> {
-    let mut table = Table::under(PAGE, "### Rarer messages");
+#[cfg(unix)] // Windows does not say what has become of a helper.
+fn rarer_messages_of_a_wait() -> termlens::Result<()> {
+    let mut table = Table::under(PAGE, "### Rarer messages of a wait");
+
+    let mut t = sh("while :; do echo more; done")?;
+    row(
+        &mut table,
+        "`… while waiting for 100ms of output silence`",
+        t.wait_idle_for(Duration::from_millis(100), SOON),
+    );
+    drop(t);
+
+    let cell = "``… while waiting for a row matching `^Total: [0-9]+$` ``";
+    #[cfg(feature = "regex")]
+    {
+        let pattern = regex::Regex::new("^Total: [0-9]+$").expect("a pattern");
+        row(
+            &mut table,
+            cell,
+            up("")?.wait_until_matches_for(&pattern, SOON),
+        );
+    }
+    #[cfg(not(feature = "regex"))]
+    assert_eq!(table.next()[0], cell);
+
+    let frame = |n| format!(r"\e[?2026h{n}\e[?2026l");
+    let mut t = up(&(1..=3).map(frame).collect::<String>())?;
+    row(
+        &mut table,
+        "`… while waiting for a complete frame matching the predicate (3 complete frames observed)`",
+        t.wait_frame_for(|_| false, SOON),
+    );
+    t.wait_frame(|s| s.contains("3"))?;
+    row(
+        &mut table,
+        "`… — the application has not completed a repaint since the frame this terminal last \
+         returned …`",
+        t.wait_frame_for(|_| true, SOON),
+    );
+
+    let mut t = up(r"\e[?2026h")?;
+    row(
+        &mut table,
+        "`… — the application is inside an unfinished DEC 2026 synchronized update …`",
+        t.snapshot_after_for(|_| true, SOON),
+    );
+    row(
+        &mut table,
+        "`… — the application began a DEC 2026 synchronized update and has not ended it …`",
+        t.wait_frame_for(|_| true, SOON),
+    );
+    t.resize(60, 10)?;
+    row(
+        &mut table,
+        "`… — the DEC 2026 synchronized update the application began before the resize to 60x10 \
+         has not ended …`",
+        t.wait_frame_for(|_| true, SOON),
+    );
+
+    // It hides the cursor in answer to the resize, and draws nothing.
+    let mut t = emit(&["up", "--resized", "--raw", r"\e[?25l", "--wait"])?;
+    t.wait_until(|s| s.contains("up"))?;
+    row(
+        &mut table,
+        "`… — output has been read since the resize, but none of it drew anything …`",
+        t.resize_and_wait_for(60, 10, |_| true, Duration::from_secs(2)),
+    );
+
+    let mut t = up(r"\e]2;half a title")?;
+    row(
+        &mut table,
+        "`… inside an unfinished escape sequence …`",
+        t.snapshot_after_for(|_| true, SOON),
+    );
+
+    // It takes as many questions as the system keeps answers for, and more.
+    row_of_source(
+        &mut table,
+        "`… — note: the application is not reading its input (1 terminal reply could not be \
+         delivered)`",
+        "terminal.rs",
+        " — note: the application is not reading its input ({} could not be delivered)",
+    );
 
     let helper = "`… — the program has ended: exit code 3, and something it started still has \
                   the terminal open`";
@@ -261,27 +365,50 @@ fn rarer_messages() -> termlens::Result<()> {
 
     // On a fast machine all of it is there at once.
     let says = ", and not all of its output is on the screen yet";
-    assert_eq!(
-        table.next()[0],
-        format!("`… — the program has ended: exit code 3{says}`")
-    );
-    assert!(common::page::read("crates/termlens/src/terminal.rs").contains(&format!("\"{says}\"")));
-
-    let mut t = up(r"\e[?2026h")?;
-    row(
+    row_of_source(
         &mut table,
-        "`… — the application is inside an unfinished DEC 2026 synchronized update …`",
-        t.snapshot_after_for(|_| true, SOON),
+        &format!("`… — the program has ended: exit code 3{says}`"),
+        "terminal.rs",
+        &format!("\"{says}\""),
     );
 
-    let mut t = up(r"\e[?2026hone\e[?2026l")?;
-    t.wait_frame(|s| s.contains("one"))?;
-    row(
+    let running = "`… — the program closed its terminal and is still running`";
+    if cfg!(target_os = "linux") {
+        let mut t = sh("exec </dev/null >/dev/null 2>&1; exec sleep 60")?;
+        row(&mut table, running, t.wait_until(|_| false));
+    } else {
+        // macOS keeps the terminal open for as long as the program runs.
+        assert_eq!(table.next()[0], running);
+    }
+
+    // The whole test program would have to ignore SIGCHLD, as the one of
+    // `sigchld_ignored.rs` does.
+    row_of_source(
         &mut table,
-        "`… — the application has not completed a repaint since the frame this terminal last \
-         returned …`",
-        t.wait_frame_for(|_| true, SOON),
+        "``i/o error: `myapp` exited and something else in this process reaped it, so its exit \
+         status is lost …``",
+        "terminal.rs",
+        "`{}` exited and {}, so its exit status is lost ({error})",
     );
+
+    // Nothing makes a Windows console fall silent.
+    for how in ["yet", "at all"] {
+        let says = format!(" — note: the Windows console has sent nothing {how}");
+        row_of_source(
+            &mut table,
+            &format!("`…{says} …`"),
+            "terminal.rs",
+            &format!("\"{says}, "),
+        );
+    }
+    table.end();
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)] // Windows has no signals.
+fn rarer_messages_about_input() -> termlens::Result<()> {
+    let mut table = Table::under(PAGE, "### Rarer messages about input");
 
     // It takes 1000 bytes every 20 ms, so the 200,000 need four seconds.
     let slow = ["up", "--loop", "--skip", "1000", "--sleep", "20ms"];
@@ -304,10 +431,39 @@ fn rarer_messages() -> termlens::Result<()> {
         t.send_str(&"x".repeat(200_000)),
     );
 
+    row_of_source(
+        &mut table,
+        "`failed to send …: the bytes were not acknowledged within …`",
+        "terminal.rs",
+        "\"the bytes were not acknowledged within {waited:?}",
+    );
+
+    for (cell, modes, call) in [
+        (
+            "`input not receivable: the application enabled button-event mouse tracking …`",
+            r"\e[?1002h",
+            Terminal::mouse_move as fn(&mut Terminal, u16, u16) -> termlens::Result<()>,
+        ),
+        (
+            "`input not receivable: the application enabled press-and-release mouse tracking …`",
+            r"\e[?1000h",
+            Terminal::mouse_move,
+        ),
+        (
+            "`input not receivable: the application enabled X10 mouse tracking …`",
+            r"\e[?9h",
+            Terminal::mouse_move,
+        ),
+    ] {
+        row(&mut table, cell, call(&mut up(modes)?, 1, 1));
+    }
+    let mut t = common::spawn_emit(builder().size(300, 5), &["--raw", r"up\e[?1000h", "--wait"])?;
+    t.wait_until(|s| s.contains("up"))?;
     row(
         &mut table,
-        "`input not receivable: the application enabled button-event mouse tracking …`",
-        up(r"\e[?1002h")?.mouse_move(1, 1),
+        "`input not receivable: mouse at (250, 2) is unrepresentable in the legacy mouse \
+         encoding …`",
+        t.click(250, 2),
     );
     row(
         &mut table,
@@ -323,30 +479,64 @@ fn rarer_messages() -> termlens::Result<()> {
          code 0``",
         t.signal(termlens::Signal::Term),
     );
+    row_of_source(
+        &mut table,
+        "``i/o error: cannot deliver Term to `myapp`: Operation not permitted …``",
+        "terminal.rs",
+        "\"cannot deliver {signal:?} to `{}`: {error}\"",
+    );
+    row(
+        &mut table,
+        "`input not receivable: nothing to record …`",
+        up("")?.record().stop(),
+    );
+    let screen = Screen::parse("size: 9x2  cursor: 0,0\nthe end\n")?;
+    let waits_on_a_screen = || -> termlens::Result<()> {
+        termlens::assert_screen_snapshot!(&screen, after = |_| true);
+        Ok(())
+    };
+    row(
+        &mut table,
+        "`input not receivable: assert_screen_snapshot!(screen, after = …) …`",
+        waits_on_a_screen(),
+    );
+    table.end();
+    Ok(())
+}
 
+#[test]
+#[cfg(unix)] // Windows has no `#!`, and says in other words why nothing starts.
+fn rarer_messages_about_the_start() -> termlens::Result<()> {
+    let mut table = Table::under(PAGE, "### Rarer messages about the start");
     let dir = std::env::temp_dir().join(format!("termlens-rarer-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir)?;
+    let name = |file: &std::path::Path| file.to_str().expect("a UTF-8 path").to_owned();
+    row(
+        &mut table,
+        "`failed to spawn …: cannot execute …: it is a directory`",
+        builder().spawn(name(&dir)),
+    );
     let script = dir.join("script");
     common::write_script(&script, "#!/no/such/shell\n");
     row(
         &mut table,
         "`failed to spawn …: cannot execute …: its #! interpreter \"/bin/zsh\" does not exist`",
-        builder().spawn(script.to_str().expect("a UTF-8 path")),
+        builder().spawn(name(&script)),
     );
     let empty = dir.join("empty");
     common::write_script(&empty, "");
     row(
         &mut table,
         "`failed to spawn …: cannot execute …: Exec format error …`",
-        builder().spawn(empty.to_str().expect("a UTF-8 path")),
+        builder().spawn(name(&empty)),
     );
     let plain = dir.join("plain");
     std::fs::write(&plain, "no program")?;
     row(
         &mut table,
         "`failed to spawn …: … is not executable …`",
-        builder().spawn(plain.to_str().expect("a UTF-8 path")),
+        builder().spawn(name(&plain)),
     );
     row(
         &mut table,
@@ -354,36 +544,50 @@ fn rarer_messages() -> termlens::Result<()> {
         builder().current_dir(dir.join("no-folder")).spawn("sh"),
     );
     std::fs::remove_dir_all(&dir)?;
-
+    row(
+        &mut table,
+        "`failed to spawn …: no program name given …`",
+        builder().spawn(""),
+    );
+    // A test of `spawn.rs` has such a start, without the whole terminal.
+    row_of_source(
+        &mut table,
+        "``failed to spawn …: there is no PATH to look for `myapp` in …``",
+        "spawn.rs",
+        "\"there is no PATH to look for `{name}` in",
+    );
     row(
         &mut table,
         "`invalid terminal size: …`",
         builder().size(1, 24).spawn("sh"),
     );
+    row_of_source(
+        &mut table,
+        "`PTY error: …`",
+        "error.rs",
+        "#[error(\"PTY error: {message}\")]",
+    );
+    table.end();
+    Ok(())
+}
+
+#[test]
+fn other_messages() {
+    let mut table = Table::under(PAGE, "### Other messages");
     row(
         &mut table,
         "`could not parse a saved screen: line 2: …`",
         Screen::parse("size: 4x1  cursor: 0,0\ntoo wide\n"),
     );
-
-    // No output is known that makes it fail, so this is compared with the
-    // place the message comes from.
-    let named = table.next();
+    // No output is known that makes it fail.
     let says = "the terminal emulator failed and the screen stopped advancing: ";
-    assert_eq!(named[0], format!("`{says}…`"));
-    let source = common::page::read("crates/termlens/src/error.rs");
-    assert!(source.contains(&format!("\"{says}{{detail}}")));
-
-    // Nothing makes a Windows console fall silent either.
-    let source = common::page::read("crates/termlens/src/terminal.rs");
-    for how in ["yet", "at all"] {
-        let named = table.next();
-        let says = format!("— note: the Windows console has sent nothing {how}");
-        assert_eq!(named[0], format!("`… {says} …`"));
-        assert!(source.contains(&format!("\" {says}, ")));
-    }
+    row_of_source(
+        &mut table,
+        &format!("`{says}…`"),
+        "error.rs",
+        &format!("\"{says}{{detail}}"),
+    );
     table.end();
-    Ok(())
 }
 
 /// Set for a run of this binary in which [`a_failure_of_its_own`] fails.

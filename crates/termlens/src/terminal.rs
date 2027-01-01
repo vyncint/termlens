@@ -5603,7 +5603,7 @@ impl Terminal {
         // an application that enabled 1015 was told that before #640.
         if modes.mouse_encoding == MouseEncoding::Legacy && (col > 222 || row > 222) {
             return Err(refused(format!(
-                "({col}, {row}) is unrepresentable in the legacy mouse \
+                "mouse at ({col}, {row}) is unrepresentable in the legacy mouse \
                  encoding (max 222), which is in force because the \
                  application enabled no extended one (SGR ?1006, urxvt \
                  ?1015 or UTF-8 ?1005)"
