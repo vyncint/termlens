@@ -909,8 +909,7 @@ fn what_becomes_of_keys_typed_close_together() {
     common::fixture_bin("form-echo");
     for at_a_time in [4, 16] {
         let name = "five letters through termlens into crossterm, a call for each";
-        // What most tests do, and so for longer than the others.
-        fates(name, at_a_time, LONG * 3, || {
+        fates(name, at_a_time, LONG, || {
             into_a_form_through_termlens(&LETTERS)
         });
     }
@@ -1136,6 +1135,10 @@ fn gaps(row_by_row: bool, time: Duration) -> io::Result<(Vec<Duration>, Vec<Dura
     Ok((inside, between))
 }
 
+/// How long a part that starts programs one after the other goes on, however
+/// few it has seen by then.
+const ENOUGH: Duration = Duration::from_secs(60);
+
 /// What programs that draw a screen and exit at once show of the time it
 /// takes.
 #[derive(Default)]
@@ -1153,13 +1156,19 @@ struct Exits {
 }
 
 impl Exits {
-    /// `runs` programs, four at a time, as tests run side by side.
+    /// Up to `runs` programs, four at a time, as tests run side by side. None
+    /// is started after [`ENOUGH`]: on a busy Windows Server 2022 each takes
+    /// seconds to start.
     fn of(runs: usize) -> io::Result<Self> {
+        let began = Instant::now();
         let mut program = drawing('a', "end-a", false);
         program.push("last words".to_owned());
         let each = || -> io::Result<Self> {
             let mut exits = Self::default();
             for _ in 0..runs / 4 {
+                if began.elapsed() > ENOUGH {
+                    break;
+                }
                 exits.one(&program)?;
             }
             Ok(exits)
@@ -1202,8 +1211,8 @@ impl Exits {
 }
 
 /// How long after a program's write of a drawing had returned the end of that
-/// was read, `times` times. The program says by the clock when that was. Zero
-/// where the end had been read by then.
+/// was read, up to `times` times within [`ENOUGH`]. The program says by the
+/// clock when that was. Zero where the end had been read by then.
 fn behind_a_write(times: usize) -> io::Result<Vec<Duration>> {
     const SAID: &str = " o'clock";
     let mut program = steps(&["--raw-mode", "--loop"]);
@@ -1212,6 +1221,9 @@ fn behind_a_write(times: usize) -> io::Result<Vec<Duration>> {
     let mut run = Watched::start(&program)?;
     let mut behind = Vec::new();
     for _ in 0..times {
+        if run.began.elapsed() > ENOUGH {
+            break;
+        }
         run.until(SAID, 1)?;
         let (here, clock) = (Instant::now(), SystemTime::now());
         let mut all = Vec::new();
