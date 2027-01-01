@@ -259,6 +259,8 @@ impl Pair {
             // the cursor goes to the left margin with both.
             Some(b'M') if plain_csi && row == 0 => return None,
             Some(b'L' | b'M') if plain_csi => piece.insert(0, b'\r'),
+            // Two ways to move that the crate does not have.
+            Some(b'a' | b'e') if plain_csi => return None,
             // Insert mode, which the crate does not have.
             Some(b'h') if plain_csi => piece.extend(b"\x1b[4l"),
             _ => {}
@@ -512,11 +514,14 @@ fn the_module_draws_what_the_crate_draws_for_long() {
     compare(200_000, 2);
 }
 
-/// How many CSI sequences were handed over as not carried out.
+/// How many escape and CSI sequences were handed over as not carried out.
 #[derive(Default)]
 struct HandedOver(usize);
 
 impl super::Callbacks for HandedOver {
+    fn unhandled_escape(&mut self, _: &mut super::Screen, _: Option<u8>, _: Option<u8>, _: u8) {
+        self.0 += 1;
+    }
     fn unhandled_csi(
         &mut self,
         _: &mut super::Screen,
@@ -530,6 +535,9 @@ impl super::Callbacks for HandedOver {
 }
 
 impl ::vt100::Callbacks for HandedOver {
+    fn unhandled_escape(&mut self, _: &mut ::vt100::Screen, _: Option<u8>, _: Option<u8>, _: u8) {
+        self.0 += 1;
+    }
     fn unhandled_csi(
         &mut self,
         _: &mut ::vt100::Screen,
@@ -563,6 +571,11 @@ fn the_copy_differs_where_it_means_to() {
     for mode in ["7h", "7l"] {
         let seen = handed_over(format!("\x1b[?{mode}").as_bytes());
         assert_eq!(seen, (0, 1), "mode {mode}");
+    }
+    // The cursor moves from where it is, and the screen is filled, here.
+    for sequence in ["[2a", "[2e", "#8"] {
+        let seen = handed_over(format!("\x1b{sequence}").as_bytes());
+        assert_eq!(seen, (0, 1), "ESC {sequence}");
     }
     // A colour cut short or malformed is handed over here. The crate drops it,
     // and the rest of the sequence with it, and says nothing.

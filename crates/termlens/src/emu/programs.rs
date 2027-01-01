@@ -4,12 +4,12 @@
 //! `Screen::unsupported`.
 
 use super::vt100::Vt100Emulator;
-use super::Emulator as _;
+use super::{Emulator as _, ModeState};
 use crate::vt::upstream::Numbers;
-use crate::{Color, Screen};
+use crate::{Color, Screen, Style};
 
-/// A screen of `cols` by `rows` after `reads`, one after the other.
-fn after(cols: u16, rows: u16, reads: &[&[u8]]) -> Screen {
+/// A terminal of `cols` by `rows` after `reads`, one after the other.
+fn fed(cols: u16, rows: u16, reads: &[&[u8]]) -> Vt100Emulator {
     let mut emu = Vt100Emulator::new(rows, cols, 20, crate::graphics::DEFAULT_CAPTURE, false);
     for read in reads {
         let mut at = 0;
@@ -17,7 +17,12 @@ fn after(cols: u16, rows: u16, reads: &[&[u8]]) -> Screen {
             at += emu.process(&read[at..]).consumed;
         }
     }
-    emu.snapshot()
+    emu
+}
+
+/// Its screen.
+fn after(cols: u16, rows: u16, reads: &[&[u8]]) -> Screen {
+    fed(cols, rows, reads).snapshot()
 }
 
 /// The screen after `stream`, which is the same wherever a read ends: fed
@@ -227,6 +232,87 @@ fn few_resets_of_xterms_private_modes_are_listed() {
     };
     let left: Vec<u16> = modes.filter(listed).collect();
     assert_eq!(left, [2, 1036, 1039, 1046, 1047, 1048]);
+}
+
+/// `CSI a` moves the cursor to the right from where it is, and `CSI e` down.
+/// Nothing scrolls, and the margins stop them in origin mode alone, as in
+/// xterm (`CASE_HPR` and `CASE_VPR`, charproc.c 3958-3975).
+#[test]
+fn a_program_moves_the_cursor_from_where_it_is() {
+    for (stream, at) in [
+        ("ab\x1b[3a", (0, 5)),
+        ("ab\x1b[a", (0, 3)),
+        ("ab\x1b[0a", (0, 3)),
+        ("ab\x1b[65535a", (0, 9)),
+        ("ab\x1b[3e", (3, 2)),
+        ("ab\x1b[e", (1, 2)),
+        ("ab\x1b[0e", (1, 2)),
+        ("ab\x1b[65535e", (4, 2)),
+        // A wrap that was to come does not come any more.
+        ("0123456789\x1b[a", (0, 9)),
+        ("0123456789\x1b[2e", (2, 9)),
+        ("0123456789\x1b[5;10H$\x1b[e", (4, 9)),
+        // `CSI B` stops at the bottom margin, here the third row.
+        ("\x1b[2;3r\x1b[9B", (2, 0)),
+        ("\x1b[2;3r\x1b[9e", (4, 0)),
+        ("\x1b[2;3r\x1b[2H\x1b[9e", (4, 0)),
+        ("\x1b[2;3r\x1b[?6h\x1b[9e", (2, 0)),
+        ("\x1b[2;4r\x1b[?6h\x1b[e", (2, 0)),
+    ] {
+        let s = screen(10, 5, &format!("{stream}X"));
+        assert_eq!(s.find("X"), Some(at), "{stream:?}: {s}");
+        assert!(s.scrollback_text().is_empty(), "{stream:?}");
+        assert!(s.unsupported().is_empty(), "{stream:?}");
+    }
+}
+
+/// `ESC # 8` fills the screen with an E in every cell, for a look at the
+/// monitor. It ends the margins, origin mode and the attributes of the text,
+/// but not its colours, as in xterm (`CASE_DECALN`, charproc.c 4833).
+#[test]
+fn the_test_picture_fills_the_screen() {
+    let before = "one\r\n\x1b[2;3r\x1b[?6h\x1b[1;7;31;44m0123456789ab";
+    let s = screen(10, 4, before);
+    assert!(s.row_wrapped(1) && s.contains("ab"), "{s}");
+
+    let s = screen(10, 4, &format!("{before}\x1b#8"));
+    assert_eq!(s.text(), ["EEEEEEEEEE"; 4].join("\n"));
+    for row in 0..4 {
+        let style = |col| *s.cell(row, col).unwrap().style();
+        assert!((0..10).all(|col| style(col) == Style::default()), "{row}");
+        assert!(!s.row_wrapped(row), "{row}");
+    }
+    assert_eq!((s.cursor().0, s.cursor().1), (0, 0));
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+
+    // The fourth row is the last one again, and the whole screen scrolls.
+    let s = screen(10, 4, &format!("{before}\x1b#8\x1b[4Hx\ny"));
+    assert_eq!(s.text(), "EEEEEEEEEE\nEEEEEEEEEE\nxEEEEEEEEE\n y");
+    assert_eq!(s.scrollback_text(), "EEEEEEEEEE");
+    let style = s.cell(2, 0).unwrap().style();
+    let colours = (Color::Indexed(1), Color::Indexed(4));
+    assert_eq!((style.fg, style.bg), colours);
+    assert!(!style.bold && !style.reverse, "{style:?}");
+
+    // Nor does origin mode come back with the next margins.
+    let s = screen(10, 4, &format!("{before}\x1b#8\x1b[3;4r\x1b[2Hx"));
+    assert_eq!(s.find("x"), Some((1, 0)), "{s}");
+
+    // What termlens answers is the same: the cursor counts from the first row.
+    let emu = fed(10, 4, &[before.as_bytes(), b"\x1b#8\x1b[2;3H"]);
+    assert_eq!(emu.reported_position(), (1, 2));
+    assert_eq!(emu.mode_state(6), ModeState::Reset);
+
+    // The screen behind stays as it is.
+    for (there, back) in [("?1049h", "?1049l"), ("?47h", "?47l")] {
+        let s = screen(10, 4, &format!("main\x1b[{there}\x1b#8\x1b[{back}"));
+        assert_eq!(s.text(), "main\n\n\n", "{there}");
+    }
+    assert_eq!(screen(3, 1, "ab\x1b#8").text(), "EEE");
+    // With another character in between it is another escape.
+    let s = screen(10, 4, "a\x1b##8b");
+    assert_eq!(s.text(), "ab\n\n\n");
+    assert_eq!(s.unsupported(), ["^[##8"]);
 }
 
 /// Without line wrap a character that comes when the row is full takes the

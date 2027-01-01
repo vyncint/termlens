@@ -384,6 +384,9 @@ error of `spawn`. Before, a test could pass with it.
   one, the other half is a blank in the colours in force, where it kept bold,
   reverse and the other attributes too. A snapshot with a `styles:` block can
   change: look at the difference, then accept the new one. (#818, #822, #997)
+- Three sequences that `Screen::unsupported()` listed are carried out as in
+  xterm: `CSI a` and `CSI e` move the cursor to the right and down from where it
+  is, and `ESC # 8` fills the screen with an `E` in every cell.
 - Insert mode pushes the row to the right in two more cases, where the row was
   drawn over: for the characters that REP (`CSI n b`) repeats, and for one that
   wraps in the last row, below the scroll region. (#997)

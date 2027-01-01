@@ -665,6 +665,27 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
         self.screen.grid_mut().row_set(row - 1);
     }
 
+    // CSI e
+    pub fn vpr(&mut self, offset: u16) {
+        self.screen.grid_mut().row_add(offset);
+    }
+
+    // ESC # 8
+    //
+    // The picture that shows whether a monitor is set up well. As in xterm
+    // (`CASE_DECALN`, charproc.c 4833), it has neither colors nor attributes,
+    // and the text after it has the colors in force, but no attribute. A row
+    // that went on in the next one does not any more, which xterm leaves.
+    pub fn decaln(&mut self) {
+        let mut letter = super::Cell::new();
+        letter.set_narrow('E', super::attrs::Attrs::default());
+        self.screen.attrs = self.screen.attrs.colors_only();
+        let grid = self.screen.grid_mut();
+        grid.set_scroll_region(0, u16::MAX);
+        grid.set_origin_mode(false);
+        grid.erase_all(letter);
+    }
+
     // CSI h
     pub fn sm(&mut self, params: &vte::Params, mut unhandled: impl FnMut(&mut Self)) {
         for param in params {

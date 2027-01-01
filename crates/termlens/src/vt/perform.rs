@@ -33,7 +33,9 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, b: u8) {
         self.draw_run();
-        if let Some(i) = intermediates.first() {
+        if intermediates == b"#" && b == b'8' {
+            self.decaln();
+        } else if let Some(i) = intermediates.first() {
             self.callbacks.unhandled_escape(
                 &mut self.screen,
                 Some(*i),
@@ -73,7 +75,9 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
                 '@' => self.ich(canonicalize_params_1(params, 1)),
                 'A' => self.cuu(canonicalize_params_1(params, 1)),
                 'B' => self.cud(canonicalize_params_1(params, 1)),
-                'C' => self.cuf(canonicalize_params_1(params, 1)),
+                // To the right from the cursor, by its two names: they differ
+                // at a right margin alone, which there is not.
+                'C' | 'a' => self.cuf(canonicalize_params_1(params, 1)),
                 'D' => self.cub(canonicalize_params_1(params, 1)),
                 'E' => self.cnl(canonicalize_params_1(params, 1)),
                 'F' => self.cpl(canonicalize_params_1(params, 1)),
@@ -92,6 +96,7 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
                 '`' => self.hpa(canonicalize_params_1(params, 1)),
                 'b' => self.rep(canonicalize_params_1(params, 1)),
                 'd' => self.vpa(canonicalize_params_1(params, 1)),
+                'e' => self.vpr(canonicalize_params_1(params, 1)),
                 'h' => self.sm(params, unhandled),
                 'l' => self.rm(params, unhandled),
                 'm' => self.sgr(params, unhandled),

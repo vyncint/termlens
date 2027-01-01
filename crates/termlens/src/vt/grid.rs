@@ -459,6 +459,15 @@ impl Grid {
         self.row_clamp();
     }
 
+    /// Goes `count` rows down without a scroll, and ends a wrap that is still
+    /// to come. Other than in [`row_inc_clamp`](Self::row_inc_clamp), the
+    /// bottom margin stops it in origin mode alone.
+    pub fn row_add(&mut self, count: u16) {
+        self.pos.row = self.pos.row.saturating_add(count);
+        self.row_clamp_bottom(self.origin_mode);
+        self.col_clamp();
+    }
+
     pub fn col_inc(&mut self, count: u16) {
         self.pos.col = self.pos.col.saturating_add(count);
     }

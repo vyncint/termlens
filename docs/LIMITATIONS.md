@@ -123,10 +123,7 @@ fresh random token for each run.
   ncurses's `insch` expects on a terminal advertising `smir`; `RIS` and
   `DECSTR` clear it, and `Screen::insert_mode()` reports an application
   that left it on. A character that wraps pushes the next row right as
-  well, as xterm does. Other ANSI modes the backend drops (`LNM` and the
-  rest) and cursor or screen-fill sequences it does not carry out —
-  including `HPR` (`CSI a`),
-  `VPR` (`CSI e`) and `DECALN` (`ESC # 8`) — are not
+  well, as xterm does. Other ANSI modes (`LNM` and the rest) are not
   modelled — and *say so*: `Screen::unsupported()` lists every sequence that asks
   for something termlens does not have, in the form `^[[20h`, so a test can
   tell a plausible-looking wrong grid from a right one. One that asks for what

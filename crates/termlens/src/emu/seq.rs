@@ -3753,6 +3753,13 @@ impl SeqTracker {
                 }
                 ESC => State::Esc,
                 CAN | SUB => State::Ground,
+                // DECALN (`ESC # 8`) fills the screen, and takes the margins
+                // and origin mode back, as xterm does (charproc.c 4833).
+                b'8' if self.esc_intermediate == b'#' => {
+                    let frame = self.frame_mut();
+                    (frame.top, frame.bottom, frame.origin) = (0, None, false);
+                    State::Ground
+                }
                 // The final byte: a designation, if the intermediate was a
                 // G-set introducer, and the end of the sequence either way.
                 0x30..=0x7e => {
