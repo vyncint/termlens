@@ -78,7 +78,8 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: touch "$RUNNER_TEMP/before-the-tests"
+      - name: Note when the tests begin
+        run: touch "$RUNNER_TEMP/before-the-tests"
       - run: cargo test --workspace --all-features
         env:
           TERMLENS_ARTIFACT_DIR: ${{ runner.temp }}/termlens
