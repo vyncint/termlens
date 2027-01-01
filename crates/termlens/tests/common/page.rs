@@ -33,6 +33,24 @@ pub(crate) fn section(page: &str, heading: &str) -> Vec<String> {
     lines
 }
 
+/// The code blocks of `page` under `heading` that are marked as `language`.
+pub(crate) fn blocks(page: &str, heading: &str, language: &str) -> Vec<String> {
+    let fence = format!("```{language}");
+    let mut blocks = Vec::new();
+    let mut lines = section(page, heading).into_iter();
+    while let Some(line) = lines.next() {
+        if !line.starts_with("```") {
+            continue;
+        }
+        let block = lines.by_ref().take_while(|line| line != "```");
+        let block: String = block.map(|line| line + "\n").collect();
+        if line == fence {
+            blocks.push(block);
+        }
+    }
+    blocks
+}
+
 /// The rows of one table of a page that no check has named yet.
 pub(crate) struct Table {
     page: String,

@@ -137,6 +137,10 @@ If the text that the test waits for is gone, the wait itself fails and shows
 the screen, and there is no snapshot to review. Correct the text in the test,
 or the program.
 
+**[The cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md)
+has ten more tests to copy:** keys, a form, a password, colours, another size,
+the mouse, a clock, a crash, and a program in another language.
+
 What you will need next:
 
 | To | Write |
@@ -499,7 +503,7 @@ termlens assertion that does:
 | a masked field that is really printed in clear | `cell.style().conceal` — identical text, different picture |
 | the terminal state after exit | `t.wait_exit()?` then `t.screen()`: `!alternate_screen()`, cursor visible again |
 
-`fixtures/ratatui-app` is the worked example: one `draw` rendered through
+`fixtures/ratatui-app` shows the two side by side: one `draw` rendered through
 the PTY by termlens and in-process by `TestBackend`, diffed cell by cell
 with `Screen::diff` at two sizes with a resize between. Where they disagree,
 the bug is in the terminal layer — the layer nothing else tests.
@@ -540,8 +544,8 @@ shows what to change in your tests when you move to a new version.
 
 **The oldest supported Rust (MSRV) is 1.85**. The dependencies of the default
 `insta` feature need it. CI checks it against the committed lockfile, and a bump
-is a minor release. The `ratatui-app`
-fixture alone needs 1.88 and is not part of the published crate.
+is a minor release. Two test programs of this repository need 1.88, because
+ratatui does. They are not part of the published crate.
 
 ## Limitations
 
@@ -581,6 +585,8 @@ Other agents take the same file — a Cursor rule, or a reference from
 
 | | |
 | --- | --- |
+| [docs/COOKBOOK.md](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md) | ten everyday jobs, each with a complete test to copy |
+| [termlens-demo](https://github.com/vyncint/termlens-demo) | a larger example: a program with tabs, lists, a dialog and the mouse, and its tests |
 | [docs/ANY-LANGUAGE.md](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md) | test a program in any language: Python, Go, C or anything else |
 | [docs/CHEATSHEET.md](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) | keys, coordinates, colours, environment variables and defaults on one page |
 | [docs/DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md) | the four layers, wait semantics and the three rules, the snapshot text format, why the emulator is where it is |

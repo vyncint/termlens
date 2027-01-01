@@ -1,0 +1,14 @@
+---
+source: fixtures/cookbook/tests/recipes/prints.rs
+expression: t
+---
+size: 40x6  cursor: 4,0
+[ ] Buy milk
+[ ] Call Ada
+[ ] Water the plants
+3 tasks
+
+
+
+styles:
+(none)

@@ -164,6 +164,11 @@ shows what to write instead.
 
 ### Added
 
+- A cookbook (`docs/COOKBOOK.md`): ten everyday jobs, such as a form, the
+  mouse, a clock or a crash, each with its screen, a complete test to copy and
+  what goes wrong most often. CI runs the tests on the page against a small
+  program, `fixtures/cookbook`, and compares the page's screens with what it
+  draws. (#1023)
 - `termlens inspect` reaches a screen behind a key: `--wait TEXT`, `--press KEY`
   and `--type TEXT` are done in the order in which they are written, and then
   the screen is printed. If the text does not come or a key cannot be sent, the

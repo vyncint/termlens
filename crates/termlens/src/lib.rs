@@ -105,8 +105,11 @@
 //! cleared environment, a deadline — with builder calls after the name to
 //! override any of them.
 //!
-//! For keys, coordinate orders, colour numbers, environment variables and
-//! defaults on one page, see the
+//! Ten complete tests to copy, from a command that prints something to a
+//! crash, are in the
+//! [cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md).
+//! Keys, coordinate orders, colour numbers, environment variables and defaults
+//! are on one page, the
 //! [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md).
 
 #![warn(missing_docs)]

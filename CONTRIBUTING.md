@@ -72,7 +72,7 @@ cargo package -p termlens -p termlens-cli --locked --allow-dirty   # both crates
 .github/scripts/check-any-language.sh                     # docs/ANY-LANGUAGE.md, followed: its steps pass, then see a change
 cargo deny check                          # cargo install cargo-deny
 pipx run zizmor==1.29.0 --persona=pedantic .github/   # workflow and action audit; needs GH_TOKEN for the online checks
-cargo +1.85 check --workspace --exclude ratatui-app --locked --all-targets    # the MSRV: `rust-version` in Cargo.toml (the ratatui fixture needs 1.88)
+cargo +1.85 check --workspace --exclude ratatui-app --exclude cookbook --locked --all-targets    # the MSRV: `rust-version` in Cargo.toml (the two ratatui fixtures need 1.88)
 cargo +1.85 check -p termlens --all-features --all-targets --locked           # …and every optional feature at the same floor
 cargo +1.85 check -p termlens --no-default-features --all-targets --locked
 cargo clippy --workspace --all-targets --all-features --target x86_64-pc-windows-msvc -- -D warnings   # the Windows build, from any host: `rustup target add x86_64-pc-windows-msvc` once
@@ -131,9 +131,12 @@ cargo insta review            # inspect and accept/reject each diff
   screens into a pull request's step summary; this repository's `test` job
   runs it with `if: failure()`.
 - `fixtures/` — deterministic terminal apps the integration suite drives;
-  workspace members, never published. `fixtures/ratatui-app` is the one
-  ratatui application, and carries its own test: the same `draw` through
-  the PTY and through `TestBackend`, diffed cell by cell.
+  workspace members, never published. Two of them are ratatui applications
+  and carry their own tests. `fixtures/ratatui-app` compares the same `draw`
+  through the PTY and through `TestBackend`, cell by cell.
+  `fixtures/cookbook` is the `myapp` of [docs/COOKBOOK.md](docs/COOKBOOK.md):
+  each recipe on that page is a file in its `tests/recipes/`, word for word.
+  Change the file first, then copy it into the page.
 - `docs/DESIGN.md` — the architecture in four layers, wait semantics, and the
   snapshot format spec. **Read this before touching `wait.rs`,
   `stillness.rs`, `intake.rs`, `output.rs`, `terminal.rs`, or the
