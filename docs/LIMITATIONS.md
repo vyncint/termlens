@@ -127,9 +127,10 @@ fresh random token for each run.
   rest) and cursor or screen-fill sequences it does not carry out —
   including `HPR` (`CSI a`),
   `VPR` (`CSI e`) and `DECALN` (`ESC # 8`) — are not
-  modelled — and *say so*: `Screen::unsupported()` lists every sequence the emulator did
-  not implement, in the form `^[[20h`, so a test can tell a
-  plausible-looking wrong grid from a right one. An `OSC` is listed by the
+  modelled — and *say so*: `Screen::unsupported()` lists every sequence that asks
+  for something termlens does not have, in the form `^[[20h`, so a test can
+  tell a plausible-looking wrong grid from a right one. One that asks for what
+  there is anyway, such as `CSI 20 l`, is not listed. An `OSC` is listed by the
   first 64 bytes of its content and at most its first sixteen parameters,
   ending in `…` where it was cut, so an iTerm2 inline image
   (`OSC 1337 ; File=…`) is named there, not kept. A `DCS`, `APC`, `PM` or

@@ -132,6 +132,19 @@ error of `spawn`. Before, a test could pass with it.
   | `assert_eq!(s.unsupported(), ["^[[?7l"]);` after such a program | `assert!(s.unsupported().is_empty());` |
   | a line that such a program writes past the edge goes on in the next row | it is cut off. A snapshot can change: look at the difference, then accept the new one |
 
+- **Breaking:** `Screen::unsupported()` no longer lists a sequence that only
+  switches off what was never on. A program made with `ratatui` takes the
+  colour of underlines back in every frame (`CSI 59 m`), and `tput reset` asks
+  for 80 columns instead of 132 (`CSI ? 3 l`). termlens has neither, so its
+  screen is right, and a test had to name such a sequence for nothing. What
+  switches the thing on is listed as before.
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `assert_eq!(s.unsupported(), ["^[[59m"]);` after a program made with `ratatui` | `assert!(s.unsupported().is_empty());` |
+  | `^[[?3;4l`, `^[[>4;0m`, `^[[<1u` or `^[]104` in such a list | leave it out |
+  | a screen saved as JSON has one of them under `unsupported` | the new one has not: accept it |
+
 - A saved screen in JSON is refused over a key that termlens does not know in
   a cell or a style. The message names the key and says that a newer termlens
   may have written the file, and so does the one for an unknown token in the

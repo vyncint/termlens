@@ -733,7 +733,7 @@ mod json {
         row(
             "unsupported",
             "[]",
-            "the sequences that termlens did not carry out, 32 at most",
+            "the sequences that asked for something termlens does not have, 32 at most",
             &["unsupported"],
             json!(s.unsupported().iter().collect::<Vec<_>>()),
         );

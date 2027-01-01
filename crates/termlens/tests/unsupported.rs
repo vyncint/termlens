@@ -1,5 +1,6 @@
-//! `Screen::unsupported`: the sequences the emulator did not implement, so
-//! a test can tell a plausible-looking wrong grid from a right one (#266).
+//! `Screen::unsupported`: the sequences that asked for something termlens does
+//! not have, so a test can tell a plausible-looking wrong grid from a right one
+//! (#266).
 
 use std::time::Duration;
 
@@ -207,8 +208,8 @@ fn a_string_nothing_carried_out_is_listed() -> termlens::Result<()> {
     ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn the_overflow_counts_distinct_shapes() -> termlens::Result<()> {
-    let mut stream: String = (20..52u16).map(|mode| format!(r"\e[{mode}h")).collect();
-    stream.push_str(r"\e[99h\e[99h\e[99h\e[53;59m");
+    let mut stream: String = (40..72u16).map(|mode| format!(r"\e[{mode}h")).collect();
+    stream.push_str(r"\e[99h\e[99h\e[99h\e[51;53m");
     let mut t = emit(&["--raw", &stream, "DONE", "--wait"])?;
     t.wait_until(|s| s.contains("DONE"))?;
     let s = t.screen();
@@ -248,7 +249,7 @@ fn a_visual_bell_and_a_resize_request_are_observable() -> termlens::Result<()> {
 )]
 fn the_record_is_bounded() -> termlens::Result<()> {
     let mut stream = String::new();
-    for mode in 20..60u16 {
+    for mode in 40..80u16 {
         stream.push_str(&format!(r"\e[{mode}h"));
     }
     let mut t = emit(&["--raw", &stream, "DONE", "--wait"])?;
@@ -257,7 +258,7 @@ fn the_record_is_bounded() -> termlens::Result<()> {
     let unsupported = s.unsupported();
     assert_eq!(unsupported.len(), 32, "{s}");
     assert_eq!(unsupported.overflow(), 8, "{s}");
-    assert_eq!(unsupported.iter().next(), Some("^[[20h"));
+    assert_eq!(unsupported.iter().next(), Some("^[[40h"));
     // Overflow is part of the record: a view that dropped shapes is not
     // empty and does not equal the list of what it kept.
     assert!(!unsupported.is_empty());
@@ -266,7 +267,7 @@ fn the_record_is_bounded() -> termlens::Result<()> {
     let debug = format!("{unsupported:?}");
     assert!(debug.ends_with("] (+8 more)"), "{debug}");
     assert!(
-        !unsupported.contains("^[[59h"),
+        !unsupported.contains("^[[79h"),
         "a shape past the bound is counted, not findable"
     );
     t.send(Key::Enter)?;
@@ -354,18 +355,23 @@ fn a_colour_set_is_named_but_its_query_is_not() -> termlens::Result<()> {
     Ok(())
 }
 
-/// The other half of #320: an SGR nobody models is still named. `59` resets
-/// the underline colour, and it appeared in the original report alongside the
-/// four false ones.
+/// The other half of #320: an SGR nobody models is still named, such as `53`,
+/// a line above the text. `59` appeared in the original report alongside the
+/// four false ones. It takes the colour of underlines back, which nothing has
+/// set, so it changes nothing, and is not named: a program made with ratatui
+/// sends it in every frame.
 #[test]
 #[cfg_attr(
     windows,
     ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn an_sgr_nobody_models_is_still_named() -> termlens::Result<()> {
-    let mut t = emit(&["--csi", "59m", "text", "--wait"])?;
+    let mut t = emit(&["--csi", "59m", "text", "--wait", "--csi", "53m", "--wait"])?;
     t.wait_until(|s| s.contains("text"))?;
-    assert_eq!(shapes(&t), ["^[[59m"]);
+    assert_eq!(shapes(&t), [] as [String; 0]);
+    t.send(Key::Enter)?;
+    t.wait_until(|s| !s.unsupported().is_empty())?;
+    assert_eq!(shapes(&t), ["^[[53m"]);
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())
@@ -374,8 +380,8 @@ fn an_sgr_nobody_models_is_still_named() -> termlens::Result<()> {
 /// A mixed SGR is reported whole, and this test says which parameter keeps
 /// it in the record.
 ///
-/// `^[[5;59m` holds one parameter that is carried out (`5`, blink) and one
-/// that is not (`59`). Dropping the sequence because *some* of it is
+/// `^[[5;53m` holds one parameter that is carried out (`5`, blink) and one
+/// that is not (`53`). Dropping the sequence because *some* of it is
 /// implemented would hide the gap, so the rule is all-or-nothing per
 /// sequence: one parameter nobody honours keeps the whole shape.
 ///
@@ -388,10 +394,10 @@ fn an_sgr_nobody_models_is_still_named() -> termlens::Result<()> {
     ignore = "ConPTY renders what it implements and drops the rest before termlens sees a byte, so the record there is the console's, not the application's (#149)"
 )]
 fn a_mixed_sgr_is_named_by_the_parameter_nobody_models() -> termlens::Result<()> {
-    let mut t = emit(&["--csi", "5;59m", "text", "--wait"])?;
+    let mut t = emit(&["--csi", "5;53m", "text", "--wait"])?;
     t.wait_until(|s| s.contains("text"))?;
     let s = t.screen();
-    assert_eq!(shapes(&t), ["^[[5;59m"], "59 keeps it: {s}");
+    assert_eq!(shapes(&t), ["^[[5;53m"], "53 keeps it: {s}");
     assert!(
         s.cell(0, 0).expect("the cell").style().blink,
         "and 5 still reached the cell: {s}"

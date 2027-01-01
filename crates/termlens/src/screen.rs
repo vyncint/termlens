@@ -341,8 +341,8 @@ pub(crate) fn with_cursor_blink(style: Option<u8>, blinks: bool) -> Option<u8> {
     Some(if blinks { blinking } else { steady })
 }
 
-/// What the emulator did not implement while producing a [`Screen`] — the
-/// view [`Screen::unsupported`] returns.
+/// What a program asked for and termlens does not have, up to a [`Screen`] —
+/// the view [`Screen::unsupported`] returns.
 ///
 /// Distinct sequence shapes, first seen first, in the form the timeout
 /// messages use (`^[[20h` for `CSI 20 h`), at most 32 retained;
@@ -355,9 +355,8 @@ pub(crate) fn with_cursor_blink(style: Option<u8>, blinks: bool) -> Option<u8> {
 /// clone, today — is not part of the public API. `Copy`, borrowing the
 /// screen; compares equal to an array or slice of `&str` when the retained
 /// shapes match in order and nothing overflowed, so a pin reads
-/// `assert_eq!(s.unsupported(), ["^[[59m"])` (a `ratatui` 0.30 application
-/// resets underline colour on every frame, so `unsupported()` is
-/// `["^[[59m"]` rather than empty).
+/// `assert_eq!(s.unsupported(), ["^[[53m"])` (for an application that draws
+/// a line above its text, which termlens does not).
 #[derive(Clone, Copy)]
 pub struct Unsupported<'a> {
     retained: &'a [Arc<str>],
@@ -384,7 +383,7 @@ impl<'a> Unsupported<'a> {
         self.retained.iter().map(|shape| &**shape)
     }
 
-    /// Whether `sequence` — in the same form, e.g. `"^[[5m"` — is among the
+    /// Whether `sequence` — in the same form, e.g. `"^[[53m"` — is among the
     /// retained shapes. A shape past the retention bound is counted in
     /// [`overflow`](Self::overflow) and cannot be found here.
     #[must_use]
@@ -426,7 +425,7 @@ impl<'a> Iterator for UnsupportedIter<'a> {
 impl ExactSizeIterator for UnsupportedIter<'_> {}
 
 impl fmt::Debug for Unsupported<'_> {
-    /// `["^[[59m"]`, or `["^[[20h", …] (+8 more)` when shapes overflowed.
+    /// `["^[[53m"]`, or `["^[[53m", …] (+8 more)` when shapes overflowed.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.iter()).finish()?;
         if self.overflow > 0 {
@@ -445,7 +444,7 @@ impl PartialEq for Unsupported<'_> {
 impl Eq for Unsupported<'_> {}
 
 /// Equal to a slice of shapes when the retained shapes match in order and
-/// nothing overflowed — so `assert_eq!(s.unsupported(), ["^[[59m"])` pins
+/// nothing overflowed — so `assert_eq!(s.unsupported(), ["^[[53m"])` pins
 /// the whole record, and an empty array pins "nothing unsupported".
 impl PartialEq<[&str]> for Unsupported<'_> {
     fn eq(&self, other: &[&str]) -> bool {
@@ -1318,25 +1317,28 @@ impl Screen {
         self.state.graphics.clone()
     }
 
-    /// Escape sequences the emulator did not implement, so the grid below
-    /// them is not what a terminal would show — as an [`Unsupported`] view:
-    /// distinct shapes, first seen first, in the form the timeout messages
-    /// use (`^[[20h` for `CSI 20 h`), at most 32 retained, with
-    /// [`overflow`](Unsupported::overflow) counting the rest. A sequence is
-    /// listed by the numbers in it: `CSI 021 m` is `^[[21m`, and one past
-    /// 65535 is 65535. An SGR that has a `:` in it, or a colour termlens
-    /// writes in another form for its backend, such as `58;5;3`, is listed
-    /// with its parameters as the application wrote them, empty
+    /// Escape sequences that asked for something termlens does not have, so
+    /// the grid may not be what a terminal would show — as an
+    /// [`Unsupported`] view: distinct shapes, first seen first, in the form
+    /// the timeout messages use (`^[[20h` for `CSI 20 h`), at most 32
+    /// retained, with [`overflow`](Unsupported::overflow) counting the rest.
+    /// A sequence is listed by the numbers in it: `CSI 021 m` is `^[[21m`,
+    /// and one past 65535 is 65535. An SGR that has a `:` in it, or a colour
+    /// termlens writes in another form for its backend, such as `58;5;3`, is
+    /// listed with its parameters as the application wrote them, empty
     /// sub-parameters and all.
     ///
     /// Empty for an application that uses only what the emulator renders,
     /// which is what makes it worth asserting: the failure this catches is
     /// the one where a test passes against a plausible-looking wrong screen
-    /// because the sequence that would have made it right was dropped. Note
-    /// that a `ratatui` 0.30 application resets the underline colour
-    /// (`CSI 59 m`) on every frame, so `unsupported()` is `["^[[59m"]`
-    /// rather than empty — pin it with `assert_eq!(s.unsupported(),
-    /// ["^[[59m"])` instead of `is_empty()`.
+    /// because the sequence that would have made it right was dropped.
+    ///
+    /// A sequence that asks for what there is anyway is not listed. Many
+    /// applications switch off what was never on: one made with `ratatui`
+    /// takes the colour of underlines back in every frame (`CSI 59 m`), and
+    /// `tput reset` asks for 80 columns instead of 132 (`CSI ? 3 l`). termlens
+    /// has neither, so the screen is as in a terminal that has them. What
+    /// switches such a thing on is listed.
     ///
     /// Sequences termlens handles itself — the character sets, tab stops,
     /// insert mode, the queries it answers or names, the modes it tracks —

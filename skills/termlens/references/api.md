@@ -108,7 +108,7 @@ A `Screen` is one moment and never changes. Nothing here returns a `Result`.
 | `bells()`, `visual_bells()` | how often it rang, how often it flashed |
 | `graphics()` | the pictures it sent: `payloads()`, `total()`, `is_empty()` |
 | `repaints()` | how many frames it has marked as complete |
-| `unsupported()` | the sequences termlens left out, so a wrong picture can be told from a right one. `["^[[59m"]` is normal for ratatui 0.30 |
+| `unsupported()` | the sequences that asked for something termlens does not have, so a wrong picture can be told from a right one. Empty for most programs |
 
 `contains` does not search the blanks at the end of a row: `contains("> ")`
 never matches an empty prompt. Ask for `">"`.

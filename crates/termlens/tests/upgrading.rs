@@ -194,6 +194,23 @@ fn what_a_run_shows() -> termlens::Result<()> {
         assert_eq!(s.row_text(0), format!("{:<39}!", "long"));
         assert_eq!(s.find("done"), Some((1, 0)), "{s}");
     }
+
+    page.row(&[
+        "`assert_eq!(s.unsupported(), [\"^[[59m\"]);` after a program made with `ratatui`",
+        "`assert!(s.unsupported().is_empty());`",
+    ]);
+    let frame = r"\e[4munderlined\e[39m\e[49m\e[59m\e[0mdone";
+    let mut t = emit(&["--raw", frame, "--wait"])?;
+    let s = t.wait_until(|s| s.contains("done"))?;
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+    page.row(&[
+        "`s.unsupported()` lists `^[[?3;4l`, `^[[>4;0m`, `^[[<1u`, `^[]104` or another sequence \
+         that only switches off what was never on",
+        "They are not on the list.",
+    ]);
+    let mut t = emit(&["--raw", r"\e[?3;4l\e[>4;0m\e[<1u\e]104\adone", "--wait"])?;
+    let s = t.wait_until(|s| s.contains("done"))?;
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
     page.end();
     Ok(())
 }

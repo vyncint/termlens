@@ -860,6 +860,11 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
                 [n] if (100..=107).contains(n) => {
                     screen.attrs.bgcolor = super::Color::Idx(to_u8!(*n) - 92);
                 }
+                // These end what nothing here begins: another font (11 to 19),
+                // letters as wide as they are (26), a frame (51, 52), a line
+                // above (53), a colour of the underline (58), lines beside an
+                // ideogram (60 to 64), raised or lowered text (73, 74).
+                [10 | 50 | 54 | 55 | 59 | 65 | 75] => {}
                 _ => unhandled(self),
             }
         }

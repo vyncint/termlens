@@ -5691,8 +5691,8 @@ mod tests {
 
     /// What ncurses's `sgr` writes for blinking and for invisible text, and
     /// other mixes of attributes and colours: the cell shows every
-    /// attribute, so none is listed (#754). An underline colour reset beside
-    /// a blink still is: the blink shows, the reset is nobody's.
+    /// attribute, so none is listed (#754). A line above the text beside a
+    /// blink still is: the blink shows, the line is nobody's.
     #[test]
     fn an_sgr_whose_every_parameter_shows_is_not_listed() {
         for (sgr, attribute) in [
@@ -5712,9 +5712,9 @@ mod tests {
             assert!(shown, "{sgr:?}: {style:?}");
             assert!(s.unsupported().is_empty(), "{sgr:?}: {:?}", s.unsupported());
         }
-        let s = emu_with(b"\x1b[5;59mX").snapshot();
+        let s = emu_with(b"\x1b[5;53mX").snapshot();
         assert!(s.cell(0, 0).unwrap().style().blink);
-        assert_eq!(s.unsupported(), ["^[[5;59m"]);
+        assert_eq!(s.unsupported(), ["^[[5;53m"]);
     }
 
     /// A query or a mode written with a sub-parameter is one xterm ignores
@@ -5804,7 +5804,7 @@ mod tests {
             ("\x1b[;5h", "^[[;5h"),
             ("\x1b[20;h", "^[[20;h"),
             ("\x1b[?;12h", "^[[?;12h"),
-            ("\x1b[1;;2;59m", "^[[1;;2;59m"),
+            ("\x1b[1;;2;53m", "^[[1;;2;53m"),
             ("\x1b[;2 @", "^[[;2 @"),
             // Written out, a 0 is listed.
             ("\x1b[9;0t", "^[[9;0t"),

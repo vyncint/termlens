@@ -451,7 +451,7 @@ included.
 | What did it tell the terminal besides the text? | `title()`, `clipboard()` (what it copied, with `OSC 52`), `links()` (`OSC 8`) |
 | Did something happen that changed no cell? | `repaints()`, `bells()`, `visual_bells()`, `graphics()`, `frame_timings()` |
 | What scrolled off? | `scrollback_text()`, `full_text()`, `locate(needle)`, `logical_text()`, `row_wrapped(row)` |
-| Did the emulator understand everything it was sent? | `unsupported()` — every sequence it did not implement, so a plausible grid can be told from a right one (a `ratatui` 0.30 app resets underline colour on every frame, so `s.unsupported()` is `["^[[59m"]`, not empty — pin it with `assert_eq!(s.unsupported(), ["^[[59m"])`) |
+| Did the emulator understand everything it was sent? | `unsupported()` — every sequence that asked for something termlens does not have, so a plausible grid can be told from a right one. It is empty for most programs |
 
 **Input is sent as the application asked for it.** A terminal sends the same key
 or click in different ways, depending on the modes that the application has

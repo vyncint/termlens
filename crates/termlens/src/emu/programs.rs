@@ -69,6 +69,166 @@ fn a_program_gives_the_title_back() {
     }
 }
 
+/// A program may switch off what was never on, and ask for a default that
+/// nothing has changed. That is how it is anyway, so the list stays empty.
+/// The strings of the terminals are those of `terminfo`, word for word.
+#[test]
+fn a_program_may_ask_for_what_there_is_anyway() {
+    for (who, stream) in [
+        // ratatui, at the end of every frame.
+        ("ratatui", "\x1b[39m\x1b[49m\x1b[59m\x1b[0m"),
+        // At the end, each: programs written with crossterm, vim, Neovim.
+        ("PopKeyboardEnhancementFlags", "\x1b[<1u"),
+        ("vim", "\x1b[>4;m"),
+        ("nvim", "\x1b[>4;0m"),
+        // `tput init`, `tput reset` and every program that calls them.
+        ("xterm-256color, rs1", "\x1bc\x1b]104\x07"),
+        (
+            "xterm-256color, is2 and rs2",
+            "\x1b[!p\x1b[?3;4l\x1b[4l\x1b>",
+        ),
+        ("xterm-kitty, rs1", "\x1b]\x1b\\\x1bc"),
+        ("vt100, rs2", "\x1b<\x1b>\x1b[?3;4;5l\x1b[?7;8h\x1b[r"),
+        ("vt220, is2", "\x1b[?7h\x1b[>\x1b[?1l\x1b F\x1b[?4l"),
+        ("dtterm, is2", "\x1b F\x1b>\x1b[?1l\x1b[?7h\x1b[?45l"),
+        (
+            "rxvt, rs1",
+            "\x1b>\x1b[1;3;4;5;6l\x1b[?7h\x1b[m\x1b[r\x1b[2J\x1b[H",
+        ),
+        (
+            "rxvt-unicode, is2",
+            "\x1b[r\x1b[m\x1b[2J\x1b[?7;25h\x1b[?1;3;4;5;6;9;66;1000;1001;1049l\x1b[4l",
+        ),
+        // `curs_set(1)` of a curses program.
+        ("tmux-256color, cnorm", "\x1b[34h\x1b[?25h"),
+        ("linux, cnorm", "\x1b[?25h\x1b[?0c"),
+        // The end of a style, of the keys with Meta, of text for a printer.
+        ("ansi, sgr0", "\x1b[0;10m"),
+        ("vte, Rmol", "\x1b[55m"),
+        ("mintty, rsupm", "\x1b[75m"),
+        ("xterm-256color, rmm", "\x1b[?1034l"),
+        ("foot, rmm", "\x1b[?1036h\x1b[?1034l"),
+        ("xterm-256color, mc4", "\x1b[4i"),
+        ("vt320, mc4", "\x1b[?4i"),
+        ("vt420, mgc", "\x1b[?69l"),
+        ("foot, Cr", "\x1b]112\x1b\\"),
+        // The end of a status line, which has text in between.
+        ("vt320, fsl and dsl", "\x1b[$}\x1b[0$~"),
+    ] {
+        let s = screen(20, 4, &format!("{stream}ready"));
+        assert!(s.unsupported().is_empty(), "{who}: {:?}", s.unsupported());
+        assert!(s.contains("ready"), "{who}: {s}");
+    }
+}
+
+/// One thing each, asked for in another way than it is, and as it is. The
+/// first is on the list, as it was written, and the second is not.
+#[test]
+fn what_a_program_switches_on_is_listed_and_off_is_not() {
+    for (on, off) in [
+        // Another font, letters as wide as they are, a frame, a line above,
+        // a colour of the underline, lines at an ideogram, raised text.
+        ("[11m", "[10m"),
+        ("[26m", "[50m"),
+        ("[51m", "[54m"),
+        ("[53m", "[55m"),
+        ("[58;5;1m", "[59m"),
+        ("[60m", "[65m"),
+        ("[73m", "[75m"),
+        ("[1;53;4m", "[1;55;59;4m"),
+        // The ANSI modes: a locked keyboard, an echo by the terminal, a
+        // cursor that is hard to miss.
+        ("[2h", "[2l"),
+        ("[12l", "[12h"),
+        ("[34l", "[34h"),
+        ("[1;3;4;20h", "[1;3;4;20l"),
+        // In a list each mode counts, and so does one that is no mode.
+        ("[?3;25h", "[?3;25l"),
+        ("[?69;2l", "[?69;25l"),
+        ("[?3;l", "[?3l"),
+        ("[?l", "[?7;1046h"),
+        // Keys with their modifiers. The arrows have them, the others not.
+        ("[>4;1m", "[>4m"),
+        ("[>4;2m", "[>4;0m"),
+        ("[>4;2m", "[>4;m"),
+        ("[>0;1m", "[>m"),
+        ("[>1;0m", "[>1;m"),
+        ("[>2;1m", "[>2;2m"),
+        ("[>2;0m", "[>2m"),
+        ("[>7;1m", "[>7;0m"),
+        ("[>8m", "[>7m"),
+        ("[>n", "[>4n"),
+        ("[>2n", "[>4;2n"),
+        ("[>4;1f", "[>4;0f"),
+        ("[>8f", "[>f"),
+        // kitty's: set, taken back, put aside and added to.
+        ("[>1u", "[<u"),
+        ("[>5u", "[<3u"),
+        ("[>1u", "[>u"),
+        ("[=1u", "[=u"),
+        ("[=5;1u", "[=0;1u"),
+        ("[=5;2u", "[=5;3u"),
+        // Cells that an erase spares, a status line, lights, a printer, the
+        // cursor of the Linux console.
+        ("[1\"q", "[\"q"),
+        ("[1\"q", "[2\"q"),
+        ("[1$}", "[$}"),
+        ("[2$~", "[0$~"),
+        ("[1q", "[q"),
+        ("[0;2q", "[0q"),
+        ("[5i", "[4i"),
+        ("[?5i", "[?4i"),
+        ("[?6c", "[?c"),
+        // A row of double width, text that is not in UTF-8, C1 controls in
+        // an answer, guarded cells.
+        (" G", " F"),
+        ("#6", "#5"),
+        ("%@", "%G"),
+        ("V", "W"),
+        ("9", "<"),
+        // Colours of the palette, of bold text, of the cursor. And a command
+        // with no number.
+        ("]4;1;red\x07", "]104;1;2\x07"),
+        ("]5;0;red\x07", "]105\x07"),
+        ("]12;red\x07", "]112\x07"),
+        ("]120\x07", "]119\x07"),
+        ("];a\x07", "];\x07"),
+    ] {
+        let s = screen(20, 2, &format!("a\x1b{off}b"));
+        assert_eq!(s.unsupported(), [], "{off:?}");
+        assert!(s.contains("ab"), "{off:?}: {s}");
+        let s = screen(20, 2, &format!("a\x1b{on}b\x1b{off}"));
+        let listed = format!("^[{}", on.trim_end_matches('\x07'));
+        assert_eq!(s.unsupported(), [listed.as_str()]);
+        assert!(s.contains("ab"), "{on:?}: {s}");
+    }
+}
+
+/// Of all private modes that xterm's `ctlseqs` has a reset for, these resets
+/// are on the list: each asks for something that termlens has not got. They
+/// are the VT52 mode, Alt without an ESC, no alternate screen, and two that
+/// are the whole of a switch and of a saved cursor.
+#[test]
+fn few_resets_of_xterms_private_modes_are_listed() {
+    let modes = (1..=10)
+        .chain([12, 13, 14, 18, 19, 25, 30, 35])
+        .chain(40..=47)
+        .chain([66, 67, 69, 80, 95])
+        .chain(1000..=1007)
+        .chain([1010, 1011, 1014, 1015, 1016])
+        .chain(1034..=1037)
+        .chain(1039..=1043)
+        .chain(1045..=1053)
+        .chain([1060, 1061])
+        .chain(2001..=2006);
+    let listed = |mode: &u16| {
+        let reset = format!("\x1b[?{mode}l");
+        !after(20, 2, &[reset.as_bytes()]).unsupported().is_empty()
+    };
+    let left: Vec<u16> = modes.filter(listed).collect();
+    assert_eq!(left, [2, 1036, 1039, 1046, 1047, 1048]);
+}
+
 /// Without line wrap a character that comes when the row is full takes the
 /// place of the last one, as in xterm (`dotext`, charproc.c 7047-7151), and
 /// no row is marked as wrapped. Ten columns have room for nine digits and
