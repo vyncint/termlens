@@ -27,13 +27,11 @@ jobs:
           toolchain: stable
       - name: Install xterm
         run: sudo apt-get install -y --no-install-recommends xterm xvfb xauth xfonts-base
-      - name: One stream, and then another
+      - name: One stream alone
         run: |
           time cargo build --locked -p xterm-compare
-          time tools/xterm-compare/run.sh --stream 'abc\033[1mdef\033[2;3Hx東\033[41m\033[K\033]2;hi\007' || true
           time tools/xterm-compare/run.sh --stream 'abcdefghijklmnopqrstu\n\n\n\n\n\n\nb\033[?2004h\033[5 q' || true
-          time tools/xterm-compare/run.sh --stream 'ab\033c\033[?1049hcd' --size 80x24 || true
       - name: The whole check
         if: always()
         run: |
-          time tools/xterm-compare/run.sh --seeds 1 --streams 3000
+          time tools/xterm-compare/run.sh --seeds 1 --streams 6000

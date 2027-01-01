@@ -22,6 +22,10 @@ const ROW_END: char = '\x1e';
 /// has only at a line end or at this one.
 const PRINT_END: u8 = b'\x0c';
 
+/// What xterm calls its window when a program gave it no title, or an empty
+/// one.
+const NO_TITLE: &str = "no-title";
+
 /// What makes xterm answer, and nothing else.
 const SETTINGS: [(&str, &str); 9] = [
     // Reading the screen back is off unless this is set, since any program
@@ -73,7 +77,11 @@ impl Xterm {
         let log = dir.join(format!("{name}-{cols}x{rows}.log"));
 
         let mut command = Command::new("xterm");
-        command.arg("-geometry").arg(format!("{cols}x{rows}"));
+        command
+            .arg("-geometry")
+            .arg(format!("{cols}x{rows}"))
+            .arg("-name")
+            .arg(NO_TITLE);
         for (setting, value) in SETTINGS {
             command
                 .arg("-xrm")
@@ -203,6 +211,7 @@ impl Xterm {
                 Answer::Status(status) => {
                     shape = status.strip_suffix(" q").and_then(|s| s.parse().ok());
                 }
+                Answer::Title(text) if text == NO_TITLE => {}
                 Answer::Title(text) => title.clone_from(text),
                 Answer::Position(..) | Answer::Mode(..) => {}
             }

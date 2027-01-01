@@ -289,7 +289,12 @@ impl Picture {
             "{name}: {}x{}, cursor at row {}, column {}",
             self.cols, self.rows, self.cursor.0, self.cursor.1
         );
-        for row in 0..usize::from(self.rows) {
+        // Blank rows at the end say nothing, and 80x24 has many.
+        let blank = (0..usize::from(self.rows))
+            .rev()
+            .take_while(|row| *row > 0 && self.lines[*row].is_empty() && !self.wrapped[*row])
+            .count();
+        for row in 0..usize::from(self.rows) - blank {
             out.push_str("    |");
             // The character from the row's text, which has it in full.
             let mut text = self.lines[row].chars().peekable();
@@ -312,6 +317,9 @@ impl Picture {
             } else {
                 "|\n"
             });
+        }
+        if blank > 0 {
+            let _ = writeln!(out, "    and {blank} blank below");
         }
         for row in 0..usize::from(self.rows) {
             let mut col = 0;
@@ -520,15 +528,16 @@ mod tests {
 
     #[test]
     fn a_picture_is_drawn_with_its_looks_under_it() {
-        let mut a = plain(5, &["a漢", "b"]);
+        let mut a = plain(5, &["a漢", "b", "", ""]);
         a.cells[2].code = 0;
         a.cells[5].look.set("bold", true);
         a.cells[5].look.fg = Colour::Indexed(1);
         a.wrapped[0] = true;
         assert_eq!(
             a.drawn("xterm"),
-            "xterm: 5x2, cursor at row 1, column 1\n    \
-             |a漢  | wraps\n    |b    |\n    row 2, columns 1-1: bold fg=1\n"
+            "xterm: 5x4, cursor at row 1, column 1\n    \
+             |a漢  | wraps\n    |b    |\n    and 2 blank below\n    \
+             row 2, columns 1-1: bold fg=1\n"
         );
     }
 }

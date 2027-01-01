@@ -127,13 +127,20 @@ fn picture(screen: &Screen, answers: &[Answer]) -> Result<Picture, String> {
             })
             .collect(),
         wrapped: (0..rows).map(|row| screen.row_wrapped(row)).collect(),
-        history: History::Rows(screen.scrollback_text().lines().map(composed).collect()),
+        history: History::Rows(history(screen)),
         cursor: (row + 1, col + 1),
         reported: ask::position(answers)?,
         modes: ask::modes(answers),
         shape: shape(screen),
         title: screen.title().to_owned(),
     })
+}
+
+fn history(screen: &Screen) -> Vec<String> {
+    let text = screen.scrollback_text();
+    // No row and one blank row are the same text.
+    let rows = text.split('\n').map(composed);
+    rows.take(screen.scrollback_rows()).collect()
 }
 
 fn look(style: &Style) -> Look {

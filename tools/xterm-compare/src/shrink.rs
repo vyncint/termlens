@@ -80,7 +80,7 @@ fn simplify<E>(
     let mut renamed = best.clone();
     let mut letter = b'a';
     for piece in &mut renamed.0 {
-        if let [c @ b'a'..=b'z'] = piece.as_mut_slice() {
+        if let [c @ (b'a'..=b'z' | b'A'..=b'Z')] = piece.as_mut_slice() {
             *c = letter;
             letter = if letter == b'z' { b'a' } else { letter + 1 };
         }
