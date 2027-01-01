@@ -123,20 +123,20 @@ fresh random token for each run.
   ncurses's `insch` expects on a terminal advertising `smir`; `RIS` and
   `DECSTR` clear it, and `Screen::insert_mode()` reports an application
   that left it on. A character that wraps pushes the next row right as
-  well, as xterm does. Other ANSI modes (`LNM` and the rest) are not
-  modelled — and *say so*: `Screen::unsupported()` lists every sequence that asks
-  for something termlens does not have, in the form `^[[20h`, so a test can
-  tell a plausible-looking wrong grid from a right one. One that asks for what
-  there is anyway, such as `CSI 20 l`, is not listed. An `OSC` is listed by the
-  first 64 bytes of its content and at most its first sixteen parameters,
-  ending in `…` where it was cut, so an iTerm2 inline image
+  well, as xterm does. New line mode (`LNM`, `CSI 20 h`) is modelled too: a
+  line feed then goes to the start of the next row, and Enter sends `\r\n`.
+  The other ANSI modes are not modelled — and *say so*: `Screen::unsupported()`
+  lists every sequence that asks for something termlens does not have, in the
+  form `^[[2h`, so a test can tell a plausible-looking wrong grid from a right
+  one. One that asks for what there is anyway, such as `CSI 2 l`, is not listed.
+  An `OSC` is listed by the first 64 bytes of its content and at most its first
+  sixteen parameters, ending in `…` where it was cut, so an iTerm2 inline image
   (`OSC 1337 ; File=…`) is named there, not kept. A `DCS`, `APC`, `PM` or
   `SOS` string that is no picture and no question is listed the same way
   (#934): a tmux passthrough as `^[Ptmux;…`, and the older synchronized
   update, which completes no frame here, as `^[P=1s`. ANSI-mode `DECRQM`
-  reports KAM, SRM and LNM as termlens carries them out, xterm's
-  defaults (the keyboard unlocked, no local echo, a line feed without a
-  carriage return), whatever the application set.
+  reports KAM and SRM as termlens carries them out, xterm's defaults (the
+  keyboard unlocked, no local echo), whatever the application set.
 - **REP (`CSI n b`) repeats what xterm repeats**: the character printed
   just before it, drawn through the character set invoked now, and
   nothing when any other byte came between — a control, an SGR, a

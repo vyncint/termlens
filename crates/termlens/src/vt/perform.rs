@@ -48,6 +48,8 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
                 b'8' => self.decrc(),
                 // the keypad's modes, which nothing here reads
                 b'=' | b'>' => {}
+                b'D' => self.ind(),
+                b'E' => self.nel(),
                 b'M' => self.ri(),
                 b'c' => self.ris(),
                 b'g' => self.callbacks.visual_bell(&mut self.screen),

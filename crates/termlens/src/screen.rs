@@ -347,7 +347,7 @@ pub(crate) fn with_cursor_blink(style: Option<u8>, blinks: bool) -> Option<u8> {
 /// the view [`Screen::unsupported`] returns.
 ///
 /// Distinct sequence shapes, first seen first, in the form the timeout
-/// messages use (`^[[20h` for `CSI 20 h`), at most 32 retained;
+/// messages use (`^[[?5h` for `CSI ? 5 h`), at most 32 retained;
 /// [`overflow`](Self::overflow) counts the distinct shapes beyond those (each
 /// once, however often it is sent, exact up to 256 of them), so
 /// a stream that invents thousands cannot grow a snapshot and "nothing was
@@ -1322,7 +1322,7 @@ impl Screen {
     /// Escape sequences that asked for something termlens does not have, so
     /// the grid may not be what a terminal would show — as an
     /// [`Unsupported`] view: distinct shapes, first seen first, in the form
-    /// the timeout messages use (`^[[20h` for `CSI 20 h`), at most 32
+    /// the timeout messages use (`^[[?5h` for `CSI ? 5 h`), at most 32
     /// retained, with [`overflow`](Unsupported::overflow) counting the rest.
     /// A sequence is listed by the numbers in it: `CSI 053 m` is `^[[53m`,
     /// and one past 65535 is 65535. An SGR that has a `:` in it, or a colour
@@ -1367,11 +1367,12 @@ impl Screen {
     /// ```no_run
     /// # fn main() -> termlens::Result<()> {
     /// # let mut t = termlens::Terminal::builder()
-    /// #     .args(["-c", "printf '\\033[20htext'; read q"]).spawn("sh")?;
+    /// #     .args(["-c", "printf '\\033[?5htext'; read q"]).spawn("sh")?;
     /// # t.wait_until(|s| s.contains("text"))?;
+    /// // The program wanted the whole screen in swapped colours.
     /// let s = t.screen();
-    /// assert_eq!(s.unsupported(), ["^[[20h"]);
-    /// assert!(s.unsupported().contains("^[[20h"));
+    /// assert_eq!(s.unsupported(), ["^[[?5h"]);
+    /// assert!(s.unsupported().contains("^[[?5h"));
     /// assert_eq!(s.unsupported().overflow(), 0);
     /// # t.send(termlens::Key::Enter)?; t.wait_exit()?; Ok(())
     /// # }

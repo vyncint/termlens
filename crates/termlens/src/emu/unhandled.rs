@@ -6,7 +6,7 @@
 //! does not implement got a plausible-looking wrong grid and nothing
 //! anywhere said why (#266). This is the collection half: distinct shapes,
 //! first seen first, bounded with an overflow count, rendered the way the
-//! unanswered-query record renders a sequence (`^[[20h`), and read back by
+//! unanswered-query record renders a sequence (`^[[?5h`), and read back by
 //! every snapshot through [`Screen::unsupported`](crate::Screen::unsupported).
 //!
 //! Not everything vt100 declines is unsupported. The sequence tracker
@@ -736,11 +736,12 @@ impl Callbacks for Unhandled {
                     || (c == 'l' && *m == HIGHLIGHT_TRACKING)
                     || anyway.contains(m)
             }),
-            // The ANSI modes: insert mode, which the grid carries out, and
-            // those asked to be as they are. Of ECMA-48's twenty only SRM
-            // (12) is on, xterm's default: what is sent is not echoed.
-            // `CSI 34 h` is tmux's and screen's for a cursor as usual.
-            (None, None, 'h') => params.iter().all(|p| matches!(p, [4 | 12 | 34])),
+            // The ANSI modes: insert and new line mode, which the grid
+            // carries out, and those asked to be as they are. Of ECMA-48's
+            // others only SRM (12) is on, xterm's default: what is sent is
+            // not echoed. `CSI 34 h` is tmux's and screen's for a cursor as
+            // usual.
+            (None, None, 'h') => params.iter().all(|p| matches!(p, [4 | 12 | 20 | 34])),
             (None, None, 'l') => params.iter().all(|p| matches!(p, [1..=11 | 13..=20])),
             marks => asks_for_what_is_there((marks.0, marks.1), params, omitted, c),
         };
@@ -924,8 +925,8 @@ mod tests {
     #[test]
     fn a_sequence_nobody_honours_is_recorded_once_in_its_written_form() {
         assert_eq!(
-            shapes(b"\x1b[20h\x1b[20h\x1b6\x1b]9;hi\x07\x05\x1b[?69h"),
-            ["^[[20h", "^[6", "^[]9;hi", "^E", "^[[?69h"]
+            shapes(b"\x1b[2h\x1b[2h\x1b6\x1b]9;hi\x07\x05\x1b[?69h"),
+            ["^[[2h", "^[6", "^[]9;hi", "^E", "^[[?69h"]
         );
     }
 
@@ -1027,7 +1028,7 @@ mod tests {
         osc(&mut parser, b"2;tab", false);
         // An `OSC 0`'s icon half, with no word, is not listed.
         osc(&mut parser, b"0;both", false);
-        parser.process(b"\x1b[20h");
+        parser.process(b"\x1b[2h");
         // An `OSC 1` with another operand is listed by `unhandled_osc`,
         // which takes the word: the `OSC 0` after it is not listed.
         osc(&mut parser, b"1;a;b", true);
@@ -1039,15 +1040,16 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(listed, ["^[]1;tab", "^[[20h", "^[]1;a;b", "^[]1;"]);
+        assert_eq!(listed, ["^[]1;tab", "^[[2h", "^[]1;a;b", "^[]1;"]);
     }
 
     /// A mode list is handled only when every mode in it is: insert mode
-    /// with LNM is LNM dropped, in either order (#625).
+    /// with a locked keyboard (KAM) is KAM dropped, in either order (#625).
     #[test]
     fn an_ansi_mode_list_is_handled_only_when_every_mode_is() {
-        assert_eq!(shapes(b"x\x1b[4;20h"), ["^[[4;20h"]);
-        assert_eq!(shapes(b"x\x1b[20;4h"), ["^[[20;4h"]);
+        assert_eq!(shapes(b"x\x1b[4;2h"), ["^[[4;2h"]);
+        assert_eq!(shapes(b"x\x1b[2;4h"), ["^[[2;4h"]);
+        assert!(shapes(b"x\x1b[4;20h\x1b[20;12;4h").is_empty());
         assert_eq!(shapes(b"x\x1b[4;12l"), ["^[[4;12l"]);
         assert!(shapes(b"x\x1b[4h\x1b[4;4l").is_empty());
     }
@@ -1123,8 +1125,8 @@ mod tests {
         // modifiers (`CSI > n`): this used `CSI > q`, which is XTVERSION, a
         // question the responder names and so not unsupported (#691).
         assert_eq!(
-            shapes(b"\x1b[s\x1b[>n\x1b[?h\x1b[20h\x1b[?69h\x1b[58;5;1m"),
-            ["^[[s", "^[[>n", "^[[?h", "^[[20h", "^[[?69h", "^[[58;5;1m",]
+            shapes(b"\x1b[s\x1b[>n\x1b[?h\x1b[2h\x1b[?69h\x1b[58;5;1m"),
+            ["^[[s", "^[[>n", "^[[?h", "^[[2h", "^[[?69h", "^[[58;5;1m",]
         );
     }
 

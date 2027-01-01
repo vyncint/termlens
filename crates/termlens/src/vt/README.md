@@ -29,8 +29,10 @@ section 4 says why termlens carries a copy.
   mode and hands the sequence to `unhandled_csi`.
 - The end of swapped colours (`CSI ? 5 l` after `CSI ? 5 h`) is a visual bell. For
   the crate that is `ESC g` alone.
-- `HPR` (`CSI a`), `VPR` (`CSI e`) and `DECALN` (`ESC # 8`) are carried out. The
-  crate has none of them.
+- `IND` (`ESC D`), `NEL` (`ESC E`), `HPR` (`CSI a`), `VPR` (`CSI e`) and `DECALN`
+  (`ESC # 8`) are carried out. The crate has none of them.
+- In new line mode (`CSI 20 h`) a line feed goes to the start of the next row. The
+  crate has no such mode.
 - A colour that is cut short or malformed (`CSI 48 m`) is handed to
   `unhandled_csi`, where the crate drops it without a word. The end of an
   attribute that no cell has here, such as `CSI 59 m`, is not.

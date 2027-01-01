@@ -67,6 +67,8 @@ pub(crate) struct InputModes {
     pub(crate) mouse_encoding: MouseEncoding,
     pub(crate) bracketed_paste: bool,
     pub(crate) application_cursor: bool,
+    /// New line mode (LNM, `CSI 20 h`), in which Enter sends `\r\n`.
+    pub(crate) new_line: bool,
     /// Focus reporting (mode 1004). Lives here rather than behind a new
     /// trait method: it is an input-affecting mode like the others, and the
     /// `Emulator` surface is deliberately the narrowest the terminal loop

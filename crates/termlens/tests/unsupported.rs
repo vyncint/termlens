@@ -30,23 +30,23 @@ fn shapes(t: &Terminal) -> Vec<String> {
 )]
 fn an_unimplemented_sequence_is_listed_once() -> termlens::Result<()> {
     let mut t = emit(&[
-        "--csi", "20h", "--csi", "20h", "--esc", "6", "text", "--wait",
+        "--csi", "?5h", "--csi", "?5h", "--esc", "6", "text", "--wait",
     ])?;
     t.wait_until(|s| s.contains("text"))?;
-    assert_eq!(shapes(&t), ["^[[20h", "^[6"]);
+    assert_eq!(shapes(&t), ["^[[?5h", "^[6"]);
     // The view pins the whole record in one comparison (#330): the shapes
     // in order, and that nothing overflowed.
     let s = t.screen();
-    assert_eq!(s.unsupported(), ["^[[20h", "^[6"]);
+    assert_eq!(s.unsupported(), ["^[[?5h", "^[6"]);
     assert_eq!(s.unsupported().overflow(), 0);
     assert_eq!(s.unsupported().len(), 2);
     assert!(!s.unsupported().is_empty());
     assert!(s.unsupported().contains("^[6"));
-    assert!(!s.unsupported().contains("^[[20l"));
-    assert_eq!(format!("{:?}", s.unsupported()), r#"["^[[20h", "^[6"]"#);
+    assert!(!s.unsupported().contains("^[[?5l"));
+    assert_eq!(format!("{:?}", s.unsupported()), r#"["^[[?5h", "^[6"]"#);
     assert_eq!(
         s.unsupported().into_iter().collect::<Vec<_>>(),
-        ["^[[20h", "^[6"]
+        ["^[[?5h", "^[6"]
     );
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
@@ -82,8 +82,8 @@ fn an_application_using_only_what_is_implemented_reports_nothing() -> termlens::
 
 /// `unsupported()` is right in both directions for two common shapes
 /// (#625). A title with a `;` in it — a shell showing the command it runs —
-/// is honoured, so it is not listed; and `CSI 4;20 h` sets LNM, which
-/// nobody models, so it is listed as `CSI 20;4 h` always was.
+/// is honoured, so it is not listed; and `CSI 4;2 h` locks the keyboard too,
+/// which termlens does not do, so it is listed as `CSI 2;4 h` always was.
 #[test]
 #[cfg_attr(
     windows,
@@ -97,9 +97,9 @@ fn a_semicolon_title_is_honoured_and_a_mode_list_is_judged_whole() -> termlens::
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
 
-    let mut t = emit(&["x", "--csi", "4;20h", "--csi", "4l", " DONE", "--wait"])?;
+    let mut t = emit(&["x", "--csi", "4;2h", "--csi", "4l", " DONE", "--wait"])?;
     t.wait_until(|s| s.contains("DONE"))?;
-    assert_eq!(shapes(&t), ["^[[4;20h"], "{}", t.screen());
+    assert_eq!(shapes(&t), ["^[[4;2h"], "{}", t.screen());
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())
@@ -434,10 +434,10 @@ fn a_mixed_sgr_is_named_by_the_parameter_nobody_models() -> termlens::Result<()>
 )]
 fn an_empty_parameter_is_listed_as_written() -> termlens::Result<()> {
     let mut t = emit(&[
-        "--csi", "9;t", "--csi", ";5h", "--csi", "20;h", "--csi", "9;0t", "done", "--wait",
+        "--csi", "9;t", "--csi", ";5h", "--csi", "2;h", "--csi", "9;0t", "done", "--wait",
     ])?;
     t.wait_until(|s| s.contains("done"))?;
-    assert_eq!(shapes(&t), ["^[[9;t", "^[[;5h", "^[[20;h", "^[[9;0t"]);
+    assert_eq!(shapes(&t), ["^[[9;t", "^[[;5h", "^[[2;h", "^[[9;0t"]);
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())

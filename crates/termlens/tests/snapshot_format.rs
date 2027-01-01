@@ -535,11 +535,11 @@ mod json {
         // More sequences that nobody carries out than are kept, and a line
         // that goes on in the next row.
         "--raw",
-        r"\e[20h\e[21h\e[22h\e[23h\e[24h\e[25h\e[26h\e[27h\e[28h\e[29h\e[30h\e[31h\e[32h",
+        r"\e[21h\e[22h\e[23h\e[24h\e[25h\e[26h\e[27h\e[28h\e[29h\e[30h\e[31h\e[32h",
         "--raw",
         r"\e[33h\e[34h\e[35h\e[36h\e[37h\e[38h\e[39h\e[40h\e[41h\e[42h\e[43h\e[44h\e[45h",
         "--raw",
-        r"\e[46h\e[47h\e[48h\e[49h\e[50h\e[51h\e[52h\e[53h\e[54h\e[55h",
+        r"\e[46h\e[47h\e[48h\e[49h\e[50h\e[51h\e[52h\e[53h\e[54h\e[55h\e[56h",
         "--raw",
         r"\e[3;1Ha line of more than twenty columns\e[4h\e[?7lREADY",
         "--wait",
@@ -920,7 +920,7 @@ mod json {
 
         page.row(&["more than 64 links or 32 unsupported sequences", REFUSED]);
         let link = json!({"uri": "u", "id": null, "label": "l", "closed": true});
-        for (key, one, most) in [("links", link, 64), ("unsupported", json!("^[[20h"), 32)] {
+        for (key, one, most) in [("links", link, 64), ("unsupported", json!("^[[2h"), 32)] {
             with(|d| d["state"][key] = vec![one.clone(); most].into()).unwrap();
             with(|d| d["state"][key] = vec![one.clone(); most + 1].into()).unwrap_err();
         }

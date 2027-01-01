@@ -755,8 +755,8 @@ fn mode_reports_are_truthful() -> termlens::Result<()> {
 }
 
 /// ANSI-mode DECRQM (`CSI Ps $ p`) is answered, as xterm's `do_ansi_rqm`
-/// answers it (misc.c 5408): insert mode from the state termlens keeps,
-/// LNM and SRM as termlens carries them out, reset and set, and GATM
+/// answers it (misc.c 5408): insert and new line mode from the state
+/// termlens keeps, SRM as termlens carries it out, set, and GATM
 /// "permanently reset". It got no reply, and a program that asked waited
 /// out its own timeout (#830), and then every mode but insert mode was
 /// "not recognized". Origin mode, which termlens follows per screen, is
@@ -771,11 +771,14 @@ fn ansi_decrqm_and_origin_mode_are_answered() -> termlens::Result<()> {
         "--raw-mode",
         "--raw",
         r"\e[4h\e[?6h\e[4$p\e[?6$p\e[20$p\e[12$p\e[1$p\e[4l\e[?6l\e[4$p\e[?6$p",
+        "--raw",
+        r"\e[20h\e[20$p\e[20l",
         // ESC[4;1$y  ESC[?6;1$y  ESC[20;2$y  ESC[12;1$y  ESC[1;4$y
-        // ESC[4;2$y  ESC[?6;2$y: 7 + 8 + 8 + 8 + 7 + 7 + 8 = 53 bytes.
+        // ESC[4;2$y  ESC[?6;2$y  ESC[20;1$y: 7 + 8 + 8 + 8 + 7 + 7 + 8 + 8
+        // = 61 bytes.
         "got:",
         "--read",
-        "53",
+        "61",
         " DONE",
         "--wait",
     ])?;
@@ -783,7 +786,7 @@ fn ansi_decrqm_and_origin_mode_are_answered() -> termlens::Result<()> {
     let row = t.screen().row_text(0);
     assert_eq!(
         row.trim_end(),
-        "got:E[4;1$yE[?6;1$yE[20;2$yE[12;1$yE[1;4$yE[4;2$yE[?6;2$y DONE"
+        "got:E[4;1$yE[?6;1$yE[20;2$yE[12;1$yE[1;4$yE[4;2$yE[?6;2$yE[20;1$y DONE"
     );
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());

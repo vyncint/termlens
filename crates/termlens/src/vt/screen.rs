@@ -9,6 +9,8 @@ const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
 const MODE_NO_LINE_WRAP: u8 = 0b0010_0000;
 /// The whole screen is asked for in swapped colours. No cell shows it.
 const MODE_SWAPPED_COLORS: u8 = 0b0100_0000;
+/// A line feed goes to the start of the next row.
+const MODE_NEW_LINE: u8 = 0b1000_0000;
 
 /// Represents the overall terminal state.
 #[derive(Clone, Debug)]
@@ -145,6 +147,13 @@ impl Screen {
     #[must_use]
     pub fn line_wrap(&self) -> bool {
         !self.mode(MODE_NO_LINE_WRAP)
+    }
+
+    /// Returns whether a line feed goes to the start of the next row, and not
+    /// straight down.
+    #[must_use]
+    pub fn new_line_mode(&self) -> bool {
+        self.mode(MODE_NEW_LINE)
     }
 
     pub(crate) fn grid(&self) -> &super::grid::Grid {
@@ -469,10 +478,13 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
         self.screen.grid_mut().col_tab();
     }
 
+    // `vt` and `ff` are line feeds too, and `ind` is none: new line mode
+    // leaves it alone (`CASE_VMOT` and `CASE_IND`, charproc.c 3738 and 5430).
     pub fn lf(&mut self) {
-        let blank = self.screen.blank();
-        let on_row = Self::on_row(&self.screen, &mut self.callbacks);
-        self.screen.grid_mut().row_inc_scroll(1, blank, on_row);
+        self.ind();
+        if self.screen.new_line_mode() {
+            self.cr();
+        }
     }
 
     pub fn vt(&mut self) {
@@ -497,6 +509,19 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
     // ESC 8
     pub fn decrc(&mut self) {
         self.screen.restore_cursor();
+    }
+
+    // ESC D
+    pub fn ind(&mut self) {
+        let blank = self.screen.blank();
+        let on_row = Self::on_row(&self.screen, &mut self.callbacks);
+        self.screen.grid_mut().row_inc_scroll(1, blank, on_row);
+    }
+
+    // ESC E
+    pub fn nel(&mut self) {
+        self.ind();
+        self.cr();
     }
 
     // ESC M
@@ -693,6 +718,7 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
         for param in params {
             match param {
                 [4] => self.screen.set_mode(MODE_INSERT),
+                [20] => self.screen.set_mode(MODE_NEW_LINE),
                 _ => unhandled(self),
             }
         }
@@ -735,6 +761,7 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
         for param in params {
             match param {
                 [4] => self.screen.clear_mode(MODE_INSERT),
+                [20] => self.screen.clear_mode(MODE_NEW_LINE),
                 _ => unhandled(self),
             }
         }

@@ -413,8 +413,6 @@ const SEQUENCES: &[&str] = &[
     "\x1b7",
     "\x1b8",
     "\x1bc",
-    "\x1bD",
-    "\x1bE",
     "\x1bM",
     "\x1b=",
     "\x1b>",
@@ -586,15 +584,16 @@ fn the_copy_differs_where_it_means_to() {
         let seen = handed_over(format!("\x1b[{sgr}m").as_bytes());
         assert_eq!(seen, (0, 1), "SGR {sgr}");
     }
-    // Line wrap can be switched off here.
-    for mode in ["7h", "7l"] {
-        let seen = handed_over(format!("\x1b[?{mode}").as_bytes());
+    // Line wrap can be switched off here, and a line feed can return.
+    for mode in ["?7h", "?7l", "20h", "20l"] {
+        let seen = handed_over(format!("\x1b[{mode}").as_bytes());
         assert_eq!(seen, (0, 1), "mode {mode}");
     }
     // The end of swapped colours is a visual bell here.
     assert_eq!(handed_over(b"\x1b[?5h\x1b[?5l"), (1, 2));
-    // The cursor moves from where it is, and the screen is filled, here.
-    for sequence in ["[2a", "[2e", "#8"] {
+    // The cursor goes down a row, or moves from where it is, and the screen is
+    // filled, here.
+    for sequence in ["D", "E", "[2a", "[2e", "#8"] {
         let seen = handed_over(format!("\x1b{sequence}").as_bytes());
         assert_eq!(seen, (0, 1), "ESC {sequence}");
     }

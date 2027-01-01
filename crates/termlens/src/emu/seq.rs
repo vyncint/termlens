@@ -605,11 +605,10 @@ pub(crate) enum SeqEvent {
     /// from vt100 and draws `glyph` `count` times, or nothing for `None`.
     Repeat { glyph: Option<char>, count: u16 },
     /// `IND` (`ESC D`) or, with `next_line`, `NEL` (`ESC E`) completed.
-    /// vt100 has no arm for either; xterm's `CASE_IND` is `xtermIndex`,
-    /// which is what a line feed does, scrolling at the bottom margin, and
-    /// `CASE_NEL` is that and a carriage return (charproc.c 5430 and 5449).
-    /// The emulator takes the escape from vt100 and feeds it the line feed,
-    /// as it draws `REP`'s characters (#816).
+    /// xterm's `CASE_IND` is `xtermIndex`, which is what a line feed does,
+    /// scrolling at the bottom margin, and `CASE_NEL` is that and a carriage
+    /// return (charproc.c 5430 and 5449). The grid carries out both, and the
+    /// emulator ends a wrap that is to come before them (#816).
     Index { next_line: bool },
     /// A CSI completed that vt100 carries out and xterm does not: `CSI 0 T`
     /// and `CSI T` with more than one parameter, which are mouse highlight

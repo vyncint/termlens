@@ -326,6 +326,48 @@ fn a_program_moves_the_cursor_from_where_it_is() {
     }
 }
 
+/// In new line mode (`CSI 20 h`) a line feed goes to the start of the next row,
+/// and so do VT and FF, which are line feeds to a terminal. `ESC D` goes straight
+/// down as before.
+#[test]
+fn in_new_line_mode_a_line_feed_returns() {
+    for (stream, text) in [
+        ("ab\ncd", "ab\n  cd\n"),
+        ("\x1b[20hab\ncd", "ab\ncd\n"),
+        ("\x1b[20hab\x0bcd", "ab\ncd\n"),
+        ("\x1b[20hab\x0ccd", "ab\ncd\n"),
+        ("\x1b[20hab\r\ncd", "ab\ncd\n"),
+        // As it is carried out inside another sequence.
+        ("\x1b[20hab\x1b[1\nmcd", "ab\ncd\n"),
+        ("\x1b[20hab\x1bDcd", "ab\n  cd\n"),
+        ("\x1b[20hab\x1bEcd", "ab\ncd\n"),
+        // At the bottom the screen scrolls, and a full row is no longer one
+        // that goes on in the next.
+        ("\x1b[20hab\ncd\nef\ngh", "cd\nef\ngh"),
+        ("\x1b[20h0123456789\nx", "0123456789\nx\n"),
+        // On and off, also in a list with others.
+        ("\x1b[20h\x1b[20lab\ncd", "ab\n  cd\n"),
+        ("\x1b[4;20hab\ncd", "ab\ncd\n"),
+        ("\x1b[20h\x1b[20;4lab\ncd", "ab\n  cd\n"),
+        // It is the terminal's, for both screens.
+        ("\x1b[20h\x1b[?1049hab\ncd", "ab\ncd\n"),
+        ("\x1b[?1049h\x1b[20h\x1b[?1049lab\ncd", "ab\ncd\n"),
+        // A full reset ends it, and a soft one does not, as in xterm.
+        ("\x1b[20h\x1bcab\ncd", "ab\n  cd\n"),
+        ("\x1b[20h\x1b[!pab\ncd", "ab\ncd\n"),
+    ] {
+        let s = screen(10, 3, stream);
+        assert_eq!(s.text(), text, "{stream:?}");
+        assert!(s.unsupported().is_empty(), "{stream:?}");
+    }
+    // A number in another form, or of another list, is another mode.
+    for other in ["?20h", "20:1h", ">20h"] {
+        let s = screen(10, 3, &format!("\x1b[{other}ab\ncd"));
+        assert_eq!(s.text(), "ab\n  cd\n", "{other}");
+        assert_eq!(s.unsupported(), [format!("^[[{other}").as_str()]);
+    }
+}
+
 /// `ESC # 8` fills the screen with an E in every cell, for a look at the
 /// monitor. It ends the margins, origin mode and the attributes of the text,
 /// but not its colours, as in xterm (`CASE_DECALN`, charproc.c 4833).

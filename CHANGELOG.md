@@ -394,6 +394,11 @@ error of `spawn`. Before, a test could pass with it.
   `tput flash` makes. With `TERM=xterm-256color`, which termlens sets, they swap
   the colours of the whole screen and, after a short pause, swap them back
   (`CSI ? 5 h`, `CSI ? 5 l`). Only `ESC g` was counted, which they send for tmux.
+- New line mode (`CSI 20 h`) is carried out as in xterm. A line feed goes to the
+  start of the next row, where each line began in the column that the one before
+  had ended in. `Key::Enter` sends `\r\n` while it is on, and a program that asks
+  for the mode (`CSI 20 $ p`) is told how it stands. `Screen::unsupported()`
+  listed it.
 - Three sequences that `Screen::unsupported()` listed are carried out as in
   xterm: `CSI a` and `CSI e` move the cursor to the right and down from where it
   is, and `ESC # 8` fills the screen with an `E` in every cell.
