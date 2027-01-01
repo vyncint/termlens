@@ -130,6 +130,17 @@ reads that marker.
   had just ended belonged to another. For that reason a helper that the program
   starts only as it is hung up is left alone in such a test process. (#1009,
   #1008)
+- Dropping a `Terminal` runs the `SIGHUP` handler of a program that is stopped
+  at that moment. A stopped program handles a signal only once it goes on, and
+  nothing continued it. So it was killed 200 ms later, its state unsaved. The
+  drop continues it now, as the system does when a terminal window closes.
+  (#1000)
+- A program that the test may not signal, such as one started through `sudo`,
+  no longer makes every drop take two seconds and leave a zombie process. The
+  drop now closes its terminal first, which tells it to end. And
+  `Terminal::signal` says which signal it could not deliver to which program,
+  where it only said `Operation not permitted`. Compare the `kind()` of that
+  error, which is as before: its `raw_os_error()` is `None` now. (#1000)
 
 ## [0.11.16] - 2026-12-23
 

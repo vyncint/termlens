@@ -869,6 +869,144 @@ fn drop_lets_a_hangup_handler_finish_after_the_shell_died() -> termlens::Result<
     Ok(())
 }
 
+/// Stop the process group that `pid` leads, as Ctrl-Z does, and wait until
+/// `pid` is stopped.
+#[cfg(unix)]
+fn stop_group(pid: &str) {
+    let group: libc::pid_t = pid.parse().expect("a pid");
+    // SAFETY: kill touches no memory, and the group is led by a program of the
+    // calling test, which runs until its terminal is dropped.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::kill(-group, libc::SIGSTOP) };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    let deadline = Instant::now() + GROUP_DEADLINE;
+    loop {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .expect("ps runs");
+        let stat = String::from_utf8_lossy(&out.stdout);
+        if stat.trim_start().starts_with('T') {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{pid} did not stop: {stat:?}");
+        std::thread::yield_now();
+    }
+}
+
+/// A program that is stopped as its terminal is dropped gets to save its
+/// state like any other (#1000). It handles a hang-up once it goes on, and
+/// nobody made it: it was killed when the 200 ms were over. So a drop that
+/// took as long does not count here.
+#[cfg(unix)]
+#[test]
+fn drop_lets_the_hangup_handler_of_a_stopped_program_finish() -> termlens::Result<()> {
+    let dir = helper_dir("hup-stopped")?;
+    let program = SAVES_ON_HUP.replace("echo up", "echo \"up helper:$$;\"");
+    let mut starts = vec!["exec sh app.sh"];
+    if cfg!(target_os = "linux") {
+        // A job, whose shell does not die of the hang-up: from one that does,
+        // the kernel itself continues a stopped job.
+        starts.push(
+            "trap : HUP; set -m; sh app.sh & set +m; \
+             while [ ! -e saved ]; do sleep 0.01; done",
+        );
+    }
+    for start in starts {
+        let saved = saves_on(&dir, &program, start, |mut t| {
+            t.wait_until(|s| helper_pid(&s.text()).is_some())?;
+            stop_group(helper_pid(&t.screen().text()).expect("the program printed its pid"));
+            let began = Instant::now();
+            drop(t);
+            if began.elapsed() >= Duration::from_millis(200) {
+                let _ = std::fs::remove_file(dir.join("saved"));
+            }
+            Ok(())
+        })?;
+        assert!(
+            saved,
+            "the stopped program started with `{start}` was killed, or not continued at once"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A stopped program that ignores the hang-up is gone all the same.
+#[cfg(unix)]
+#[test]
+fn drop_stops_a_stopped_program_that_ignores_the_hangup() -> termlens::Result<()> {
+    let dir = helper_dir("stopped-ignores")?;
+    let mut t = sh_in(&dir, HUP_PROOF_JOB)?;
+    let program = Helper::armed(&mut t, &dir)?;
+    stop_group(&program.pid);
+    drop(t);
+    assert!(
+        program.gone(),
+        "the stopped program {} outlived the drop",
+        program.pid
+    );
+    Ok(())
+}
+
+/// A program that the test may not signal, as one that `sudo` started, ends
+/// with its terminal, for which nobody needs a permission (#1000). The drop
+/// closed the terminal only when it had given up waiting for the program: each
+/// took two seconds and left a zombie behind. A job of such a program that may
+/// be signalled is gone as well.
+///
+/// A filter stands in for the other user. It answers for the program and for
+/// its group, which takes a signal if anyone in it may get it. A security
+/// module can allow the question whether a program may be signalled, and then
+/// refuse the signal: the last case.
+#[cfg(target_os = "linux")]
+#[test]
+fn drop_ends_a_program_that_may_not_be_signalled() -> termlens::Result<()> {
+    for (case, program, group) in [
+        ("both", Some(libc::EPERM), libc::EPERM),
+        ("program", Some(libc::EPERM), 0),
+        ("group", None, libc::EACCES),
+    ] {
+        let dir = helper_dir(&format!("may-not-signal-{case}"))?;
+        std::fs::write(dir.join("job.sh"), HUP_PROOF_JOB)?;
+        // It reads nothing, and its terminal echoes nothing: so only the
+        // hang-up can end it.
+        let mut t = sh_in(&dir, "stty raw -echo; set -m; sh job.sh & exec sleep 120")?;
+        let job = Helper::armed(&mut t, &dir)?;
+        let id = t.pid().expect("a pid");
+        let pid = libc::pid_t::try_from(id).expect("a pid");
+        let dropped = std::thread::spawn(move || {
+            let mut targets = vec![(-pid, group)];
+            targets.extend(program.map(|errno| (pid, errno)));
+            let refused = common::refuse_to_signal(&targets);
+            let told = (refused && program.is_some()).then(|| t.signal(Signal::Term));
+            drop(t);
+            (refused, told)
+        });
+        let (refused, told) = dropped.join().expect("the drop does not panic");
+        if !refused {
+            return Ok(()); // no filter allowed here, so nothing to see
+        }
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the program is not reaped (signal refused for: {case})"
+        );
+        assert!(job.gone(), "job {} outlived the drop ({case})", job.pid);
+        let error = match told {
+            None => continue,
+            Some(Err(Error::Io(error))) => error,
+            Some(other) => panic!("the program took the signal: {other:?}"),
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        let error = error.to_string();
+        assert!(
+            error.starts_with("cannot deliver Term to `sh -c stty raw -echo;"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
 /// How a program that is alone in its session waits for the hang-up. On Linux
 /// by reading, so that it has no process beside it: the end of one made the
 /// drop look at the session again. Elsewhere `sh` can be a bash 3.2, which

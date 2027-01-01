@@ -836,6 +836,31 @@ is reaped as soon as it has exited and the group asked for with signal 0
 until it is empty; from then on it is the other members that hold its id. A
 member that ignores the hang-up makes the drop take the whole grace.
 
+`SIGCONT` follows each SIGHUP, as the kernel has it when a terminal closes. A
+stopped program handles a signal only once it goes on. So its handler never
+ran, and it was killed when the grace was over (#1000). Between the two the
+drop asks whether the group still has its number, because the hang-up can have
+ended it.
+
+A program that the test process may not signal, such as one that `sudo`
+started, has to be hung up by its terminal (#1000). `kill` answers "not
+permitted" for it. The child is asked about alone as well, with signal 0,
+because a group takes a signal if anyone in it may get it. Nobody needs a
+permission to close the terminal, so the drop then closes it before it waits,
+and not after. Each such drop used to wait two seconds in vain and to leave a
+zombie. Three things have to come before that wait:
+
+- The lifecycle lock is given back. The reader thread takes it to close its
+  copy of the master, and the kernel hangs up only when the last copy closes.
+- The writer's queue is ended. The writer thread has a copy too, for as long
+  as anybody could send it something.
+- The other groups of the session are hung up, and killed after the grace like
+  any others.
+
+The reader looks for a drop every 50 ms, so this drop can take that much
+longer than others. A program that ignores the hang-up as well cannot be
+stopped by anybody here: the drop gives up after two seconds (LIMITATIONS).
+
 On Linux the other process groups of the child's session are hung up and
 killed with it (#835). A shell with job control, every interactive one
 and `sh` after `set -m`, starts each job in a group of its own, and the

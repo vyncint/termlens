@@ -6835,11 +6835,12 @@ impl Terminal {
     /// # Errors
     ///
     /// [`Error::Input`] when the child has already exited, or reports no
-    /// pid; [`Error::Io`] when `kill(2)` itself fails. A signal does nothing
-    /// to a child that has exited, and reported as delivered it let a test
-    /// of a clean shutdown pass for a program that had quit by itself
-    /// before (#925). Once the child is reaped, its pid may be another
-    /// process's too.
+    /// pid; [`Error::Io`] when `kill(2)` itself fails, as it does for a
+    /// program of another user, such as one that `sudo` started. A signal
+    /// does nothing to a child that has exited, and reported as delivered
+    /// it let a test of a clean shutdown pass for a program that had quit
+    /// by itself before (#925). Once the child is reaped, its pid may be
+    /// another process's too.
     #[cfg(unix)]
     pub fn signal(&mut self, signal: Signal) -> Result<()> {
         if let Some(status) = &self.exit_status {
@@ -6879,7 +6880,15 @@ impl Terminal {
         let pid = libc::pid_t::try_from(pid)
             .map_err(|_| Error::Input(format!("pid {pid} exceeds the platform's pid range")))?;
         // Our own un-reaped child, guarded above.
-        send_signal(pid, signal.raw()).map_err(Error::Io)
+        send_signal(pid, signal.raw()).map_err(|error| {
+            Error::Io(io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot deliver {signal:?} to `{}`: {error}",
+                    self.command_desc
+                ),
+            ))
+        })
     }
 
     /// Block until the child exits, then return its status. Idempotent:
@@ -7531,42 +7540,18 @@ fn reaped_elsewhere_cause() -> &'static str {
 #[cfg(unix)]
 const HANGUP_GRACE: Duration = Duration::from_millis(200);
 
-/// Stop the child, and on Unix the process group it leads, and reap it.
-/// Gives up at `deadline`, as `Drop` must terminate. Off Unix, and where
-/// the platform reports no pid, the PTY layer's own `kill` stops the child
-/// alone.
-fn stop_child(child: &mut PtyChild, deadline: Instant, ended: &OutputEnd) {
-    #[cfg(unix)]
-    if let Some(id) = child.process_id() {
-        if let Ok(pid) = libc::pid_t::try_from(id) {
-            stop_group(child, id, pid, deadline, ended);
-            return;
-        }
-    }
-    if !reaped_now(child) {
-        let _ = child.kill();
-        reaped_by(child, deadline, ended);
-    }
-}
-
-/// Hang up the process group the child leads, give everything in it
-/// [`HANGUP_GRACE`] to go, then kill the group, and reap the child (#714).
+/// A child that has been told to end, and not been waited for yet.
+///
+/// On Unix that goes for everything in its session: the process group it
+/// leads is hung up, what is in it has [`HANGUP_GRACE`] to go, then the group
+/// is killed, and the child is reaped (#714).
 ///
 /// The child is a session and group leader (`setsid` in `spawn`), so its
 /// pid is its group's id. Signalling the group reaches what the program
-/// started in it and that ignores a hangup, a `nohup`ed helper or a
+/// started in it and that ignores a hang-up, a `nohup`ed helper or a
 /// background job that traps `SIGHUP`, which would otherwise keep running
-/// on a PTY nobody holds. The kernel's own hangup, as the session leader
+/// on a PTY nobody holds. The kernel's own hang-up, as the session leader
 /// exits, goes to the same group and such a member ignores it.
-///
-/// The grace runs until nothing is left running, not until the child is
-/// gone (#920). When a shell started the program, the shell is the child,
-/// and dies of the hang-up at once: the kill that followed cut the program
-/// off in the middle of its `SIGHUP` handler, its state unsaved. A child
-/// that had exited before the stop is the same case, since the kernel hung
-/// the rest up only then. And a handler can leave the saving to a helper it
-/// starts, and exit: so the session is always looked at again once the child
-/// has gone (#1009).
 ///
 /// The child is not reaped before the last signal on Linux: its exit is
 /// polled with `WNOWAIT`, and the zombie holds its number, which is the
@@ -7580,42 +7565,81 @@ fn stop_child(child: &mut PtyChild, deadline: Instant, ended: &OutputEnd) {
 /// This is portable-pty's `kill` sequence, aimed at the group, with the
 /// exit looked for as soon as the output ends ([`OutputEnd`]), where
 /// portable-pty slept in fixed 50 ms steps (#589, #1008).
-#[cfg(unix)]
-fn stop_group(
-    child: &mut PtyChild,
-    id: u32,
-    pid: libc::pid_t,
+struct Ending {
+    /// When to give up waiting, as `Drop` must end.
     deadline: Instant,
-    ended: &OutputEnd,
-) {
-    let mut session = Session::of(id, pid);
-    session.look();
-    // Asked after the look, which then found nobody else's processes either.
-    // `Drop` has not reaped the child, and only this thread reaps it.
-    if child_state(id) == ChildState::Gone {
-        return;
-    }
-    let group = -pid;
-    let _ = send_signal(group, libc::SIGHUP);
-    for other in session.other_groups() {
-        let _ = send_signal(-other, libc::SIGHUP);
-    }
-    let grace = (Instant::now() + HANGUP_GRACE).min(deadline);
-    let empty = settled_by(id, grace, ended) != ChildState::Running
-        && rest_gone_by(child, &mut session, grace, ended);
-    // Whatever is left ignored the hang-up, the drop's or the kernel's, or
-    // took too long. Off Linux an empty group was found by its id, which is
-    // free by now. On Linux the look at the session can miss a helper that
-    // moves on by `fork`: it is gone when it is asked about, and its
-    // successor is not listed yet. The kernel's own walk of the group misses
-    // none, so the group is killed even when nothing was found in it.
-    if (cfg!(target_os = "linux") || !empty) && session.is_the_childs() {
-        let _ = send_signal(group, libc::SIGKILL);
-        if !empty {
-            kill_session_groups(&mut session);
+    /// Whom to signal. `None` if the kernel has reaped the child, and where
+    /// the platform reports no pid, as off Unix: there the PTY layer's own
+    /// `kill` stops the child alone.
+    #[cfg(unix)]
+    session: Option<Session>,
+    /// This process may not signal the child, as one that `sudo` started is
+    /// not its own. Only the end of its terminal tells such a child to go
+    /// (#1000).
+    refused: bool,
+}
+
+impl Ending {
+    /// Hang everything up that belongs to `child`, which `Drop` has not
+    /// reaped. Only this thread reaps it.
+    fn begin(child: &mut PtyChild, deadline: Instant) -> Self {
+        #[cfg(unix)]
+        if let Some(mut session) = child.process_id().and_then(Session::of) {
+            session.look();
+            // Asked after the look, which then found nobody else's processes
+            // either.
+            let gone = child_state(session.id) == ChildState::Gone;
+            let refused = !gone && session.hang_up();
+            return Self {
+                deadline,
+                session: (!gone).then_some(session),
+                refused,
+            };
+        }
+        if !reaped_now(child) {
+            let _ = child.kill();
+        }
+        Self {
+            deadline,
+            #[cfg(unix)]
+            session: None,
+            refused: false,
         }
     }
-    reaped_by(child, deadline, ended);
+
+    /// Give everything in the session its time to go, kill what is left, and
+    /// reap the child.
+    ///
+    /// The grace runs until nothing is left running, not until the child is
+    /// gone (#920). When a shell started the program, the shell is the child,
+    /// and dies of the hang-up at once: the kill that followed cut the
+    /// program off in the middle of its `SIGHUP` handler, its state unsaved.
+    /// A child that had exited before the stop is the same case, since the
+    /// kernel hung the rest up only then. And a handler can leave the saving
+    /// to a helper it starts, and exit: so the session is always looked at
+    /// again once the child has gone (#1009).
+    fn finish(self, child: &mut PtyChild, ended: &OutputEnd) {
+        #[cfg(unix)]
+        if let Some(mut session) = self.session {
+            let grace = (Instant::now() + HANGUP_GRACE).min(self.deadline);
+            let empty = settled_by(session.id, grace, ended) != ChildState::Running
+                && rest_gone_by(child, &mut session, grace, ended);
+            // Whatever is left ignored the hang-up, the drop's or the
+            // kernel's, or took too long. Off Linux an empty group was found
+            // by its id, which is free by now. On Linux the look at the
+            // session can miss a helper that moves on by `fork`: it is gone
+            // when it is asked about, and its successor is not listed yet.
+            // The kernel's own walk of the group misses none, so the group is
+            // killed even when nothing was found in it.
+            if (cfg!(target_os = "linux") || !empty) && session.is_the_childs() {
+                let _ = send_signal(-session.leader, libc::SIGKILL);
+                if !empty {
+                    kill_session_groups(&mut session);
+                }
+            }
+        }
+        reaped_by(child, self.deadline, ended);
+    }
 }
 
 /// Wait until nothing in the session of the child, which is no longer
@@ -7737,6 +7761,36 @@ struct Session {
 
 #[cfg(unix)]
 impl Session {
+    /// Hang up every process group in it, and say whether its leader, the
+    /// child, may not be signalled.
+    ///
+    /// `SIGCONT` goes after the hang-up, as the kernel does it when a terminal
+    /// closes. A stopped program handles a signal once it goes on: without it
+    /// its `SIGHUP` handler never ran, and it was killed when the time was up
+    /// (#1000).
+    fn hang_up(&self) -> bool {
+        // The hang-up can have ended a whole group by the second signal, and
+        // its number can be another's then. So that is asked in between.
+        let told = send_signal(-self.leader, libc::SIGHUP);
+        if self.is_the_childs() {
+            let _ = send_signal(-self.leader, libc::SIGCONT);
+        }
+        for group in self.other_groups() {
+            let _ = send_signal(-group, libc::SIGHUP);
+            if self.still_has(group) {
+                let _ = send_signal(-group, libc::SIGCONT);
+            }
+        }
+        // Any reason but that there is nobody: EPERM, or EACCES by SELinux. On
+        // macOS a group of zombies says EPERM too, and then nobody is left to
+        // be told.
+        let refused = |told: io::Result<()>| {
+            told.is_err_and(|error| error.raw_os_error() != Some(libc::ESRCH))
+        };
+        // The group answers for anyone in it, so the child is asked as well.
+        refused(told) || refused(send_signal(self.leader, 0))
+    }
+
     /// The process groups in it other than the one its leader leads.
     fn other_groups(&self) -> Vec<libc::pid_t> {
         let mut groups = Vec::new();
@@ -7751,15 +7805,20 @@ impl Session {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 impl Session {
-    fn of(id: u32, leader: libc::pid_t) -> Self {
-        Self {
+    fn of(id: u32) -> Option<Self> {
+        Some(Self {
             id,
-            leader,
+            leader: libc::pid_t::try_from(id).ok()?,
             members: Vec::new(),
-        }
+        })
     }
 
     fn look(&mut self) {}
+
+    /// No look finds another group, so nobody asks.
+    fn still_has(&self, _group: libc::pid_t) -> bool {
+        false
+    }
 
     /// Whether the child's number still stands for the session and the group
     /// that it led.
@@ -7777,8 +7836,9 @@ impl Session {
 
 #[cfg(target_os = "linux")]
 impl Session {
-    fn of(id: u32, leader: libc::pid_t) -> Self {
-        Self {
+    fn of(id: u32) -> Option<Self> {
+        let leader = libc::pid_t::try_from(id).ok()?;
+        Some(Self {
             id,
             leader,
             members: Vec::new(),
@@ -7786,7 +7846,7 @@ impl Session {
                 .is_err_and(|e| e.raw_os_error() != Some(libc::ESRCH)),
             own_files: std::fs::read_link("/proc/self")
                 .is_ok_and(|id| id == Path::new(&std::process::id().to_string())),
-        }
+        })
     }
 
     /// Whether the child's number still stands for the session and the group
@@ -7820,6 +7880,13 @@ impl Session {
             found.clear();
         }
         self.members = found;
+    }
+
+    /// Whether one of the known members is still in `group`, which so keeps
+    /// its number.
+    fn still_has(&self, group: libc::pid_t) -> bool {
+        let in_it = |known| self.still(known).is_some_and(|now| now.group == group);
+        self.members.iter().any(in_it)
     }
 
     /// Whether one of the known members still runs.
@@ -8033,21 +8100,23 @@ impl ExitPoll<'_> {
     }
 }
 
-/// `kill(2)`, the one call site. Every caller passes its own child, not yet
-/// reaped, or the negated pid of that child to signal the process group it
-/// leads, while the child is unreaped or, in `stop_group`, just after the
-/// kernel reaped it in answer to the hang-up there (#774).
+/// `kill(2)`, the one call site. Every caller passes its own child, or the
+/// negated id of a process group: the one that the child leads, or another in
+/// its session. Either the child is not reaped yet, or the kernel reaped it in
+/// answer to the hang-up, and a process known before still holds its number
+/// ([`Session::is_the_childs`], #774).
 #[cfg(unix)]
 fn send_signal(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     // SAFETY: kill(2) touches no memory. The pid is the caller's own child,
-    // or the group that child leads, and no wait of ours has reaped the
-    // child: worst case a zombie, for which kill is defined and harmless,
-    // and which holds its pid, and so the group id, from reuse. Where the
-    // kernel reaps children itself (SIGCHLD ignored) there is no zombie to
-    // hold either, so callers first ask whether the child is gone (#630);
-    // one that exits between that question and this call frees its pid in a
-    // window no portable call closes. `stop_group` kills the group once
-    // more after such a reap, which a member still alive keeps from reuse.
+    // or a group in the session that child leads, and no wait of ours has
+    // reaped the child: worst case a zombie, for which kill is defined and
+    // harmless, and which holds its pid, and so the group id, from reuse.
+    // Where the kernel reaps children itself (SIGCHLD ignored) there is no
+    // zombie to hold either, so callers first ask whether the child is gone
+    // (#630), and if it is, whether a member of its session known before is
+    // still there, which holds the number as well (#1008). One that goes
+    // between that question and this call frees its number in a window no
+    // portable call closes.
     #[allow(unsafe_code)]
     let rc = unsafe { libc::kill(pid, signal) };
     if rc == 0 {
@@ -8213,8 +8282,13 @@ impl Drop for Terminal {
     /// other groups of its session, such as the jobs of a shell (#835). So a
     /// program's `SIGHUP` handler has that long to save its state, whether
     /// the program is the child or a shell started it (#920), and so has a
-    /// helper that the handler leaves the saving to (#1009). A helper meant
-    /// to outlive the terminal has to leave the session, with `setsid`.
+    /// helper that the handler leaves the saving to (#1009). A stopped
+    /// program is continued for that (#1000). A helper meant to outlive the
+    /// terminal has to leave the session, with `setsid`.
+    ///
+    /// A program that this process may not signal, such as one that `sudo`
+    /// started, is hung up by the end of its terminal instead (#1000). If it
+    /// ignores that, it outlives the drop, which gives up after two seconds.
     ///
     /// Stopping the group takes the child unreaped, so after `wait_exit`, or
     /// where the kernel reaped the child itself (SIGCHLD ignored) before the
@@ -8244,9 +8318,10 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         // Not reaped first, even when the child has exited: on Unix its
         // zombie is what keeps its process group's id safe to signal.
-        if self.exit_status.is_none() && !self.reaped_elsewhere {
-            let deadline = Instant::now() + DROP_REAP_GRACE;
-            stop_child(&mut self.child, deadline, &self.output_end);
+        let mut ending = (self.exit_status.is_none() && !self.reaped_elsewhere)
+            .then(|| Ending::begin(&mut self.child, Instant::now() + DROP_REAP_GRACE));
+        if let Some(ending) = ending.take_if(|ending| !ending.refused) {
+            ending.finish(&mut self.child, &self.output_end);
         }
         // Not before the child has been stopped: on macOS its exit waits
         // for the reader to take in what it wrote. But before the queue is
@@ -8257,7 +8332,7 @@ impl Drop for Terminal {
         if let Some(master) = &self.master {
             unblock_teardown(master.as_ref());
         }
-        let _lifecycle = pty_lifecycle_guard();
+        let lifecycle = pty_lifecycle_guard();
         // Both closes below are lifecycle edges, so both happen under the
         // lock (#589). Taking the PTY layer's writer out of the shared cell
         // closes its descriptor even though the reader thread keeps the
@@ -8288,6 +8363,16 @@ impl Drop for Terminal {
                 .take(),
         );
         drop(self.master.take());
+        drop(lifecycle);
+        if let Some(ending) = ending {
+            // The kernel hangs the child up as the last copy of the master
+            // closes. The reader's and the writer's are left, and both threads
+            // take the lock to close them, so it was given back first. The
+            // reader sees that the terminal was dropped. The writer waits for
+            // input as long as there is a sender.
+            self.write_tx = mpsc::channel().0;
+            ending.finish(&mut self.child, &self.output_end);
+        }
     }
 }
 
@@ -10371,8 +10456,8 @@ mod tests {
 
         let (t, job) = program_with_a_job();
         let id = t.pid().expect("a pid");
-        let leader = libc::pid_t::try_from(id).expect("a pid");
-        let mut session = Session::of(id, leader);
+        let mut session = Session::of(id).expect("a pid");
+        let leader = session.leader;
         assert!(!session.by_files, "nothing refuses to tell here");
         assert!(session.own_files, "this is the system outside");
         for by_files in [false, true] {
@@ -10418,7 +10503,7 @@ mod tests {
 
         let (mut t, job) = program_with_a_job();
         let id = t.pid().expect("a pid");
-        let mut session = Session::of(id, libc::pid_t::try_from(id).expect("a pid"));
+        let mut session = Session::of(id).expect("a pid");
         session.look();
         t.signal(crate::Signal::Kill).expect("bash takes it");
         t.wait_exit().expect("bash is reaped, and the job lives on");

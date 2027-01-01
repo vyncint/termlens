@@ -635,6 +635,10 @@ fresh random token for each run.
   the middle. Have it quit and `wait_exit` for it before the drop. A
   helper that ignores the hang-up makes the drop take those 200 ms (#920),
   and so does one that the handler starts to save the state (#1009).
+- **A program that the test may not signal can outlive the drop** (Unix). One
+  that `sudo` started belongs to another user. The drop closes its terminal,
+  which hangs it up. If it ignores that, the drop gives up after two seconds,
+  and the program runs on. Have such a program quit before the drop (#1000).
 - **Off Linux, a job in a process group of its own outlives the drop.** A
   shell with job control (an interactive one, or `sh` after `set -m`)
   starts each job in a group of its own in the program's session. On

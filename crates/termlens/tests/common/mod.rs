@@ -103,31 +103,52 @@ pub(crate) fn each_way(program: &std::path::Path) -> Vec<Program> {
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 pub(crate) fn refuse(number: libc::c_long, errno: libc::c_int) -> bool {
+    filter(number, &[(None, errno)])
+}
+
+/// [`refuse`] for `kill`, and only for these targets, each with an errno of
+/// its own. With an errno of 0 the call succeeds and does nothing.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(crate) fn refuse_to_signal(targets: &[(libc::pid_t, libc::c_int)]) -> bool {
+    let rules: Vec<_> = targets
+        .iter()
+        .map(|&(target, errno)| (Some(target), errno))
+        .collect();
+    filter(libc::SYS_kill, &rules)
+}
+
+/// Answer the system call `number` with the errno of the first rule for its
+/// first argument. A rule without one is for every argument.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+fn filter(number: libc::c_long, rules: &[(Option<libc::pid_t>, libc::c_int)]) -> bool {
     let number = u32::try_from(number).expect("a system call's number");
-    let errno = u32::try_from(errno).expect("an errno");
-    let step = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
-    // Load the number of the call, and if it is the one, refuse it.
-    let mut steps = [
-        step((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 0, 0, 0),
-        step(
-            (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
-            0,
-            1,
-            number,
-        ),
-        step(
-            (libc::BPF_RET | libc::BPF_K) as u16,
-            0,
-            0,
-            libc::SECCOMP_RET_ERRNO | errno,
-        ),
-        step(
-            (libc::BPF_RET | libc::BPF_K) as u16,
-            0,
-            0,
-            libc::SECCOMP_RET_ALLOW,
-        ),
+    let step = |code: u32, jt, jf, k| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let load = |at: usize| step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, at as u32);
+    // Both look at what was loaded last, and can skip the step after them.
+    let skip_if = |value| step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, 0, value);
+    let skip_unless = |value| step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 1, value);
+    let answer = |with| step(libc::BPF_RET | libc::BPF_K, 0, 0, with);
+    // An argument takes 64 bits, and a pid is in the lower half of them.
+    let lower_half = if cfg!(target_endian = "big") { 4 } else { 0 };
+    let mut steps = vec![
+        load(std::mem::offset_of!(libc::seccomp_data, nr)),
+        skip_if(number),
+        answer(libc::SECCOMP_RET_ALLOW),
+        load(std::mem::offset_of!(libc::seccomp_data, args) + lower_half),
     ];
+    for &(target, errno) in rules {
+        let errno = u32::try_from(errno).expect("an errno");
+        steps.extend(target.map(|target| skip_unless(target as u32)));
+        steps.push(answer(libc::SECCOMP_RET_ERRNO | errno));
+    }
+    steps.push(answer(libc::SECCOMP_RET_ALLOW));
     let filter = libc::sock_fprog {
         len: steps.len() as u16,
         filter: steps.as_mut_ptr(),
