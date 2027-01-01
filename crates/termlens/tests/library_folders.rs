@@ -14,8 +14,8 @@ mod library_folders;
 const LIBRARY: &str = "termlens-test-library.dll";
 
 /// PATH in the process that looks for it. One of its entries is the current
-/// folder, two are empty, and one stands in quotes.
-const PATH: &str = r#"C:\Windows;;.;"C:\Program Files;x";C:\Windows\System32;"#;
+/// folder, two are empty, one stands in quotes, and the last quote is one too many.
+const PATH: &str = r#"C:\Windows;;.;"C:\Program Files;x";C:\Windows\System32;;C:\a";."#;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -90,7 +90,7 @@ fn the_current_folder_is_left_out_until_the_first_terminal_is_open() {
         assert!(!found(LIBRARY), "not while the first one is opened");
         assert_eq!(
             std::env::var("PATH").as_deref(),
-            Ok(r#"C:\Windows;"C:\Program Files;x";C:\Windows\System32"#)
+            Ok(r#"C:\Windows;"C:\Program Files;x";C:\Windows\System32;C:\a""#)
         );
         // A second thread is about to start a program, which gets the whole PATH.
         another = Some(std::thread::spawn(|| {

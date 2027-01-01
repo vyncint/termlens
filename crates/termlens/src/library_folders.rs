@@ -101,21 +101,31 @@ impl Drop for WithoutCurrentFolder {
 }
 
 /// `path` with those of its entries that are whole paths, or `None` if all are.
-/// An entry can stand in quotes, and have a `;` in it then.
+///
+/// An entry can stand in quotes, and have a `;` in it then. But a quote can be one
+/// too many, and not all that read PATH heed them. So what stands between two `;`
+/// inside of an entry has to be a whole path too, unless there is a quote in it: no
+/// folder has one in its name.
 fn whole_entries(path: &OsStr) -> Option<OsString> {
     const BETWEEN: u16 = b';' as u16;
     const QUOTE: u16 = b'"' as u16;
+    let is_whole = |entry: &&[u16]| {
+        let entry = entry.strip_prefix(&[QUOTE]).unwrap_or(entry);
+        Path::new(&OsString::from_wide(entry)).is_absolute()
+    };
     let path: Vec<u16> = path.encode_wide().collect();
     let mut quoted = false;
     let entries = path.split(|&c| {
         quoted ^= c == QUOTE;
         c == BETWEEN && !quoted
     });
-    let (whole, others): (Vec<_>, Vec<_>) = entries.partition(|entry| {
-        let entry = entry.strip_prefix(&[QUOTE]).unwrap_or(entry);
-        Path::new(&OsString::from_wide(entry)).is_absolute()
-    });
-    (!others.is_empty()).then(|| OsString::from_wide(&whole.join(&BETWEEN)))
+    let whole: Vec<&[u16]> = entries
+        .filter(is_whole)
+        .flat_map(|entry| entry.split(|&c| c == BETWEEN))
+        .filter(|part| part.contains(&QUOTE) || is_whole(part))
+        .collect();
+    let whole = whole.join(&BETWEEN);
+    (whole != path).then(|| OsString::from_wide(&whole))
 }
 
 /// Whether this process has named a folder that is searched in place of the

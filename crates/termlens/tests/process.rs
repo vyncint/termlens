@@ -1902,6 +1902,25 @@ fn a_batch_file_gets_its_arguments_as_they_are() -> termlens::Result<()> {
     Ok(())
 }
 
+/// Windows' shell takes the longest line that termlens hands to it.
+#[cfg(windows)]
+#[test]
+fn a_batch_file_takes_the_longest_line_that_is_let_through() -> termlens::Result<()> {
+    let folder = std::env::temp_dir().join(format!("termlens-longest-{}", std::process::id()));
+    std::fs::create_dir_all(&folder)?;
+    let seven = folder.join("seven.cmd");
+    std::fs::write(&seven, "@exit /b 7\r\n")?;
+    let start = |length: usize| Terminal::builder().arg("a".repeat(length)).spawn(&seven);
+    let (length, mut t) = (7000..8192)
+        .rev()
+        .find_map(|length| Some((length, start(length).ok()?)))
+        .expect("a length that is let through");
+    let code = t.wait_exit()?.code();
+    assert_eq!(code, Some(7), "an argument of {length} characters");
+    std::fs::remove_dir_all(&folder)?;
+    Ok(())
+}
+
 /// A batch file in `folder` that runs `emit` with all its arguments.
 #[cfg(windows)]
 fn hands_its_arguments_on(folder: &std::path::Path) -> termlens::Result<std::path::PathBuf> {
@@ -1976,13 +1995,39 @@ fn a_batch_file_asks_after_ctrl_c() -> termlens::Result<()> {
     let yes = yes.expect("a letter for yes");
     // A busy machine can need longer than the page says.
     for _ in 0..10 {
-        t.send_after(Duration::from_millis(200), Key::Char(yes))?;
-        t.send(Key::Enter)?;
-        if t.wait_exit_for(Duration::from_secs(3)).is_ok() {
+        let sent = t
+            .send_after(Duration::from_millis(200), Key::Char(yes))
+            .and_then(|()| t.send(Key::Enter));
+        // An error says that it has ended since the last look.
+        if sent.is_err() || t.wait_exit_for(Duration::from_secs(3)).is_ok() {
             break;
         }
     }
     t.wait_exit()?;
+    std::fs::remove_dir_all(&folder)?;
+    Ok(())
+}
+
+/// A program that reads single keys gets Ctrl+C as one of them. So Windows' shell
+/// hears nothing of it behind such a program, and does not ask.
+#[cfg(windows)]
+#[test]
+fn a_batch_file_does_not_ask_after_ctrl_c_in_raw_mode() -> termlens::Result<()> {
+    let folder = std::env::temp_dir().join(format!("termlens-raw-{}", std::process::id()));
+    std::fs::create_dir_all(&folder)?;
+    let form = common::fixture_bin("form-echo");
+    std::fs::write(
+        folder.join("form.cmd"),
+        format!("@\"{}\"\r\n", form.display()),
+    )?;
+    let mut t = Terminal::builder()
+        .timeout(Duration::from_secs(30))
+        .spawn(folder.join("form.cmd"))?;
+    t.wait_until(|s| s.contains("form-echo ready"))?;
+    t.send(Key::Ctrl('c'))?;
+    t.wait_until(|s| s.contains("last: ctrl:c"))?;
+    t.send(Key::Esc)?;
+    assert!(t.wait_exit()?.success());
     std::fs::remove_dir_all(&folder)?;
     Ok(())
 }
