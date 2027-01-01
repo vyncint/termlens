@@ -1137,7 +1137,11 @@ fn inspect_reaches_a_screen_behind_a_key() {
     let emit = emit();
     // `Hello` comes only after a line that is `Ada` and nothing else.
     let program = [&*emit, "Name? ", "--wait-for", "Ada", "Hello", "--wait"];
-    let steps = ["--wait", "Name?", "--type", "Ada", "--press", "Enter"];
+    // Enter waits for the echo: Windows' own console can keep the last of
+    // several inputs in a row back until more is typed (#978).
+    let steps = [
+        "--wait", "Name?", "--type", "Ada", "--wait", "Ada", "--press", "Enter",
+    ];
     let (code, out, err) = inspected(&[&steps[..], &program].concat());
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(
@@ -1147,6 +1151,7 @@ fn inspect_reaches_a_screen_behind_a_key() {
     let steps = [
         "--wait=Name?",
         "--type=Ada",
+        "--wait=Ada",
         "--press=enter",
         "--wait=Hello",
     ];

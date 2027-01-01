@@ -280,9 +280,11 @@ fn utf8_mouse_reaches_past_the_legacy_limit() -> termlens::Result<()> {
     )?;
     t.wait_until(|s| s.contains("READY"))?;
 
-    // 32 + 1 + 250 = U+011B, encoded as c4 9b in UTF-8.
+    // 32 + 1 + 250 = U+011B, encoded as c4 9b in UTF-8. No padding behind it:
+    // the legacy form cannot say this column, so no report is shorter, and
+    // Windows' own console can keep the last of several inputs in a row back
+    // until more is typed (#978), which would be the QUIT below.
     t.click(250, 3)?;
-    t.send_str("\n\n\n\n\n\n\n")?;
     t.wait_until(|s| s.contains("WIRE-EOF"))?;
 
     let wire = t.screen().row_text(0);
@@ -290,7 +292,8 @@ fn utf8_mouse_reaches_past_the_legacy_limit() -> termlens::Result<()> {
         wire.contains("1b5b4d20c49b24"),
         "expected ESC [ M 0x20 c4 9b 0x24 (UTF-8 column 250), got: {wire}"
     );
-    t.send_str("QUIT\n")?;
+    // The line break ends the line that the release of the click began.
+    t.send_str("\nQUIT\n")?;
     assert!(t.wait_exit()?.success());
 
     // The same coordinate remains impossible when the application selected
@@ -1611,9 +1614,11 @@ fn typed_input_to_a_live_child_that_has_not_read_yet_succeeds() -> termlens::Res
     t.wait_until(|s| s.contains("READY"))?;
 
     // Sent while the child is sleeping, well before its read. Enter, not a
-    // bare LF: ConPTY's cooked input ends a line at CR.
-    t.send_str("pending")?;
-    t.send(Key::Enter)?;
+    // bare LF: ConPTY's cooked input ends a line at CR. In one call, as
+    // nothing shows that the text has arrived before the child reads it, and
+    // Windows' own console can keep the last of several inputs in a row back
+    // until more is typed (#978).
+    t.send_str("pending\r")?;
     t.wait_until(|s| s.contains("got:pending"))?;
     assert!(t.wait_exit()?.success());
     Ok(())
@@ -1697,19 +1702,16 @@ fn tab_arrives_as_the_ht_byte() -> termlens::Result<()> {
             "--read-hex",
             "1",
             " WIRE-EOF",
-            // A sentinel, not a bare `--wait`, for the reason the mouse
-            // test above gives: the padding below may or may not be
-            // swallowed by the read, and only QUIT ends this program.
             "--wait-for",
             "QUIT",
         ],
     )?;
     t.wait_until(|s| s.contains("READY"))?;
 
+    // No padding behind it for a Tab that sends nothing: Windows' own console
+    // can keep the last of several inputs in a row back until more is typed
+    // (#978), which would be the QUIT below.
     t.send(Key::Tab)?;
-    // Padding, so a Tab that sent nothing unblocks the one-byte read and
-    // shows `0a` on the wire instead of timing out.
-    t.send_str("\n")?;
     t.wait_until(|s| s.contains("WIRE-EOF"))?;
 
     let wire = t.screen().row_text(0);
