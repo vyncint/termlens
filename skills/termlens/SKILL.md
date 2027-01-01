@@ -139,8 +139,8 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
    helpers then chain without an `.unwrap()` each, and a failed wait still
    prints everything: `Error: ` and the message that §6 explains, with its
    notes and the screen under it. The first line ends with the file and line
-   of the wait that failed, so `?` says which one it was; `unwrap()` prints
-   the same text. `err.to_string()` is this text too, for a
+   of the wait that failed, so `?` says which one it was (up to 0.11.16 only
+   `unwrap()` named the line). `err.to_string()` is this text too, for a
    test that asserts on an error it expects.
 
 10. **Snapshot the `Screen`, not its text.** `insta::assert_snapshot!(screen)`
@@ -471,11 +471,11 @@ to `termlens render`. (Before 0.11.16, a test that failed through `?` or
 
 | First line says | Meaning | Do |
 |---|---|---|
-| ``timed out after 5s: the condition of `wait_until` never became true`` | the predicate never became true | look at the embedded grid; the text is usually spelled differently, on another row, scrolled off (the note says how many rows scrolled), or ends in trailing spaces (e.g. `contains("> ")` at an empty prompt never matches, because `contains` does not search the blanks at the end of a row — match `">"` instead) |
+| ``timed out after 5s: the condition of `wait_until` never became true`` (up to 0.11.16: `timed out after 5s while waiting for the screen predicate to hold`) | the predicate never became true | look at the embedded grid; the text is usually spelled differently, on another row, scrolled off (the note says how many rows scrolled), or ends in trailing spaces (e.g. `contains("> ")` at an empty prompt never matches, because `contains` does not search the blanks at the end of a row — match `">"` instead) |
 | `… note: N rows have scrolled off the top` | the text went into history | assert with `full_text()` / `scrollback_text()`; where the note says the history keeps only the newest of them, or none, raise `.scrollback(rows)` |
 | `… note: the application queried the terminal (^[[?u …) and received no answer` | the app is blocked on a probe termlens deliberately does not answer | the app needs a fallback; see [the questions termlens leaves unanswered](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md#waits-frames-and-queries) |
 | `… no output has been read since the resize …` | the app does not repaint when resized, or the resize came before it looked for events for the first time and is lost | press a key and wait for its effect, then resize; for an app that never repaints, `wait_until` on the screen as it is |
-| `the terminal closed before the condition of … became true`, `terminal closed (EOF) while waiting for …` | the app exited before the predicate held | check `wait_exit()` first, or the app crashed — the final screen shows why |
+| ``terminal closed (EOF) before the condition of `wait_until` became true``, `terminal closed (EOF) while waiting for …` | the app exited before the predicate held | check `wait_exit()` first, or the app crashed — the final screen shows why |
 | ``failed to send Char('x') to `…` (the child is gone (exit code 7) and the terminal is closed)`` | input was sent after the child exited | check `wait_exit()` first and inspect the screen embedded under `--- screen at the failed write ---` |
 | ``failed to send … to `…` (the application is not reading its input, and the PTY buffer is full — a write into it was still blocked after 5s; …)`` | the child is alive but has stopped draining terminal input; the unwritten bytes stay queued, so do not retry the send | wait for the application to draw the state that is ready for input before typing |
 | ``failed to send … to `…` (the application is reading its input more slowly than the deadline allows — 98304 of 200000 bytes were written in 2s, …)`` | the child is reading, but takes the send in more slowly than the deadline allows; the rest stays queued and is delivered as it reads, so do not retry the send | build the terminal with a longer `timeout`, or send less at once and wait for the application between |

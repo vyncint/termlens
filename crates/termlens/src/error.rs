@@ -72,7 +72,8 @@ pub enum Error {
         timed_out(.timeout, .waiting_for)
     )]
     Timeout {
-        /// Human description of what was awaited.
+        /// Human description of what was awaited, and on its first line the
+        /// file and line of the wait.
         waiting_for: String,
         /// The deadline that expired.
         timeout: Duration,
@@ -89,7 +90,8 @@ pub enum Error {
         terminal_closed(.waiting_for)
     )]
     Eof {
-        /// Human description of what was awaited.
+        /// Human description of what was awaited, and on its first line the
+        /// file and line of the wait.
         waiting_for: String,
         /// The final screen contents.
         screen: Screen,
@@ -220,7 +222,9 @@ fn timed_out(timeout: &Duration, waiting_for: &str) -> String {
 /// The first line of [`Error::Eof`].
 fn terminal_closed(waiting_for: &str) -> String {
     match condition(waiting_for) {
-        Some((what, rest)) => format!("the terminal closed before {what} became true{rest}"),
+        Some((what, rest)) => {
+            format!("terminal closed (EOF) before {what} became true{rest}")
+        }
         None => format!("terminal closed (EOF) while waiting for {waiting_for}"),
     }
 }

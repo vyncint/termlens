@@ -23,9 +23,10 @@ reads that marker.
   first line, so a test with several waits that ends in `?` says which one
   failed; with `assert_screen_snapshot!` it is the line of the macro, and a
   helper marked `#[track_caller]` names its own caller. The two most common
-  messages are in plainer words: `timed out after 1s: the condition of
-  `wait_until` never became true` and `the terminal closed before the
-  condition of `wait_until` became true`. (#995)
+  messages are in plainer words: ``timed out after 1s: the condition of
+  `wait_until` never became true`` and ``terminal closed (EOF) before the
+  condition of `wait_until` became true``. They begin as before, with
+  `timed out after` and `terminal closed (EOF)`. (#995)
 - The `report` action heads each screen with the name of its test and what
   happened, such as `main_screen`: changed, where it showed the path of the
   file; the path now stands below. The first screen is open, and a `styles:`

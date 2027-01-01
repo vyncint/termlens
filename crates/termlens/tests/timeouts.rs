@@ -261,7 +261,8 @@ fn a_failed_wait_names_the_line_that_called_it() -> termlens::Result<()> {
     assert!(t.wait_exit_for(long)?.success());
     let message = t.wait_until(|_| false).unwrap_err().to_string();
     assert!(
-        message.starts_with("the terminal closed before the condition of `wait_until` became true"),
+        message
+            .starts_with("terminal closed (EOF) before the condition of `wait_until` became true"),
         "{message}"
     );
     Ok(())
