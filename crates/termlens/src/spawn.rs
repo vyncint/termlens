@@ -1,28 +1,34 @@
 //! Starting the child inside the PTY.
 //!
-//! On Unix termlens forks and executes the child itself instead of handing
-//! the command to the PTY layer's `spawn_command`. Between fork and exec,
-//! portable-pty closes every descriptor above stdio, and one of them is the
-//! pipe through which std reports a failed `exec`. A program that exists but
-//! cannot be executed, such as a script whose `#!` interpreter is missing,
-//! then died of a runtime abort, and `spawn` returned `Ok` with a child
-//! already killed by SIGABRT (#563; upstream, wezterm/wezterm#7893).
+//! On Unix termlens starts the child itself instead of handing the command
+//! to the PTY layer's `spawn_command`. Between fork and exec, portable-pty
+//! closes every descriptor above stdio, and one of them is the pipe through
+//! which std reports a failed `exec`. A program that exists but cannot be
+//! executed, such as a script whose `#!` interpreter is missing, then died
+//! of a runtime abort, and `spawn` returned `Ok` with a child already killed
+//! by SIGABRT (#563).
 //!
-//! So the command is built the way portable-pty 0.9.0 builds it, with the
-//! same program resolution, working directory, environment, session and
-//! signals, and one difference: descriptors above stdio are marked
-//! close-on-exec instead of closed. A successful exec closes the same set the
-//! PTY layer closed, and a failed one can still report why. The test at the
-//! foot of this file starts one probe both ways and requires the same
-//! answers, so a portable-pty release that changes its own spawn fails there
-//! rather than drifting apart from this one unseen.
+//! The child gets what portable-pty 0.9.0 gives it: the same program
+//! resolution, working directory, environment, session, signals and
+//! descriptors. There are two ways to it (#1003):
 //!
-//! Whatever this path is not sure of goes to the PTY layer unchanged: a
-//! process whose children the kernel reaps (std would panic reporting the
-//! failure), a program that does not resolve (the PTY layer says why, in the
-//! words termlens has always reported), a slave device it cannot name or
-//! open. Windows always goes there, because ConPTY reports a failed
-//! `CreateProcess` directly.
+//! - `posix_spawn`, where the C library can do all of it: glibc since 2.34.
+//!   Nothing of this process runs in the child, so no lock that another
+//!   thread holds can stop it, and no memory has to be copied for it.
+//! - `fork` and `execve` everywhere else, through `std::process::Command`.
+//!   What runs between the two takes no memory from Rust's allocator.
+//!
+//! The test at the foot of this file starts one probe each way and once
+//! through the PTY layer, and requires the same answers. So a portable-pty
+//! release that changes its own spawn fails there rather than drifting apart
+//! from this one unseen.
+//!
+//! Whatever neither way can take goes to the PTY layer unchanged: a program
+//! that does not resolve (the PTY layer says why, in the words termlens has
+//! always reported), a slave device that cannot be named or opened, and,
+//! where only the `fork` is left, a process whose children the kernel reaps
+//! (std would panic reporting a failure). Windows always goes there, because
+//! ConPTY reports a failed `CreateProcess` directly.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -73,7 +79,7 @@ pub(crate) fn spawn_child(
         }
     }
     #[cfg(unix)]
-    if let Some(spawned) = unix::spawn(pair.master.as_ref(), &cmd, env_clear, env) {
+    if let Some(spawned) = unix::spawn(pair.master.as_ref(), &cmd, env_clear, env, false) {
         return spawned;
     }
     pair.slave
@@ -90,95 +96,237 @@ pub(crate) fn children_reaped_by_the_kernel() -> bool {
 
 #[cfg(unix)]
 mod unix {
-    use std::ffi::{CString, OsStr, OsString};
+    use std::collections::BTreeMap;
+    use std::ffi::{CStr, CString, NulError, OsStr, OsString};
+    use std::fs::File;
     use std::io::{self, Read};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     use std::os::unix::process::CommandExt;
     use std::path::{Component, Path, PathBuf};
     use std::process::Command;
+    use std::sync::atomic::AtomicPtr;
 
     use portable_pty::{CommandBuilder, MasterPty};
 
     use super::PtyChild;
 
-    /// Spawn `cmd` the way the PTY layer would, or `None` to leave it to the
-    /// PTY layer.
+    /// The signals that go back to their defaults in the child, which a test
+    /// runner tends to change. Without this the child inherits an ignored
+    /// SIGINT from whatever started the test. SIGPIPE is ignored in every
+    /// Rust program.
+    pub(super) const DEFAULT_SIGNALS: [libc::c_int; 7] = [
+        libc::SIGCHLD,
+        libc::SIGHUP,
+        libc::SIGINT,
+        libc::SIGQUIT,
+        libc::SIGTERM,
+        libc::SIGALRM,
+        libc::SIGPIPE,
+    ];
+
+    /// What reads a script that has no `#!` line.
+    const SHELL: &str = "/bin/sh";
+
+    /// What it takes to start a child, in the form the system takes it. All
+    /// of it is made before there is a child, because a forked one may not
+    /// take memory: see [`with_fork`].
+    pub(super) struct Start {
+        pub(super) file: CString,
+        pub(super) argv: List,
+        pub(super) envp: List,
+        pub(super) dir: CString,
+    }
+
+    impl Start {
+        /// An error when a string holds a NUL byte, which none of these can.
+        pub(super) fn new(
+            file: &Path,
+            argv: &[&OsStr],
+            env: &BTreeMap<OsString, OsString>,
+            dir: &Path,
+        ) -> Result<Self, NulError> {
+            let text = |s: &OsStr| CString::new(s.as_bytes());
+            let argv = argv
+                .iter()
+                .map(|word| text(word))
+                .collect::<Result<_, _>>()?;
+            let envp = env
+                .iter()
+                .map(|(key, value)| CString::new([key.as_bytes(), b"=", value.as_bytes()].concat()))
+                .collect::<Result<_, _>>()?;
+            Ok(Self {
+                file: text(file.as_os_str())?,
+                argv: List::new(argv),
+                envp: List::new(envp),
+                dir: text(dir.as_os_str())?,
+            })
+        }
+    }
+
+    /// Strings as `execve` takes them: a pointer to each one, and a null
+    /// pointer at the end.
+    pub(super) struct List {
+        /// What the pointers lead to, kept alive.
+        _strings: Vec<CString>,
+        /// Atomic for one reason only: `pre_exec` wants a closure that can be
+        /// shared between threads, and a plain pointer forbids that. The two
+        /// have the same size and layout.
+        pointers: Vec<AtomicPtr<libc::c_char>>,
+    }
+
+    impl List {
+        fn new(strings: Vec<CString>) -> Self {
+            let pointers = strings
+                .iter()
+                .map(|s| s.as_ptr().cast_mut())
+                .chain([std::ptr::null_mut()])
+                .map(AtomicPtr::new)
+                .collect();
+            Self {
+                _strings: strings,
+                pointers,
+            }
+        }
+
+        pub(super) fn as_ptr(&self) -> *const *mut libc::c_char {
+            self.pointers.as_ptr().cast()
+        }
+    }
+
+    /// Start `cmd` the way the PTY layer would, or `None` to leave it to the
+    /// PTY layer. `fork` is for the tests: it leaves `posix_spawn` out, which
+    /// hides the other way wherever it works.
     pub(super) fn spawn(
         master: &dyn MasterPty,
         cmd: &CommandBuilder,
         env_clear: bool,
         env: &[(OsString, OsString)],
+        fork: bool,
     ) -> Option<Result<PtyChild, String>> {
-        // std reports a failed exec only after reaping the child, and panics
-        // when the reap fails, which it does wherever the kernel reaps
-        // children itself. The PTY layer never reports the failure, so it
-        // never gets that far.
-        if children_reaped_by_the_kernel() {
-            return None;
-        }
-        let argv = cmd.get_argv();
+        let argv: Vec<&OsStr> = cmd.get_argv().iter().map(OsString::as_os_str).collect();
         let program = argv.first()?;
         let dir = Path::new(cmd.get_cwd()?);
-        let resolved = resolve(program, dir, cmd.get_env("PATH"))?;
-        // A second handle on the slave, by name, because the PTY layer does
-        // not expose its own. O_NOCTTY keeps the device from becoming this
+        let file = resolve(program, dir, cmd.get_env("PATH"))?;
+        // A handle on the slave, by name, because the PTY layer does not
+        // expose its own. It is opened here first also where the child opens
+        // its own, so that one that cannot be opened is still the PTY
+        // layer's case. O_NOCTTY keeps the device from becoming this
         // process's controlling terminal; std adds O_CLOEXEC.
+        let tty = master.tty_name()?;
         let slave = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NOCTTY)
-            .open(master.tty_name()?)
+            .open(&tty)
             .ok()?;
-        let stdin = slave.try_clone().ok()?;
-        let stdout = slave.try_clone().ok()?;
+        let env = variables(cmd, env_clear, env);
+        let start = |file: &Path, argv: &[&OsStr]| match Start::new(file, argv, &env, dir) {
+            Ok(start) => run(start, file, &tty, &slave, fork),
+            Err(nul) => Some(Err(io::Error::new(io::ErrorKind::InvalidInput, nul))),
+        };
+        let mut started = start(&file, &argv)?;
+        // A script without a `#!` line is nothing the kernel can execute.
+        // `execvp` hands such a file to the shell, as every shell does, and
+        // neither `posix_spawn` nor `execve` does that by itself.
+        if matches!(&started, Err(error) if error.raw_os_error() == Some(libc::ENOEXEC)) {
+            let through_the_shell: Vec<&OsStr> = [OsStr::new(SHELL), file.as_os_str()]
+                .into_iter()
+                .chain(argv[1..].iter().copied())
+                .collect();
+            started = start(Path::new(SHELL), &through_the_shell)?;
+        }
+        Some(started.map_err(|error| explain(&error, &file, dir)))
+    }
 
-        let mut command = Command::new(&resolved);
-        command
-            .arg0(program)
-            .args(&argv[1..])
-            .current_dir(dir)
-            .stdin(stdin)
-            .stdout(stdout)
-            .stderr(slave);
-        if env_clear {
-            command.env_clear();
-        } else {
+    /// Start one file on the slave, which is called `tty`, whichever way this
+    /// system has, or `None` where that is left to the PTY layer.
+    fn run(
+        start: Start,
+        file: &Path,
+        tty: &Path,
+        slave: &File,
+        fork: bool,
+    ) -> Option<io::Result<PtyChild>> {
+        let reaped_by_the_kernel = children_reaped_by_the_kernel();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if !fork {
+            match super::without_fork::spawn(&start, tty) {
+                Some(Ok(child)) => return Some(Ok(Box::new(child))),
+                // What the system says is the answer, but for a file that is
+                // there and was not found. It may be named by a descriptor
+                // (`/proc/self/fd/9`), and that way closes them before the
+                // exec. The one below only marks them.
+                Some(Err(error))
+                    if reaped_by_the_kernel
+                        || error.raw_os_error() != Some(libc::ENOENT)
+                        || !file.is_file() =>
+                {
+                    return Some(Err(error));
+                }
+                Some(Err(_)) | None => {}
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let _ = (file, tty, fork);
+        // std reports a failed exec only after reaping the child, and panics
+        // when the reap fails, which it does wherever the kernel reaps
+        // children itself. The PTY layer never reports the failure, so it
+        // never gets that far.
+        if reaped_by_the_kernel {
+            return None;
+        }
+        Some(with_fork(start, slave).map(|child| Box::new(child) as PtyChild))
+    }
+
+    /// The variables of the child: the inherited ones less those never
+    /// inherited, or none, and `env` on top, whose later entries win.
+    fn variables(
+        cmd: &CommandBuilder,
+        env_clear: bool,
+        env: &[(OsString, OsString)],
+    ) -> BTreeMap<OsString, OsString> {
+        let mut all = BTreeMap::new();
+        if !env_clear {
+            all.extend(std::env::vars_os());
             for key in super::NOT_INHERITED {
-                command.env_remove(key);
+                all.remove(OsStr::new(key));
             }
         }
         // When the test process has no SHELL, the PTY layer fills one in
         // from the login shell, and the builder holds the value it chose.
         if let Some(shell) = cmd.get_env("SHELL") {
-            command.env("SHELL", shell);
+            all.insert("SHELL".into(), shell.to_owned());
         }
-        for (key, value) in env {
-            command.env(key, value);
-        }
-        let controlling_tty = cmd.get_controlling_tty();
-        // SAFETY: the closure runs in the forked child before exec, where a
-        // lock held by another thread of this process stays held forever. It
-        // takes the PTY layer's own pre_exec step by step, but for two: the
-        // umask step, which acts only on a umask termlens never sets, is left
-        // out, and descriptors are marked close-on-exec rather than closed.
-        // signal, sigemptyset, sigprocmask, setsid, ioctl and fcntl are
-        // async-signal-safe and act on the child alone. Listing /dev/fd
-        // allocates, as the PTY layer's listing always did at this point.
+        all.extend(env.iter().cloned());
+        all
+    }
+
+    /// Start the child with `fork` and `execve`, where the C library cannot
+    /// do all of it in one call.
+    fn with_fork(start: Start, slave: &File) -> io::Result<std::process::Child> {
+        let path = |s: &CStr| OsStr::from_bytes(s.to_bytes()).to_owned();
+        let mut command = Command::new(path(&start.file));
+        command
+            .current_dir(path(&start.dir))
+            .stdin(slave.try_clone()?)
+            .stdout(slave.try_clone()?)
+            .stderr(slave.try_clone()?);
+        // SAFETY: the closure runs in the forked child, where a lock that
+        // another thread held at the `fork` stays held for ever. So it takes
+        // no memory, whose allocator may have such a lock: the strings and
+        // lists were made before, and `start` keeps them alive in here. It
+        // calls signal, sigemptyset, sigprocmask, setsid, ioctl and execve,
+        // which are async-signal-safe and act on the child alone, and
+        // `mark_close_on_exec`, which answers for itself. An error is a
+        // plain errno, and std sends it to the parent without more.
         #[allow(unsafe_code)]
         unsafe {
             command.pre_exec(move || {
-                // Defaults for the signals a test runner tends to change, and
-                // an empty mask, so the child does not inherit an ignored
-                // SIGINT from whatever started the test.
-                for signal in [
-                    libc::SIGCHLD,
-                    libc::SIGHUP,
-                    libc::SIGINT,
-                    libc::SIGQUIT,
-                    libc::SIGTERM,
-                    libc::SIGALRM,
-                ] {
+                // The PTY layer's own pre_exec step by step, but for two: the
+                // umask step, which acts only on a umask termlens never sets,
+                // is left out, and descriptors are marked rather than closed.
+                for signal in DEFAULT_SIGNALS {
                     libc::signal(signal, libc::SIG_DFL);
                 }
                 let mut none = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
@@ -187,31 +335,70 @@ mod unix {
                 // A session of its own with the PTY as its controlling
                 // terminal, which is what turns ^C into SIGINT and a closed
                 // master into SIGHUP.
-                if libc::setsid() == -1 {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
                     return Err(io::Error::last_os_error());
                 }
-                if controlling_tty && libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                // The descriptors the PTY layer closes here, marked
-                // close-on-exec instead. A successful exec closes the same
-                // set; a failed one leaves std the pipe it reports through.
-                if let Ok(entries) = std::fs::read_dir("/dev/fd") {
-                    let fds: Vec<libc::c_int> = entries
-                        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-                        .filter(|&fd| fd > 2)
-                        .collect();
-                    for fd in fds {
-                        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                    }
-                }
-                Ok(())
+                mark_close_on_exec();
+                // Not left to std, whose `execvp` hands whatever the kernel
+                // does not know to the shell.
+                libc::execve(
+                    start.file.as_ptr(),
+                    start.argv.as_ptr().cast(),
+                    start.envp.as_ptr().cast(),
+                );
+                Err(io::Error::last_os_error())
             });
         }
-        Some(match command.spawn() {
-            Ok(child) => Ok(Box::new(child)),
-            Err(error) => Err(explain(&error, &resolved, dir)),
-        })
+        command.spawn()
+    }
+
+    /// Mark every descriptor above stdio close-on-exec, in the forked child.
+    /// A successful exec closes the set the PTY layer closes there, and a
+    /// failed one still has std's pipe to report through.
+    fn mark_close_on_exec() {
+        #[cfg(target_os = "linux")]
+        {
+            // One system call since Linux 5.11.
+            // SAFETY: close_range takes its arguments by value, and sets a
+            // flag on this process's descriptors.
+            #[allow(unsafe_code)]
+            let marked = unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
+                    libc::c_uint::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                )
+            };
+            if marked == 0 {
+                return;
+            }
+        }
+        // SAFETY: the directory is used only when it was opened, and until it
+        // is closed. An entry stays valid until the next one is read, and its
+        // name ends in a NUL. opendir takes memory, from the C library and
+        // not from Rust's allocator. That is allowed in a forked child: each
+        // C library puts its own locks in order there (glibc, macOS, illumos,
+        // and musl since 1.2.2).
+        #[allow(unsafe_code)]
+        unsafe {
+            let listing = libc::opendir(c"/dev/fd".as_ptr());
+            if listing.is_null() {
+                return;
+            }
+            loop {
+                let entry = libc::readdir(listing);
+                if entry.is_null() {
+                    break;
+                }
+                let name = CStr::from_ptr(std::ptr::addr_of!((*entry).d_name).cast());
+                let fd = name.to_str().ok().and_then(|name| name.parse().ok());
+                if let Some(fd) = fd.filter(|&fd: &libc::c_int| fd > 2) {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
+            libc::closedir(listing);
+        }
     }
 
     /// Whether this process's children are reaped by the kernel the moment
@@ -411,6 +598,255 @@ mod unix {
     }
 }
 
+/// Starting the child with `posix_spawn`, where the C library can do all of
+/// it: glibc since 2.34.
+///
+/// A `fork` copies the page tables of the test process while every other
+/// start and end of a terminal waits for the lifecycle lock, so a start took
+/// 1 ms in a small process and 30 ms in one that held a gigabyte (#1003).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod without_fork {
+    use std::collections::BTreeMap;
+    use std::ffi::{CStr, CString, OsStr};
+    use std::io;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    use portable_pty::{Child, ChildKiller, ExitStatus};
+
+    use super::unix::{Start, DEFAULT_SIGNALS};
+
+    type Actions = *mut libc::posix_spawn_file_actions_t;
+    type Chdir = unsafe extern "C" fn(Actions, *const libc::c_char) -> libc::c_int;
+    type CloseFrom = unsafe extern "C" fn(Actions, libc::c_int) -> libc::c_int;
+
+    /// The two steps that came to glibc later than what Rust itself asks for
+    /// (2.17).
+    struct Newer {
+        /// `posix_spawn_file_actions_addchdir_np`, since 2.29.
+        chdir: Chdir,
+        /// `posix_spawn_file_actions_addclosefrom_np`, since 2.34.
+        close_from: CloseFrom,
+    }
+
+    /// Start the child on the terminal `tty`, or `None` where this way is not
+    /// to be used. glibc returns once the exec has been carried out or has
+    /// failed, so an error means that nothing runs.
+    pub(super) fn spawn(start: &Start, tty: &Path) -> Option<io::Result<Spawned>> {
+        static NEWER: OnceLock<Option<Newer>> = OnceLock::new();
+        let newer = NEWER
+            .get_or_init(|| newer().filter(|newer| fails_as_it_should(Path::new(TRIAL), newer)))
+            .as_ref()?;
+        let tty = CString::new(tty.as_os_str().as_bytes()).ok()?;
+        Some(posix_spawn(start, &tty, newer))
+    }
+
+    /// Looked up at run time, because a binary that names the two does not
+    /// even link against an older glibc.
+    fn newer() -> Option<Newer> {
+        // SAFETY: the names end in a NUL. A symbol that is not null is the
+        // function of that name, and its type is the one glibc declares.
+        #[allow(unsafe_code)]
+        unsafe {
+            let find = |name: &CStr| {
+                let found = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+                (!found.is_null()).then_some(found)
+            };
+            let chdir = find(c"posix_spawn_file_actions_addchdir_np")?;
+            let close_from = find(c"posix_spawn_file_actions_addclosefrom_np")?;
+            Some(Newer {
+                chdir: std::mem::transmute::<*mut libc::c_void, Chdir>(chdir),
+                close_from: std::mem::transmute::<*mut libc::c_void, CloseFrom>(close_from),
+            })
+        }
+    }
+
+    /// No system can execute this, and each gives the same reason: `ENOTDIR`.
+    const TRIAL: &str = "/dev/null/x";
+
+    /// Whether a program that cannot be executed is reported at all.
+    ///
+    /// glibc learns of it through memory that it shares with the child. Under
+    /// qemu's user mode and valgrind the child gets a copy instead, and every
+    /// start is a success. So [`TRIAL`] is started, once in a process.
+    fn fails_as_it_should(file: &Path, newer: &Newer) -> bool {
+        let trial = Start::new(file, &[OsStr::new("x")], &BTreeMap::new(), Path::new("/"));
+        let Ok(trial) = trial else {
+            return false;
+        };
+        match posix_spawn(&trial, c"/dev/null", newer) {
+            // Nothing else would do: a system that refuses one of the steps
+            // before the exec has to take the other way.
+            Err(error) => error.raw_os_error() == Some(libc::ENOTDIR),
+            Ok(mut child) => {
+                let _ = child.wait();
+                false
+            }
+        }
+    }
+
+    fn posix_spawn(start: &Start, tty: &CStr, newer: &Newer) -> io::Result<Spawned> {
+        let ok = |errno: libc::c_int| match errno {
+            0 => Ok(()),
+            errno => Err(io::Error::from_raw_os_error(errno)),
+        };
+        // Their type is not the same in every version of the libc crate that
+        // the manifest allows.
+        #[allow(clippy::unnecessary_cast)]
+        let flags = libc::POSIX_SPAWN_SETSID as libc::c_int
+            | libc::POSIX_SPAWN_SETSIGDEF as libc::c_int
+            | libc::POSIX_SPAWN_SETSIGMASK as libc::c_int;
+        let mut pid = 0;
+        // SAFETY: `start` and `tty` keep every string and list alive during
+        // the calls, and each ends in a NUL or a null pointer. The actions
+        // and the attributes are initialised before anything else is done
+        // with them and destroyed once after it, and nothing keeps a pointer
+        // to them.
+        #[allow(unsafe_code)]
+        unsafe {
+            let mut actions = MaybeUninit::uninit();
+            let actions = actions.as_mut_ptr();
+            ok(libc::posix_spawn_file_actions_init(actions))?;
+            let mut attributes = MaybeUninit::uninit();
+            let attributes = attributes.as_mut_ptr();
+            let started = ok(libc::posix_spawnattr_init(attributes)).and_then(|()| {
+                let started = (|| {
+                    // What the closure of the other way does, in the same
+                    // order.
+                    let mut signals = MaybeUninit::<libc::sigset_t>::uninit();
+                    libc::sigemptyset(signals.as_mut_ptr());
+                    ok(libc::posix_spawnattr_setsigmask(
+                        attributes,
+                        signals.as_ptr(),
+                    ))?;
+                    for signal in DEFAULT_SIGNALS {
+                        libc::sigaddset(signals.as_mut_ptr(), signal);
+                    }
+                    ok(libc::posix_spawnattr_setsigdefault(
+                        attributes,
+                        signals.as_ptr(),
+                    ))?;
+                    // The session is made before the actions are carried out,
+                    // and the first terminal opened in a session that has
+                    // none becomes its controlling terminal.
+                    ok(libc::posix_spawnattr_setflags(
+                        attributes,
+                        flags as libc::c_short,
+                    ))?;
+                    ok(libc::posix_spawn_file_actions_addopen(
+                        actions,
+                        0,
+                        tty.as_ptr(),
+                        libc::O_RDWR,
+                        0,
+                    ))?;
+                    ok(libc::posix_spawn_file_actions_adddup2(actions, 0, 1))?;
+                    ok(libc::posix_spawn_file_actions_adddup2(actions, 0, 2))?;
+                    // Before the descriptors are closed, because one of them
+                    // may lead to the directory (`/proc/self/fd/9`).
+                    ok((newer.chdir)(actions, start.dir.as_ptr()))?;
+                    ok((newer.close_from)(actions, 3))?;
+                    ok(libc::posix_spawn(
+                        &mut pid,
+                        start.file.as_ptr(),
+                        actions,
+                        attributes,
+                        start.argv.as_ptr(),
+                        start.envp.as_ptr(),
+                    ))
+                })();
+                libc::posix_spawnattr_destroy(attributes);
+                started
+            });
+            libc::posix_spawn_file_actions_destroy(actions);
+            started?;
+        }
+        Ok(Spawned { pid, status: None })
+    }
+
+    /// A child of this process by its pid, which std's `Child` cannot be made
+    /// from.
+    #[derive(Debug)]
+    pub(super) struct Spawned {
+        pid: libc::pid_t,
+        /// Set once the child has been reaped, when its pid may become
+        /// another process's.
+        status: Option<std::process::ExitStatus>,
+    }
+
+    impl Spawned {
+        fn wait_with(&mut self, options: libc::c_int) -> io::Result<Option<ExitStatus>> {
+            while self.status.is_none() {
+                let mut status = 0;
+                // SAFETY: waitpid writes one int. The pid is the child's as
+                // long as it has not been reaped.
+                #[allow(unsafe_code)]
+                let reaped = unsafe { libc::waitpid(self.pid, &mut status, options) };
+                if reaped == self.pid {
+                    self.status = Some(std::process::ExitStatus::from_raw(status));
+                } else if reaped == 0 {
+                    return Ok(None);
+                } else {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(self.status.map(ExitStatus::from))
+        }
+    }
+
+    impl Child for Spawned {
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            self.wait_with(libc::WNOHANG)
+        }
+
+        fn wait(&mut self) -> io::Result<ExitStatus> {
+            self.wait_with(0)?
+                .ok_or_else(|| io::Error::other("waitpid returned without a status"))
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            u32::try_from(self.pid).ok()
+        }
+    }
+
+    /// Only because [`Child`] asks for it. A terminal signals its child in
+    /// one place, which first makes sure that the pid is still the child's.
+    impl ChildKiller for Spawned {
+        fn kill(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(Self { ..*self })
+        }
+    }
+
+    /// Both cases in which the `fork` has to be taken for all, imitated: a
+    /// start that is reported as a success whatever becomes of it, and a
+    /// system that refuses one of the steps (#1003).
+    #[test]
+    fn only_a_posix_spawn_that_reports_the_failure_is_used() {
+        extern "C" fn refused(_: Actions, _: libc::c_int) -> libc::c_int {
+            libc::EPERM
+        }
+        // An older glibc does not have the two calls.
+        let Some(newer) = newer() else { return };
+        assert!(fails_as_it_should(Path::new(TRIAL), &newer));
+        assert!(!fails_as_it_should(Path::new("/bin/sh"), &newer));
+        let refusing = Newer {
+            close_from: refused,
+            ..newer
+        };
+        assert!(!fails_as_it_should(Path::new(TRIAL), &refusing));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::ffi::OsString;
@@ -421,14 +857,18 @@ mod tests {
 
     use portable_pty::{CommandBuilder, PtySize};
 
-    /// What a child sees of how it was started: argv[0], the working
-    /// directory, the environment (its names, and a checksum of the whole, so
-    /// that a failure never prints a value), the descriptors it holds, the
-    /// umask, and whether it leads a process group that is the PTY's
-    /// foreground one with the PTY as its controlling terminal. It then waits
-    /// for a line, so that nothing it printed can be lost to an exit before
-    /// the read.
+    /// What a child sees of how it was started: argv[0], on Linux the signals
+    /// it blocks, ignores and catches, the working directory, the environment
+    /// (its names, and a checksum of the whole, so that a failure never prints
+    /// a value), the descriptors it holds, the umask, and whether it leads a
+    /// process group that is the PTY's foreground one with the PTY as its
+    /// controlling terminal. It then waits for a line, so that nothing it
+    /// printed can be lost to an exit before the read.
+    ///
+    /// Signals up to 28 only: a glibc before 2.38 leaves two of its own, 32
+    /// and 33, ignored in whatever `posix_spawn` starts.
     const PROBE: &str = r#"printf 'argv0=%s\n' "$0"
+grep -s '^Sig[BIC]' /proc/self/status | sed 's/[0-9a-f]\{9\}\([0-9a-f]\{7\}\)$/\1/'
 pwd
 env | sed 's/=.*//' | LC_ALL=C sort | tr '\n' ' '; echo
 env | LC_ALL=C sort | cksum
@@ -440,18 +880,28 @@ exec 3</dev/tty && echo controlling-tty
 echo probe-finished
 read _"#;
 
-    /// Run [`PROBE`] in a fresh PTY, through termlens's own spawn or through
-    /// the PTY layer's, and return what it printed. The probe runs on a
-    /// thread of its own under a deadline, so a probe that hangs fails,
-    /// naming the step it hung in, what it had printed, and how the shell and
-    /// the terminal stood, instead of stalling the suite until the CI job's
-    /// limit.
-    fn probe(through_termlens: bool) -> Result<String, String> {
+    /// Who starts the probe.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Through {
+        /// termlens, the way it takes on this system.
+        Termlens,
+        /// termlens with `fork`, which is the way above wherever
+        /// `posix_spawn` cannot do it.
+        Fork,
+        PtyLayer,
+    }
+
+    /// Run [`PROBE`] in a fresh PTY, started by `through`, and return what it
+    /// printed. The probe runs on a thread of its own under a deadline, so a
+    /// probe that hangs fails, naming the step it hung in, what it had
+    /// printed, and how the shell and the terminal stood, instead of stalling
+    /// the suite until the CI job's limit.
+    fn probe(through: Through) -> Result<String, String> {
         let progress = Arc::new(Mutex::new(Probe::default()));
         let (done, outcome) = mpsc::channel();
         let shared = Arc::clone(&progress);
         thread::spawn(move || {
-            let _ = done.send(run_probe(through_termlens, &shared));
+            let _ = done.send(run_probe(through, &shared));
         });
         match outcome.recv_timeout(Duration::from_secs(60)) {
             Ok(printed) => Ok(printed),
@@ -514,7 +964,7 @@ read _"#;
         progress.lock().unwrap_or_else(PoisonError::into_inner).step = now;
     }
 
-    fn run_probe(through_termlens: bool, progress: &Progress) -> String {
+    fn run_probe(through: Through, progress: &Progress) -> String {
         step(progress, "opening the PTY");
         let (pair, lifecycle) = crate::terminal::open_pty(PtySize {
             rows: 80,
@@ -534,12 +984,13 @@ read _"#;
         let mut reader = pair.master.try_clone_reader().expect("a reader");
         let mut writer = pair.master.take_writer().expect("a writer");
         step(progress, "spawning sh");
-        let mut child = if through_termlens {
-            super::unix::spawn(pair.master.as_ref(), &cmd, false, &env)
+        let mut child = if through == Through::PtyLayer {
+            pair.slave.spawn_command(cmd).expect("sh starts")
+        } else {
+            let fork = through == Through::Fork;
+            super::unix::spawn(pair.master.as_ref(), &cmd, false, &env, fork)
                 .expect("termlens's own spawn takes this command")
                 .expect("sh starts")
-        } else {
-            pair.slave.spawn_command(cmd).expect("sh starts")
         };
         progress.lock().unwrap_or_else(PoisonError::into_inner).pid = child.process_id();
         drop(pair.slave);
@@ -617,24 +1068,39 @@ read _"#;
         }
     }
 
-    /// termlens's own spawn starts the child the PTY layer would have
-    /// started, as far as the child can tell, so a portable-pty release that
-    /// changes its spawn fails here instead of drifting apart from this one.
+    /// termlens starts the child the PTY layer would have started, as far as
+    /// the child can tell, and each of its two ways does. So a portable-pty
+    /// release that changes its spawn fails here instead of drifting apart
+    /// from this one, and the `fork` is tried also where no other test would
+    /// reach it.
     #[test]
     fn the_child_cannot_tell_which_spawn_started_it() {
-        match (probe(true), probe(false)) {
-            (Ok(ours), Ok(theirs)) => {
-                assert!(
-                    ours.contains("group-leader\nforeground\ncontrolling-tty\nprobe-finished"),
-                    "the probe did not run to the end:\n{ours}"
-                );
-                assert_eq!(ours, theirs);
-            }
-            (ours, theirs) => panic!(
-                "through termlens's spawn: {}\n\nthrough the PTY layer's: {}",
-                ours.unwrap_or_else(|problem| problem),
-                theirs.unwrap_or_else(|problem| problem)
-            ),
+        let theirs = probe(Through::PtyLayer).unwrap_or_else(|problem| panic!("{problem}"));
+        for through in [Through::Termlens, Through::Fork] {
+            let ours = probe(through).unwrap_or_else(|problem| panic!("{through:?}: {problem}"));
+            assert!(
+                ours.contains("group-leader\nforeground\ncontrolling-tty\nprobe-finished"),
+                "{through:?}: the probe did not run to the end:\n{ours}"
+            );
+            assert_eq!(ours, theirs, "{through:?}");
         }
+    }
+
+    /// The same in a process that has no `SHELL`, as under cron and in some
+    /// containers. The PTY layer then sets the login shell for the child.
+    #[test]
+    fn a_process_without_a_shell_variable_starts_the_same_child() {
+        let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args(["--exact", "--nocapture"])
+            .arg("spawn::tests::the_child_cannot_tell_which_spawn_started_it")
+            .env_remove("SHELL")
+            .output()
+            .expect("this binary runs again");
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

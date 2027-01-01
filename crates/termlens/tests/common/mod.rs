@@ -43,6 +43,108 @@ pub(crate) fn write_script(path: &std::path::Path, contents: &str) {
     assert!(status.success(), "writing {} failed", path.display());
 }
 
+/// A program by a name to start it with, from [`each_way`].
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) struct Program {
+    pub(crate) name: PathBuf,
+    /// What a name that leads through a descriptor needs for as long as it
+    /// is used: the open file, and the directory with the link.
+    held: Option<(std::fs::File, PathBuf)>,
+}
+
+#[cfg(unix)]
+impl Drop for Program {
+    fn drop(&mut self) {
+        if let Some((_, dir)) = self.held.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// `program` once for each way termlens has of starting one (#1003).
+///
+/// On Linux with glibc that is `posix_spawn`, and the `fork` that macOS and
+/// musl always take would run in no test there. But a name that leads through
+/// a descriptor of this process (`/proc/self/fd/9`) is found by the second
+/// alone, because the first closes the descriptors before the exec. So the
+/// second name here is a link to such a one. It is a link so that the program
+/// still gets its own name as its first argument.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn each_way(program: &std::path::Path) -> Vec<Program> {
+    let mut all = vec![Program {
+        name: program.to_owned(),
+        held: None,
+    }];
+    if cfg!(target_os = "linux") {
+        let file = std::fs::File::open(program).expect("the program can be read");
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("by-descriptor-{}-{fd}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a directory for the link");
+        let name = dir.join(program.file_name().expect("a program has a name"));
+        std::os::unix::fs::symlink(format!("/proc/self/fd/{fd}"), &name).expect("a link");
+        all.push(Program {
+            name,
+            held: Some((file, dir)),
+        });
+    }
+    all
+}
+
+/// Make the system call `number` fail with `errno` in this thread, and in
+/// every thread and process that it starts from now on. That stands in for
+/// what a test machine does not have: an older kernel, a program of another
+/// user. Nothing takes it back, so a test calls this in a thread of its own.
+///
+/// `false` where the system does not allow such a filter, in some containers.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(crate) fn refuse(number: libc::c_long, errno: libc::c_int) -> bool {
+    let number = u32::try_from(number).expect("a system call's number");
+    let errno = u32::try_from(errno).expect("an errno");
+    let step = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    // Load the number of the call, and if it is the one, refuse it.
+    let mut steps = [
+        step((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 0, 0, 0),
+        step(
+            (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+            0,
+            1,
+            number,
+        ),
+        step(
+            (libc::BPF_RET | libc::BPF_K) as u16,
+            0,
+            0,
+            libc::SECCOMP_RET_ERRNO | errno,
+        ),
+        step(
+            (libc::BPF_RET | libc::BPF_K) as u16,
+            0,
+            0,
+            libc::SECCOMP_RET_ALLOW,
+        ),
+    ];
+    let filter = libc::sock_fprog {
+        len: steps.len() as u16,
+        filter: steps.as_mut_ptr(),
+    };
+    // SAFETY: both calls read their arguments only, and `filter` and the
+    // steps it points to outlive them.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+            && libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &raw const filter,
+            ) == 0
+    }
+}
+
 /// Build one binary or example with Cargo and return the path Cargo gives
 /// for it. `target` selects it (`["-p", "termlens", "--example", "inspect"]`)
 /// and `name` is the target's name.

@@ -48,6 +48,12 @@ reads that marker.
   --help` had 34 lines. The command's page is in a new order, with real
   output, a table of every option and how to read a saved screen, and the
   README links it. (#1027)
+- A terminal starts faster on Linux with glibc 2.34 or newer: in 1.4 ms,
+  where it took 2 ms in a small test process and 29 ms in one that held a
+  gigabyte, and no other terminal could start or end meanwhile. termlens used
+  to `fork`, which copies the memory tables of the test process. It now lets
+  the C library do the whole start, with `posix_spawn`. macOS, musl and older
+  systems still `fork`. (#1003)
 
 ### Added
 
@@ -85,6 +91,17 @@ reads that marker.
   `mask_rect` with a backwards range, and `mask_matching` and
   `mask_matches` with a fill that is not one column wide. `send` and
   `send_after` now document their panic. (#999)
+- `spawn` no longer hangs in a test binary whose memory allocator takes a
+  lock, as a heap profiler's does. Between `fork` and the start of the
+  program, termlens asked that allocator for memory. When another thread held
+  its lock at that moment, the new process waited for ever, `spawn` with it,
+  and every other test that wanted a terminal. No timeout covers that. Nothing
+  there asks for memory now, on any system. (#1003)
+- On musl, a script without a `#!` line runs. `/bin/sh` reads it, as on every
+  other system, where `spawn` gave `Exec format error`. (#1003)
+- In a test process that ignores `SIGCHLD`, a program that cannot be executed
+  is an error of `spawn` on Linux with glibc 2.34 or newer. It looked like a
+  program that had started and died. (#1003)
 
 ## [0.11.16] - 2026-12-23
 

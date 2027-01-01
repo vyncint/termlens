@@ -360,8 +360,15 @@ wezterm/wezterm#7893). The usual causes are a missing `#!` interpreter (a
 `\r` left by CRLF line endings counts), a missing dynamic loader, and an
 argument list over the kernel's limit.
 
-`src/spawn.rs` builds the command portable-pty 0.9.0 would build and runs
-it with `std::process::Command`:
+`src/spawn.rs` builds the command portable-pty 0.9.0 would build, and has
+two ways to start it:
+
+- **`posix_spawn`**, where the C library can do all of it in one call: glibc
+  2.34 or newer. No code of the test process runs in the child then.
+- **`fork` and `execve`** everywhere else (macOS, musl, an older glibc),
+  through `std::process::Command`.
+
+Both give the child the same:
 
 - **Resolution** finds the same file by the same rules. `./x` and `../x`
   are looked up in the working directory alone. Any other relative name is
@@ -379,19 +386,43 @@ it with `std::process::Command`:
   less `COLUMNS` and `LINES` (§5), plus the `SHELL` that portable-pty fills
   in from the login shell when the process has none, then termlens's pins
   and the test's own variables.
-- **The session** gets the same `pre_exec` steps. Six signals go back to
-  their defaults and the mask is emptied. `setsid` gives the child a
-  session of its own, and `TIOCSCTTY` makes the PTY its controlling
-  terminal. portable-pty's umask step is left out, because it acts only on
-  a umask termlens never sets.
-- **Descriptors** above stdio are marked close-on-exec rather than closed.
-  A successful exec closes exactly what portable-pty closed, and a failed
-  one still has std's pipe to report through.
+- **The session** is the child's own, with the PTY as its controlling
+  terminal. Seven signals go back to their defaults and the mask is emptied.
+  portable-pty's umask step is left out, because it acts only on a umask
+  termlens never sets.
+- **Descriptors** above stdio do not reach the program. `posix_spawn` closes
+  them. After a `fork` they are marked close-on-exec: a successful exec
+  closes exactly what portable-pty closed, and a failed one still has std's
+  pipe to report through.
+- **A script without a `#!` line** is run by `/bin/sh`, as in every shell.
+  The kernel does not execute such a file.
 
-A unit test in `spawn.rs` starts one probe both ways and requires the same
-answers about argv[0], directory, environment, descriptors, umask, process
-group and controlling terminal. A portable-pty release that changes its
-own spawn fails that test instead of drifting apart from this one.
+A unit test in `spawn.rs` starts one probe each way, and once through
+portable-pty, and requires the same answers about argv[0], signals,
+directory, environment, descriptors, umask, process group and controlling
+terminal. A portable-pty release that changes its own spawn fails that test
+instead of drifting apart from this one.
+
+**Why not `fork` everywhere (#1003).** A forked child has a copy of the test
+process with one thread in it. A lock that another thread held at that moment
+is held there for ever. The child used to list its descriptors with memory
+from Rust's allocator. In a test binary whose allocator takes a lock, as a heap
+profiler's does, the child could wait for that lock without end, `spawn` for
+the child, and every other terminal for `spawn`. What runs in the child now
+takes no such memory: the strings are made before the `fork`, `close_range`
+marks the descriptors in one call, and where the kernel has no such call the C
+library's `opendir` lists them.
+
+`fork` is also slow in a large process, because it copies the page tables, and
+every other start and end of a terminal waits for it. Measured in a debug
+build, on Linux with glibc 2.43:
+
+| Memory the test process holds | `spawn` with `fork` | with `posix_spawn` |
+|---|---|---|
+| next to nothing | 2.1 ms | 1.4 ms |
+| 100 MB | 3.9 ms | 1.4 ms |
+| 300 MB | 8.4 ms | 1.4 ms |
+| 1 GB | 29 ms | 1.4 ms |
 
 The error names the culprit where the kernel's errno would point at the
 wrong file. `ENOENT` for a script that is plainly there means a missing
@@ -404,18 +435,43 @@ holds the lifecycle lock (#951). A failure before the exec, such as a NUL
 in an argument or a directory that cannot be entered, reads as std reports
 it, with the directory named in the second case.
 
-Reporting the exec has a price. std's `spawn` now returns only once the
-exec has happened, so a spawn holds the lifecycle lock about a quarter of a
-millisecond longer on Linux. On a machine whose security software inspects
-every exec, it is held for the length of that inspection.
+Reporting the exec has a price. Either way returns only once the exec has
+happened, and holds the lifecycle lock until then. On a machine whose
+security software inspects every exec, it is held for the length of that
+inspection.
+
+**When `posix_spawn` is not used.** Three things are looked at:
+
+- Two of the calls it takes are newer than the glibc that Rust itself asks
+  for: `posix_spawn_file_actions_addchdir_np` (2.29) and
+  `posix_spawn_file_actions_addclosefrom_np` (2.34). They are looked up at
+  run time. A binary that named them would not even start on an older system.
+- Under qemu's user mode, which `cross test` uses, and under valgrind, a
+  program that could not be executed is reported as started. So one that
+  cannot be (`/dev/null/x`) is tried, once in a test process. Unless that
+  gives the one right error, `fork` is used for all.
+- A program named by a descriptor (`/proc/self/fd/9`) is not found, because
+  the descriptors are closed before the exec. It is started with `fork`. Any
+  other error of `posix_spawn` is the answer, since nothing was started.
+
+One difference is known. With glibc 2.34 to 2.37, and where a sandbox refuses
+`clone3`, a program started with `posix_spawn`, by anybody, finds the C
+library's two internal signals (32 and 33) ignored. No effect is known.
+
+**Why not on macOS.** Its `posix_spawn` has a flag for a session of the
+child's own too. But its kernel makes that session after it has opened the
+child's files, and only a session's leader gets a controlling terminal by
+opening one. The child would have no controlling terminal: no Ctrl-C, and no
+hang-up when the terminal closes. (From the source of its kernel,
+`exec_handle_file_actions` and `setsid_internal` in `kern_exec.c`.)
 
 The slave is opened by name (`tty_name`, `O_NOCTTY`), because portable-pty
 does not expose its own handle. Three cases still go to portable-pty
 unchanged:
 
 - a process whose children the kernel reaps, because SIGCHLD is ignored
-  or carries `SA_NOCLDWAIT`. std panics when it cannot reap a failed exec,
-  and every wait fails there anyway;
+  or carries `SA_NOCLDWAIT`, where only the `fork` is left. std panics when
+  it cannot reap a failed exec, and every wait fails there anyway;
 - a program that does not resolve. portable-pty's diagnosis is what
   termlens has always reported, word for word. A name with a directory part
   (`target/debug/app`) is the exception: it is a file in the working

@@ -162,6 +162,57 @@ fn a_script_whose_interpreter_cannot_run_fails_to_spawn_and_names_it() -> termle
     Ok(())
 }
 
+/// A script without a `#!` line runs, as it does in a shell. The kernel
+/// refuses to execute it, and it is the C library's `execvp` that hands such
+/// a file to `/bin/sh`. `posix_spawn` and `execve` do not, so termlens has to
+/// (#1003).
+#[cfg(unix)]
+#[test]
+fn a_script_without_an_interpreter_line_is_run_by_the_shell() -> termlens::Result<()> {
+    let dir = helper_dir("no-interpreter-line")?;
+    common::write_script(
+        &dir.join("script"),
+        "echo \"ran as $0 with $# arguments: $1, $2\"\nread _\nexit 7\n",
+    );
+    let mut t = Terminal::builder()
+        .timeout(Duration::from_secs(10))
+        .size(200, 5)
+        .current_dir(&dir)
+        .args(["one", "two words"])
+        .spawn("./script")?;
+    t.wait_until(|s| s.contains("script with 2 arguments: one, two words"))?;
+    t.send(Key::Enter)?;
+    assert_eq!(t.wait_exit()?.code(), Some(7));
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A program, and a working directory, can be named by a descriptor of the
+/// test process (`/proc/self/fd/9`), as for a program that was built in
+/// memory and is in no directory. The child closes its copies of the
+/// descriptors before the exec, and must not do so too early (#1003).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_and_its_directory_can_be_named_by_a_descriptor() -> termlens::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let dir = helper_dir("by-descriptor")?;
+    std::fs::write(dir.join("marker"), b"")?;
+    let (program, directory) = (std::fs::File::open("/bin/sh")?, std::fs::File::open(&dir)?);
+    let by_descriptor = |file: &std::fs::File| format!("/proc/self/fd/{}", file.as_raw_fd());
+    for program in ["sh".to_owned(), by_descriptor(&program)] {
+        let mut t = Terminal::builder()
+            .timeout(Duration::from_secs(10))
+            .current_dir(by_descriptor(&directory))
+            .args(["-c", "ls; echo done; read _"])
+            .spawn(&program)?;
+        t.wait_until(|s| s.contains("done"))?;
+        assert!(t.screen().contains("marker"), "{program}: {}", t.screen());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// Any exec the kernel refuses is a spawn error carrying its reason, not
 /// only a missing interpreter. Every Unix refuses an argument this long,
 /// with E2BIG.

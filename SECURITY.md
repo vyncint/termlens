@@ -10,46 +10,66 @@ issues in escape-sequence handling) are treated as security issues.
 
 What the project does continuously, enforced by required CI on every change:
 
-- **`unsafe` is confined to eleven audited blocks, all Unix-only.** Four
-  are single lines. `BorrowedFd::borrow_raw` borrows the PTY master's
-  descriptor, which std then duplicates, close-on-exec, for the reader and
-  the writer thread. `access(2)` resolves the program the way the PTY
-  layer does. `kill(2)` sits behind `Terminal::signal` and `Drop`'s teardown,
-  which signals the child and the process group it leads, and only while
-  the child is unreaped (#714), or just after the kernel reaped it during
-  the stop, while a member of the group still holds the group's id (#774).
-  On Linux, `Drop` also signals other process groups it finds in the
-  child's session (#835).
-  `ioctl(2)` with `FIONREAD` asks how many bytes of input the application
-  left unread, through a descriptor of the slave opened for that one call,
-  so a wait's timeout can say so (#790); it writes one `int`.
-  The fifth asks `sigaction(2)` whether the kernel reaps this process's
-  children. The sixth asks `waitid(2)` with
-  `WNOWAIT` whether a child has exited, or has already been reaped (#630),
-  without reaping it. The seventh and eighth unblock teardown (#628): `fcntl(2)`
-  sets the master descriptor non-blocking, and `tcflush(2)` flushes unread
-  slave input. The ninth, on Linux and macOS, reads a new PTY's settings
-  with `tcgetattr(3)` and writes them back with `tcsetattr(3)`, `IUTF8`
-  added, so that a line prompt is edited by characters (#924). The tenth is
-  the `pre_exec` hook in `src/spawn.rs`, which runs in the forked child
-  before exec. It repeats portable-pty's own hook step by step, with two
-  changes: inherited descriptors are marked close-on-exec rather than
-  closed, so that a failed exec can be reported (#563), and the umask step
-  is left out because termlens never sets a umask. The eleventh is in the
-  `termlens` command: `pthread_sigmask(2)` holds back the signals that
-  would end `render --out` in the middle of a write (#927). Each block sits
-  under its own `SAFETY` comment and carries its own
-  `#[allow(unsafe_code)]`.
+- **`unsafe` is confined to sixteen audited blocks, all Unix-only.** Each
+  one calls the C library, sits under its own `SAFETY` comment and carries
+  its own `#[allow(unsafe_code)]`. None touches memory the child can
+  influence.
+
+  Eight start the child (`src/spawn.rs`):
+  1. `sigaction(2)` asks whether the kernel reaps this process's children.
+  2. `access(2)` resolves the program the way the PTY layer does.
+  3. `dlsym(3)` looks up two functions of glibc that are newer than the
+     glibc Rust itself asks for. Their types are the two
+     `unsafe extern "C" fn` in the source: a type runs nothing, and the
+     calls are in the next block.
+  4. `posix_spawn(3)`, with the calls that say what to do before the exec,
+     starts the child where glibc is 2.34 or newer. No code of this process
+     runs in that child (#1003).
+  5. `waitpid(2)` waits for a child started like that.
+  6. The `pre_exec` hook runs in a forked child, everywhere else. It repeats
+     portable-pty's own hook step by step and ends in `execve(2)`. It takes
+     no memory from Rust's allocator, whose lock another thread may have held
+     at the `fork`. Descriptors are marked close-on-exec rather than closed,
+     so that a failed exec can be reported (#563), and the umask step is left
+     out because termlens never sets a umask.
+  7. `close_range(2)` marks those descriptors on Linux, and
+  8. `opendir(3)`, `readdir(3)` and `fcntl(2)` do it where the kernel has no
+     such call.
+
+  Seven ask or end a terminal (`src/terminal.rs`):
+  1. `BorrowedFd::borrow_raw` borrows the PTY master's descriptor, which std
+     then duplicates, close-on-exec, for the reader and the writer thread.
+  2. `tcgetattr(3)` and `tcsetattr(3)`, on Linux and macOS, add `IUTF8` to a
+     new PTY's settings, so that a line prompt is edited by characters
+     (#924).
+  3. `ioctl(2)` with `FIONREAD` asks how many bytes of input the application
+     left unread, through a descriptor of the slave opened for that one call,
+     so a wait's timeout can say so (#790); it writes one `int`.
+  4. `waitid(2)` with `WNOWAIT` asks whether a child has exited, or has
+     already been reaped (#630), without reaping it.
+  5. `kill(2)` sits behind `Terminal::signal` and `Drop`'s teardown, which
+     signals the child and the process group it leads, and only while the
+     child is unreaped (#714), or just after the kernel reaped it during the
+     stop, while a member of the group still holds the group's id (#774). On
+     Linux, `Drop` also signals other process groups it finds in the child's
+     session (#835).
+  6. `fcntl(2)` sets the master descriptor non-blocking, and
+  7. `tcflush(2)` flushes unread slave input, so that the teardown cannot be
+     held up (#628).
+
+  One is in the `termlens` command: `pthread_sigmask(2)` holds back the
+  signals that would end `render --out` in the middle of a write (#927).
+
   The workspace sets `unsafe_code = "warn"` and CI runs clippy with
   `-D warnings`, so a new block fails unless it carries that `#[allow]` as
   well: the attribute is what review has to see, not a count the lint
   keeps. The count above is held to the code by
-  `.github/scripts/check-unsafe-blocks.sh`, which counts every `unsafe`
-  keyword in `crates/*/src` outside comments and string literals: each one
-  that opens a block counts once, two on a line count twice, and any other
-  (`unsafe impl`, `unsafe fn`, `unsafe trait`, `unsafe extern`) fails it,
-  since there is none (#864). None touches memory the child
-  can influence. Everything on the parsing path is pure Rust: escape
+  `.github/scripts/check-unsafe-blocks.sh`, which looks at every `unsafe`
+  keyword in `crates/*/src` outside comments and string literals. Each one
+  that opens a block counts once, two on a line count twice, and the type of
+  a C function does not count. Any other (`unsafe impl`, `unsafe fn`,
+  `unsafe trait`, an `unsafe extern` block) fails it, since there is none
+  (#864). Everything on the parsing path is pure Rust: escape
   sequences from the child are parsed, never executed or evaluated.
 - **Dependency policy** (`cargo-deny` job): RUSTSEC advisories, yanked
   crates, license allowlist, and crates.io-only sources — on every PR, with
