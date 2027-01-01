@@ -189,7 +189,7 @@ Each image in `payloads` of `graphics` has these keys:
 | `transmission` | how the data came: `"Direct"`, `"File"`, `"TempFile"` or `"SharedMemory"`, or `{"Other": 120}` for a letter that termlens does not know. `null` if the program did not say, and for sixel |
 | `id` | the number that the program gave the image, or `null` |
 | `size` | width and height in pixels, as the program stated them, or `null` |
-| `cells` | columns and rows that it is to cover, or `null` |
+| `cells` | columns and rows that it is to cover, or `null`. 0 is a side that the program left to the terminal |
 | `chunks` | in how many pieces it came |
 | `bytes` | how much data came |
 | `at` | the row and the column of its upper left corner |

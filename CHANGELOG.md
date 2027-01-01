@@ -360,6 +360,12 @@ error of `spawn`. Before, a test could pass with it.
   has become wider, `logical_text` has no gap between the two rows. Both can
   give another answer now, and the `wrapped` of a screen saved as JSON with
   them: look at the difference, then accept the new one. (#994)
+- `GraphicsPayload::cells()` has the one side that an application gives a kitty
+  image, with 0 for the other: `c=4` alone is `Some((4, 0))`. It was `None`, and
+  `c=4,r=0`, which asks kitty for the same, was not. With neither side it is
+  `None`, also where both are written as 0. So it is in the escapes about an
+  animation, where the two keys are numbers of frames. A saved screen can differ
+  by this. (#997)
 - A control with a colon among its numbers, such as `CSI 2:3 H`, is left out and
   listed by `Screen::unsupported()`. Only SGR has such numbers. termlens took the
   one before the colon and carried the control out, so a test did not notice the
