@@ -197,6 +197,17 @@ impl Known {
         mine.clone().next().is_some() && self.says(&mut mine)
     }
 
+    /// Whether this is in `stream` and can be why all of `differences` are
+    /// there, whatever else the stream holds: `with` takes any piece. Then
+    /// nothing would be learned from making the stream shorter.
+    pub(crate) fn explains_all(&self, stream: &Stream, differences: &[Difference]) -> bool {
+        let anything = Pattern::Like(Like(vec![Vec::new(), Vec::new()]));
+        self.with.contains(&anything)
+            && differences
+                .iter()
+                .all(|d| self.can_change(d.part, stream, differences))
+    }
+
     /// `stream` without the pieces that bring this difference about, so that
     /// another one behind it shows. The first pattern of `needs` says which.
     pub(crate) fn taken_out_of(&self, stream: &Stream) -> Stream {

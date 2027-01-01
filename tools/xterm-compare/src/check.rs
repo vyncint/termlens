@@ -69,6 +69,9 @@ pub(crate) fn still_there(terminals: &mut impl Terminals, entry: &Known) -> io::
 /// brings the difference about is left, and the list is asked for that. What
 /// the list knows is then taken out of the stream, and the rest is compared
 /// again: a known difference must not hide a new one.
+///
+/// What can be in any stream, by the list, is taken out at once. That finds
+/// the same, and making a stream shorter takes some fifty comparisons.
 pub(crate) fn examine(
     terminals: &mut impl Terminals,
     known: &[Known],
@@ -92,17 +95,23 @@ pub(crate) fn examine(
                 Verdict::Known(causes)
             });
         };
-        let shortest = shrink(&stream, |shorter| {
-            Ok::<_, io::Error>(
-                differences(terminals, shorter, size)?
-                    .is_some_and(|all| all.iter().any(|d| d.part == part)),
-            )
-        })?;
-        let found = differences(terminals, &shortest, size)?.unwrap_or_default();
-        let cause = known::cause(known, &shortest, part, &found);
-        // One that differed only once has nothing more to say.
-        let Some(cause) = cause.filter(|_| found.iter().any(|d| d.part == part)) else {
-            return confirmed(terminals, shortest, size, part);
+        let at_once = known.iter().position(|k| k.explains_all(&stream, &found));
+        let cause = if let Some(cause) = at_once {
+            cause
+        } else {
+            let shortest = shrink(&stream, size.cols, |shorter| {
+                Ok::<_, io::Error>(
+                    differences(terminals, shorter, size)?
+                        .is_some_and(|all| all.iter().any(|d| d.part == part)),
+                )
+            })?;
+            let found = differences(terminals, &shortest, size)?.unwrap_or_default();
+            let cause = known::cause(known, &shortest, part, &found);
+            // One that differed only once has nothing more to say.
+            let Some(cause) = cause.filter(|_| found.iter().any(|d| d.part == part)) else {
+                return confirmed(terminals, shortest, size, part);
+            };
+            cause
         };
         if !causes.contains(&cause) {
             causes.push(cause);
@@ -279,6 +288,33 @@ mod tests {
             panic!("the known difference hid the new one");
         };
         assert_eq!(found.stream.quoted(), r"a\033[2m");
+    }
+
+    /// What can be in any stream needs no shorter one, and hides neither
+    /// another difference nor another part of the picture.
+    #[test]
+    fn what_goes_with_anything_is_taken_out_at_once() {
+        let list = |parts: &str| {
+            crate::known::read(&format!(
+                "[reset]\nsize: 4x2\nstream: \\033c\nparts: {parts}\nneeds: \\033c\n\
+                 with: *\nwhy: The cursor stays where it is.\n",
+            ))
+            .unwrap()
+        };
+        let examined = |parts: &str, stream: &str| {
+            let mut pair = pair();
+            let stream = Stream::read(stream).unwrap();
+            let verdict = examine(&mut pair, &list(parts), &stream, SIZE).unwrap();
+            (verdict, pair.shown)
+        };
+        let (verdict, shown) = examined("cursor", r"abc\033[1m\033cd");
+        assert!(matches!(verdict, Verdict::Known(causes) if causes == [0]));
+        assert_eq!(shown, 2);
+        let (verdict, _) = examined("cursor", r"abc\033[1m\033cd\033[2m");
+        assert!(matches!(verdict, Verdict::New(found) if found.stream.quoted() == r"a\033[2m"));
+        // The cursor is not what this entry speaks of.
+        let (verdict, _) = examined("history", r"abc\033[1m\033cd");
+        assert!(matches!(verdict, Verdict::New(found) if found.stream.quoted() == r"\033c"));
     }
 
     #[test]

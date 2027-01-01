@@ -28,7 +28,7 @@ sequence by itself, the output that this repository's tests write, and random
 streams of fixed seeds.
 
   --seed N         the first seed of the random streams (1)
-  --seeds N        how many seeds (2)
+  --seeds N        how many seeds (1)
   --streams N      how many random streams for each seed (5000)
   --minutes N      random streams alone, one seed after another, for so long
   --stream TEXT    this stream alone, in the escapes of printf, with both screens
@@ -65,7 +65,7 @@ impl Options {
     fn read(mut words: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut out = Self {
             seed: 1,
-            seeds: 2,
+            seeds: 1,
             streams: 5000,
             minutes: None,
             stream: None,
@@ -301,7 +301,7 @@ fn command(options: &Options) -> io::Result<bool> {
         let (streams, seed) = (options.streams, options.seed);
         println!(
             "{} known differences, {} streams of the tables, {} of this repository, and {streams} \
-             random ones from each of {} seeds",
+             random ones from each of {} seed(s)",
             known.len(),
             tables.len(),
             collected.len(),

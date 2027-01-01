@@ -134,16 +134,16 @@ size: 11x5
 stream: abcdefghijk\033[Zl
 parts: text look cursor wrap history
 needs: \033[*Z <letter>|<wide> <letter>|<wide>
-with: <letter> <wide> <move> \033[*m
+with: <letter> <wide> <move> <edit> \033[*m
 why: The backend has no pending wrap anywhere but after the last column, so a
   back-tab ends it, where xterm keeps it at the stop.
 
 [a-control-inside-a-sequence-at-a-pending-wrap]
 size: 11x5
 stream: abcdefghijk\033[\010m
-parts: text cursor wrap history
+parts: text look cursor wrap history
 needs: \033*\010*|\033*\n*|\033*\013*|\033*\014* <letter>|<wide>
-with: <letter> <wide> <move> <edit> <switch>
+with: <letter> <wide> <move> <edit> <switch> \033[*m
 why: The backend carries a backspace or a line feed inside a sequence out by
   itself, and counts from the column past the last one.
 
@@ -169,7 +169,7 @@ why: In one list with a switch of screens, origin mode does not home the cursor
 size: 20x6
 stream: a\033[?1049;1049h\0338b
 parts: text cursor
-needs: \033[?*1049*1049*h \0338|\033[u
+needs: \033[?*1049;1049*h|\033[?*47;1049*h \0338|\033[u
 with: <letter> <wide> <move>
 why: termlens carries out one switch of screens for a list, and xterm saves the
   cursor once more for the second one.
@@ -267,6 +267,16 @@ shows: row * goes on in the next row in xterm, and ends there in termlens |
   the history has other row ends: *
 why: A row goes on nowhere once a scroll has pushed the next one out at the
   bottom. xterm leaves the note that it wrapped.
+
+[marks-that-fill-a-cell]
+size: 20x6
+stream: 漢\357\270\216\357\270\216\357\270\216\342\200\215\342\200\213\314\210
+parts: text history
+needs: <mark> <mark> <mark> <mark> <mark> <letter>|<wide>
+with: <letter> <wide> <mark> <move> <edit>
+why: A cell holds 22 bytes here, where a letter with five accents fits, and the
+  characters that only join or select take their share of it. xterm forgets
+  these.
 
 [an-emoji-with-a-selector]
 size: 20x6
@@ -376,9 +386,9 @@ why: A soft reset ends all attributes, and xterm forgets dim, strikethrough
 [a-reset-leaves-a-saved-cursor]
 size: 20x6
 stream: \033[?47h\033[1m\0337\033c\033[?47h\0338a
-parts: look
-needs: \033c \0337 \0338 \033[?*47h
-with: <letter> <switch> \033[*m
+parts: text look cursor
+needs: \033c \0337|\033[s|\033[?*1049h \0338|\033[u <switch>
+with: <letter> <wide> <move> <switch> \033[*m
 why: A reset forgets the saved cursor, and xterm forgets only the one of the
   main screen.
 
@@ -413,9 +423,9 @@ why: ESC 8 without a save ends the colours, and the next SGR brings the
 [half-a-character-cut-at-the-margin]
 size: 8x3
 stream: 漢漢漢漢\033[4h\033[Ha
-parts: text wrap history
+parts: text look wrap history
 needs: \033[4h|\033[*@ <wide>
-with: <letter> <wide> <move> <edit> <switch> \033[m
+with: <letter> <wide> <move> <edit> <switch> \033[*m
 why: xterm looks for the second half of a wide character everywhere but in the
   last column, so it leaves the first one of a character pushed half off.
 
@@ -435,8 +445,9 @@ size: 8x3
 stream: 漢漢漢漢\033[H\033[P
 parts: text look
 needs: \033[*P <wide>
-with: <letter> <wide> <move> \033[*m \033[4h
+with: <letter> <wide> <move> <switch> \033[*m \033[4h
 shows: * holds a blank in xterm, the second half of a wide character in termlens
+  | row * reads "*" in xterm, "*a" in termlens
   | row *, column * is * in xterm, * in termlens
 why: xterm moves the rest of the row and then clears the end of it, and one
   cell more when the first of these still holds half of a wide character.

@@ -7,10 +7,12 @@ use crate::stream::{controls_apart, is_text, Stream};
 /// After this many tries the best so far is good enough.
 const MOST_TRIES: usize = 2000;
 
-/// The shortest stream that still fails: first by leaving pieces out, then
-/// by writing the ones that are left in a simpler way, and so on.
+/// The shortest stream that still fails on a screen of `cols` columns: first
+/// by leaving pieces out, then by writing the ones that are left in a simpler
+/// way, and so on.
 pub(crate) fn shrink<E>(
     stream: &Stream,
+    cols: u16,
     mut fails: impl FnMut(&Stream) -> Result<bool, E>,
 ) -> Result<Stream, E> {
     // The last round tries everything once more, and finds most of it here.
@@ -29,7 +31,7 @@ pub(crate) fn shrink<E>(
         let before = best.clone();
         leave_out(&mut best, &mut fails)?;
         part_controls(&mut best, &mut fails)?;
-        simplify(&mut best, &mut fails)?;
+        simplify(&mut best, cols, &mut fails)?;
         spell_out(&mut best, &mut fails)?;
         // What follows a sequence that was cut off can be its end by now.
         best = Stream::cut(&best.bytes());
@@ -91,11 +93,12 @@ fn part_controls<E>(
 /// Writes each piece in the simplest way that still fails.
 fn simplify<E>(
     best: &mut Stream,
+    cols: u16,
     fails: &mut impl FnMut(&Stream) -> Result<bool, E>,
 ) -> Result<(), E> {
     for at in 0..best.0.len() {
         'again: loop {
-            for simpler in simpler(&best.0[at]) {
+            for simpler in simpler(&best.0[at], cols) {
                 let mut candidate = best.clone();
                 candidate.0[at] = simpler;
                 if fails(&candidate)? {
@@ -158,7 +161,7 @@ const NOTHING: &[u8] = b"\x1b[m";
 
 /// Simpler ways to write a piece, the simplest first. Each is simpler than
 /// the piece in a way that comes to an end.
-fn simpler(piece: &[u8]) -> Vec<Vec<u8>> {
+fn simpler(piece: &[u8], cols: u16) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
     if !is_text(piece) && piece != NOTHING {
         out.push(NOTHING.to_vec());
@@ -179,7 +182,14 @@ fn simpler(piece: &[u8]) -> Vec<Vec<u8>> {
                 // The smallest ones first. Then what halves the way to one
                 // less, since a number often has to reach an edge.
                 let halves = (1..=16).map(|n| number - number.div_ceil(1 << n));
-                for less in [1, 2].into_iter().chain(halves) {
+                // The same in whole rows, for a REP that has to end in the
+                // column where it does.
+                let cols = u32::from(cols).max(1);
+                let rows = if after == b"b" { number / cols } else { 0 };
+                let fewer_rows = (1..=16)
+                    .filter(|_| rows > 0)
+                    .map(|n| number - cols * rows.div_ceil(1 << n));
+                for less in [1, 2].into_iter().chain(halves).chain(fewer_rows) {
                     if less < number && less > 0 {
                         let less = less.to_string();
                         let mut smaller = each.clone();
@@ -227,7 +237,7 @@ mod tests {
     use super::*;
 
     fn shortest(stream: &str, fails: impl Fn(&str) -> bool) -> String {
-        shrink(&Stream::cut(stream.as_bytes()), |s| {
+        shrink(&Stream::cut(stream.as_bytes()), 20, |s| {
             Ok::<_, Infallible>(fails(std::str::from_utf8(&s.bytes()).unwrap()))
         })
         .unwrap()
@@ -321,6 +331,9 @@ mod tests {
     fn a_repeat_becomes_what_it_repeats_unless_it_matters_itself() {
         assert_eq!(shortest("a\x1b[9b", |s| repeats(s).1 > 4), "abcde");
         assert_eq!(shortest("a\x1b[9b", |s| repeats(s).0 > 0), "a\\033[b");
+        // As one that fills three rows of 20 columns.
+        let full = |s: &str| repeats(s).1 > 59 && repeats(s).1 % 20 == 0;
+        assert_eq!(shortest("a\x1b[999b", full).len(), 60);
     }
 
     /// As between two letters that xterm draws one at a time for it.
@@ -342,7 +355,7 @@ mod tests {
     fn a_sequence_that_closes_up_is_one_piece() {
         let stream = Stream::cut(b"a\x1b[3\x1b[3Cb");
         assert_eq!(stream.0.len(), 4);
-        let got = shrink(&stream, |s| {
+        let got = shrink(&stream, 20, |s| {
             let bytes = s.bytes();
             Ok::<_, Infallible>(repeats(std::str::from_utf8(&bytes).unwrap()).0 > 0)
         });
@@ -354,7 +367,7 @@ mod tests {
         assert_eq!(shortest("abc\x1b[5;5H", |_| true), "");
         let odd = "a\x1b[5;5H";
         let calls = std::cell::Cell::new(0);
-        let never = shrink(&Stream::cut(odd.as_bytes()), |_| {
+        let never = shrink(&Stream::cut(odd.as_bytes()), 20, |_| {
             calls.set(calls.get() + 1);
             Ok::<_, Infallible>(false)
         });
