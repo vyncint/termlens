@@ -7,6 +7,16 @@ the decisions behind two of these; `docs/DESIGN.md` has the mechanics. An
 entry here is a documented boundary, not a bug; a change to one is a
 CHANGELOG entry.
 
+On this page:
+[What a failed test can disclose](#what-a-failed-test-can-disclose) ·
+[Grid and geometry](#grid-and-geometry) · [Scrollback](#scrollback) ·
+[Character sets, modes and tab stops](#character-sets-modes-and-tab-stops) ·
+[Waits, frames and queries](#waits-frames-and-queries) ·
+[Graphics and hyperlinks](#graphics-and-hyperlinks) ·
+[Out-of-band state and styles](#out-of-band-state-and-styles) ·
+[The terminal input queue](#the-terminal-input-queue) · [Windows](#windows) ·
+[Process lifetime and Unicode](#process-lifetime-and-unicode)
+
 ## What a failed test can disclose
 
 SGR 8 sets `cell.style().conceal` and leaves the characters in the grid.
@@ -113,10 +123,9 @@ fresh random token for each run.
   ncurses's `insch` expects on a terminal advertising `smir`; `RIS` and
   `DECSTR` clear it, and `Screen::insert_mode()` reports an application
   that left it on. A character that wraps pushes the next row right as
-  well, as xterm does. One exception: the characters REP (`CSI n b`)
-  repeats overwrite the row even in insert mode, where xterm inserts them.
-  Other ANSI modes the backend drops (`LNM` and the rest) and cursor or
-  screen-fill sequences it does not carry out — including `HPR` (`CSI a`),
+  well, as xterm does. Other ANSI modes the backend drops (`LNM` and the
+  rest) and cursor or screen-fill sequences it does not carry out —
+  including `HPR` (`CSI a`),
   `VPR` (`CSI e`) and `DECALN` (`ESC # 8`) — are not
   modelled — and *say so*: `Screen::unsupported()` lists every sequence the emulator did
   not implement, in the form `^[[20h`, so a test can tell a
@@ -189,33 +198,6 @@ fresh random token for each run.
   screen's earlier save in place, and `ESC 8` restores it, or homes the
   cursor if there is none. `?1047` is not carried out at all, and
   `unsupported()` names it.
-- **A row a character's wrap scrolls in is not filled.** A line feed,
-  `IND`, `NEL`, `RI`, `IL`, `DL`, `ICH`, `DCH`, `SU`, `SD` and a sixel
-  image's scroll fill what they bring in with the colours in force, as
-  xterm does for the `bce` that `xterm-256color` declares (#818); a kitty
-  image's scroll leaves its rows default, as kitty does. A character
-  drawn past the right margin on the bottom margin scrolls a row in too,
-  and there the backend leaves the rest of the row past the character in
-  the default background, where xterm fills it; so does a line feed
-  written inside an escape sequence, which the parser is still reading.
-  Telling the wrap that scrolls would mean reading the cursor after every
-  character drawn while a colour is in force.
-- **A wide character's stranded half keeps the attributes in force.** A
-  character drawn on a wide character's second half erases the whole
-  character in the colours in force, as xterm does; only the first
-  character after a control or a sequence can land there. But a character
-  drawn over a wide character's first half, at the start of a run of text
-  or in the middle of one, strands the second half, and so does a wide
-  character whose right half lands on another's first half. The stranded
-  half keeps all the attributes in force, where xterm keeps only the
-  colours: `東京`, `CR`, `CSI 7 m`, `abc` gives `0: 0-3 reverse`, where
-  xterm gives `0: 0-2 reverse`. The rows read the same but for one case.
-  When the right half of a wide character lands on one that ends a
-  wrapped row, the backend ends the row's soft wrap too: after
-  `abcdef東NEXT` on eight columns and `CSI 1;6 H`, `京`,
-  `Screen::row_wrapped(0)` is false and `Screen::logical_text` cuts the
-  line there, where xterm keeps it whole (#915). Catching either would
-  mean reading the grid before every character drawn.
 - **A character up to U+00FF inside an escape sequence is ignored.** One
   above it, such as an ellipsis, ends the sequence with no effect, as in
   xterm (#931). But xterm reads one from U+00A0 to U+00FF as the ASCII
@@ -635,14 +617,21 @@ fresh random token for each run.
   `select(2)` can ask about: past that a dropped terminal such a helper
   keeps open is closed as the helper writes or exits. A program still
   running at the drop is the other case: where SIGCHLD is ignored, the
-  drop's hang-up ends it and the kernel reaps it at once, and the group is
-  killed all the same, since a member still running keeps the group's id
-  from being reused (#774).
+  drop's hang-up ends it and the kernel reaps it at once. What was there
+  before the hang-up is killed all the same, since it keeps the group's id
+  from being reused (#774). On Linux, a helper that the program starts only
+  as it is hung up is left alone there, because nothing tells its group from
+  another program's (#1009).
 - **A hang-up handler has 200 ms at the drop** (Unix). `Drop` hangs the
   program and its helpers up and kills what still runs 200 ms later, so a
   program that saves its state on SIGHUP and needs longer is cut off in
   the middle. Have it quit and `wait_exit` for it before the drop. A
-  helper that ignores the hang-up makes the drop take those 200 ms (#920).
+  helper that ignores the hang-up makes the drop take those 200 ms (#920),
+  and so does one that the handler starts to save the state (#1009).
+- **A program that the test may not signal can outlive the drop** (Unix). One
+  that `sudo` started belongs to another user. The drop closes its terminal,
+  which hangs it up. If it ignores that, the drop gives up after two seconds,
+  and the program runs on. Have such a program quit before the drop (#1000).
 - **Off Linux, a job in a process group of its own outlives the drop.** A
   shell with job control (an interactive one, or `sh` after `set -m`)
   starts each job in a group of its own in the program's session. On
@@ -650,8 +639,14 @@ fresh random token for each run.
   on macOS and the other Unixes it stops the program's own group only, so
   such a job that ignores SIGHUP runs on, on a PTY nobody holds. End the
   jobs before the drop (`kill %1`, or `exit` twice at a bash prompt), or
-  start the shell without job control. On Linux, a first job started
-  while the drop is hanging the program up is missed too (#835).
+  start the shell without job control (#835).
+- **On Linux, a job in a process group of its own can outlive the drop in two
+  cases** (#1009). One forks every few milliseconds and takes a new group
+  each time: it is often gone when the drop asks about it, and its successor
+  was not listed yet. The other runs in a container with process numbers of
+  its own that shows the `/proc` of the system outside: the drop finds it
+  only if its number happens to be in use outside too. Mount a `/proc` for
+  the container, or end such a job before the drop.
 - Exotic grapheme clusters render as the emulator renders them, whose source
   is that of the crate `vt100`; the unicode-torture fixture pins the current
   behaviour.

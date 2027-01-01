@@ -1,150 +1,123 @@
-# Security Policy
+# Security policy
 
-`termlens` is a development-time test harness. It spawns the programs *you*
-tell it to spawn, in a PTY, with the environment you configure — it is not
-intended to process untrusted input in production. That said, bugs that allow
-a spawned program's output to corrupt the harness process (e.g. memory safety
-issues in escape-sequence handling) are treated as security issues.
+**In short:** Found a weakness? Report it privately, as the next section says, and not in
+an issue. termlens is a tool for tests: it runs the programs that you name, with your
+rights, and it has no sandbox.
 
-## Posture
+On this page:
+[Report a vulnerability](#report-a-vulnerability) ·
+[What termlens promises, and what not](#what-termlens-promises-and-what-not) ·
+[What a program can make termlens keep](#what-a-program-can-make-termlens-keep) ·
+[What the project does](#what-the-project-does)
 
-What the project does continuously, enforced by required CI on every change:
+## Report a vulnerability
 
-- **`unsafe` is confined to eleven audited blocks, all Unix-only.** Four
-  are single lines. `BorrowedFd::borrow_raw` borrows the PTY master's
-  descriptor, which std then duplicates, close-on-exec, for the reader and
-  the writer thread. `access(2)` resolves the program the way the PTY
-  layer does. `kill(2)` sits behind `Terminal::signal` and `Drop`'s teardown,
-  which signals the child and the process group it leads, and only while
-  the child is unreaped (#714), or just after the kernel reaped it during
-  the stop, while a member of the group still holds the group's id (#774).
-  On Linux, `Drop` also signals other process groups it finds in the
-  child's session (#835).
-  `ioctl(2)` with `FIONREAD` asks how many bytes of input the application
-  left unread, through a descriptor of the slave opened for that one call,
-  so a wait's timeout can say so (#790); it writes one `int`.
-  The fifth asks `sigaction(2)` whether the kernel reaps this process's
-  children. The sixth asks `waitid(2)` with
-  `WNOWAIT` whether a child has exited, or has already been reaped (#630),
-  without reaping it. The seventh and eighth unblock teardown (#628): `fcntl(2)`
-  sets the master descriptor non-blocking, and `tcflush(2)` flushes unread
-  slave input. The ninth, on Linux and macOS, reads a new PTY's settings
-  with `tcgetattr(3)` and writes them back with `tcsetattr(3)`, `IUTF8`
-  added, so that a line prompt is edited by characters (#924). The tenth is
-  the `pre_exec` hook in `src/spawn.rs`, which runs in the forked child
-  before exec. It repeats portable-pty's own hook step by step, with two
-  changes: inherited descriptors are marked close-on-exec rather than
-  closed, so that a failed exec can be reported (#563), and the umask step
-  is left out because termlens never sets a umask. The eleventh is in the
-  `termlens` command: `pthread_sigmask(2)` holds back the signals that
-  would end `render --out` in the middle of a write (#927). Each block sits
-  under its own `SAFETY` comment and carries its own
-  `#[allow(unsafe_code)]`.
-  The workspace sets `unsafe_code = "warn"` and CI runs clippy with
-  `-D warnings`, so a new block fails unless it carries that `#[allow]` as
-  well: the attribute is what review has to see, not a count the lint
-  keeps. The count above is held to the code by
-  `.github/scripts/check-unsafe-blocks.sh`, which counts every `unsafe`
-  keyword in `crates/*/src` outside comments and string literals: each one
-  that opens a block counts once, two on a line count twice, and any other
-  (`unsafe impl`, `unsafe fn`, `unsafe trait`, `unsafe extern`) fails it,
-  since there is none (#864). None touches memory the child
-  can influence. Everything on the parsing path is pure Rust: escape
-  sequences from the child are parsed, never executed or evaluated.
-- **Dependency policy** (`cargo-deny` job): RUSTSEC advisories, yanked
-  crates, license allowlist, and crates.io-only sources — on every PR, with
-  weekly grouped Dependabot updates and Dependabot alerts enabled.
-- **The emulator is a copy, and termlens watches the original.** The library
-  carries the source of the crate `vt100` 0.18.1 in `crates/termlens/src/vt`,
-  so `cargo audit` in your project does not report an advisory about that
-  crate. termlens keeps the crate as a dependency of its tests for this
-  reason: an advisory turns the `cargo-deny` job red, and Dependabot proposes
-  each new version, which a test then compares with the copy.
-- **Workflow security** (`zizmor` job at `--persona=pedantic`): every
-  GitHub Action is pinned to a full commit SHA, checkouts don't persist
-  credentials, the workflow token is read-only by default with write scopes
-  granted per job, and inputs reach shell steps only via environment
-  variables. Accepted findings are documented in `.github/zizmor.yml`.
-- **Release integrity**: `v*` tags are ruleset-protected (admin-only),
-  releases re-run the full CI gates, and publishing prefers crates.io
-  Trusted Publishing (short-lived OIDC tokens) over stored secrets.
-- **Provenance**: every commit requires a DCO sign-off, and CI rejects
-  bot-authored commits except Dependabot's, which is exempt from the
-  identity rule only: its messages are checked like any other
-  (CONTRIBUTING.md, AI tooling policy).
+**Please do not open a public issue for it.**
 
-Resource-exhaustion notes for the paranoid: every buffer a child's output
-can reach is bounded, and a hostile child can at worst waste its own test's
-time budget. The reader uses a fixed 8 KiB buffer; every wait is
-deadline-bounded; retained scrollback is capped at the configured length
-(1000 rows by default, `scrollback(0)` to disable) and stored as text, with
-cells kept too when `scrollback_styles(true)` is set. At most 8 completed
-frames and 512 frame timings are retained. A captured `OSC 52` payload is
-dropped past 64 KiB; an OSC string is kept to its first 64 KiB, and the
-rest of its body never reaches the emulator, which
-otherwise holds an unterminated one whole; the rewriter of colours holds at
-most 256 bytes of a CSI while it waits for the final byte; **undelivered
-query replies are capped at 1 MiB** and discarded past it, counted and named
-in the next wait's error; the capture of a DCS-class header is fixed at 128
-bytes, and a kitty control block is kept to its first 256 KiB, the length at
-which kitty itself gives up on an escape that is still arriving; `OSC 8`
-hyperlinks are held to the most recent 64 spans with a 4 KiB label each; and
-the set of distinct unanswered queries kept for diagnostics is capped, with
-the remainder counted.
+1. Use the button "Report a vulnerability" under the Security tab of the repository. This is
+   GitHub's
+   [private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability).
+2. If that does not work for you, write to the maintainer at <vyncint@icloud.com>, with the
+   subject `[SECURITY] termlens`.
 
-A recording drops its oldest frames to stay within `record_budget`
-(default 2 million cells). The terminal keeps the newest picture data
-within `capture_graphics` (default 4 MiB), up to 512 pictures. The same
-byte budget applies across a recording's frames, counting shared images
-once. The command-line tool refuses text screens larger than 1 GiB.
-JSON input has no such size limit.
+| You can expect | |
+|---|---|
+| an answer | within 72 hours |
+| a repair | within 90 days, and we aim to be much faster. We ask you to publish nothing before it, or before the 90 days are over |
+| your name in the advisory and in the changelog | unless you don't want that |
+| money | no. There is no bug bounty |
 
-**Decoding** is the one place where a child's bytes choose an allocation
-rather than merely filling one, so it has a ceiling of its own: no image is
-decoded above 4096x4096, sixel colour registers stop at 65536, and a
-compressed kitty payload is inflated only as far as its declared size needs.
-Without those, sizes the payload picks — kitty's `s=`/`v=`, sixel's raster
-attributes, its `!n` repeat count, its `#n` register index — set the
-allocation directly: `!4294967295~` is twelve bytes and a declared
-`65535x65535` about twenty, and either asks for tens of gigabytes. This was
-true of every release before 0.7.0; `GraphicsPayload::decode` sits behind the
-off-by-default `decode` feature and is only reached when a test calls it, so
-a suite that merely counts images was never exposed.
+Only the latest release gets repairs. Before 1.0 they come as a new 0.x release.
 
-The reply cap is a byte bound rather than a queue depth on purpose: a depth
-bounds the wrong thing. Two earlier versions counted queue slots and both
-shorted a well-behaved application asking a legitimate batch of startup
-probes, while a byte bound leaves the queue itself unbounded — so the drain
-can never block on it, which is what keeps a hostile child from deadlocking
-the harness rather than merely slowing its own test.
+## What termlens promises, and what not
 
-## Supported versions
+**The program under test has your rights.** termlens starts it as a shell would. So run only
+programs that you would run anyway, or run the tests in a container.
 
-| Version        | Supported          |
-| -------------- | ------------------ |
-| latest 0.x     | :white_check_mark: |
-| older releases | :x:                |
+**What the program prints must not harm your test process.** It is read, and never executed.
+If a program's output can corrupt memory, make the test process crash, or make it use memory
+without a limit, that is a vulnerability, and we want to hear of it.
 
-Only the most recent release receives fixes. Pre-1.0, fixes ship as a new 0.x
-release rather than backports.
+**A failed test shows what was on the screen,** in its message and in the files of
+`TERMLENS_ARTIFACT_DIR`. So a real password on the screen gets into the log.
+[Limitations](docs/LIMITATIONS.md#what-a-failed-test-can-disclose) says what to do.
 
-## Reporting a vulnerability
+## What a program can make termlens keep
 
-**Please do not open a public issue for suspected vulnerabilities.**
+Everything that a program's output can fill has a limit. At worst, a hostile program wastes
+the time of its own test, and every wait ends at its deadline.
 
-- Preferred: use GitHub
-  [Private Vulnerability Reporting](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability)
-  — the "Report a vulnerability" button under the Security tab.
-- Interim / fallback: email the maintainer at <vyncint@icloud.com> with the
-  subject line `[SECURITY] termlens`.
+| What the program writes | What is kept |
+|---|---|
+| lines that scroll away | the newest 1000, or what `scrollback` says |
+| frames | the newest 8, and the times of the newest 512 |
+| questions | 1 MiB of answers that it has not read. What comes after is thrown away, counted, and named in the next error |
+| a title, a link or a clipboard text, `OSC …` | 64 KiB each. A longer clipboard text or link is refused |
+| links | the newest 64, with 4 KiB of text each |
+| a sequence that does not end | 256 bytes of a colour, 128 bytes of the head of a picture, and 256 KiB of the control data of a kitty picture, where kitty gives up as well |
+| pictures | the newest 512, and 4 MiB of their data, or what `capture_graphics` says |
+| sequences nobody knows | 32 different ones. The rest is counted |
+| a recording | 2 million cells, or what `record_budget` says. The oldest frames go first |
 
-You should receive an acknowledgement within 72 hours.
+The `termlens` command refuses a text screen of more than 1 GiB. For JSON it has no limit.
 
-## Disclosure
+**Answers have a limit in bytes, and not in their number.** With a limit in number, a program
+that asked a fair number of questions at once did not get all its answers. And the reader
+never waits for room, so a hostile program cannot block the test process either.
 
-We follow **90-day coordinated disclosure**: we ask that you give us up to 90
-days from your report to publish a fix before any public disclosure. In
-practice we aim to be much faster. We will credit reporters in the advisory
-and CHANGELOG unless you prefer otherwise.
+**Decoding a picture** has limits of its own, because there a few bytes can ask for a lot of
+memory: a picture of `65535x65535` takes twenty bytes to announce. Nothing above 4096x4096 is
+decoded, sixel colours end at 65,536, and compressed data is unpacked only as far as the
+announced size needs. It happens only when a test calls `GraphicsPayload::decode`, which needs
+the feature `decode`.
 
-There is **no bug bounty** for this project.
+## What the project does
+
+CI checks each of these on every change.
+
+**`unsafe` is confined to seventeen audited blocks.** Everything that reads the output
+of a program is safe Rust. Each block calls the system's library, has a comment that says why
+that is sound, and carries its own `#[allow(unsafe_code)]`. None of them touches memory that
+the program can reach. They are for Unix alone.
+
+| Calls | What for |
+|---|---|
+| **To start the program** (`src/spawn.rs`) | |
+| `sigaction` | Does the system fetch the status of ended programs by itself? |
+| `access` | finding the program, as the PTY library finds it |
+| `dlsym` | looking up two functions that an old glibc does not have |
+| `posix_spawn` and its settings | starting it, where glibc is 2.34 or newer. No code of the test process runs in the new one (#1003) |
+| `waitpid` | waiting for a program that was started like that |
+| `sigaction`, `setsid`, `ioctl`, `execve` and a few more, after a `fork` | starting it everywhere else. Nothing there takes memory or a lock |
+| `close_range` | closing the other files of the test process in it, on Linux |
+| `opendir`, `readdir`, `fcntl` | the same, where the system has no such call |
+| **To ask or to end a terminal** (`src/terminal.rs`) | |
+| `BorrowedFd::borrow_raw` | a second descriptor of the PTY for the reader, and one for the writer |
+| `tcgetattr`, `tcsetattr` | line editing by whole characters, on Linux and macOS (#924) |
+| `ioctl` with `FIONREAD` | How much input did the program leave unread? (#790) |
+| `waitid` with `WNOWAIT` | Has the program ended? Its status stays where it is (#630) |
+| `kill` | `Terminal::signal`, and the end of a test. It is used only while the number belongs to the program (#714, #774) |
+| `getsid`, `getpgid` | Which processes belong to this terminal? On Linux (#1009) |
+| `fcntl` | The end of a test must not wait for a full PTY |
+| `tcflush` | throwing away input that nobody read, for the same reason (#628) |
+| **In the command** (`termlens-cli`) | |
+| `pthread_sigmask` | A signal must not end `render --out` in the middle of a file (#927) |
+
+A new block needs that `#[allow]`, or clippy refuses it. And
+`.github/scripts/check-unsafe-blocks.sh` compares the number above with the source, where any
+other kind of `unsafe` code is refused (#864).
+
+**Dependencies.** `cargo-deny` refuses a crate with a known vulnerability, a withdrawn version,
+a licence that is not on the list, and a source other than crates.io. Dependabot proposes
+updates every week.
+
+**Workflows.** Every GitHub Action is pinned to a full commit. The token is read-only, and a job
+that needs more asks for it by itself. Nothing from outside gets into a script as text.
+`zizmor` checks that, and `.github/zizmor.yml` has the accepted findings with their reasons.
+
+**Releases.** Only an administrator can set a `v*` tag. A release runs all of CI again and
+publishes through crates.io's Trusted Publishing, with a token that lives for minutes. No
+token is stored.
+
+**Commits.** Each one is signed off by a person, and CI refuses those of bots, except for
+Dependabot's ([CONTRIBUTING.md](CONTRIBUTING.md#6-ai-tooling-policy) §6).

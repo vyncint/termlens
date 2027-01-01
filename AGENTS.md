@@ -20,9 +20,10 @@ is the full contributor document and wins wherever the two disagree.
   to one needs the other.
 - `fixtures/` — deterministic terminal programs the integration suite spawns
   in real PTYs. Never published; `publish = false`.
-- `docs/DESIGN.md` — four layers, the wait-semantics contract, the snapshot
-  format. **Read it before touching any of the runtime files above or
-  `emu/`.**
+- `docs/DESIGN.md` — four layers and the wait-semantics contract. **Read it
+  before touching any of the runtime files above or `emu/`.**
+- `docs/SNAPSHOT-FORMAT.md` — the format of a saved screen, which files of users
+  depend on.
 
 ## Build and test
 

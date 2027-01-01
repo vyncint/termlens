@@ -55,9 +55,9 @@ pub enum Color {
 }
 
 impl fmt::Display for Color {
-    /// The token the `styles:` block of the snapshot format writes
-    /// (`docs/DESIGN.md` §3): a palette index as decimal (`4`), an RGB
-    /// colour as `#rrggbb` (`#1e1e2e`). [`Color::Default`] renders as
+    /// The word for it in a [saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md):
+    /// a palette index as decimal (`4`), an RGB colour as `#rrggbb`
+    /// (`#1e1e2e`). [`Color::Default`] renders as
     /// `default`, which the block itself never writes — a default-styled
     /// span is omitted, so absence means default — but a message that
     /// prints a cell's colour needs a word for it.
@@ -84,8 +84,8 @@ impl fmt::Display for Color {
 #[non_exhaustive]
 // An attribute that this build does not know is an error and not skipped, in
 // the JSON as in the text format: two screens that differ in nothing else
-// would be the same picture (#991). `docs/DESIGN.md` §3 has the rule for a
-// new one.
+// would be the same picture (#991). `docs/SNAPSHOT-FORMAT.md` has the rule for
+// a new one.
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -97,7 +97,7 @@ pub struct Style {
     /// Background color.
     pub bg: Color,
     // Serde emits fields in declaration order, so this is the JSON key
-    // order, and `docs/DESIGN.md` §3 fixes it to SGR order — `blink`
+    // order, and `docs/SNAPSHOT-FORMAT.md` fixes it to SGR order — `blink`
     // before `reverse` is the pair that drifted (#381).
     /// Bold / increased intensity (`SGR 1`).
     ///
@@ -871,8 +871,9 @@ pub struct Run {
 /// instead — the same order as
 /// [`TerminalBuilder::size`](crate::TerminalBuilder::size).
 ///
-/// The [`Display`](fmt::Display) rendering is the snapshot format documented
-/// in `docs/DESIGN.md`: a header line, then the grid with trailing
+/// The [`Display`](fmt::Display) rendering is the text format of a
+/// [saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md):
+/// a header line, then the grid with trailing
 /// whitespace stripped per line. Trailing blanks are *preserved* inside the
 /// grid itself, so coordinate queries like [`Screen::cell`] and
 /// [`Screen::find`] are unaffected by the trimming.
@@ -2284,8 +2285,8 @@ impl Screen {
     /// with no second column after it. vt100 0.16, behind every release up
     /// to 0.11.6, narrowed a row by cutting it, so files those releases
     /// wrote can hold one at the edge or, redrawn after, before other text
-    /// (DESIGN §3). It is one column on the grid and two in any font that
-    /// draws its glyph.
+    /// (`docs/SNAPSHOT-FORMAT.md`, "Files of older versions"). It is one
+    /// column on the grid and two in any font that draws its glyph.
     fn stranded(&self, row: u16, col: u16) -> bool {
         self.cell(row, col).is_some_and(Cell::is_wide)
             && !self
@@ -2305,7 +2306,7 @@ impl Screen {
         // A masked wide character masks both of its columns, whichever of
         // the two was hit, so the row keeps its width. One a resize left
         // without its second column — a stranded cell, which files 0.11.6
-        // and earlier wrote (DESIGN §3) — has one column, and the cell
+        // and earlier wrote — has one column, and the cell
         // after it is a character of its own, never masked for it (#780).
         let contents = fill.map_or_else(String::new, String::from);
         let masked = |(row, hits): (&Arc<Row>, &mut [bool])| {
@@ -2453,8 +2454,9 @@ impl Screen {
 
     /// This screen rendered **with its styles**: the normal
     /// [`Display`](fmt::Display) output followed by a `styles:` block
-    /// listing every non-default span (format specified in
-    /// `docs/DESIGN.md` §3). Style-only regressions — a highlight moving
+    /// listing every non-default span ([the format of a saved
+    /// screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md)).
+    /// Style-only regressions — a highlight moving
     /// to another row, a color changing — become visible snapshot diffs:
     ///
     /// ```no_run
@@ -2864,7 +2866,8 @@ impl Style {
         *self == Style::default()
     }
 
-    /// Fixed-order tokens for the `styles:` block (see `docs/DESIGN.md` §3).
+    /// Fixed-order tokens for the `styles:` block (see
+    /// `docs/SNAPSHOT-FORMAT.md`).
     pub(crate) fn tokens(&self) -> String {
         // `Display for Color` is the token; the block only ever writes a
         // non-default one, since absence means default.

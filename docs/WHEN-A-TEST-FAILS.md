@@ -70,7 +70,7 @@ On this page:
 
 | You see | What happened | What to do |
 | --- | --- | --- |
-| `failed to spawn …: Unable to spawn … because it does not exist` | There is no such file. A test runs in the folder of its package. | For a program of your own package, use `termlens::bin!("myapp")`. |
+| `failed to spawn …: cannot execute …: No such file or directory …` | There is no such file. A test runs in the folder of its package. | For a program of your own package, use `termlens::bin!("myapp")`. |
 | ``failed to spawn `git status`: …`` | The name holds the arguments too. | They are separate: `.arg("status").spawn("git")` |
 | ``failed to spawn `python3`: `python3` is a bare program name and env_clear() removed PATH …`` | Without `PATH`, nothing finds a program by its name alone. | Leave `env_clear()` out, or give the full path. |
 
@@ -96,6 +96,7 @@ that end in `.snap.new`, and `cargo insta accept` takes all of them.
 | `input not receivable: the application has not enabled focus reporting …` | The program did not ask to hear when its window is selected. | Wait for that first: `t.wait_until(\|s\| s.focus_events())?` |
 | ``input not receivable: cannot deliver Term to `myapp`: the program has ended: exit code 0`` | The signal came after the program had ended. | Wait for something it shows while it runs, and send the signal then. |
 | `failed to spawn …: cannot execute …: its #! interpreter "/bin/zsh" does not exist` | The first line of the script names a program that is not there. | Install it, or correct the line. A name that ends in `\r` means Windows line ends: save the script with those of Linux. |
+| `failed to spawn …: cannot execute …: Exec format error …` | The file is no program for this machine. It is empty, or it was built for another processor. | Build it again, for this machine. |
 | `failed to spawn …: … is not executable …` | The file may not be run. | `chmod +x` on the file. |
 | `failed to spawn …: current_dir(…) is not an existing directory` | There is no such folder. | A path without `/` in front starts in the folder of the package. |
 | `invalid terminal size: …` | A size below 2 or above 1,000. | Columns come first: `size(80, 24)`. |
@@ -123,7 +124,8 @@ styles:                                              ← what is not plain text
 Swapped colours are usually the selected entry. `fg` is the colour of the text
 and `bg` the one behind it. The
 [cheat sheet](CHEATSHEET.md#colours-in-a-saved-screen) says which number is
-which colour.
+which colour, and [The format of a saved screen](SNAPSHOT-FORMAT.md) has all
+the rules.
 
 To see such a screen in colour, copy it from `size:` on into a file:
 

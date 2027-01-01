@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# check-skill-snippets.sh — compile every Rust block in skills/termlens/SKILL.md,
+# check-skill-snippets.sh — compile every Rust block in the agent skill,
 # README.md and the pages for users against the crate in this checkout.
 #
 # The skill is what a coding agent copies from, so a snippet that no longer
 # compiles teaches the wrong API to everyone who installed it. Every fenced
-# block tagged exactly ```rust must be a complete integration test that
-# compiles in a consumer package owning a binary called `myapp` — the shape
-# the recipes are written for — and one called `hello`, the program of the
-# README's Quick start. Blocks tagged ```rust,ignore are fragments and are
-# skipped; ```toml, ```sh and ```text are never Rust.
+# block tagged exactly ```rust in its SKILL.md must be a complete integration
+# test that compiles in a consumer package owning a binary called `myapp` —
+# the shape the recipes are written for — and one called `hello`, the program
+# of the README's Quick start. Blocks tagged ```rust,ignore are fragments and
+# are skipped; ```toml, ```sh and ```text are never Rust.
 #
 # README.md is held to the same tags, with one difference: its blocks are
 # mostly fragments of a test, so a block without `#[test]` is compiled as the
@@ -17,7 +17,8 @@
 # It compiles with every library feature on, because it shows `decode` and
 # `regex`. README's decode example used `?` on a `DecodeError`, which does not
 # convert into `termlens::Error`, and nothing compiled it (#660). The pages
-# under `docs/` that show Rust follow the README's rules.
+# under `docs/` that show Rust follow the README's rules, and so do the ones in
+# the skill's folder `references/`. Of those, some have no Rust at all.
 #
 # Any other Rust tag fails rather than being skipped, and so does a fence the
 # extraction cannot place: this matched only an unindented, bare ```rust, so a
@@ -43,7 +44,7 @@ readme="${2:-$root/README.md}"
 if [ $# -gt 2 ]; then
   pages=("${@:3}")
 elif [ $# -eq 0 ]; then
-  pages=("$root/docs/UPGRADING.md")
+  pages=("$root/docs/UPGRADING.md" "$root"/skills/termlens/references/*.md)
 else
   pages=()
 fi
@@ -183,6 +184,9 @@ run() {
     return
   fi
   if [ "$count" -eq 0 ]; then
+    case "$1" in
+      */references/*) return ;;
+    esac
     echo "::error::no \`\`\`rust blocks found in $1"
     status=1
     return

@@ -27,9 +27,10 @@ fn emit(steps: &[&str]) -> termlens::Result<Terminal> {
     common::spawn_emit(builder(), steps)
 }
 
-/// A program that has drawn `up`, after `steps`.
-fn up(steps: &[&str]) -> termlens::Result<Terminal> {
-    let mut t = emit(&[&["up"], steps, &["--wait"]].concat())?;
+/// A program that has written `up` and then `more`, at once: where the one
+/// has come, so has the other.
+fn up(more: &str) -> termlens::Result<Terminal> {
+    let mut t = emit(&["--raw", &format!("up{more}"), "--wait"])?;
     t.wait_until(|s| s.contains("up"))?;
     Ok(t)
 }
@@ -64,7 +65,7 @@ fn row<T: std::fmt::Debug>(table: &mut Table, cell: &str, outcome: termlens::Res
 fn the_time_ran_out() -> termlens::Result<()> {
     let mut table = Table::under(PAGE, "### The time ran out");
 
-    let mut t = up(&[])?;
+    let mut t = up("")?;
     row(
         &mut table,
         "``timed out after 5s: the condition of `wait_until` never became true``",
@@ -80,14 +81,14 @@ fn the_time_ran_out() -> termlens::Result<()> {
     );
     assert!(t.screen().full_text().contains("\n3\n"));
 
-    let mut t = up(&["--csi", "?u"])?;
+    let mut t = up(r"\e[?u")?;
     row(
         &mut table,
         "`… — note: the application queried the terminal (^[[?u) and received no answer …`",
         t.wait_until_for(|_| false, SOON),
     );
 
-    let mut t = up(&["--csi", "?4m"])?;
+    let mut t = up(r"\e[?4m")?;
     row(
         &mut table,
         "``… — note: the last thing the application wrote was `^[[?4m`, which termlens does \
@@ -110,15 +111,19 @@ fn the_time_ran_out() -> termlens::Result<()> {
         builder().spawn("cat")?.snapshot_after_for(|_| true, SOON),
     );
 
-    let mut t = sh("while :; do for c in a b c d; do printf \"\\r$c\"; sleep 0.02; done; done")?;
-    t.wait_until(|s| s.contains("a"))?;
+    // It counts as fast as it can, and never sleeps. Where the machine stands
+    // still for 100 ms so does the picture, and the snapshot is taken with
+    // good reason. Then another one is asked for.
+    let mut t = sh("n=0; while n=$((n + 1)); do printf \"\\r$n\"; done")?;
+    t.wait_until(|s| s.contains("1"))?;
+    let moving = (0..100).find_map(|_| t.snapshot_after_for(|_| true, SOON).err());
     row(
         &mut table,
         "`timed out after … while waiting for the screen to hold still for 100ms`",
-        t.snapshot_after_for(|_| true, SOON),
+        moving.map_or(Ok(()), Err),
     );
 
-    let mut t = up(&[])?;
+    let mut t = up("")?;
     row(
         &mut table,
         "`… — no output has been read since the resize …`",
@@ -147,7 +152,7 @@ fn the_program_had_ended() -> termlens::Result<()> {
     );
 
     // Not by a crash, which would leave a report on the machine.
-    let mut t = up(&[])?;
+    let mut t = up("")?;
     t.signal(termlens::Signal::Term)?;
     row(
         &mut table,
@@ -173,12 +178,12 @@ fn a_key_or_a_click_did_not_arrive() -> termlens::Result<()> {
     row(
         &mut table,
         "`input not receivable: the application has not enabled mouse tracking …`",
-        up(&[])?.click(1, 1),
+        up("")?.click(1, 1),
     );
     row(
         &mut table,
         "`input not receivable: mouse at (50, 2) is outside the 40x5 grid …`",
-        up(&["--csi", "?1000h"])?.click(50, 2),
+        up(r"\e[?1000h")?.click(50, 2),
     );
 
     let mut t = builder()
@@ -203,7 +208,7 @@ fn the_program_did_not_start() -> termlens::Result<()> {
     let mut table = Table::under(PAGE, "### The program did not start");
     row(
         &mut table,
-        "`failed to spawn …: Unable to spawn … because it does not exist`",
+        "`failed to spawn …: cannot execute …: No such file or directory …`",
         builder().spawn("./myapp"),
     );
     row(
@@ -248,14 +253,14 @@ fn rarer_messages() -> termlens::Result<()> {
         assert_eq!(table.next()[0], helper);
     }
 
-    let mut t = up(&["--csi", "?2026h"])?;
+    let mut t = up(r"\e[?2026h")?;
     row(
         &mut table,
         "`… — the application is inside an unfinished DEC 2026 synchronized update …`",
         t.snapshot_after_for(|_| true, SOON),
     );
 
-    let mut t = up(&["--csi", "?2026h", "one", "--csi", "?2026l"])?;
+    let mut t = up(r"\e[?2026hone\e[?2026l")?;
     t.wait_frame(|s| s.contains("one"))?;
     row(
         &mut table,
@@ -276,7 +281,8 @@ fn rarer_messages() -> termlens::Result<()> {
         t.send_str(&"x".repeat(200_000)),
     );
 
-    let mut t = sh("stty raw; echo up; sleep 0.3")?;
+    // It ends once the write has begun, which is far more than it reads.
+    let mut t = sh("stty raw; echo up; head -c 1 >/dev/null")?;
     t.wait_until(|s| s.contains("up"))?;
     row(
         &mut table,
@@ -287,12 +293,12 @@ fn rarer_messages() -> termlens::Result<()> {
     row(
         &mut table,
         "`input not receivable: the application enabled button-event mouse tracking …`",
-        up(&["--csi", "?1002h"])?.mouse_move(1, 1),
+        up(r"\e[?1002h")?.mouse_move(1, 1),
     );
     row(
         &mut table,
         "`input not receivable: the application has not enabled focus reporting …`",
-        up(&[])?.focus_in(),
+        up("")?.focus_in(),
     );
 
     let mut t = emit(&["bye"])?;
@@ -313,6 +319,13 @@ fn rarer_messages() -> termlens::Result<()> {
         &mut table,
         "`failed to spawn …: cannot execute …: its #! interpreter \"/bin/zsh\" does not exist`",
         builder().spawn(script.to_str().expect("a UTF-8 path")),
+    );
+    let empty = dir.join("empty");
+    common::write_script(&empty, "");
+    row(
+        &mut table,
+        "`failed to spawn …: cannot execute …: Exec format error …`",
+        builder().spawn(empty.to_str().expect("a UTF-8 path")),
     );
     let plain = dir.join("plain");
     std::fs::write(&plain, "no program")?;
@@ -364,6 +377,8 @@ fn a_failure_of_its_own() -> termlens::Result<()> {
     match way.as_str() {
         "wait" => {
             let mut t = emit(&["the end", "--wait"])?;
+            t.wait_until(|s| s.contains("the end"))
+                .expect("it is drawn");
             t.wait_until_for(|_| false, SOON)?;
         }
         "snapshot" => {

@@ -8,7 +8,10 @@
 # case below runs the gate on a crafted SECURITY.md and source tree:
 #
 #   - an added `unsafe impl`, with the documented count unchanged, fails;
-#     so do `unsafe fn` and `unsafe trait`
+#     so do `unsafe fn`, `unsafe extern "C" fn`, `unsafe trait`, an
+#     `unsafe extern` block and an `unsafe` attribute
+#   - the type of an unsafe function passes, and a call through it is a
+#     block like any other (#1003)
 #   - a line holding two blocks passes when the document counts both, and
 #     fails when it counts the line
 #   - `unsafe {` in a comment, a string, a raw string or after a character
@@ -57,6 +60,18 @@ case_ "an added unsafe fn, count unchanged, fails" fail one \
   "$one_block" 'unsafe fn raw() {}'
 case_ "an added unsafe trait, count unchanged, fails" fail one \
   "$one_block" 'unsafe trait Raw {}'
+case_ "an added unsafe extern \"C\" fn, count unchanged, fails" fail one \
+  "$one_block" 'unsafe extern "C" fn raw(x: u8) -> u8 { x }'
+case_ "an added unsafe extern block, count unchanged, fails" fail one \
+  "$one_block" 'unsafe extern "C" { fn raw(x: u8) -> u8; }'
+case_ "an added unsafe attribute, count unchanged, fails" fail one \
+  "$one_block" '#[unsafe(no_mangle)] pub fn raw() {}'
+case_ "the type of an unsafe function passes" pass one \
+  "$one_block" \
+  'type FromC = unsafe extern "C" fn(*const u8) -> i32;' \
+  'struct Found { close: unsafe extern "C" fn(i32), raw: unsafe fn (u8) }'
+case_ "a call through such a type is a block that counts" fail one \
+  "$one_block" 'fn g(close: unsafe extern "C" fn(i32)) { unsafe { close(0) } }'
 case_ "two blocks on one line pass when both are documented" pass two \
   'fn ids() -> (u32, u32) { (unsafe { libc::getuid() }, unsafe { libc::getgid() }) }'
 case_ "two blocks on one line fail when the line is documented" fail one \

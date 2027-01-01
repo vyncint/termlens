@@ -612,12 +612,6 @@ impl Callbacks for Unhandled {
                 let [first, second] = [first.as_ref(), second].map(|p| p.map_or(0, |&p| p.into()));
                 super::seq::is_window_report(first) || super::seq::is_title_stack(first, second)
             }
-            // Insert mode is the one ANSI mode honoured, so a list is
-            // handled only when it names nothing else: `CSI 4;20 h` sets
-            // LNM too, which nobody models, and checking the first
-            // parameter alone let it through while `CSI 20;4 h` was named
-            // (#625).
-            (None, None, 'h' | 'l') => params.iter().flat_map(|p| p.iter()).all(|&m| m == 4),
             // DECSTR, DECSCUSR, DECRQM and the mode reports.
             (None, Some(b'!'), 'p') | (None, Some(b' '), 'q') => true,
             (_, Some(b'$'), 'p' | 'y') => true,

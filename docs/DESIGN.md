@@ -1,8 +1,16 @@
 # termlens — Design
 
-Condensed architecture notes. This document is the contract for anything
-touching wait semantics, the snapshot format, or the emulator boundary —
-change those only with a matching change here.
+Notes for who works on termlens: how it works inside, and why. This document is
+the contract for the semantics of the waits and for the boundary of the
+emulator, so change those only with a matching change here. The contract for
+saved screens is [SNAPSHOT-FORMAT.md](SNAPSHOT-FORMAT.md).
+
+On this page:
+[1. Four layers](#1-four-layers) · [2. Wait semantics](#2-wait-semantics) ·
+[3. What a `Screen` holds](#3-what-a-screen-holds-and-how-it-is-saved) ·
+[4. Why the emulator sits behind a trait](#4-emulator-abstraction--why) ·
+[5. Environment policy](#5-environment-policy) ·
+[6. Input encoding](#6-input-encoding)
 
 ## 1. Four layers
 
@@ -372,14 +380,22 @@ wezterm/wezterm#7893). The usual causes are a missing `#!` interpreter (a
 `\r` left by CRLF line endings counts), a missing dynamic loader, and an
 argument list over the kernel's limit.
 
-`src/spawn.rs` builds the command portable-pty 0.9.0 would build and runs
-it with `std::process::Command`:
+`src/spawn.rs` builds the command portable-pty 0.9.0 would build, and has
+two ways to start it:
+
+- **`posix_spawn`**, where the C library can do all of it in one call: glibc
+  2.34 or newer. No code of the test process runs in the child then.
+- **`fork` and `execve`** everywhere else (macOS, musl, an older glibc),
+  through `std::process::Command`.
+
+Both give the child the same:
 
 - **Resolution** finds the same file by the same rules. `./x` and `../x`
-  are looked up in the working directory alone. Any other relative name is
-  searched for along the child's `PATH`, each entry taken from the working
-  directory. A candidate must pass `access(X_OK)` and must not be a
-  directory. `argv[0]` is the name as given.
+  are looked up in the working directory alone, and a bare name along the
+  child's `PATH`, each entry taken from the working directory. There a
+  candidate must pass `access(X_OK)` and must not be a directory. `sub/x` is
+  looked up in the working directory first and then along `PATH` (#592).
+  `argv[0]` is the name as given.
 - **The working directory** is the test process's unless the builder names
   one, and a child is never started anywhere else. portable-pty gives way
   to the child's `HOME` when the directory it is handed is not there; here
@@ -391,24 +407,57 @@ it with `std::process::Command`:
   less `COLUMNS` and `LINES` (§5), plus the `SHELL` that portable-pty fills
   in from the login shell when the process has none, then termlens's pins
   and the test's own variables.
-- **The session** gets the same `pre_exec` steps. Six signals go back to
-  their defaults and the mask is emptied. `setsid` gives the child a
-  session of its own, and `TIOCSCTTY` makes the PTY its controlling
-  terminal. portable-pty's umask step is left out, because it acts only on
-  a umask termlens never sets.
-- **Descriptors** above stdio are marked close-on-exec rather than closed.
-  A successful exec closes exactly what portable-pty closed, and a failed
-  one still has std's pipe to report through.
+- **The session** is the child's own, with the PTY as its controlling
+  terminal. Seven signals go back to their defaults and the mask is emptied.
+  portable-pty's umask step is left out, because it acts only on a umask
+  termlens never sets.
+- **Descriptors** above stdio do not reach the program. `posix_spawn` closes
+  them. After a `fork` they are marked close-on-exec: a successful exec
+  closes exactly what portable-pty closed, and a failed one still has std's
+  pipe to report through.
+- **A script without a `#!` line** is run by `/bin/sh`, as in every shell.
+  The kernel does not execute such a file (`ENOEXEC`). Nor does it execute
+  an empty one or a program for another processor, and the C library's
+  `execvp` hands those to the shell too: a binary then ended in a syntax
+  error, and an empty file with exit code 0. So termlens looks at the
+  beginning of the file (#1002). The shell gets it only when it is not empty,
+  has no NUL byte in its first line, as every binary has, and names no other
+  interpreter. After a `fork` the same child tries the file and then the
+  shell. macOS closes the terminal as the first child that had it exits, so a
+  second one would find it dead.
 
-A unit test in `spawn.rs` starts one probe both ways and requires the same
-answers about argv[0], directory, environment, descriptors, umask, process
-group and controlling terminal. A portable-pty release that changes its
-own spawn fails that test instead of drifting apart from this one.
+A unit test in `spawn.rs` starts one probe each way, and once through
+portable-pty, and requires the same answers about argv[0], signals,
+directory, environment, descriptors, umask, process group and controlling
+terminal. A portable-pty release that changes its own spawn fails that test
+instead of drifting apart from this one.
+
+**Why not `fork` everywhere (#1003).** A forked child has a copy of the test
+process with one thread in it. A lock that another thread held at that moment
+is held there for ever. The child used to list its descriptors with memory
+from Rust's allocator. In a test binary whose allocator takes a lock, as a heap
+profiler's does, the child could wait for that lock without end, `spawn` for
+the child, and every other terminal for `spawn`. What runs in the child now
+takes no such memory: the strings are made before the `fork`, `close_range`
+marks the descriptors in one call, and where the kernel has no such call the C
+library's `opendir` lists them.
+
+`fork` is also slow in a large process, because it copies the page tables, and
+every other start and end of a terminal waits for it. Measured in a debug
+build, on Linux with glibc 2.43:
+
+| Memory the test process holds | `spawn` with `fork` | with `posix_spawn` |
+|---|---|---|
+| next to nothing | 2.1 ms | 1.4 ms |
+| 100 MB | 3.9 ms | 1.4 ms |
+| 300 MB | 8.4 ms | 1.4 ms |
+| 1 GB | 29 ms | 1.4 ms |
 
 The error names the culprit where the kernel's errno would point at the
 wrong file. `ENOENT` for a script that is plainly there means a missing
 `#!` interpreter, which is named. For a binary it means a missing loader.
-`EACCES` from an interpreter that cannot be run names the interpreter.
+`EACCES` from an interpreter that cannot be run names the interpreter, and
+for a file without its executable bit says that.
 `EACCES` for a path that is not a regular file says what the path is, a
 directory (#839) or a named pipe, and such a path is never opened to look
 for a `#!` line: opening a named pipe waits for a writer, and the spawn
@@ -416,24 +465,51 @@ holds the lifecycle lock (#951). A failure before the exec, such as a NUL
 in an argument or a directory that cannot be entered, reads as std reports
 it, with the directory named in the second case.
 
-Reporting the exec has a price. std's `spawn` now returns only once the
-exec has happened, so a spawn holds the lifecycle lock about a quarter of a
-millisecond longer on Linux. On a machine whose security software inspects
-every exec, it is held for the length of that inspection.
+Reporting the exec has a price. Either way returns only once the exec has
+happened, and holds the lifecycle lock until then. On a machine whose
+security software inspects every exec, it is held for the length of that
+inspection.
+
+**When `posix_spawn` is not used.** Three things are looked at:
+
+- Two of the calls it takes are newer than the glibc that Rust itself asks
+  for: `posix_spawn_file_actions_addchdir_np` (2.29) and
+  `posix_spawn_file_actions_addclosefrom_np` (2.34). They are looked up at
+  run time. A binary that named them would not even start on an older system.
+- Under qemu's user mode, which `cross test` uses, and under valgrind, a
+  program that could not be executed is reported as started. So one that
+  cannot be (`/dev/null/x`) is tried, once in a test process. Unless that
+  gives the one right error, `fork` is used for all.
+- A program named by a descriptor (`/proc/self/fd/9`) is not found, because
+  the descriptors are closed before the exec. It is started with `fork`. Any
+  other error of `posix_spawn` is the answer, since nothing was started.
+
+One difference is known. With glibc 2.34 to 2.37, and where a sandbox refuses
+`clone3`, a program started with `posix_spawn`, by anybody, finds the C
+library's two internal signals (32 and 33) ignored. No effect is known.
+
+**Why not on macOS.** Its `posix_spawn` has a flag for a session of the
+child's own too. But its kernel makes that session after it has opened the
+child's files, and only a session's leader gets a controlling terminal by
+opening one. The child would have no controlling terminal: no Ctrl-C, and no
+hang-up when the terminal closes. (From the source of its kernel,
+`exec_handle_file_actions` and `setsid_internal` in `kern_exec.c`.) A trial
+with `sh` seems to show the opposite, because `sh` is bash there, and bash opens
+its terminal once more by itself when it starts.
 
 The slave is opened by name (`tty_name`, `O_NOCTTY`), because portable-pty
 does not expose its own handle. Three cases still go to portable-pty
 unchanged:
 
 - a process whose children the kernel reaps, because SIGCHLD is ignored
-  or carries `SA_NOCLDWAIT`. std panics when it cannot reap a failed exec,
-  and every wait fails there anyway;
-- a program that does not resolve. portable-pty's diagnosis is what
-  termlens has always reported, word for word. A name with a directory part
-  (`target/debug/app`) is the exception: it is a file in the working
-  directory however that file stands, so its exec reports the OS's reason,
-  `EACCES` or `ENOENT`, rather than a PATH search that was never the place
-  to look (#631);
+  or carries `SA_NOCLDWAIT`, where only the `fork` is left. std panics when
+  it cannot reap a failed exec, and every wait fails there anyway;
+- a bare name that is not on `PATH`. portable-pty's diagnosis is what
+  termlens has always reported, word for word. Any other name is a file,
+  however that file stands, so its exec reports the OS's reason. Until then
+  `target/debug/app` was said to be missing from `PATH`, which was never the
+  place to look (#631), and a file behind a locked directory not to exist
+  (#1002);
 - a slave that cannot be named or opened.
 
 These are the old behaviour, not new risk. On Windows ConPTY reports a
@@ -728,8 +804,20 @@ is.
   drawn nothing since it was started". Of the 38 places in 21 public projects
   that settle (2026-12-22), none depended on ending before the first drawing,
   and two asserted on a screen from before an input.
-- `wait_exit()` — polls `try_wait` on a capped backoff ladder (1→20ms),
-  then waits until the screen shows all that the child wrote. EOF says so,
+- `wait_exit()` — asks `try_wait` after 1, 2, 4 and so on up to 20 ms.
+  The reader thread knows sooner: a program that ends closes its terminal. So
+  it wakes the wait as it meets the end of the output, and the questions then
+  come after 20 µs, 40 µs and so on (`ExitPoll`). The wait returns 0.1 to
+  0.3 ms after the program's end, where it took from 0.7 to 20 ms (#1008).
+  Two kinds of systems keep the old steps. On Windows the output does not end
+  with the program. And where a start is a `fork` (macOS, musl, glibc before
+  2.34), terminals that end sooner make more starts meet, which slows each of
+  them down. There 300 terminals on 12 threads, every third with 5,000 rows of
+  history, took 2.1 s before, and 1.6 s with the faster drop described below.
+  On a busy machine it was 3.8 s before and 4.3 s after. The wake-up gained
+  nothing in either case. With `posix_spawn` they take 0.7 s, and 1.3 s on the
+  busy machine.
+  Then it waits until the screen shows all that the child wrote. EOF says so,
   right after the exit where nothing else has the PTY open. A descendant
   that does holds it back, and gets 500ms (`DRAIN_GRACE`) for output of its
   own. After that the wait lasts, up to its deadline, until the reader has
@@ -761,15 +849,30 @@ the group's id, and a member that ignores SIGHUP, a `nohup`ed helper or a
 background job that traps it, ignores the kernel's hang-up as the session
 leader exits too and would run on, on a PTY nobody holds. The group is
 hung up; whatever is left of it once `HANGUP_GRACE` is over gets SIGKILL;
-then the child is reaped. A group id is safe to signal only while the
-child is unreaped, since its zombie holds the id, so `Drop` reaps nothing
-before the last signal (it polls the exit with `waitid(WNOWAIT)`), and
-signals nothing once the child is reaped: after `wait_exit`, or where the
-kernel reaped it before the drop. One the kernel reaps during it, where
-SIGCHLD is ignored and the hang-up ends the child, is the exception: the
-group is killed all the same, since POSIX reuses no process group id while
-a member of the group exists, and a member that ignored the hang-up is
-what the kill is for (#774). `signal` still reaches the child alone.
+then the child is reaped. `signal` still reaches the child alone.
+
+A group id is safe to signal only while nobody else can have it. Linux gives
+a number away once nothing uses it as a process, group or session id. The
+child holds its number until it is reaped, as a zombie too, so on Linux
+`Drop` reaps nothing before the last signal (it polls the exit with
+`waitid(WNOWAIT)`). It signals nothing if the child was reaped before: by
+`wait_exit`, or by the kernel where SIGCHLD is ignored. Where SIGCHLD is
+ignored and the hang-up itself ends the child, the kernel reaps it in the
+middle of the drop. What was there before the hang-up, and ignored it, is
+killed all the same (#774), because such a process holds the number. It is
+known by its pid and its start time, and nothing less proves that the number
+is still the terminal's (`Session::is_the_childs`). That no process has the
+number does not: in a sandbox with 700 process numbers, all in use, it went
+to a program that made a session of its own, started two helpers and ended,
+and 5 of 720 drops killed such helpers (#1008). So a helper that the program
+starts only as it is hung up is left alone in this one case.
+
+The number can also go to a later child of the test process itself, such as
+the program of another terminal. `waitid` answers for that one then. So the
+child too is known by its start time, which is read right after the start
+(`ChildId`). In the same sandbox, dropping a terminal whose program had ended
+killed the other terminal's program, 7 of 7 times, and `signal` reached it as
+well. Only Linux has this check.
 
 An error that says how the program ended looks at its status the same way,
 and leaves it where it is (#996). The first try took it with `try_wait`, and
@@ -787,27 +890,67 @@ The grace is for a program's SIGHUP handler, which may save its state, so
 it lasts until nothing in the group is left running, not until the child
 has exited (#920). Where a shell started the program (`sh -c 'app; true'`,
 a wrapper script), the shell is the child and dies of the hang-up at once,
-and the kill used to follow within milliseconds. On Linux the drop polls
-the state in `/proc/<pid>/stat` of the processes it found in the session
-before the hang-up, zombies left out, and once those are gone it scans
-again for what they started meanwhile. When it found the child alone there
-is nothing to wait for, and the second scan is spared. Elsewhere there is
-no such list, so the child is reaped as soon as it has exited and the
-group asked for with signal 0 until it is empty; from then on it is the
-other members that hold its id. A member that ignores the hang-up makes
-the drop take the whole grace.
+and the kill used to follow within milliseconds. On Linux the drop waits for
+the processes it found in the session before the hang-up, zombies left out.
+Once those are gone, it always looks at the session again. A handler can
+leave the saving to a helper and exit, and where the program had been alone
+in its session, the drop used to spare itself that look and killed the helper
+within a millisecond (#1009). Elsewhere there is no such list, so the child
+is reaped as soon as it has exited and the group asked for with signal 0
+until it is empty; from then on it is the other members that hold its id. A
+member that ignores the hang-up makes the drop take the whole grace.
+
+`SIGCONT` follows each SIGHUP, as the kernel has it when a terminal closes. A
+stopped program handles a signal only once it goes on. So its handler never
+ran, and it was killed when the grace was over (#1000). Between the two the
+drop asks whether the group still has its number, because the hang-up can have
+ended it.
+
+A program that the test process may not signal, such as one that `sudo`
+started, has to be hung up by its terminal (#1000). `kill` answers "not
+permitted" for it. The child is asked about alone as well, with signal 0,
+because a group takes a signal if anyone in it may get it. Nobody needs a
+permission to close the terminal, so the drop then closes it before it waits,
+and not after. Each such drop used to wait two seconds in vain and to leave a
+zombie. Three things have to come before that wait:
+
+- The lifecycle lock is given back. The reader thread takes it to close its
+  copy of the master, and the kernel hangs up only when the last copy closes.
+- The writer's queue is ended. The writer thread has a copy too, for as long
+  as anybody could send it something.
+- The other groups of the session are hung up, and killed after the grace like
+  any others.
+
+The reader looks for a drop every 50 ms, so this drop can take that much
+longer than others. A program that ignores the hang-up as well cannot be
+stopped by anybody here: the drop gives up after two seconds (LIMITATIONS).
 
 On Linux the other process groups of the child's session are hung up and
 killed with it (#835). A shell with job control, every interactive one
 and `sh` after `set -m`, starts each job in a group of its own, and the
 kernel's hang-up as the session leader exits reaches the foreground group
 only, so a job that ignores SIGHUP was never a member the group kill
-reached. The session's groups are read from `/proc/<pid>/stat` before the
-hang-up and again before the kill, the session's id being the child's
-pid, which no other process takes while the child is unreaped or a member
-lives. The scan reads every process's `stat`, about 2 ms with 500
-processes, so the second is skipped when the first found no other group:
-a first job started during the hang-up grace then outlives the drop.
+reached. The drop asks the kernel for the session of every process that
+`/proc` lists, with `getsid`, before the hang-up and again after it. That is
+one call for most processes, where their `/proc/<pid>/stat` takes three, and a
+text to write and to read: a drop with both looks takes 0.9 ms in a debug
+build on a machine with 540 processes, where one with a look at the files took
+4.3 (#1008). And the kernel answers for the numbers that `kill` takes. The files
+need not: in a sandbox with process ids of its own that shows the `/proc` of
+the system outside, they led the hang-up to a program that had nothing to do
+with the terminal (#1009). Three details:
+
+- `getsid` is asked again after `getpgid`. A helper that leaves the session
+  between the two, with `setsid`, has a group of its own that is not the
+  drop's to signal.
+- A sandbox can refuse `getsid`. If it does so for the child itself, the files
+  are read after all, provided that they are about the processes this one
+  sees.
+- A look can miss a helper that forks all the time: it is gone when it is
+  asked about, and its successor was not listed yet. So the child's group is
+  killed even if nobody was found in it. One that takes a new group each time
+  can still get away (LIMITATIONS).
+
 macOS would list the session through `sysctl` with `KERN_PROC_SESSION`;
 that is not done, and elsewhere such a job is neither waited for nor
 killed, and outlives the drop (LIMITATIONS).
@@ -1147,499 +1290,150 @@ erased row to pull back (#954). The alternate screen accumulates no
 history at all (vt100 gives the alternate grid none), which is what makes
 retention safe to default on for full-screen TUIs.
 
-## 3. Snapshot text format (spec)
+## 3. What a `Screen` holds, and how it is saved
 
-`Display for Screen` produces:
+**In short:** A `Screen` is one observation: the cells, the cursor, and what the
+program did besides drawing, such as a title, a copied text or a bell. Saved as
+text it is the picture alone, and saved as JSON it is everything.
+[The format of a saved screen](SNAPSHOT-FORMAT.md) has the rules for both, and
+this section has the reasons.
 
-```
-size: 80x24  cursor: 2,3
-╭──────────────────────────────╮
-│ repoatlas                    │
-│ > main.go                    │
-╰──────────────────────────────╯
-```
+### The picture, and the rest
 
-Rules:
+The text format holds the picture and nothing else. So a fact that termlens
+learns to see changes no file that exists, and `diff` compares what a person
+would compare. `==` compares the whole observation. Two screens that look alike
+before and after a bell are not equal, because they are different moments.
 
-1. Header line first: `size: <cols>x<rows>  cursor: <row>,<col>` — two
-   spaces between the fields; cursor coordinates are `row,col` zero-based.
-   A hidden cursor renders as `cursor: hidden` (TUIs hide the cursor
-   deliberately; snapshots should say so).
-2. Then the grid **verbatim**, one terminal row per line, top to bottom.
-3. **Trailing whitespace is stripped per line** (snapshot files stay
-   readable and diff-able), but blanks are *preserved inside* the `Screen`
-   grid, so `cell()`, `row_text()`, and `find()` coordinates are unaffected.
-   Whitespace is Unicode's (`str::trim_end`), so a no-break space or an
-   ideographic space the application drew at the end of a row is stripped
-   with the padding; "Reading it back" says what that costs.
-4. Wide characters occupy their real columns: the character appears once;
-   its continuation cell contributes nothing to the text but does count
-   for column arithmetic (`find` returns true terminal columns). The
-   columns are the emulator's, character by character — a ZWJ family is
-   two wide cells, not one cluster — and an emoji-presentation selector
-   (U+FE0F) makes the emoji it follows two columns, as vt100 0.18 lays it
-   out. Releases before 0.11.7 gave such an emoji one column and the text
-   does not say which wrote it, so the reader widens it unless the row
-   then would not fit, and reads that row the earlier way. A row an
-   earlier release wrote with room after the emoji therefore reads at the
-   later layout (#723): every cell after the emoji is one column right of
-   where its writer drew it, while the row's `styles:` spans and the
-   header's cursor keep their column numbers, so each lands one character
-   left of what it marked. `⚠️` and a red `ERR ok` written by 0.11.6 read
-   with the span `1-3` on the emoji's second half and `ER`, and the cursor
-   it left after `ok` on the `k`. No rule can tell the layouts apart — a
-   span or a cursor that only makes sense narrow hints at one, and is no
-   proof — so the JSON is the format to keep where an old file's columns
-   matter. `tests/compat/0.11.6/vs16-styled-after` pins the reading.
-5. Styles are text-invisible by default; `Screen::with_styles()` opts in.
-   Its rendering is the plain `Display` output followed by a blank line
-   and a `styles:` block:
+What is not in the picture is of three kinds:
 
-   ```
-   styles:
-   1: 0-8 fg=4 bold; 12 reverse
-   3: 0-79 bg=#1e1e2e
-   ```
+| Kind | Examples | Why a test wants it |
+| --- | --- | --- |
+| what the terminal holds for the program | the title, the alternate screen, the modes, the shape of the cursor | a program that does not put it back leaves the user's terminal wrong |
+| what the program has sent | the clipboard, links, images | it changes no cell, so a test of the screen passes with it and without it |
+| counters | repaints, bells, visual bells | they only grow, so a test takes the difference around one step |
 
-   One line per row containing any non-default cell, ascending; each line
-   is `<row>: <spans>` with spans joined by `; `. A span is an inclusive,
-   0-based column range (`start-end`, or just `start` for one column)
-   followed by style tokens in fixed order: `fg=`, `bg=` (indexed colors
-   as decimal, RGB as `#rrggbb` — the token `Color`'s `Display` writes and
-   `Screen::parse` reads), then `bold`, `dim`, `italic`,
-   `underline`, `blink`, `reverse`, `conceal`, `strikethrough` — SGR order,
-   which is the order the original five were already in, so an existing
-   span's tokens are unchanged unless the cell carries one of the three
-   attributes added in 0.4. Default-styled spans are omitted entirely —
-   absence means default — so a highlight moving rows diffs as exactly
-   two lines. A fully default-styled screen renders `styles:` followed by
-   `(none)`, so the snapshot itself records that styles were asserted.
-   Wide-character continuation cells participate in spans like any other
-   cell.
+All of it is one struct, `TermState`, behind one `Arc`. A `Screen` is in every
+`Error`, and a larger one makes `Result<T>` too large for clippy's
+`result_large_err`. A clone then counts once and copies nothing.
 
-   `Screen` itself compares as **the same observation** (`PartialEq`/`Eq`):
-   cells, cursor, size, and every piece of out-of-band state including the
-   cumulative counters. Two visually identical snapshots either side of a
-   bell are unequal, because they are different moments. The text format is
-   deliberately blind to all of that — so comparing `to_string()` output is
-   style-blind, and `with_styles()` is the rendering to compare for "looks
-   the same".
+**The cursor.** `DECSCUSR` sets the shape and the blinking with one number.
+termlens reports them apart, because a test usually means one of them. "Never
+asked" is a value of its own. The default of a terminal is mostly a block, but a
+program that no longer asks for one is another program.
 
-6. **Out-of-band terminal state is not part of the text format.** The
-   window title (tracked by termlens itself from `OSC 0`/`OSC 2` — the
-   vt100 backend does not expose it), the alternate-screen flag, and the
-   input modes (bracketed paste, application cursor, mouse tracking) are
-   captured with every snapshot and read through plain accessors —
-   `Screen::title`, `Screen::alternate_screen`, `Screen::bracketed_paste`,
-   `Screen::application_cursor`, `Screen::mouse_mode`, `Screen::mouse_modes`,
-   `Screen::focus_events`, `Screen::clipboard`, `Screen::cursor_shape`,
-   `Screen::cursor_blink`, `Screen::links`. Keeping them out of
-   the rendering means existing snapshot files stay valid, and state
-   assertions read as ordinary predicates:
-   `wait_until(|s| s.alternate_screen())`.
+**Resets.** `RIS` (`ESC c`) sets the shape of the cursor back and ends an open
+link, because a terminal that was just switched on has neither. It keeps the
+title, as xterm does, and it keeps the records: clipboard, bells and links.
+`DECSTR`, the soft reset, does what xterm's does, which
+[LIMITATIONS.md](LIMITATIONS.md) lists. Why: #687.
 
-   Two of those are the terminal holding a fact **on the application's
-   behalf**, in the same sense the alternate-screen flag is. `DECSCUSR`
-   (`CSI Ps SP q`) sets the cursor's shape — a bar for insert, a block for
-   normal — and the parameter carries the blink rate along with it, so the
-   two are reported apart: they are one parameter and two facts, and a test
-   usually wants only one. "Never asked" is a third state and is reported as
-   itself: a terminal's default usually *is* a block, but a program that
-   stopped emitting the escape is not a program that asked for one. This is
-   also what makes the *restore* assertable, which is the half that ships
-   broken — a program that switches the cursor and never switches back
-   leaves the user's terminal wrong after exit, exactly as one that never
-   leaves the alternate screen does.
+**Links.** Two limits keep the list honest. It drops its oldest entries, so a
+program that draws its links again with each picture still shows the current
+ones. And a label that is too long is `None` and not its first part, which would
+be a wrong answer. A link that was never closed is reported as open: in a real
+terminal, all text after it belongs to it.
 
-   A hard reset (`RIS`, `ESC c`) returns the cursor shape to the terminal's
-   default and closes any open hyperlink span, because a real terminal's
-   power-on state holds neither. It deliberately does **not** clear the
-   title, the clipboard, the bell count or the link log: the first is a
-   window property `RIS` does not restore in xterm, and the rest are records
-   of what the application emitted rather than state the terminal still
-   holds. `DECSTR` (soft reset) follows xterm's, which resets less than
-   `RIS` in both directions: it resets cursor keys, the cursor's
-   visibility and shape, the attributes, the character sets, insert mode,
-   the margins and origin mode, and homes the saved cursor, and it keeps
-   bracketed paste, the mouse modes, focus reporting, the tab stops and the
-   alternate screen (#687). vt100 implements none of it, so the emulator
-   replays the resets as sequences vt100 does implement, then moves the
-   cursor back where the reset found it, since vt100 homes it on a margin
-   or origin reset and xterm's soft reset moves no cursor.
-   `docs/LIMITATIONS.md` keeps the exact list.
+### Images
 
-   `OSC 8` hyperlinks are **captured**, on the same grounds as `OSC 52`
-   below: a link changes no cell, its label renders as ordinary text, and
-   the URL therefore exists nowhere a content predicate can reach. A test
-   asserting that a TUI linked an issue or a file passes identically against
-   one that emitted no link, or linked the wrong target. `Screen::links`
-   reports each span with its URI, its `id=` (so spans that are one logical
-   link can be grouped) and the text it wrapped. Two bounds keep it honest
-   rather than merely bounded: the span log evicts oldest-first, so an
-   application that redraws its links every frame still reports the current
-   frame's; and a label that runs past the capture bound is reported as
-   *unknown* rather than as a prefix, since a prefix of the wrong length is
-   a wrong answer. A span the application never closed is reported open —
-   in a real terminal every character written afterwards joins it.
+**Images are counted, not sequences.** kitty allows 4096 bytes in one sequence,
+so an image of any size comes in several, and `a=d` deletes one. `GraphicsBuilder`
+joins the pieces and says what each sequence does. Deletions are counted apart:
+a program that removes what it drew and one that draws twice as much are
+opposites. A deletion, a sixel or a `RIS` in the middle of an upload ends it. It
+is no image then, and its bytes still count. Why: #587.
 
-   The same slot holds four **cumulative counters**, for behaviour that by
-   definition leaves the grid unchanged: `Screen::repaints` (completed DEC
-   2026 updates — repaints, not changes, so one input becoming four
-   repaints is catchable), `Screen::bells` (a `BEL` in ground state; the one
-   closing an `OSC` string is punctuation and the one inside a DCS-class
-   string is payload), `Screen::visual_bells` (`ESC g`, a flash rather than a
-   beep, counted apart so the two are assertable separately), and
-   `Screen::graphics` (kitty and sixel payloads
-   transmitted, by protocol and total bytes). Monotonic on purpose: a test
-   takes a delta around an action rather than resetting a gauge. Counting a
-   graphics payload is not rendering it and claims nothing — DA1 goes on
-   declining both protocols, which is why an application that transmits one
-   anyway is worth catching.
+**Where an image lands** is noted at the end of its sequence, before anything
+moves the cursor. That is why `process` feeds the parser in pieces. The tracker
+is one byte ahead of the grid, and a place read too early would be the one from
+before the whole read.
 
-   Those counters count **images**, which is not the same as counting
-   escapes, and the difference is not a detail. The kitty protocol caps a
-   payload at 4096 bytes and continues with `m=1`, so every image of
-   consequence arrives in several escapes and the continuations carry `m=`
-   and none of the image's facts; and `a=d` deletes an image rather than
-   sending one. Counted per escape, a 4.9 KB chart read as two pictures and
-   a teardown read as a third — so "how many images did this frame send?",
-   the question that distinguishes a diffing painter from one that re-sends
-   the year, could not be asked. `GraphicsBuilder` joins the chunks and
-   classifies the action; `deletes` is counted separately, because an
-   application that takes down what it drew and one that draws twice as
-   much are opposite behaviours. Only a kitty escape continues an upload. A
-   delete arriving mid-upload aborts it, as the protocol requires, and so do
-   a sixel and `RIS`: the upload is then no image, though its bytes still
-   count, and the escape that interrupted it stands on its own. `DECSTR`
-   leaves an upload alone, as kitty's does (#587).
+**The cursor moves behind an image** in a terminal that speaks the protocol. The
+emulator follows the one that the test declared with `graphics()`, and moves
+nothing without it:
 
-   The payloads themselves land on the same slot, as `GraphicsSeen::payloads`.
-   This is the position `OSC 52` already takes and for the same reason: a
-   transmission is not a question, the only other evidence is the
-   application's own output, and the payload is usually the behaviour under
-   test. What each one states — format, compression, id, declared pixel size,
-   declared cell extent — is parsed from the control block; *where* it landed
-   is the one fact that lives in the grid instead, so the emulator stamps the
-   cursor position at the terminator. That is why `process` now feeds the
-   parser in pieces: the tracker runs a byte ahead of the grid, and a
-   placement read before the grid caught up would be the position from before
-   the whole read. The position at the terminator is the image's top-left
-   corner, stamped before anything moves the cursor. A terminal that speaks
-   the protocol then does move it, and the emulator follows the one the test
-   declared (`graphics()`, with `cell_size()`; #588): kitty puts it on the
-   placement's last row, one column past its right edge, wrapping to the
-   next row past the screen's and scrolling past the bottom margin, unless
-   `C=1`, a nonzero `U=` or a nonzero `P=` says otherwise; xterm, with sixel scrolling on as it
-   is by default, puts it on the image's last text row and leaves the
-   column. A terminal declared without the protocol ignores the escape and
-   moves nothing, which is the default. The cursor is moved with sequences
-   fed to the grid, so a scroll it causes reaches history like any other:
-   line feeds and a cursor-forward for kitty, `SU` and `VPA` for sixel,
-   where line feeds down to the image's last row would scroll too little.
-   xterm scrolls at each `-` in the data for the row after the image so far,
-   and at the end for the image's last (#929), so the meter that measures
-   the stream counts them. Past a scroll region's bottom margin, where line
-   feeds stop on the margin, kitty leaves the cursor below it, on the
-   image's last row (#697): a `VPA` fed after the line feeds puts it there,
-   vt100 taking that row as absolute whatever the margins say.
+- kitty puts the cursor on the last row of the image, one column past its right
+  edge. `C=1`, `U=` and `P=` can say otherwise.
+- xterm puts it on the last row of the sixel and leaves the column.
 
-   Decoding sits behind the `decode` feature and runs on demand, never as the
-   bytes arrive: a suite that only asks whether an image went out should pay
-   neither the inflate nor the dependency (zlib, for kitty's `o=z`). It is
-   still not rendering — a `Bitmap` is handed to the test and never
-   composited onto the grid, so nothing termlens reports about the screen
-   changes because an image was decoded. Retention is bounded like scrollback
-   (4 MiB and 512 payloads by default, `TerminalBuilder::capture_graphics`),
-   and a recording keeps no more image data than that across its frames,
-   each of which holds the log as it stood: it drops its oldest frames,
-   reported, to stay within it (#855). A payload past the bound reports `None` data and refuses to decode
-   with `DecodeError::NotCaptured` rather than handing back a prefix that
-   would decode into a plausible-looking wrong picture. `f=100` (PNG) is
-   refused for the same reason a guessed query reply is: termlens carries no
-   image codec, and inventing one answer is worse than naming the gap.
+Both can scroll. The cursor is moved with sequences that are fed to the grid, so
+what they scroll away reaches the history like anything else. Why: #588, #697
+for the margins, #929 for the scrolling of xterm.
 
-   Per-frame **cost** is the one observation that does not fit a snapshot: a
-   `Screen` is an instant, and a performance line is a series. So
-   `Terminal::frame_timings` keeps one `FrameTiming` per repaint — the span
-   between the application's own DEC 2026 markers, and the printable
-   characters written inside them — bounded at 512 and independently of the
-   eight frames `wait_frame` retains, because a timing is three words where a
-   frame is a whole grid. Both ends are stamped at the byte carrying the
-   marker rather than when the read arrived, so a burst delivered in one read
-   is still timed per frame. The span is measured through a PTY and therefore
-   includes the application's write pacing: it is a trend to watch, not a
-   render benchmark, and the rustdoc says so where someone would otherwise
-   assume otherwise.
+**Decoding** is behind the feature `decode`, and it happens when a test asks. A
+suite that only asks whether an image went out pays for nothing. The `Bitmap`
+goes to the test and is never drawn on the grid. termlens has no image codec, so
+`f=100`, a PNG, is refused by name.
 
-   All of it lives behind one `Arc` on `Screen`. `Screen` is embedded in
-   every `Error`, so its size is load-bearing: the counters alone pushed
-   `Result<T>` past clippy's `result_large_err` threshold, and the `Arc`
-   took `Screen` from 80 bytes to 40 while making a clone one refcount bump
-   instead of a field-by-field copy.
+**What is kept is limited**, to 4 MiB and 512 images by default
+(`capture_graphics`). A recording keeps no more than that over all of its
+frames, and drops its oldest ones for it (#855). An image past the limit has no
+data. Decoding it is an error, because the first part of an image would decode
+into a picture that looks right and is not.
 
-The `insta` feature (default) re-exports `insta` and ships
-`assert_screen_snapshot!` so the snapshotting insta version can't drift
-from the one the macro targets.
+### What a frame cost
+
+That is a series and not a moment, so it is not in a `Screen`.
+`Terminal::frame_timings` has one entry for each repaint, 512 at most: the time
+between the two marks of the program (DEC 2026), and the characters between
+them. Each mark is stamped at its own byte, so frames that arrive in one read
+still have a time each. The time includes how fast the program writes into the
+PTY. It is good for a trend, and not as a benchmark.
 
 ### Reading it back
 
-`Screen::parse` (0.10.0) is the reader for everything above: it accepts
-what `Display` and `with_styles` write — the header, the grid, and
-optionally the blank line, `styles:` and its spans — and shapes they never
-write, each read as its canonical form (its rustdoc lists them):
+**The text reader is lenient, and the JSON reader is strict.** People edit
+snapshots, and the promise covers every file that a release has written, so a
+form that was read once has to be read for good (#849). The JSON is written by
+programs. `termlens render` and `termlens diff` print what they read, and a cell
+with an escape sequence in it controlled the terminal of whoever ran them
+(#582).
 
-- **whitespace** — `\r\n` line ends; any whitespace, or none, between the
-  header's size and `cursor:`, after `cursor:` and at the end of the
-  header; any number of blank or whitespace-only lines before `styles:`,
-  or none, and between span lines; whitespace at the end of `styles:` and
-  of a span line, at the start of a span line, before its `:`, between a
-  span's tokens, and around the `; ` between spans;
-- **numbers** — the size, the cursor, a span's row and columns and a
-  colour index are read as Rust reads an unsigned integer, so a `+` sign
-  and leading zeros are accepted, and a hex colour may be upper case;
-- **spans** — a row's spans split over several lines, rows in any order,
-  `(none)` among them, a range written `0-0`, a token repeated or out of
-  order, and a span with no token.
+**The header ends the grid, and not the word `styles:`.** A program can have that
+word on its screen (#296). The price is a file whose empty rows were removed by
+hand: its list is read as a part of the screen. Of the two mistakes that is the
+better one. A wrong row shows in a diff, and a lost one does not.
 
-Spans apply in the order they are read, each setting the whole style of
-the cells it covers, so where two overlap the later one's style replaces
-the earlier one's rather than adding to it (`0: 0-1 bold; 1 italic` reads
-column 1 as italic, not bold and italic), and a span with no token resets
-its cells. What stays fixed is the frame: the header starts `size: `, a
-span line's row is followed by `: ` and its spans are separated by `; `,
-and an unknown token, a malformed number or colour, a span past the grid,
-or text after the grid that is not a `styles:` block is an `Error::Parse`
-naming its line. The tolerances stay because STABILITY promises that a
-file any release from 0.10.1 wrote parses in every later one, and a
-hand-edited snapshot may hold any of them; refusing one now could stop
-such a file reading. The `termlens` CLI is built on it: `diff` and
-`render` take saved screens, so a snapshot outlives the test run that
-produced it.
+**Old layouts.** Nothing in the text says which version wrote it. So the reader
+takes the layout of today, unless the row does not fit into the width of the
+header:
 
-The round trip is exact **for what the format carries**. A parsed screen
-renders to the same text, with the same `styles:` block, and `diff`s empty
-against the original. It is not `==` to the original, and rule 5's last
-paragraph is why: equality is "the same observation" and the text format is
-deliberately blind to most of it. What does not survive is exactly what the
-rules above never wrote down — an erased cell and a written blank are one
-character either way; whitespace of any other kind at the end of a row, a
-no-break space (U+00A0) or an ideographic space (U+3000) the application
-drew there, is stripped by rule 3 and comes back as blank cells, U+3000 as
-the two it covered (#724); the out-of-band state, the title, the mode
-flags, the counters and the history, comes back default; and a hidden
-cursor's position is not recorded, so `cursor: hidden` parses back to a
-hidden cursor at `0,0`. `diff` reports none of those as a difference, which
-is the same claim from the other side: the text format is the *picture*,
-and two screens that render alike are the same picture. For `diff` a cell
-that holds only whitespace is a blank wherever it sits, as it is on a
-terminal, so a no-break space inside a row does not differ from a space
-there either, though the text keeps it; `Cell::contents` tells the two
-apart, and so does the JSON. One header releases before 0.11.2 wrote
-does not render back as written: a visible cursor at `col == cols`, the
-pending-wrap column (#401), reads onto the last cell, as the JSON reader
-reads it, so the header comes back one column left (#643). And two rows
-releases before 0.11.7 wrote render back as written but are not the
-picture their writer saw: a VS16 emoji with room after it reads two
-columns wide, as rule 4 says, so it differs from its own JSON twin (#723);
-and a wide character a resize stranded can read whole, or another one can
-read stranded in its place, since the text does not say which lost its
-second column — "The JSON shape" below says which readings it takes
-(#782).
+- An emoji with the mark U+FE0F is two columns wide, or one if the row needs it
+  (#723).
+- A wide character without its second column is read where a row is too long
+  otherwise. The leftmost ones count first, but one in the first column last,
+  because no resize leaves one there (#643, #683, #782).
 
-The header's row count is what decides where the grid ends — not a search
-for the `styles:` marker — so a grid may hold the words `styles:` or
-`(none)` as ordinary content. The one ambiguous input is a snapshot whose
-trailing blank rows were trimmed by hand *and* which carries a styles block:
-its block falls inside the declared row count and is read as content.
-Content wins on purpose, because a wrong row of text shows up in a diff and
-a silently dropped one does not.
+`tests/compat/0.11.6` has a file of each kind.
 
-The JSON shape below is the format for the other job — carrying a `Screen`
-whole, out-of-band state included, so that reading it back gives one that
-compares `==`.
+**Memory follows the header, and not the length of the file.** Both readers take
+the rows as they come and refuse the first one too many (#713, #779). The history
+has no limit in its number of rows, because `scrollback(n)` has none. So each row
+has one, equal empty rows share their memory, and the reader asks the allocator
+before it takes (#778).
 
-### What a reader skips, and what it does not
+**A key that the reader does not know** is refused in a cell and in a style, and
+skipped elsewhere, because the cells are the picture (#991). Before 0.12 it was
+skipped there too, and two screens that differed in nothing else were the same.
+`GraphicsPayload` shows how to add one: its key for the background is written
+only where it is not 0. A format without names, such as postcard, always has it
+(#766).
 
-The format proper begins at the `size:` header and ends with the grid or
-the `styles:` block. `Screen::parse` accepts that, with the tolerances
-listed under "Reading it back"; anything else is an `Error::Parse`
-naming its line. termlens itself writes two things
-*around* a screen, and its own reader, the `termlens` CLI, skips both:
-
-- **Above:** the insta header, `---` / `source: …` / `---`, which a `.snap`
-  file carries over the content that was snapshotted.
-- **Below:** the trailer `termlens inspect` wrote to stdout before 0.11 —
-  `--- exited: … ---`, `--- still running … ---` (both forms),
-  `--- waiting for the program failed: … ---`. Since 0.11 the trailer goes
-  to **stderr** and stdout carries the screen alone, so `termlens inspect
-  prog > file` saves a screen `diff` and `render` read back (#340); the
-  CLI still drops exactly those three shapes when they are the last line of
-  a file and lie past the rows its header declares, where a 0.10 `inspect`
-  printed them after every row, so a file it saved reads too. Nothing else
-  trailing is skipped: a grid row that merely begins with `---` is content,
-  and so is a last row that reads exactly like a trailer, as on the screen
-  of a program that runs `inspect` in its own terminal, saved without its
-  `styles:` block.
-
-The split is deliberate. The library reads the *format*; the tool knows
-its own *wrappers*. A consumer parsing a file with `Screen::parse` sees
-the strict format and nothing else, and the list of decorations is the
-CLI's to extend.
-
-### The JSON shape (`serde` feature)
-
-With the `serde` feature a `Screen` serialises to JSON, and the CLI reads
-that JSON back as a saved screen — so it is a persisted artifact, and it
-is specified here next to the text format (#329). Format **1**:
-
-```json
-{
-  "format": 1,
-  "cols": 30, "rows": 4,
-  "cursor": { "row": 2, "col": 4, "visible": true },
-  "cells": [ [ { "contents": "m", "style": { … }, "wide": false, "wide_continuation": false }, … ], … ],
-  "state": { "title": "", "alternate_screen": false, … }
-}
-```
-
-- `format` — the shape number, first. A file without it was written by
-  0.10 and *is* format 1; a reader that meets a number it does not know
-  refuses the file and names both numbers rather than reading as far as
-  the fields line up. A new number is a new stability candidate or a
-  major version, never a silent change.
-- `cols`, `rows` — the geometry, in the terminal's order: at least 1 and
-  at most 1000 each, as a terminal's is (#582, #583).
-- `cursor` — three named fields. A hidden cursor keeps its position here
-  (`"visible": false`), unlike the text format, where `cursor: hidden`
-  drops it; `Screen::diff` treats a hidden cursor's position as not part
-  of the picture either way. A `col` equal to `cols` — the pending-wrap
-  position releases before 0.11.2 wrote after a write filled the last row
-  (#401) — is read onto the last cell rather than refused, so those files
-  stay readable (#375); any other position off the grid is refused with
-  both numbers named.
-- `cells` — **rows of cells**, `rows` arrays of exactly `cols` objects, so
-  a JSON diff reads by row. A cell is `contents` (a string: one grapheme,
-  possibly with combining marks; `""` for an erased cell and for the
-  continuation half of a wide character), `style`, `wide` and
-  `wide_continuation`. A style is `fg`, `bg` and the eight attribute
-  booleans in SGR order; a colour is `"default"`, `{"indexed": 4}` or
-  `{"rgb": [30, 30, 46]}`.
-- `state` — the out-of-band state the text format omits, every field the
-  accessors on `Screen` expose: the title, the mode flags, the mouse
-  protocol and the tracking-mode set, the clipboard, the counters, the
-  cursor style, the links, the graphics record, the scrollback (text, and
-  cells when retained), the wrap flags, insert mode, the unsupported
-  sequences with their overflow count, the visual bells. The tracking-mode
-  set keeps its four mode bits and drops any other, which no termlens
-  wrote and which `len()` counted while `iter()` never yielded it. The
-  cursor style is `null`, a `DECSCUSR` parameter from 0 to 6, or, where the
-  application sent mode 12 alone, 7 for the default shape blinking and 8
-  for the same steady (#933).
-
-**A key that the reader does not know** is refused by its name in a cell and
-in a style, as an unknown token is in the text format, and skipped in `state`
-and at the top level (#991). The cells are the picture. Releases before 0.12.0
-skipped such a key there too, and to them two screens that differ in nothing
-else are the same. An attribute can therefore be added without a new format
-number, by this rule: its key is written only where the attribute is set, as
-the text format writes its tokens. A file without it stays readable by older
-releases, and a file with it is refused by 0.12.0 and later and not misread. A
-format without field names, such as postcard, has no key to leave out: there
-the field is always written, as `GraphicsPayload` does it (#766).
-
-Nothing is omitted that a `Screen` holds, which is why reading the JSON
-back gives a `Screen` that is `==` to the original where the text format
-gives one that only `diff`s empty. Every row must hold `cols` cells and
-there must be `rows` of them; a file that does not hold together is an
-error, never a screen that panics on its first `cell()`. Both counts are
-checked while the grid is read, so the first row or cell past the header's
-size is refused before anything after it is read, and a file costs memory
-in proportion to the screen it declares, not to its length (#713). A grid
-that comes before the header (`jq -S` sorts `cells` ahead of `cols`) is
-held to the 1000-per-axis limit until the header is known.
-
-The state is held the same way (#778). The history has no count a file
-could be held to — `scrollback(n)` takes any `n`, and a bound on it would
-refuse a release's own output — so each row is held instead: to 1000
-cells of at most 22 bytes, a terminal's widest row of vt100's fullest
-cells, or as text to the 22,000 bytes those come to. The empty row, the
-commonest, is one allocation however often it comes. Every allocation
-the history takes asks for its room first — the list of rows, each row's
-text or cells, each cell's contents — so room the allocator refuses is an
-error, not an abort, and room is held back while the history is read so
-the error can be built after a refusal. The unsupported
-sequences and the links are read to the 32 and the 64 a terminal keeps,
-and one past is refused. So the history costs memory in proportion to
-the rows it declares: a pointer for an empty one, where the derive spent
-about fifty bytes on each three of file.
-
-A cell must also be one a termlens could have written, because the CLI
-prints what it reads: a cell carrying an escape sequence drove the
-terminal of whoever ran `render --text` or `diff` on the file (#582).
-Refused, naming the cell, in the grid and in the retained history alike:
-
-- a control character — C0, DEL or C1 — anywhere in a cell, by the test
-  `Screen::parse` applies to a line (#376). vt100 drops every one before
-  it reaches the grid;
-- printable ASCII after a cell's first character. A cell is one character
-  and the zero-width marks after it, and no width table makes ASCII
-  zero-width;
-- an empty cell marked `wide`, or one whose first character is ASCII
-  with no U+FE0F after it. vt100 sizes a cell by its first character, or,
-  from 0.18, by the whole cell once a U+FE0F asks for emoji presentation,
-  which makes a keycap such as `1️⃣` two columns;
-- a `wide_continuation` cell that holds text, or that does not follow a
-  `wide` one.
-
-Two kinds of cell a fresh capture would not make are read as written,
-because a termlens did write them. Whether a non-ASCII character is a
-mark, one column or two is an entry in `unicode-width`'s tables, and the
-tables move between releases — 0.2.1 to 0.2.2, both of which vt100 0.16
-accepted, moved 197 code points — so a cell another release wrote
-correctly can look malformed under this one's; control characters and
-printable ASCII are the only widths no release reads from a table. And a
-`wide` cell need not be followed by its continuation: vt100 0.16, behind
-every release up to 0.11.6, narrowed a row by truncating it, so a resize
-that cut a wide character left it in the last column, and widening again
-left it before a blank. The text reader reads the same row the same way: a
-wide character whose second column would fall one past the edge is that
-stranded cell, not an over-long row (#643). So is one that a redraw after
-widening left before other text: a row too long at two columns per wide
-character, but not at one for some of them, reads with as many as it needs
-stranded, the leftmost first (#683) — but one in the first column last,
-since no resize strands it, a terminal being two columns wide at least, and
-taking it first read every cell, span and cursor after it a column left of
-its JSON twin when the writer had stranded a later one (#782). It is still
-taken when no other reading fits, so no file that read stops reading. A
-row that fits reads with every wide character whole, since the text does
-not say one lost its second half; the JSON twin of such a row, which
-carries the flags, can then hold the text after a stranded character one
-column further left than the text reads it, or, where nothing was redrawn
-after it, a blank where the text reads its second column (#782). Both
-render back to the same text, and `tests/compat/0.11.6` pins a file of
-each shape. A picture of the grid — the ANSI and
-HTML renderings, the diff's frame — draws a stranded character as the one
-blank its column holds, since its glyph takes two columns in any font, and
-the SVG fits the glyph to its one cell (#781).
-
-The compatibility corpus under `crates/termlens/tests/compat/` holds both
-formats as written by each release since 0.10.1, and `tests/compat.rs`
-holds every later release to reading them (#327).
+**The command knows what it writes itself.** `insta` puts lines above a screen,
+and `inspect` before 0.11 put one below it. `termlens` skips both, and
+`Screen::parse` reads the format and nothing else (#340).
 
 ### Masks
 
-`Screen::mask_rect`, `mask_matching`, `mask_cells` (and `mask_matches` with
-the `regex` feature) return a *new* `Screen` with cell contents replaced and
-nothing else changed: the size, the cursor, every style, and the two columns
-of a wide character (both become the fill; a stranded one has only its
-first, which becomes one, and the cell after it is its own, #780) are
-preserved, so the masked screen renders in this same format — a masked cell
-renders as its fill, a blank fill as the blank a cell renders as anyway —
-and its `styles:` block is the original's. That is the whole reason the
-masks exist in the crate rather than as a text filter in the snapshot tool:
-a filter over the rendering changes a field's width and moves every column
-after it while the style runs still name the original columns; a mask over
-the grid cannot.
+`mask_rect`, `mask_matching`, `mask_cells` and `mask_matches` return a new
+`Screen` in which nothing but the contents of cells differs. That is why they are
+in the crate. A filter over the text would change how wide a field is, and move
+every column behind it, while the list of styles still named the old ones. Both
+columns of a wide character are replaced. One that has lost its second column is
+one cell (#780).
+
+The feature `insta` re-exports the crate `insta`, so that the macro and the
+version in a test cannot differ.
 
 ## 4. Emulator abstraction — why
 
@@ -1761,8 +1555,7 @@ many of these as follow each other are one step for the tracker (`step_run`,
 #1007), and the rewriter of colours copies them at once. The grid puts
 characters one column wide by, and draws them together as far as they fit into
 a row. Every other byte goes the long way, and so does a plain character where
-it may mean something else: in another character set, in insert mode, in a
-hyperlink.
+it may mean something else: in another character set or in a hyperlink.
 
 A short way that does less than the long one shows only now and then, where a
 read happens to end. So one unit test takes random output both ways and compares
@@ -1803,19 +1596,30 @@ left out (#755).
 
 ### What an edit leaves behind
 
-Where vt100's fill is not xterm's, the emulator puts it right. An erase stores
-the whole rendition in what it clears, where xterm's `ClearCells` keeps the
-colours alone, so the emulator carries the erase out again in the colours
-alone and sets the attributes in force back (#817). An erase, an insert, a
-delete or a character drawn that splits a wide character leaves the half it
-does not reach in that character's attributes, where xterm clears it in the
-colours in force, so the emulator reads which character the edit splits and
-erases it whole (#822, #891, #930). And what a scroll, `IL`, `DL`, `ICH`,
-`DCH`, `SU` or `SD` brings in is default in vt100, where xterm fills it with
-the colours in force (`bce`), so the emulator clears it again in those colours
-(#818). A line feed is the one of these that is not a sequence, so the feed
-splits at one only after an escape or while a colour is in force, which costs
-a stream of plain text nothing.
+The grid clears as xterm does. A cell that is erased, or that comes in with a
+scroll or an insert, is blank in the colours in force, without bold, reverse
+and the other attributes (`Cell::blank`, #817, #818). And no half of a wide
+character is left alone: before a write reaches one half, or an edit moves it
+away from the other, the whole character is cleared (`Row::clear_cut`, #822,
+#930).
+
+The crate does neither. It keeps all attributes in what it erases, and brings
+rows in without colours. Until 0.11 termlens put that right from outside, with
+sequences of its own behind the application's. Two cases had to stay wrong,
+because they would have meant a look at the cursor before every character: a
+row that comes in where text wraps, and a wide character with another one drawn
+over its first half.
+
+One scroll is not xterm's. kitty leaves the rows that an image of its protocol
+scrolls in without colours, so the emulator takes the colours away for it.
+
+### Insert mode
+
+The crate has none. In the copy a character makes room for itself where it is
+drawn (`IRM`, `CSI 4 h`), whether it was written, wrapped into the next row or
+was repeated by `REP`. Before, the emulator had to make room with an `ICH` in
+front of each run of text, which meant knowing beforehand where the text would
+land.
 
 ## 5. Environment policy
 

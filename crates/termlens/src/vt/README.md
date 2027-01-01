@@ -8,7 +8,7 @@ it. Its licence, MIT, is in
 [`LICENSE`](https://github.com/vyncint/termlens/blob/main/crates/termlens/src/vt/LICENSE).
 The folder's first commit holds the files as crates.io serves them, not one
 byte changed.
-[DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md)
+[DESIGN.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/DESIGN.md)
 section 4 says why termlens carries a copy.
 
 ## What was changed
@@ -26,6 +26,16 @@ section 4 says why termlens carries a copy.
   `unhandled_csi`, where the crate drops it without a word.
 - `attrs` and `set_attrs` read and set the colours and attributes of the text
   drawn next.
+- The grid clears as xterm does. An erase keeps the colours in force alone, and
+  what a scroll, an insert or a delete brings in has them too. Of a wide
+  character that is cut in two no half is left. The crate keeps all attributes
+  in an erase and none in a new row, and leaves half a character in places.
+- `IL` and `DL` move the cursor to the left margin, and lines that are deleted
+  from the top of the main screen go to the history, as in xterm.
+- Insert mode (`CSI 4 h`) is carried out. The crate has none.
+- U+FE0F behind the last character of a row moves it to the next one when it
+  becomes wide, also where the screen has to scroll for it. The crate loses it
+  there, and then panics.
 - The cells of a row are in `cells.rs`, with the row that the last snapshot
   made of them. Each change of a cell drops that row, and `shown` makes it
   again, so a snapshot reads only what has changed.
