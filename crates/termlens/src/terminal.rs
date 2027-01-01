@@ -223,9 +223,9 @@ const MAX_UNANSWERED_COUNTED: usize = 4096;
 /// frames are observable — so the bound is the bound on how much of a
 /// burst a test can assert on. Eight covers realistic bursts (a repaint
 /// is rarely under a hundred bytes, and a read is 8 KiB) while keeping
-/// the worst case small: a retained frame is a full grid snapshot, about
-/// 75 KB at 80×24 and 470 KB at 200×60, so eight of them cost roughly
-/// 0.6 MB and 3.8 MB respectively.
+/// the worst case small: a retained frame that shares no row with another
+/// takes about 92 KB at 80×24 and 580 KB at 200×60, so eight of them cost
+/// 0.74 MB and 4.6 MB at most.
 const FRAME_HISTORY: usize = 8;
 
 /// How many per-frame timings a terminal keeps.
@@ -2294,7 +2294,7 @@ impl EmuState {
 
     /// Snapshot the screen and remember it, rebuilding only if the state
     /// changed since the last stored snapshot. An unchanged terminal costs
-    /// one Arc clone per call instead of a full grid conversion.
+    /// one Arc clone per call.
     ///
     /// Every wait takes its screens here, as `screen()` does, so the one
     /// remembered is the last a test saw, and that is the one an emulator
@@ -2318,11 +2318,11 @@ impl EmuState {
     }
 
     /// The grid's size as `(cols, rows)`, as a snapshot reports it, without
-    /// building one: a snapshot copies every cell, and `record`, `resize`
-    /// and every mouse call (#945) built one under this lock to read two
-    /// numbers, 600 ms at 1000x1000 in a debug build. Once the emulator has
-    /// panicked it is never called again (#211), and the size is the frozen
-    /// screen's.
+    /// building one. `record`, `resize` and every mouse call (#945) built one
+    /// under this lock to read two numbers, which took 600 ms at 1000x1000 in
+    /// a debug build, and would still take 100 after a full repaint. Once the
+    /// emulator has panicked it is never called again (#211), and the size is
+    /// the frozen screen's.
     fn size(&self) -> (u16, u16) {
         if self.emu_panic.is_some() {
             if let Some((_, screen)) = &self.snapshot_cache {
@@ -2795,33 +2795,31 @@ impl TerminalBuilder {
     ///
     /// # What a large grid costs
     ///
-    /// A snapshot holds one entry per cell and is taken afresh on every
-    /// state change, so the cost is O(cells) — the same for `1000x100` as
-    /// for `100x1000`. Repeat reads of an unchanged screen are served from
-    /// a cache and are free. Measured: `screen()` after a change, and the
-    /// first [`wait_until`](Terminal::wait_until) through one paint of
-    /// every cell (about cols × rows bytes) to a mark drawn last:
+    /// [`screen()`](Terminal::screen), and every look that a wait takes,
+    /// reads the rows that were written to since the last look and shares the
+    /// others with it. So a change of a few rows is cheap on any grid, and a
+    /// grid that is drawn anew costs each of its cells, the same for
+    /// `1000x100` as for `100x1000`. Repeat reads of an unchanged screen are
+    /// free. Measured: a look after two rows have changed, a look after every
+    /// cell has, and the first [`wait_until`](Terminal::wait_until) through one
+    /// paint of every cell (about cols × rows bytes) to a mark drawn last:
     ///
-    /// | size | cells | snapshot, release | debug | paint waited through, release | debug |
-    /// |---|---|---|---|---|---|
-    /// | 80x24 | 1.9k | 0.15ms | 1.2ms | 6ms | 9ms |
-    /// | 200x60 | 12k | 1.0ms | 7.0ms | 17ms | 27ms |
-    /// | 500x500 | 250k | 18ms | 145ms | 0.3s | 0.8s |
-    /// | 1000x1000 | 1M | 90ms | 620ms | 1.7s | 3.3s |
+    /// | size | cells | two rows, release | debug | every cell, release | debug | paint waited through, release | debug |
+    /// |---|---|---|---|---|---|---|---|
+    /// | 80x24 | 1.9k | 0.01ms | 0.04ms | 0.03ms | 0.20ms | 0.3ms | 2ms |
+    /// | 200x60 | 12k | 0.01ms | 0.05ms | 0.2ms | 1.3ms | 1.3ms | 7ms |
+    /// | 500x500 | 250k | 0.03ms | 0.15ms | 5ms | 21ms | 35ms | 0.2s |
+    /// | 1000x1000 | 1M | 0.09ms | 0.25ms | 19ms | 100ms | 0.3s | 1.1s |
     ///
-    /// On an Intel Core i5-13500 under Linux, with other builds running.
-    /// A wait snapshots the screen under the lock the reader needs, to
-    /// evaluate its predicate or to compare the picture, so once one
-    /// snapshot costs 5 ms or more the next is put off by as long again,
-    /// and the reader keeps at least half the lock's time (#854): the
-    /// 1000x1000 paint took 8 to 14 s to wait through before, past the
-    /// default 5 s timeout. The paint
-    /// itself, `awk` writing a character at a time, takes 0.95 s there to
-    /// arrive with no wait pending, so a wait through it costs under twice
-    /// what the application takes to write it, and a slower machine pays
-    /// more for both: CI runners took two to three times as long.
+    /// On an Intel Core i5-13500 under Linux, by `tools/speed/run.sh` of the
+    /// repository. CI runners take two to three times as long.
     ///
-    /// The debug column is the one most suites see, since `cargo test`
+    /// A wait looks at the screen under the lock the reader needs, to
+    /// evaluate its predicate or to compare the picture, so once one look
+    /// costs 5 ms or more the next is put off by as long again, and the
+    /// reader keeps at least half the lock's time (#854).
+    ///
+    /// The debug columns are the ones most suites see, since `cargo test`
     /// builds unoptimized by default. Ordinary terminal sizes are cheap in
     /// either; a deliberately huge grid is a known trade-off rather than a
     /// surprise, and past 1000 per axis it stops being a trade-off — hence
@@ -3531,11 +3529,11 @@ fn strip_paste_markers(text: &str) -> String {
 /// Widest and tallest terminal `spawn`/`resize` will accept, per axis.
 ///
 /// Ten times a normal terminal on each side, so no real test is anywhere
-/// near it, and low enough that the worst case stays bounded: a snapshot
-/// costs O(cells), so 1000x1000 is a million cells — about 90 ms per
-/// snapshot in release and 620 ms in debug, which `cargo test` builds by
-/// default, and one paint of every cell takes 1.7 s and 3.3 s to wait
-/// through (`TerminalBuilder::size` has the table; #854). Past this the
+/// near it, and low enough that the worst case stays bounded: a snapshot of
+/// a grid drawn anew costs O(cells), so 1000x1000 is a million cells — about
+/// 20 ms per snapshot in release and 100 ms in debug, which `cargo test`
+/// builds by default, and one paint of every cell takes 0.3 s and 1.1 s to
+/// wait through (`TerminalBuilder::size` has the table; #854). Past this the
 /// numbers stop being slow and start being a wedge: 5000x5000 was accepted
 /// and turned the first wait into a 16-second timeout that blamed the
 /// predicate.
@@ -3775,8 +3773,8 @@ fn frames_phrase(n: u64) -> String {
 /// An evaluation holds the state lock for as long as its snapshot and the
 /// predicate take, and the reader needs that lock for every read, so a wait
 /// that evaluates after each read lets the reader in for one read, of at
-/// most 8 KiB, per evaluation. At 1000x1000, about 90 ms a snapshot in
-/// release, one full-screen paint took 8 to 14 s to wait through. Below
+/// most 8 KiB, per evaluation. At 1000x1000, when a snapshot took about 90 ms
+/// in release, one full-screen paint took 8 to 14 s to wait through. Below
 /// this cost the reader still gets 8 KiB in every 5 ms, over 1.6 MB/s,
 /// and spacing evaluations only moves when the wait answers: on Windows,
 /// where a timed sleep can last a scheduler tick whatever it asks for,
@@ -9460,9 +9458,9 @@ mod tests {
 
     /// `record` and `resize` read the grid's size without building a
     /// snapshot of it. Each built one under the lock the reader needs, to
-    /// read two numbers: 600 ms at 1000x1000 in a debug build. A snapshot
-    /// is cached until the grid changes, and a resize changes it, so the
-    /// second resize and the recorder after it each found no snapshot to
+    /// read two numbers, which took 600 ms at 1000x1000 in a debug build. A
+    /// snapshot is cached until the grid changes, and a resize changes it, so
+    /// the second resize and the recorder after it each found no snapshot to
     /// reuse and built one.
     #[cfg(unix)]
     #[test]

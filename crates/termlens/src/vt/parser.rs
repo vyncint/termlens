@@ -19,7 +19,11 @@ impl<CB: super::Callbacks> Parser<CB> {
             super::screen::Screen::new(super::grid::Size { rows, cols }, scrollback_capacity);
         Self {
             parser: vte::Parser::new(),
-            screen: super::screen::WrappedScreen { screen, callbacks },
+            screen: super::screen::WrappedScreen {
+                screen,
+                callbacks,
+                run: Vec::new(),
+            },
         }
     }
 
@@ -27,6 +31,7 @@ impl<CB: super::Callbacks> Parser<CB> {
     /// in-memory terminal state.
     pub fn process(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.screen, bytes);
+        self.screen.draw_run();
     }
 
     /// Resizes the terminal.

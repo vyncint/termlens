@@ -26,6 +26,11 @@ section 4 says why termlens carries a copy.
   `unhandled_csi`, where the crate drops it without a word.
 - `attrs` and `set_attrs` read and set the colours and attributes of the text
   drawn next.
+- The cells of a row are in `cells.rs`, with the row that the last snapshot
+  made of them. Each change of a cell drops that row, and `shown` makes it
+  again, so a snapshot reads only what has changed.
+- Characters one column wide are put by as they come, and `draw_run` draws them
+  together as far as they fit into a row. The crate draws one after the other.
 - `rows` gives the rows on the screen, and `scrollback_from` those of the
   history. The crate shows its history only through a view that has to be moved,
   and moving it widens the rows in it.

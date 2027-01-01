@@ -269,10 +269,10 @@ fn nz(n: u16) -> NonZeroU16 {
 }
 
 /// A fixed sequence of numbers, so that a failure can be repeated.
-struct Numbers(u64);
+pub(crate) struct Numbers(pub(crate) u64);
 
 impl Numbers {
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -280,7 +280,7 @@ impl Numbers {
         usize::try_from(self.0 >> 33).unwrap() % n
     }
 
-    fn size(&mut self) -> (u16, u16) {
+    pub(crate) fn size(&mut self) -> (u16, u16) {
         let (rows, cols) = (2 + self.below(7), 2 + self.below(18));
         (rows.try_into().unwrap(), cols.try_into().unwrap())
     }
@@ -290,7 +290,7 @@ impl Numbers {
     }
 
     /// A piece of what an application writes, most of it well formed.
-    fn piece(&mut self) -> Vec<u8> {
+    pub(crate) fn piece(&mut self) -> Vec<u8> {
         match self.below(16) {
             0..=2 => (0..1 + self.below(30))
                 .map(|_| b' ' + u8::try_from(self.below(95)).unwrap())
@@ -342,6 +342,7 @@ const CHARACTERS: &[&str] = &[
     "\u{fffd}",
     "\u{85}",
     "\u{2500}",
+    "\u{2500}\u{2500}\u{2500}\u{2510}x\u{2502}", // several of one column
     "\u{e01}\u{e47}",
     "\u{a0}",
     "\u{6f22}\u{5b57}\u{304b}\u{306a}",

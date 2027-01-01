@@ -8,7 +8,7 @@ const IS_WIDE_CONTINUATION: u8 = 0b0100_0000;
 const LEN_BITS: u8 = 0b0001_1111;
 
 /// Represents a single terminal cell.
-#[derive(Clone, Debug, Eq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub struct Cell {
     contents: [u8; CONTENT_BYTES],
     len: u8,
@@ -30,8 +30,6 @@ impl PartialEq<Self> for Cell {
 }
 
 impl Cell {
-    pub(crate) const DEFAULT: Self = Self::new();
-
     pub(crate) const fn new() -> Self {
         Self {
             contents: [0; CONTENT_BYTES],
@@ -50,6 +48,18 @@ impl Cell {
         // if we're setting a single character, we can just look at that one
         // character to determine the cell width
         self.set_wide(c.width().unwrap_or(1) > 1);
+        self.attrs = a;
+    }
+
+    /// The same for a character that is known to be one column wide.
+    pub(crate) fn set_narrow(&mut self, c: char, a: super::attrs::Attrs) {
+        if c.is_ascii() {
+            self.contents[0] = c as u8;
+            self.len = 1;
+        } else {
+            c.encode_utf8(&mut self.contents);
+            self.len = c.len_utf8() as u8;
+        }
         self.attrs = a;
     }
 
@@ -105,7 +115,17 @@ impl Cell {
     #[allow(clippy::missing_panics_doc)]
     #[must_use]
     pub fn contents(&self) -> &str {
-        core::str::from_utf8(&self.contents[..self.len()]).unwrap()
+        core::str::from_utf8(self.bytes()).unwrap()
+    }
+
+    /// The same, as it is held.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.contents[..self.len()]
+    }
+
+    /// Whether the cell is as [`new`](Self::new) makes it.
+    pub(crate) fn is_blank(&self) -> bool {
+        self.len == 0 && self.attrs.is_plain()
     }
 
     /// Returns whether the cell contains any text data.

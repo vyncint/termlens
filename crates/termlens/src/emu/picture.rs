@@ -3,26 +3,30 @@
 //!
 //! `wait_stable` judged stillness from its own snapshots alone, so a
 //! picture that changed and changed back between two of them read as
-//! still. A snapshot converts every cell, far too costly to take at every
-//! read. So the copy holds the emulator's own cells, row by row, and the
-//! comparison reads the live rows beside it, stopping at the first that
-//! differs. Wrapping is left out, so a picture that has not changed never
-//! compares different.
+//! still. A snapshot converts every row that was written to, too costly to
+//! take at every read. So the copy holds the emulator's own cells, row by
+//! row, and the comparison reads the live rows beside it, stopping at the
+//! first that differs. Wrapping is left out, so a picture that has not
+//! changed never compares different.
 //!
-//! On a large grid that is still a sizeable part of a snapshot, so where
-//! output follows output the reader compares the whole picture only now and
-//! then (`WATCH_SPACING` in `terminal.rs`). At the end of every read it
-//! compares the size, the cursor and a few rows: the cursor's row, where an
-//! application that animates usually draws, and the last rows a change was
-//! found in.
+//! A row that nothing was written to since a snapshot read it is neither
+//! copied nor compared again. That helps nothing where an application draws
+//! all of a large grid again and again, and a comparison is a sizeable part
+//! of a snapshot. So where output follows output the reader compares the
+//! whole picture only now and then (`WATCH_SPACING` in `terminal.rs`). At the
+//! end of every read it compares the size, the cursor and a few rows: the
+//! cursor's row, where an application that animates usually draws, and the
+//! last rows a change was found in.
 //!
 //! It reads what `Screen::same_picture` compares: the cells of the grid
 //! on display (text, width and style; the second column of a wide
 //! character goes with its first), the cursor, whose position counts only
 //! while it is shown, and the size.
 
+use std::sync::Arc;
+
 use crate::screen::same_cursor;
-use crate::vt::{Cell, Screen};
+use crate::vt::{Cell, Row, Screen};
 
 /// How many rows a change was found in are watched at every read.
 pub(super) const HOT_ROWS: usize = 4;
@@ -42,10 +46,29 @@ pub(super) struct Picture {
     size: (u16, u16),
     /// `(row, col, visible)`, as a snapshot reports it.
     cursor: (u16, u16, bool),
-    /// The cells of each row, from the top.
-    rows: Vec<Vec<Cell>>,
+    /// The rows, from the top.
+    rows: Vec<Kept>,
     /// The rows compared at every read.
     watched: Vec<u16>,
+}
+
+/// The copy of a row.
+struct Kept {
+    cells: Vec<Cell>,
+    /// What a snapshot had made of the row, if one had.
+    shown: Option<Arc<crate::screen::Row>>,
+}
+
+impl Kept {
+    /// Whether nothing was written to `live` since this copy of it.
+    fn is_untouched(&self, live: &Row) -> bool {
+        let both = self.shown.as_ref().zip(live.last_shown());
+        both.is_some_and(|(kept, live)| Arc::ptr_eq(kept, live))
+    }
+
+    fn differs(&self, live: &Row) -> bool {
+        !self.is_untouched(live) && row_differs(live.cells(), &self.cells)
+    }
 }
 
 /// Whether two states of a row differ. The second column of a wide
@@ -59,12 +82,14 @@ fn row_differs(live: &[Cell], kept: &[Cell]) -> bool {
 
 impl Picture {
     /// Copy the picture on display, and watch the cursor's row and those of
-    /// `watched` that are on the screen.
+    /// `watched` that are on the screen. `last` is the copy before this one,
+    /// whose rows are taken over where nothing was written to them.
     pub(super) fn keep(
         screen: &Screen,
         size: (u16, u16),
         cursor: (u16, u16, bool),
         watched: &[u16],
+        last: Option<Self>,
     ) -> Self {
         let mut rows_watched: Vec<u16> = Vec::with_capacity(watched.len() + 1);
         for &row in std::iter::once(&cursor.0).chain(watched) {
@@ -72,10 +97,18 @@ impl Picture {
                 rows_watched.push(row);
             }
         }
+        let mut last = last.into_iter().flat_map(|last| last.rows);
+        let rows = screen.rows().map(|row| match last.next() {
+            Some(kept) if kept.is_untouched(row) => kept,
+            _ => Kept {
+                cells: row.cells().to_vec(),
+                shown: row.last_shown().cloned(),
+            },
+        });
         Self {
             size,
             cursor,
-            rows: screen.rows().map(|row| row.cells().to_vec()).collect(),
+            rows: rows.collect(),
             watched: rows_watched,
         }
     }
@@ -96,7 +129,7 @@ impl Picture {
         let differs = |row: u16| {
             let row = usize::from(row);
             match (screen.rows().nth(row), self.rows.get(row)) {
-                (Some(live), Some(kept)) => row_differs(live.cells(), kept),
+                (Some(live), Some(kept)) => kept.differs(live),
                 _ => true,
             }
         };
@@ -109,13 +142,15 @@ impl Picture {
         let row = screen
             .rows()
             .zip(&self.rows)
-            .position(|(live, kept)| row_differs(live.cells(), kept))?;
+            .position(|(live, kept)| kept.differs(live))?;
         Some(Change::Row(u16::try_from(row).unwrap_or(u16::MAX)))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{Change, Picture, Screen};
+    use crate::emu::unhandled::Unhandled;
     use crate::emu::{Emulator, Vt100Emulator};
 
     fn feed(emu: &mut Vt100Emulator, bytes: &[u8]) {
@@ -236,6 +271,38 @@ mod tests {
             feed(&mut emu, styled(1).as_bytes());
             assert!(emu.picture_changed(false), "{sgr} on the row found before");
         }
+    }
+
+    /// So what a wait does beside an application costs what that draws,
+    /// however large the grid is.
+    #[test]
+    fn a_row_that_nothing_was_written_to_is_neither_copied_nor_compared_again() {
+        let size = |n| std::num::NonZeroU16::new(n).unwrap();
+        let mut parser =
+            crate::vt::Parser::new_with_callbacks(size(3), size(8), 0, Unhandled::default());
+        let keep = |screen: &Screen, last| {
+            for row in screen.rows() {
+                row.shown(|_| crate::screen::Row::new(Vec::new()));
+            }
+            Picture::keep(screen, (3, 8), (2, 0, true), &[], last)
+        };
+        let differs =
+            |screen: &Screen, kept: &Picture| kept.differs(screen, (3, 8), (2, 0, true), true);
+
+        parser.process(b"one\r\ntwo\r\nsix");
+        let mut kept = keep(parser.screen(), None);
+        // With this copy the first row differs, if it is looked at.
+        kept.rows[0].cells.clear();
+        assert_eq!(differs(parser.screen(), &kept), None);
+        parser.process(b"\x1b[2Hten\x1b[2Htwo");
+        assert_eq!(differs(parser.screen(), &kept), None, "back as it was");
+        let kept = keep(parser.screen(), Some(kept));
+        assert!(kept.rows[0].cells.is_empty(), "copied again");
+
+        parser.process(b"\x1b[Hone");
+        assert_eq!(differs(parser.screen(), &kept), Some(Change::Row(0)));
+        let kept = keep(parser.screen(), Some(kept));
+        assert_eq!(differs(parser.screen(), &kept), None);
     }
 
     #[test]

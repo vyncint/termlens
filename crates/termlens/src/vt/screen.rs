@@ -247,6 +247,22 @@ impl Screen {
         wrap
     }
 
+    // draws as many of these characters, each one column wide, as the row has
+    // room for after the cursor, and returns how many that is
+    fn draw_narrow(&mut self, run: &[char]) -> usize {
+        let attrs = self.attrs;
+        let grid = self.grid_mut();
+        let pos = grid.pos();
+        let room = usize::from(grid.size().cols() - pos.col);
+        let run = &run[..run.len().min(room)];
+        if !run.is_empty() {
+            grid.current_row_mut().draw_narrow(pos.col, run, attrs);
+            // there is room for so many, so it is a column
+            grid.col_inc(run.len().try_into().unwrap());
+        }
+        run.len()
+    }
+
     // if we already have a character in a cell, but adding a continuation
     // character widened the cell off the end of the row, we need to move the
     // base character to the beginning of the next row
@@ -350,9 +366,19 @@ impl Screen {
     }
 }
 
+/// Whether `c` is drawn in one column and does nothing to another character:
+/// neither a wide character, nor one that joins the one before it, nor one
+/// that is not drawn.
+pub fn is_narrow(c: char) -> bool {
+    matches!(c, ' '..='~') || (c != '\u{fffd}' && c.width() == Some(1))
+}
+
 pub struct WrappedScreen<CB: super::Callbacks> {
     pub screen: Screen,
     pub callbacks: CB,
+    /// The [narrow](is_narrow) characters that have come since the last
+    /// [`draw_run`](Self::draw_run).
+    pub run: Vec<char>,
 }
 
 impl<CB: super::Callbacks> WrappedScreen<CB> {
@@ -381,6 +407,29 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             .set_size(super::grid::Size { rows, cols }, |_| {
                 callbacks.on_scroll(true);
             });
+    }
+
+    /// Draws the characters of `run` as [`text`](Self::text) would draw one
+    /// after the other, but all at once as far as they fit into a row.
+    pub fn draw_run(&mut self) {
+        let Some(&last) = self.run.last() else {
+            return;
+        };
+        let run = std::mem::take(&mut self.run);
+        let mut left = &run[..];
+        while let Some(&first) = left.first() {
+            let drawn = self.screen.draw_narrow(left);
+            left = &left[drawn..];
+            if drawn == 0 {
+                // The row is full, and this one starts the next.
+                self.text(first);
+                left = &left[1..];
+            }
+        }
+        self.screen.last_char = Some(last);
+        // Given back for the memory it holds.
+        self.run = run;
+        self.run.clear();
     }
 
     pub fn text(&mut self, c: char) {
