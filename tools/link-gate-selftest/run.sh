@@ -34,7 +34,8 @@
 #   action-readme-good/, action-readme-missing/  the report action's README,
 #                            which is read on GitHub alone: a relative link
 #                            from its own directory, and a missing one
-#   docs-index-good/         the index of docs/, which is read there too
+#   docs-index-good/, tool-readme-good/  the index of docs/ and the README of a
+#                            tool, which are read there too
 #
 # The first and the last assertions are the ones that keep the gate honest: a
 # fixture that must pass, and the repository's own files, which must still
@@ -92,11 +93,12 @@ expect "crates/termlens-cli/README.md: a relative target fails (#947)" "crates/t
 expect "the action's README: relative links resolve from the file" zero action-readme-good/.github/actions/report/README.md
 expect "the action's README: a missing target fails" "../gone.md" action-readme-missing/.github/actions/report/README.md
 expect "docs/README.md: relative links resolve from the file" zero docs-index-good/docs/README.md
+expect "a tool's README: relative links resolve from the file" zero tool-readme-good/tools/xterm-compare/README.md
 
 # The files CI gives the gate, as its shell expands them at the root.
 args="$(sed -n 's/^ *- run: \.github\/scripts\/check-readme-links\.sh //p' "$root/.github/workflows/ci.yml")"
 given="$(cd "$root" && eval "printf '%s\n' $args" | LC_ALL=C sort)"
-tracked="$(cd "$root" && git ls-files '*.md' | grep -Ev '^(tools|crates/termlens/tests)/' | LC_ALL=C sort)"
+tracked="$(cd "$root" && git ls-files '*.md' | grep -Ev '^(tools/[^/]*-selftest|crates/termlens/tests)/' | LC_ALL=C sort)"
 unread="$(LC_ALL=C comm -13 <(printf '%s\n' "$given") <(printf '%s\n' "$tracked"))"
 label="ci.yml gives the gate every markdown file (#947)"
 if [ -n "$args" ] && [ -z "$unread" ]; then
@@ -111,6 +113,6 @@ expect "this repository's own files pass" zero "${own[@]}"
 
 rm -f out.log
 if [ "$status" -eq 0 ]; then
-  echo "link gate selftest: 22 expectation(s), the gate fails when it should"
+  echo "link gate selftest: 23 expectation(s), the gate fails when it should"
 fi
 exit "$status"
