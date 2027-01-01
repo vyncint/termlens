@@ -1173,52 +1173,86 @@ fn mouse_sequences(reads: &Reads) -> String {
 }
 
 /// Prints what becomes of a row that is highlighted to its end, as a list
-/// draws the selected one: the bytes, and the cells that a test sees.
+/// draws the selected one, and of the next one, once that is selected: the
+/// bytes, and the cells that a test sees.
 #[test]
 #[ignore = "diagnostic: draws highlighted rows; run with --ignored --nocapture"]
 fn what_becomes_of_a_highlighted_row() -> io::Result<()> {
+    const COLS: u16 = 30;
     println!();
     println!(
         "what becomes of a highlighted row on {}",
         std::env::consts::OS
     );
-    const COLS: u16 = 30;
     for (name, before, spaces, after) in [
         ("up to the edge", "", 25, ""),
         ("up to a border at the edge", "|", 23, "|"),
         ("a few spaces", "|", 3, "\x1b[2;30H|"),
     ] {
-        let drawing = format!(
-            "\x1b[2;1H{before}\x1b[7m> one{}\x1b[27m{after}\x1b[3;1H{before}  two\x1b[5;1Hdrawn",
-            " ".repeat(spaces)
-        );
+        // The rows 1 and 2, of which one is selected, and what says so.
+        let drawing = |selected: usize, end: &str| {
+            let row = |n: usize, text: &str| {
+                let (on, off) = if n == selected {
+                    ("\x1b[7m>", "\x1b[27m")
+                } else {
+                    (" ", "")
+                };
+                let after = after.replace("[2;", &format!("[{};", n + 1));
+                let at = n + 1;
+                let spaces = " ".repeat(spaces);
+                format!("\x1b[{at};1H{before}{on} {text}{spaces}{off}{after}")
+            };
+            format!("{}{}\x1b[5;1H{end}", row(1, "one"), row(2, "two"))
+        };
+        let (first, then) = (drawing(1, "drawn"), drawing(2, "moved"));
         println!();
-        println!("[{name}] {}", escape(drawing.as_bytes()));
-        let program = steps(&["--raw-mode", "--text", &drawing, "--wait"]);
+        println!("[{name}] {}", escape(first.as_bytes()));
+        let program = steps(&[
+            "--raw-mode",
+            "--text",
+            &first,
+            "--wait",
+            "--text",
+            &then,
+            "--wait",
+        ]);
         let mut t = termlens::Terminal::builder()
             .size(COLS, 6)
             .timeout(CASE_DEADLINE)
             .args(&program)
             .spawn(common::fixture_bin("emit"))
             .map_err(other)?;
-        t.wait_until(|s| s.contains("drawn")).map_err(other)?;
-        let s = t.wait_idle(SETTLED).map_err(other)?;
-        for row in [1, 2] {
-            let reversed = |col: &u16| s.cell(row, *col).is_some_and(|c| c.style().reverse);
-            let all: Vec<u16> = (0..COLS).filter(reversed).collect();
-            let ends = all.first().zip(all.last());
-            println!(
-                "  row {row}: {:?}, reversed {} cells {ends:?}",
-                s.row_text(row),
-                all.len()
-            );
-        }
         let mut cmd = CommandBuilder::new(common::fixture_bin("emit"));
         cmd.args(&program);
         let run = Watched::sized(cmd, 64, COLS, 6)?;
-        run.until("drawn", 1)?;
-        thread::sleep(SETTLED);
-        println!("  wire: {}", escape(&run.all()));
+        for end in ["drawn", "moved"] {
+            t.wait_until(|s| s.contains(end)).map_err(other)?;
+            let s = t.wait_idle(SETTLED).map_err(other)?;
+            println!("  {end}");
+            for row in [1, 2] {
+                let reversed = |col: &u16| s.cell(row, *col).is_some_and(|c| c.style().reverse);
+                let all: Vec<u16> = (0..COLS).filter(reversed).collect();
+                let ends = all.first().zip(all.last());
+                println!(
+                    "    row {row}: {:?}, reversed {} cells {ends:?}",
+                    s.row_text(row),
+                    all.len()
+                );
+            }
+            run.until(end, 1)?;
+            thread::sleep(SETTLED);
+            println!(
+                "    wire: {}",
+                escape(
+                    &run.take()
+                        .into_iter()
+                        .flat_map(|read| read.1)
+                        .collect::<Vec<u8>>()
+                )
+            );
+            t.send(termlens::Key::Enter).map_err(other)?;
+            run.type_in(b"\r")?;
+        }
         run.close()?;
     }
     Ok(())
