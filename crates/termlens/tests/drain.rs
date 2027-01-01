@@ -528,7 +528,7 @@ fn a_send_blocked_on_a_full_queue_ends_when_the_application_exits() -> termlens:
     match sent {
         Err(Error::Write { what, .. }) => assert!(
             what.contains(&format!(
-                "released the terminal (EOF) before this write of {N} bytes finished"
+                "the program has ended: exit code 0; this write of {N} bytes had not finished"
             )),
             "{what}"
         ),
@@ -540,7 +540,10 @@ fn a_send_blocked_on_a_full_queue_ends_when_the_application_exits() -> termlens:
     );
     // The next one is refused at once, as it was.
     match t.send_str("y") {
-        Err(Error::Write { what, .. }) => assert!(what.contains("(EOF)"), "{what}"),
+        Err(Error::Write { what, .. }) => assert!(
+            what.contains(": the program has ended: exit code 0 ("),
+            "{what}"
+        ),
         other => panic!("the terminal is closed: {other:?}"),
     }
     Ok(())

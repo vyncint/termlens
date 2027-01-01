@@ -1934,7 +1934,7 @@ fn take_steps(
                          appeared\n--- final screen ---\n{screen}"
                     ))
                 }
-                Err(e) => return Err(format!("--wait {text:?}: {e}")),
+                Err(e) => return Err(format!("--wait {text:?}: {}", said(&e))),
             },
             Step::Press(press, spec) => {
                 let sent = match *press {
@@ -1949,9 +1949,19 @@ fn take_steps(
             }
             Step::Type(text) => (format!("--type {text:?}"), t.send_str(text)),
         };
-        sent.map_err(|e| format!("{option}: {e}"))?;
+        sent.map_err(|e| format!("{option}: {}", said(&e)))?;
     }
     Ok(())
+}
+
+/// What an error of the library says, without the file and line it ends the
+/// first line with. They are for a test, and here they name this file.
+fn said(error: &termlens::Error) -> String {
+    let text = error.to_string();
+    let end = text.find('\n').unwrap_or(text.len());
+    let (first, rest) = text.split_at(end);
+    let place = first.rfind(concat!(" (", file!(), ":")).unwrap_or(end);
+    format!("{}{rest}", &first[..place])
 }
 
 fn inspect(args: Vec<OsString>) -> ExitCode {
@@ -2151,7 +2161,7 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
     let reap = |t: &mut termlens::Terminal| match t.wait_exit_for(REAP_GRACE) {
         Ok(status) => format!("--- exited: {status} ---"),
         Err(termlens::Error::Timeout { .. }) => still_running.to_owned(),
-        Err(e) => format!("--- waiting for the program failed: {e} ---"),
+        Err(e) => format!("--- waiting for the program failed: {} ---", said(&e)),
     };
     // Nothing goes to stdout when a step fails: a screen other than the one
     // that was asked for would be saved as if it were that one (#1034).
@@ -2167,7 +2177,7 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
         // Nothing appeared before the deadline, or the output never went
         // silent for `idle`.
         Err(termlens::Error::Timeout { .. }) => at_the_deadline.to_owned(),
-        Err(e) => format!("--- waiting for the program failed: {e} ---"),
+        Err(e) => format!("--- waiting for the program failed: {} ---", said(&e)),
     };
     let code = emit(|out| writeln!(out, "{}", inspect_render(&t.screen(), ansi)));
     // The trailer is what inspect reports about the program; if stderr

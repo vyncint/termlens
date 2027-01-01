@@ -1327,6 +1327,9 @@ impl Screen {
     /// # }
     /// ```
     ///
+    /// A wait that runs out of time names the sequence the output ends in, if
+    /// it is one of these: the application may be waiting for an answer.
+    ///
     /// On Windows the record is the console's: ConPTY drops such a sequence
     /// before termlens sees it.
     // `no_run` for that reason: the doctest suite also runs on Windows. The
