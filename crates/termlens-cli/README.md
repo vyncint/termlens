@@ -139,8 +139,9 @@ styles:                     everything that is not plain text
 3: 0-7 reverse              row 3, columns 0 to 7: swapped colours, usually the selected entry
 ```
 
-In a terminal, `inspect` prints the plain text without the `styles:` list. Use
-`--ansi` to see the colours there.
+[The format of a saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md)
+has all the rules. In a terminal, `inspect` prints the plain text without the
+`styles:` list. Use `--ansi` to see the colours there.
 
 `--- still running (killed on exit) ---` is the normal case for a program with
 a screen: it waits for a key, and `inspect` ends it once it has the picture.

@@ -167,9 +167,9 @@ to be short.
   by the `breaking` label or a `- **Breaking` bullet it adds: it runs with
   `--release-type major`, which accepts any break, so what else it breaks
   is for review, against the diagnostics its description pastes.
-- **The snapshot text format** of [DESIGN.md](DESIGN.md) §3, which
-  `Screen::parse` reads back: the header, the grid, the `styles:` block and
-  its tokens. A file written by any release from 0.10.1 on parses in every
+- **The [text format](SNAPSHOT-FORMAT.md#the-text-format) of a saved screen**,
+  which `Screen::parse` reads back: the header, the grid, the `styles:` block
+  and its tokens. A file written by any release from 0.10.1 on parses in every
   later release and renders back byte for byte, with one exception: a
   visible cursor in the pending-wrap column (`col == cols`), which releases
   up to 0.11.1 wrote, reads clamped onto the last cell, as the JSON reader
@@ -178,7 +178,8 @@ to be short.
   `tests/compat/<version>/` — the definition of "the format stays valid" —
   and by `crates/termlens-cli/tests/cli.rs`, which renders every corpus
   file through the CLI.
-- **The JSON shape** (`serde` feature), format `1`, specified in DESIGN §3.
+- **The [JSON shape](SNAPSHOT-FORMAT.md#the-json-format)** (`serde` feature),
+  format `1`.
   JSON written by 0.10 or later is readable by every later release; a new
   format number is a new candidate, never a silent change. The other way
   round, a release since 0.12.0 refuses by name a style or cell key that it
@@ -198,7 +199,7 @@ to be short.
   is about 110 MB. JSON has no size limit (#777): its history and images
   grow with `scrollback(n)` and `capture_graphics(n)`, so a release writes
   it at any length, and it is read as it arrives, holding memory in
-  proportion to the screen and history it declares (DESIGN §3). *Checked by*
+  proportion to the screen and history it declares. *Checked by*
   `.github/scripts/check-cli-contract.sh` against the tree on every pull
   request (`test` job) and against the **published** binary on every
   release and every day (`install.yml`, `cli` job); the size rules by

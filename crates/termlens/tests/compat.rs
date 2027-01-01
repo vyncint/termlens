@@ -174,7 +174,7 @@ const EXTRA_SHAPES: [(&str, &str); 4] = [
     ("0.11.1", "pending-wrap-visible"),
     // `printf 'abcd東xy\r\nABC東'` on 8x3, then `resize(5, 3)`: vt100
     // 0.16 left the first row's `東` wide in the last column with no
-    // continuation cell — the truncation case DESIGN §3 describes.
+    // continuation cell, as vt100 0.16 cut a row.
     ("0.11.6", "stranded-wide"),
     // `printf 'abcd東xyz'` on 8x2, `resize(5, 2)`, `resize(8, 2)`, then
     // `printf '\033[1;6HZyw'`: the stranded `東` is no longer in the last
@@ -496,7 +496,7 @@ const VS16_BEFORE_0_11_7: (&str, &str) = ("0.11.6", "vs16-styled-after");
 /// A row an earlier release wrote with a one-column VS16 emoji, and room
 /// after it, reads with the two-column layout 0.11.7 writes: the text is
 /// the same either way, and the reader widens the emoji whenever the row
-/// then fits (DESIGN §3 rule 4). So every cell after it, the `styles:`
+/// then fits. So every cell after it, the `styles:`
 /// span's columns and the header's cursor are one column right of where
 /// 0.11.6 had them. This pins that reading, as a known limit rather than
 /// a promise; the JSON half is in

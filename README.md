@@ -40,6 +40,7 @@ program uses, or in which version.
 | look up a key, a colour, a default | the [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) |
 | look up a method | [docs.rs](https://docs.rs/termlens) |
 | know whether something can be tested, also on Windows | [Limitations](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md) |
+| know what each line of a saved screen means | [The format of a saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md) |
 | look at a program from the command line | the [`termlens` command](https://github.com/vyncint/termlens/blob/v0.11.16/crates/termlens-cli/README.md) |
 | see the screens of a failed run on GitHub | the [report action](https://github.com/vyncint/termlens/blob/v0.11.16/.github/actions/report/README.md) |
 | let a coding agent write the tests | the [skill](#for-coding-agents) |

@@ -51,6 +51,39 @@ pub(crate) fn blocks(page: &str, heading: &str, language: &str) -> Vec<String> {
     blocks
 }
 
+/// A block that is explained on the page line by line, without the notes on
+/// its right, each of which begins with an arrow.
+#[track_caller]
+pub(crate) fn without_notes(block: &str) -> String {
+    let plain: Vec<&str> = block
+        .lines()
+        .map(|line| line.split('\u{2190}').next().unwrap_or_default().trim_end())
+        .collect();
+    let plain = plain.join("\n");
+    assert_ne!(plain, block.trim_end(), "no notes");
+    plain
+}
+
+/// The items of the numbered list under `heading` in `page`, each in one line.
+pub(crate) fn items(page: &str, heading: &str) -> VecDeque<String> {
+    let mut items: VecDeque<String> = VecDeque::new();
+    let mut inside = false;
+    for line in section(page, heading) {
+        let begins = format!("{}. ", items.len() + 1);
+        if let Some(text) = line.strip_prefix(&begins) {
+            items.push_back(text.to_owned());
+            inside = true;
+        } else if inside && line.starts_with(' ') {
+            let item = items.back_mut().expect("an item has begun");
+            item.push(' ');
+            item.push_str(line.trim());
+        } else {
+            inside = false;
+        }
+    }
+    items
+}
+
 /// Checks that the first line of `text` reads like the first code of `cell`,
 /// in which `…` stands for a part that is left out. Behind it can only be the
 /// place of the call.
@@ -82,11 +115,20 @@ pub(crate) struct Table {
 }
 
 impl Table {
-    /// The table under `heading` in `page`, without its header.
+    /// The first table under `heading` in `page`, without its header.
     pub(crate) fn under(page: &str, heading: &str) -> Self {
-        let rows = section(page, heading)
+        Self::nth_under(page, heading, 0)
+    }
+
+    /// The same of a later table under `heading`, the second one being `1`.
+    pub(crate) fn nth_under(page: &str, heading: &str, n: usize) -> Self {
+        let lines = section(page, heading);
+        let rows = lines
+            .split(|line| !line.starts_with('|'))
+            .filter(|table| !table.is_empty())
+            .nth(n)
+            .unwrap_or_else(|| panic!("{page}, {heading}: fewer than {} tables", n + 1))
             .iter()
-            .filter(|line| line.starts_with('|'))
             .skip(2) // the header and the line below it
             .map(|line| {
                 // `\|` is a pipe in the text of a cell.
@@ -101,6 +143,11 @@ impl Table {
             page: page.to_owned(),
             rows,
         }
+    }
+
+    /// The rows that no check has named yet, which stay unnamed.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = Vec<String>> + '_ {
+        self.rows.iter().cloned()
     }
 
     /// The next row, whatever it says.

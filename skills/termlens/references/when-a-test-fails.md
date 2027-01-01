@@ -125,7 +125,8 @@ styles:                                              ← what is not plain text
 Swapped colours are usually the selected entry. `fg` is the colour of the text
 and `bg` the one behind it. The
 [cheat sheet](cheatsheet.md#colours-in-a-saved-screen) says which number is
-which colour.
+which colour, and [The format of a saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md) has all
+the rules.
 
 To see such a screen in colour, copy it from `size:` on into a file:
 

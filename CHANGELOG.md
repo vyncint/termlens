@@ -181,6 +181,10 @@ shows what to write instead.
   fails only now and then, and lists which failures leave a file for the
   report. Tests provoke the failures and compare the messages with the page.
   (#1021)
+- `docs/SNAPSHOT-FORMAT.md` says what each line of a saved screen means, as text
+  and as JSON, what the two readers accept, and how the files of older versions
+  are read. A test holds each of its rules to what termlens does. The reasons
+  behind them stay in `docs/DESIGN.md`. (#1033)
 - The README and the start page on docs.rs begin with a picture of a program
   and five lines of a test. The README also explains its first saved screen
   part by part, and shows a failed test as two pictures. termlens draws them

@@ -9,6 +9,7 @@
 | look up a key, a colour, a default | the [cheat sheet](CHEATSHEET.md) |
 | look up a method | [docs.rs](https://docs.rs/termlens) |
 | know whether something can be tested, also on Windows | [Limitations](LIMITATIONS.md) |
+| know what each line of a saved screen means | [The format of a saved screen](SNAPSHOT-FORMAT.md) |
 | look at a program from the command line | the [`termlens` command](../crates/termlens-cli/README.md) |
 | see the screens of a failed run on GitHub | the [report action](../.github/actions/report/README.md) |
 | let a coding agent write the tests | the [skill](../README.md#for-coding-agents) |

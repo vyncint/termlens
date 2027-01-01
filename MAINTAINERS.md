@@ -30,5 +30,6 @@ and get an entry in this file plus `.github/CODEOWNERS`.
 ## Decision making
 
 Day-to-day decisions happen in issues and PRs. Anything that changes the
-public API, the snapshot format, or the wait semantics contract in
-[docs/DESIGN.md](docs/DESIGN.md) needs a maintainer's explicit approval.
+public API, the [format of a saved screen](docs/SNAPSHOT-FORMAT.md), or the wait
+semantics contract in [docs/DESIGN.md](docs/DESIGN.md) needs a maintainer's
+explicit approval.

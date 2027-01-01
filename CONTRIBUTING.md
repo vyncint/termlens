@@ -156,10 +156,11 @@ cargo insta review            # inspect and accept/reject each diff
   `docs/images` show the same program, and `tools/pictures.sh` draws them.
 - `docs/README.md` — the index of all documents, for users and for
   contributors. A new page joins it.
-- `docs/DESIGN.md` — the architecture in four layers, wait semantics, and the
-  snapshot format spec. **Read this before touching `wait.rs`,
-  `stillness.rs`, `intake.rs`, `output.rs`, `terminal.rs`, or the
-  emulator.**
+- `docs/DESIGN.md` — the architecture in four layers and the semantics of the
+  waits. **Read this before touching `wait.rs`, `stillness.rs`, `intake.rs`,
+  `output.rs`, `terminal.rs`, or the emulator.**
+- `docs/SNAPSHOT-FORMAT.md` — what is in a saved screen. Users' files depend on
+  it, so `tests/snapshot_format.rs` holds each of its rows to the code.
 - `docs/STABILITY.md` — what 1.0 means: three decisions (Windows, backend,
   styled history) with their measurements, and what the promise covers.
   `docs/BACKENDS.md` is the emulator comparison behind the second.
