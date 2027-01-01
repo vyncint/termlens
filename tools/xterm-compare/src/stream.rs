@@ -144,6 +144,17 @@ pub(crate) fn is_wide(piece: &[u8]) -> bool {
     )
 }
 
+/// Whether a piece is drawn, and no control or sequence.
+pub(crate) fn is_text(piece: &[u8]) -> bool {
+    !matches!(piece.first(), None | Some(0..=0x1f | 0x7f))
+}
+
+/// Whether a piece is a sequence that has not come to its end, so that what
+/// follows belongs to it.
+pub(crate) fn is_open(piece: &[u8]) -> bool {
+    piece.first() == Some(&ESC) && first_piece(&[piece, b"m"].concat()) > piece.len()
+}
+
 const ESC: u8 = 0x1b;
 
 /// How many bytes the first piece of `bytes` has.
@@ -246,6 +257,26 @@ mod tests {
         assert_eq!(pieces(b"\x1b[3"), ["\\033[3"]);
         assert_eq!(pieces(b"\x1b]2;x"), ["\\033]2;x"]);
         assert_eq!(pieces(b"\xe6\x9da\xff"), ["\\346", "\\235", "a", "\\377"]);
+    }
+
+    #[test]
+    fn a_sequence_is_open_until_its_last_byte() {
+        for open in ["\x1b", "\x1b[", "\x1b[5;", "\x1b(", "\x1b]2;a", "\x1bPq"] {
+            assert!(is_open(open.as_bytes()), "{open:?}");
+        }
+        for done in [
+            "a",
+            "\n",
+            "\x1b[m",
+            "\x1b(0",
+            "\x1b7",
+            "\x1b]2;a\x07",
+            "\x1bPq\x1b\\",
+        ] {
+            assert!(!is_open(done.as_bytes()), "{done:?}");
+        }
+        assert!(is_text("東".as_bytes()) && is_text(b"\x85") && is_text(b" "));
+        assert!(!is_text(b"\x7f") && !is_text(b"\x1b[m") && !is_text(b"\r"));
     }
 
     #[test]

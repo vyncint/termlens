@@ -11,7 +11,7 @@ use crate::ask::{self, Answer, END, FIRST_QUESTION};
 use crate::generate::Size;
 use crate::picture::{as_drawn, Cell, History, Picture};
 use crate::relay::{self, LAST_QUESTION};
-use crate::stream::Stream;
+use crate::stream::{is_open, is_text, Stream};
 
 /// How long a program may take to start and to report.
 const START: Duration = Duration::from_secs(30);
@@ -49,6 +49,37 @@ const SETTINGS: [(&str, &str); 10] = [
     ("printerFormFeed", "false"),
     ("printerAutoClose", "false"),
 ];
+
+/// Makes xterm carry out a scroll that it has put off, and nothing else. By
+/// default it waits with one until more of them have come ("jump scroll").
+/// Text written in the meantime can leave half a wide character behind, and
+/// the row is missing in the history when the screen is switched first. So
+/// what it shows would depend on how fast the output arrives. This turns the
+/// slow scroll on and off again.
+const SETTLE: &[u8] = b"\x1b[?4h\x1b[?4l";
+
+/// `stream` with [`SETTLE`] wherever a scroll can have been put off.
+fn settled(stream: &Stream) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut before: &[u8] = b"";
+    for piece in &stream.0 {
+        let repeats = piece.starts_with(b"\x1b[") && piece.ends_with(b"b");
+        let shifts = matches!(before, b"\x1bN" | b"\x1bO");
+        let apart = !(is_text(before) && is_text(piece))
+            // REP goes by what came just before it, and a single shift is
+            // for the next character.
+            && !repeats
+            && !shifts
+            // An escape ends what was open, in both terminals alike.
+            && (!is_open(before) || piece.starts_with(b"\x1b"));
+        if !before.is_empty() && apart {
+            out.extend_from_slice(SETTLE);
+        }
+        out.extend_from_slice(piece);
+        before = piece;
+    }
+    out
+}
 
 /// An xterm that ends when nothing holds it any more.
 struct Running(Child);
@@ -140,8 +171,9 @@ impl Xterm {
     pub(crate) fn show(&mut self, stream: &Stream) -> io::Result<Picture> {
         let bytes = [
             CLEAN,
-            &stream.bytes(),
+            &settled(stream),
             END,
+            SETTLE,
             FIRST_QUESTION,
             &self.questions(),
             LAST_QUESTION,
@@ -309,5 +341,26 @@ fn accept(
         };
         let said = std::fs::read_to_string(log).unwrap_or_default();
         return Err(io::Error::other(format!("{what}. xterm said: {said:?}")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xterm_is_made_to_scroll_between_the_pieces_where_that_changes_nothing() {
+        let quoted = |text: &str| {
+            let bytes = settled(&Stream::read(text).unwrap());
+            let text = crate::stream::quoted(&bytes);
+            text.replace(&crate::stream::quoted(SETTLE), "|")
+        };
+        assert_eq!(quoted(r"ab\n\033[La漢"), r"ab|\n|\033[L|a漢");
+        assert_eq!(quoted(r"a\033[3bb"), r"a\033[3b|b");
+        assert_eq!(quoted(r"\033Nqq\016"), r"\033Nqq|\016");
+        // A bare escape and a control: still one sequence for a terminal.
+        assert_eq!(quoted(r"\033\rM"), r"\033\r|M");
+        assert_eq!(quoted(r"\033[3\033[K"), r"\033[3|\033[K");
+        assert_eq!(quoted("a"), "a");
     }
 }
