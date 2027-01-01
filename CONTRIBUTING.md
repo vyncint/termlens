@@ -47,6 +47,7 @@ cargo clippy -p termlens --all-targets --no-default-features --features decode -
 cargo clippy --workspace --all-targets -- -D warnings    # default features: what `cargo add termlens --dev` gives you
 .github/scripts/check-feature-isolation.sh              # the minimal library tree really is minimal
 .github/scripts/check-minimal-versions.sh               # the library builds with each direct dependency at the lowest version its manifest allows
+.github/scripts/check-beside-ratatui.sh                 # the library can be added to a project with ratatui 0.28, 0.29 or 0.30, and a test there passes
 .github/scripts/check-ci-gates-listed.sh                  # every single-line CI gate is documented here
 cargo test -p termlens --no-default-features
 cargo test -p termlens --no-default-features --features decode
@@ -87,6 +88,7 @@ tools/quick-start-gate-selftest/run.sh                  # …and the quick-start
 tools/release-notes-selftest/run.sh                     # …and the release notes carry the link definitions their section uses, and a candidate becomes a pre-release
 tools/unsafe-gate-selftest/run.sh                       # …and the unsafe gate counts two blocks on one line, and fails an `unsafe impl`
 tools/minimal-versions-selftest/run.sh                  # …and the minimal-versions gate fails a requirement that is too low
+tools/beside-ratatui-selftest/run.sh                    # …and the beside-ratatui gate fails a library that ratatui 0.29 does not fit beside
 tools/grep-pipes-gate-selftest/run.sh                   # …and the grep-pipes gate finds such a pipe, broken over two lines too
 .github/scripts/check-semver.sh 0.11.16                 # …and the public API is compatible with the last published release
 ```

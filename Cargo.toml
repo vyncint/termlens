@@ -32,6 +32,7 @@ vte = "0.15"
 thiserror = "2"
 # Any 0.2: ratatui 0.29 pins 0.2.0, and a lock file holds one 0.2.x only, so a
 # higher version here keeps termlens out of every project on it (#987).
+# .github/scripts/check-beside-ratatui.sh adds termlens to such a project.
 unicode-width = "0.2"
 # Needle matching folds both sides to NFC. Terminals draw NFC and NFD
 # identically, so without this a test author's needle silently misses text

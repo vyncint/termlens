@@ -1628,7 +1628,8 @@ dependency began to cost users something:
   `unicode-width` 0.2.2. `ratatui` 0.29 allows 0.2.0 only, and a lock file
   holds one 0.2.x, so `cargo add --dev termlens` failed in every project on
   that version of `ratatui`. termlens could not change what the crate asks
-  for.
+  for. CI now adds termlens to a project with `ratatui` 0.28, 0.29 and 0.30,
+  and runs a test in each (`.github/scripts/check-beside-ratatui.sh`).
 - **Every byte was read twice.** The crate drops the three attributes, and a
   published crate cannot patch one it depends on. So termlens had a second
   parser for them, which kept a second copy of every row as well.

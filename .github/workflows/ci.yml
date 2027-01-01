@@ -165,6 +165,11 @@ jobs:
       # proves the gate can fail.
       - run: tools/minimal-versions-selftest/run.sh
       - run: .github/scripts/check-minimal-versions.sh
+      # And what a project with an older ratatui has: 0.29 takes only
+      # unicode-width 0.2.0, and a termlens that wanted a newer one could not
+      # be added to any of them (#987).
+      - run: tools/beside-ratatui-selftest/run.sh
+      - run: .github/scripts/check-beside-ratatui.sh
       - run: cargo test -p termlens --no-default-features
       - run: cargo test -p termlens --no-default-features --features decode
       - run: cargo test -p termlens --no-default-features --features regex
