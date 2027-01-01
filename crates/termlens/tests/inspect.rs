@@ -740,7 +740,7 @@ fn inspect_example_and_command_agree_when_the_deadline_ends_the_wait() {
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "on Windows the terminal does not close with the program's handles"
+    ignore = "on Windows a program cannot close its terminal and go on"
 )]
 fn inspect_example_and_command_agree_on_a_child_that_closes_its_terminal() {
     let (timeout, trailer) = if cfg!(target_os = "macos") {

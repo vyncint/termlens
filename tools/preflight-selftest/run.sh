@@ -11,6 +11,9 @@
 #                 exit non-zero. The gates ran with the rest of the list as
 #                 their input, so the first one consumed the other two and
 #                 the run passed with one gate of one (#719)
+#   skipped/      the first gate would fail, but it is for a console that
+#                 is not on PATH here; it is asserted to be skipped by name,
+#                 and the runner to exit zero (#978)
 #
 # and that `-h` and `--help` print the usage to stdout alone and exit zero
 # (#518).
@@ -90,11 +93,14 @@ expect passing/CONTRIBUTING.md zero "an all-passing fixture exits zero" \
 expect reads-stdin/CONTRIBUTING.md nonzero "a gate that reads stdin does not hide the gates after it" \
   '^  ok    cat > /dev/null' '^  ok    true' '^  FAIL  false' \
   '^preflight: 2 ok, 0 skipped, 1 failed of 3 gate\(s\)'
+expect skipped/CONTRIBUTING.md zero "a gate without its tooling is skipped by name" \
+  '^  skip  RUSTFLAGS=.*newer Windows console is not on PATH' \
+  '^preflight: 1 ok, 1 skipped, 0 failed of 2 gate\(s\)'
 expect_help -h "-h prints usage to stdout and exits zero"
 expect_help --help "--help prints usage to stdout and exits zero"
 
 rm -f out.log err.log
 if [ "$status" -eq 0 ]; then
-  echo "preflight selftest: 5 expectation(s), the runner accounts for failures, a gate that reads stdin, and help"
+  echo "preflight selftest: 6 expectation(s), the runner accounts for failures, a gate that reads stdin, a skipped gate, and help"
 fi
 exit "$status"

@@ -242,13 +242,15 @@ jobs:
           targets: x86_64-unknown-illumos
       - run: cargo clippy --workspace --all-targets --all-features --target x86_64-unknown-illumos -- -D warnings
 
-  # The Windows leg (#149): the whole suite over ConPTY, with the tests that
-  # ConPTY cannot honour marked `#[cfg_attr(windows, ignore = "…")]`, each
-  # with its reason. Required since #280: it ran non-required first and held
-  # on every push to main from the day it landed through the 0.10 series.
-  # A ConPTY surprise now blocks a merge, which is the point — the platform
-  # is claimed in docs/STABILITY.md. windows.yml is the dispatchable version
-  # with the ConPTY probe and the report, for reading rather than gating.
+  # The whole suite on Windows (#149), with the console that ships with it.
+  # It draws a program's output itself and sends its own drawing, so a test
+  # that needs the output as written is skipped here, and says so:
+  # `#[cfg_attr(all(windows, not(newer_conpty)), ignore = "…")]`. Required
+  # since #280: it ran non-required first and held on every push to main from
+  # the day it landed through the 0.10 series. A surprise from the console
+  # now blocks a merge, which is the point — the platform is claimed in
+  # docs/STABILITY.md. windows.yml is the dispatchable version with the probe
+  # and the report, for reading rather than gating.
   windows:
     name: windows
     runs-on: windows-latest
@@ -262,6 +264,27 @@ jobs:
           toolchain: stable
       - run: cargo test --workspace --all-features
       # What the README tells a new user to do, on this system too (#1017).
+      - run: .github/scripts/check-quick-start.sh
+        shell: bash
+
+  # …and with Microsoft's newer console, which sends the output as it was
+  # written (#978). What is skipped here is what Windows itself cannot do. A
+  # job of its own, so that the two run side by side.
+  windows-newer-console:
+    name: windows-newer-console
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/conpty
+      - run: cargo test --workspace --all-features
+        env:
+          RUSTFLAGS: --cfg newer_conpty
       - run: .github/scripts/check-quick-start.sh
         shell: bash
 
@@ -620,7 +643,7 @@ jobs:
   required-green:
     name: required-green
     if: always()
-    needs: [fmt, clippy, test, features, features-regex-serde, features-default, package, windows-check, illumos-check, windows, msrv, semver, docs, deny, zizmor, gates-listed, skill, xterm]
+    needs: [fmt, clippy, test, features, features-regex-serde, features-default, package, windows-check, illumos-check, windows, windows-newer-console, msrv, semver, docs, deny, zizmor, gates-listed, skill, xterm]
     runs-on: ubuntu-latest
     steps:
       - name: Verify every needed job succeeded

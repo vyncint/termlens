@@ -294,7 +294,6 @@ Up/Down move   a add   d done   q quit
 use termlens::MouseMode;
 
 #[test]
-#[cfg_attr(windows, ignore = "the Windows console passes no clicks on")]
 fn a_click_selects_a_task() -> termlens::Result<()> {
     let mut t = termlens::bin!("myapp")?;
     // The program has to ask for the mouse before it can hear a click.
@@ -310,6 +309,12 @@ fn a_click_selects_a_task() -> termlens::Result<()> {
 **What goes wrong most often:** row and column the wrong way round. `find`
 gives the row first, and `click` takes the column first. Swapped, this test
 would click on `Call Ada`.
+
+**On Windows Server 2022** this test needs
+[Microsoft's newer console](https://github.com/vyncint/termlens/blob/main/.github/actions/conpty/README.md). The one that
+Windows has there does not say that the program asks for the mouse, and the
+first wait runs out. On Windows Server 2025 and a current Windows 11 the test
+runs as it is.
 
 ## 8. A screen with a clock or a spinner
 

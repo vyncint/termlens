@@ -10,9 +10,7 @@ use std::collections::HashSet;
 use std::panic::{catch_unwind, UnwindSafe};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use termlens::Scroll;
-use termlens::{Color, Error, Key, Terminal, TerminalBuilder};
+use termlens::{Color, Error, Key, Scroll, Terminal, TerminalBuilder};
 
 mod common;
 use common as util;
@@ -198,8 +196,11 @@ fn cheatsheet_keys_table() -> termlens::Result<()> {
 }
 
 /// What the program reads for Alt+Enter, for `\n` in a text and for Enter.
-#[cfg(unix)]
 #[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console can keep the last of several inputs back until more is typed (#978)"
+)]
 fn cheatsheet_enter_raw_bytes() -> termlens::Result<()> {
     let mut t = util::emit(&[
         "--raw-mode",
@@ -234,7 +235,8 @@ fn cheatsheet_coordinates_table() -> termlens::Result<()> {
     steps.extend(["--csi", "3;11H", "X", "--wait"].map(String::from));
     let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
     let mut t = util::spawn_emit(Terminal::builder().size(20, 4), &steps)?;
-    // ConPTY paints the rows from the top, so the `X` is not the last of it.
+    // Windows' own console paints the rows from the top, so the `X` is not
+    // the last of it.
     t.wait_until(|s| s.contains("X") && s.row_text(3) == dots && s.cursor().1 == 11)?;
     let screen = t.screen();
 
@@ -291,7 +293,6 @@ fn cheatsheet_coordinates_table() -> termlens::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn cheatsheet_mouse_coordinates_are_column_first() -> termlens::Result<()> {
     // Enable normal mouse tracking + SGR encoding so clicks and scrolls report
@@ -579,8 +580,8 @@ fn cheatsheet_limits_and_defaults_table() -> termlens::Result<()> {
 
     // How long a rest they ask for, they say when they cannot have it. This
     // program never ends the synchronized update it begins, so its screen
-    // never settles; ConPTY ends the update for it.
-    #[cfg(unix)]
+    // never settles; Windows' own console ends the update for it.
+    #[cfg(any(unix, newer_conpty))]
     {
         let rest = "the screen to hold still for 100ms";
         let builder = Terminal::builder().timeout(Duration::from_millis(20));
@@ -656,8 +657,11 @@ fn cheatsheet_limits_and_defaults_table() -> termlens::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
 fn cheatsheet_wait_frame_retains_last_eight_frames() -> termlens::Result<()> {
     let mut steps: Vec<String> = Vec::new();
     for frame in 1..=10 {

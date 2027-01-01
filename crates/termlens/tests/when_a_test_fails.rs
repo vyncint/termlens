@@ -60,7 +60,7 @@ fn row<T: std::fmt::Debug>(table: &mut Table, cell: &str, outcome: termlens::Res
 #[test]
 #[cfg_attr(
     windows,
-    ignore = "the console of Windows answers and repaints by itself"
+    ignore = "Windows does not say how much typed input was left unread"
 )]
 fn the_time_ran_out() -> termlens::Result<()> {
     let mut table = Table::under(PAGE, "### The time ran out");
@@ -172,7 +172,10 @@ fn the_program_had_ended() -> termlens::Result<()> {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "its console has a mouse and a queue of its own")]
+#[cfg_attr(
+    windows,
+    ignore = "Windows takes typed input in whether or not the program reads it"
+)]
 fn a_key_or_a_click_did_not_arrive() -> termlens::Result<()> {
     let mut table = Table::under(PAGE, "### A key or a click did not arrive");
     row(
@@ -203,7 +206,10 @@ fn a_key_or_a_click_did_not_arrive() -> termlens::Result<()> {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "it says the same in other words")]
+#[cfg_attr(
+    windows,
+    ignore = "Windows says in other words why a program does not start"
+)]
 fn the_program_did_not_start() -> termlens::Result<()> {
     let mut table = Table::under(PAGE, "### The program did not start");
     row(
@@ -359,6 +365,13 @@ fn rarer_messages() -> termlens::Result<()> {
     assert_eq!(named[0], format!("`{says}…`"));
     let source = common::page::read("crates/termlens/src/error.rs");
     assert!(source.contains(&format!("\"{says}{{detail}}")));
+
+    // Nothing makes a Windows console fall silent either.
+    let named = table.next();
+    let says = "— note: the Windows console has sent nothing at all";
+    assert_eq!(named[0], format!("`… {says} …`"));
+    let source = common::page::read("crates/termlens/src/terminal.rs");
+    assert!(source.contains(&format!("\" {says}, ")));
     table.end();
     Ok(())
 }

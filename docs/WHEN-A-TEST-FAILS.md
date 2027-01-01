@@ -62,7 +62,7 @@ On this page:
 
 | You see | What happened | What to do |
 | --- | --- | --- |
-| `input not receivable: the application has not enabled mouse tracking …` | The click came before the program had asked for the mouse, or it never asks. | Wait for it first: `t.wait_until(\|s\| s.mouse_mode() != MouseMode::None)?` |
+| `input not receivable: the application has not enabled mouse tracking …` | The click came before the program had asked for the mouse, or it never asks. On Windows Server 2022 it can be Windows' own console, which does not say so for a program with crossterm. | Wait for it first: `t.wait_until(\|s\| s.mouse_mode() != MouseMode::None)?` |
 | `input not receivable: mouse at (50, 2) is outside the 40x5 grid …` | Mostly, column and row are the wrong way round. | The mouse takes the column first: `click(col, row)`. |
 | ``failed to send literal text to `myapp`: the application is not reading its input …`` | The program stopped reading, and the terminal holds no more of your input. | Wait for what the program shows when it is ready for input, and send then. |
 
@@ -102,6 +102,7 @@ that end in `.snap.new`, and `cargo insta accept` takes all of them.
 | `invalid terminal size: …` | A size below 2 or above 1,000. | Columns come first: `size(80, 24)`. |
 | `could not parse a saved screen: line 2: …` | What was given to `Screen::parse` or to the `termlens` command is not a saved screen. | Copy it again, from `size:` to the last line. |
 | `the terminal emulator failed and the screen stopped advancing: …` | This is a fault of termlens, and not of your program. | Please [report it](https://github.com/vyncint/termlens/issues), with the message. |
+| `… — note: the Windows console has sent nothing at all …` | On Windows a console stands between your program and termlens. This one did not start, and so your program did not either. | Run the test again. It happens when many tests start at once, so fewer at a time help: `cargo test -- --test-threads=2` |
 
 ## How to read a saved screen
 

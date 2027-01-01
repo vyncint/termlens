@@ -45,8 +45,8 @@ fn run(mode: &str) -> termlens::Result<(Terminal, Screen)> {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
 )]
 fn a_transmitted_image_is_counted_and_described() -> termlens::Result<()> {
     let (_terminal, screen) = run("kitty")?;
@@ -70,8 +70,8 @@ fn a_transmitted_image_is_counted_and_described() -> termlens::Result<()> {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
 )]
 fn an_image_is_stamped_with_the_cell_it_was_placed_on() -> termlens::Result<()> {
     // The fixture moves to row 2, column 5 (1-based) and transmits there.
@@ -89,8 +89,8 @@ fn an_image_is_stamped_with_the_cell_it_was_placed_on() -> termlens::Result<()> 
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
 )]
 fn a_chunked_transmission_is_one_image_not_three() -> termlens::Result<()> {
     // The protocol caps a payload at 4096 bytes and continues with `m=1`, so
@@ -118,8 +118,8 @@ fn a_chunked_transmission_is_one_image_not_three() -> termlens::Result<()> {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
 )]
 fn a_delete_is_not_an_image_transmitted() -> termlens::Result<()> {
     // An application that tears down what it drew and one that draws twice
@@ -172,8 +172,8 @@ fn the_image_leaves_the_text_around_it_alone() -> termlens::Result<()> {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
 )]
 fn a_bounded_capture_keeps_the_counts_and_drops_the_bytes() -> termlens::Result<()> {
     // The budget is a memory bound, not an observation bound: every count
@@ -209,8 +209,8 @@ mod decoded {
 
     #[test]
     #[cfg_attr(
-        windows,
-        ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+        all(windows, not(newer_conpty)),
+        ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
     )]
     fn a_kitty_image_decodes_into_the_pixels_that_were_drawn() -> termlens::Result<()> {
         // The claim the whole feature exists for: not "an image of about the
@@ -241,8 +241,8 @@ mod decoded {
 
     #[test]
     #[cfg_attr(
-        windows,
-        ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+        all(windows, not(newer_conpty)),
+        ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
     )]
     fn a_sixel_decodes_into_the_pixels_that_were_painted() -> termlens::Result<()> {
         let (_terminal, screen) = run("sixel")?;
@@ -265,13 +265,10 @@ mod decoded {
         Ok(())
     }
 
-    /// The colours across the top row of the sixel that `sh -c` prints.
-    #[cfg(unix)]
+    /// The colours across the top row of a sixel.
     fn top_row(sixel: &str) -> termlens::Result<Vec<[u8; 4]>> {
-        let mut t = Terminal::builder()
-            .timeout(Duration::from_secs(30))
-            .args(["-c", &format!(r"printf '{sixel}X'; sleep 5")])
-            .spawn("sh")?;
+        let builder = Terminal::builder().timeout(Duration::from_secs(30));
+        let mut t = util::spawn_emit(builder, &["--raw", sixel, "X", "--wait"])?;
         t.wait_until(|s| s.contains("X"))?;
         let payload = t.screen().graphics().last().cloned().expect("a sixel");
         let bitmap = payload.decode().expect("it decodes");
@@ -284,23 +281,26 @@ mod decoded {
     /// leaves them, so a register redefined after painting repaints what it
     /// painted, and the background fill from register 0 matches the pixels
     /// painted with it (#842).
-    #[cfg(unix)]
     #[test]
+    #[cfg_attr(
+        all(windows, not(newer_conpty)),
+        ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
+    )]
     fn a_register_draws_in_the_colour_it_ends_with() -> termlens::Result<()> {
         let (green, blue) = ([0, 255, 0, 255], [0, 0, 255, 255]);
         // Register 1 paints three columns red, is redefined blue, and paints three more.
-        let redefined = top_row(r"\033P0;1q#1;2;100;0;0#1!3~#1;2;0;0;100!3~\033\\")?;
+        let redefined = top_row(r"\eP0;1q#1;2;100;0;0#1!3~#1;2;0;0;100!3~\e\\")?;
         // Register 0 paints two columns red and is redefined green; P2 = 0 fills
         // the other two columns of the 4x6 raster with it.
-        let background = top_row(r#"\033P0;0q"1;1;4;6#0;2;100;0;0#0!2~#0;2;0;100;0$\033\\"#)?;
+        let background = top_row(r#"\eP0;0q"1;1;4;6#0;2;100;0;0#0!2~#0;2;0;100;0$\e\\"#)?;
         assert_eq!((redefined, background), (vec![blue; 6], vec![green; 4]));
         Ok(())
     }
 
     #[test]
     #[cfg_attr(
-        windows,
-        ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+        all(windows, not(newer_conpty)),
+        ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
     )]
     fn a_delete_refuses_to_decode_and_says_why() -> termlens::Result<()> {
         let (_terminal, screen) = run("delete")?;
@@ -315,8 +315,8 @@ mod decoded {
 
     #[test]
     #[cfg_attr(
-        windows,
-        ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+        all(windows, not(newer_conpty)),
+        ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
     )]
     fn an_uncaptured_payload_names_the_bound_rather_than_guessing() -> termlens::Result<()> {
         let mut terminal = Terminal::builder()
@@ -344,8 +344,8 @@ mod decoded {
 /// are what reach the emulator.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
 )]
 fn a_declared_kitty_terminal_moves_the_cursor_past_a_placement() -> termlens::Result<()> {
     for (graphics, expected) in [
@@ -373,8 +373,8 @@ fn a_declared_kitty_terminal_moves_the_cursor_past_a_placement() -> termlens::Re
 /// not (#844).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
 )]
 fn p_and_u_decide_the_cursor_move_by_value() -> termlens::Result<()> {
     for (key, expected) in [("P=0", (1, 3)), ("U=2", (0, 0))] {
@@ -414,8 +414,8 @@ fn kitty_emit(steps: &[&str]) -> termlens::Result<Terminal> {
 /// third taken for a query.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
 )]
 fn a_repeated_kitty_key_takes_its_last_value() -> termlens::Result<()> {
     let mut seen = Vec::new();
@@ -439,8 +439,8 @@ fn a_repeated_kitty_key_takes_its_last_value() -> termlens::Result<()> {
 /// answers it (#843). The first was echoed.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
 )]
 fn a_repeated_kitty_id_is_echoed_by_its_last_value() -> termlens::Result<()> {
     let mut t = kitty_emit(&[
@@ -465,10 +465,6 @@ fn a_repeated_kitty_id_is_echoed_by_its_last_value() -> termlens::Result<()> {
 /// large", no size, and a format it does not know (#940). termlens placed
 /// them all.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
-)]
 fn a_command_kitty_rejects_is_not_an_image() -> termlens::Result<()> {
     let mut seen = Vec::new();
     for control in [
@@ -500,8 +496,8 @@ fn a_command_kitty_rejects_is_not_an_image() -> termlens::Result<()> {
 /// not know (#940).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
 )]
 fn a_query_kitty_rejects_is_not_answered() -> termlens::Result<()> {
     let mut replies = Vec::new();

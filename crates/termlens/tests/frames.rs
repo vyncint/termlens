@@ -30,8 +30,8 @@ fn spawn_form_echo() -> termlens::Result<Terminal> {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn the_frame_completed_before_the_call_is_evaluated() -> termlens::Result<()> {
     let mut t = spawn_form_echo()?;
@@ -45,8 +45,8 @@ fn the_frame_completed_before_the_call_is_evaluated() -> termlens::Result<()> {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_frame_is_internally_consistent() -> termlens::Result<()> {
     let mut t = spawn_form_echo()?;
@@ -71,8 +71,8 @@ fn a_frame_is_internally_consistent() -> termlens::Result<()> {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_torn_repaint_is_never_observed() -> termlens::Result<()> {
     let mut t = spawn_form_echo()?;
@@ -128,8 +128,8 @@ fn apps_without_synchronized_output_time_out_with_guidance() {
 /// arbitrarily old.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn wait_frame_timeouts_embed_the_live_screen_not_the_last_frame() {
     let mut t = emit(
@@ -170,8 +170,8 @@ fn wait_frame_timeouts_embed_the_live_screen_not_the_last_frame() {
 /// at 3.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn every_frame_of_a_burst_is_observable_in_order() -> termlens::Result<()> {
     let mut t = emit(
@@ -231,8 +231,8 @@ fn third_question_is_the_third_frame(t: &mut Terminal) -> termlens::Result<()> {
 /// be wide enough for the bug to show.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_predicate_is_asked_once_about_each_frame_when_they_arrive_apart() -> termlens::Result<()> {
     let frames: Vec<String> = (1..=5).map(frame_n).collect();
@@ -261,8 +261,8 @@ fn a_predicate_is_asked_once_about_each_frame_when_they_arrive_apart() -> termle
 /// The same five frames in one read: one look, and still one question each.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_predicate_is_asked_once_about_each_frame_when_they_arrive_together() -> termlens::Result<()> {
     let burst: String = (1..=5).map(frame_n).collect();
@@ -285,8 +285,8 @@ fn a_predicate_is_asked_once_about_each_frame_when_they_arrive_together() -> ter
 /// time out.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_frame_one_call_refused_is_offered_to_the_next() -> termlens::Result<()> {
     let mut t = emit(
@@ -327,8 +327,8 @@ fn a_frame_one_call_refused_is_offered_to_the_next() -> termlens::Result<()> {
 /// should be quick.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_wait_of_no_time_finds_a_match_in_the_newest_frame_there_is() -> termlens::Result<()> {
     let mut t = emit(
@@ -357,8 +357,8 @@ fn a_wait_of_no_time_finds_a_match_in_the_newest_frame_there_is() -> termlens::R
 /// frames are dropped.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_burst_longer_than_the_retention_bound_drops_its_oldest_frames() -> termlens::Result<()> {
     // 12 frames in one write, against a retention bound of 8.
@@ -388,8 +388,8 @@ fn a_burst_longer_than_the_retention_bound_drops_its_oldest_frames() -> termlens
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn wait_frame_fails_fast_on_eof() {
     let mut t = emit(
@@ -466,10 +466,6 @@ fn an_unmatched_end_publishes_no_frame() {
 /// `wait_idle`'s does, rather than "never emitted" and advice to use
 /// `wait_until` (#837).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
-)]
 fn a_wait_frame_timeout_names_an_update_left_open_before_any_frame() -> termlens::Result<()> {
     let mut t = emit(
         Terminal::builder().timeout(Duration::from_secs(10)),
@@ -495,8 +491,8 @@ fn a_wait_frame_timeout_names_an_update_left_open_before_any_frame() -> termlens
 /// to this input" (#837).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_wait_frame_timeout_names_an_update_left_open_after_a_frame() -> termlens::Result<()> {
     let mut t = emit(
@@ -566,8 +562,8 @@ fn a_defensive_mode_reset_keeps_the_never_emitted_diagnosis() {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_begin_end_pair_that_drew_nothing_is_still_a_frame() {
     // Deliberate: `frames_seen` counts repaints, not changes. An
@@ -594,8 +590,8 @@ fn a_begin_end_pair_that_drew_nothing_is_still_a_frame() {
 /// regression in which the key stopped working was invisible.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_superseded_frame_no_longer_satisfies_a_wait() -> termlens::Result<()> {
     let mut t = emit(
@@ -629,8 +625,8 @@ fn a_superseded_frame_no_longer_satisfies_a_wait() -> termlens::Result<()> {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn one_frame_cannot_satisfy_two_waits() -> termlens::Result<()> {
     let mut t = emit(
@@ -656,8 +652,8 @@ fn one_frame_cannot_satisfy_two_waits() -> termlens::Result<()> {
 /// to it (#840).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_timeout_after_a_long_burst_says_how_many_frames_were_dropped() -> termlens::Result<()> {
     // 20 frames in one write, against a retention bound of 8.
@@ -695,8 +691,8 @@ fn a_timeout_after_a_long_burst_says_how_many_frames_were_dropped() -> termlens:
 /// "before a wait could see them", from the last frame returned (#953).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_timeout_counts_only_the_frames_no_wait_was_offered() -> termlens::Result<()> {
     /// Once `shown` is up: how many frames a wait that takes none is
@@ -796,8 +792,8 @@ fn a_timeout_counts_only_the_frames_no_wait_was_offered() -> termlens::Result<()
 /// is *not*: a frame already returned is behind the cursor.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_burst_frame_asked_for_out_of_order_is_gone() -> termlens::Result<()> {
     let mut t = emit(
@@ -820,8 +816,8 @@ fn a_burst_frame_asked_for_out_of_order_is_gone() -> termlens::Result<()> {
 /// from the live grid by the time the call returns.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn the_returned_frame_is_the_matched_instant_not_the_live_screen() -> termlens::Result<()> {
     let mut t = emit(
@@ -897,8 +893,8 @@ fn a_resize_stops_offering_frames_drawn_at_the_old_size() -> termlens::Result<()
 /// is returned again, the message is about that frame again.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_wait_frame_timeout_after_a_resize_names_the_resize() -> termlens::Result<()> {
     // Each wait below must expire, so each names its own short deadline.
@@ -978,8 +974,8 @@ fn a_wait_frame_timeout_after_a_resize_names_the_resize() -> termlens::Result<()
 /// whole deadline (#397).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_resize_to_the_current_size_leaves_the_last_frame_observable() -> termlens::Result<()> {
     let mut t = emit(
@@ -1024,8 +1020,8 @@ fn a_resize_to_the_current_size_leaves_the_last_frame_observable() -> termlens::
 /// under one lock, so there is no gap for a frame to fall into.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn the_repaint_answering_a_resize_is_offered_to_wait_frame() -> termlens::Result<()> {
     let mut t = spawn_form_echo()?;
@@ -1047,8 +1043,8 @@ fn the_repaint_answering_a_resize_is_offered_to_wait_frame() -> termlens::Result
 /// repaint answering the resize (#836).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_resize_inside_an_update_does_not_offer_that_update() -> termlens::Result<()> {
     let mut t = emit(
@@ -1093,8 +1089,8 @@ fn a_resize_inside_an_update_does_not_offer_that_update() -> termlens::Result<()
 /// the one offered, not skipped in the old update's place (#836).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_resize_inside_an_update_a_reset_abandons_offers_the_next_frame() -> termlens::Result<()> {
     let mut t = emit(
@@ -1137,8 +1133,8 @@ fn a_resize_inside_an_update_a_reset_abandons_offers_the_next_frame() -> termlen
 /// the old one's and skipped.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_reset_and_the_next_update_in_one_read_offer_that_frame() -> termlens::Result<()> {
     let mut t = emit(
@@ -1169,10 +1165,6 @@ fn a_reset_and_the_next_update_in_one_read_offer_that_frame() -> termlens::Resul
 /// An update still open at the timeout, begun before the resize, is named
 /// as that: its frame will not be offered (#836).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
-)]
 fn a_timeout_names_the_update_open_across_a_resize() -> termlens::Result<()> {
     let mut t = emit(
         Terminal::builder()
@@ -1206,8 +1198,8 @@ fn a_timeout_names_the_update_open_across_a_resize() -> termlens::Result<()> {
 /// diagnosis. `wait_frame`'s return value is the frame-consistent read.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_snapshot_can_be_mid_frame_for_a_synchronized_application() -> termlens::Result<()> {
     let mut t = emit(
@@ -1279,8 +1271,8 @@ fn a_wait_idle_timeout_names_an_unfinished_frame() {
 /// show.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn the_timing_series_shows_a_deliberately_slow_repaint() -> termlens::Result<()> {
     let mut t = spawn_form_echo()?;
@@ -1351,8 +1343,8 @@ fn the_timing_series_shows_a_deliberately_slow_repaint() -> termlens::Result<()>
 /// are stamped at the byte that carried them, not when the read landed.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_burst_in_one_read_is_timed_per_frame() -> termlens::Result<()> {
     let mut t = emit(
@@ -1402,8 +1394,8 @@ fn a_burst_in_one_read_is_timed_per_frame() -> termlens::Result<()> {
 /// both, and this measured microseconds and two characters.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
 )]
 fn a_second_begin_inside_an_open_update_does_not_restart_the_frame() -> termlens::Result<()> {
     let mut t = emit(

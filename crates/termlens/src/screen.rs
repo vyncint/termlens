@@ -1163,6 +1163,11 @@ impl Screen {
     /// [`Terminal::focus_out`](crate::Terminal::focus_out) consult the same
     /// state, so a test can assert the application asked for focus events
     /// before trying to deliver one.
+    ///
+    /// On Windows this needs Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)).
+    /// Windows' own keeps the request back since Windows Server 2025 and makes
+    /// one itself, so it says nothing about the application there.
     #[must_use]
     pub fn focus_events(&self) -> bool {
         self.state.focus_events
@@ -1180,6 +1185,13 @@ impl Screen {
     /// *set* the application asked for — which distinguishes an
     /// application that enabled `?1002` and `?1003` from one that enabled
     /// `?1003` alone — see [`mouse_modes`](Self::mouse_modes).
+    ///
+    /// On Windows an application with crossterm asks the console for the
+    /// mouse, and the console asks the terminal. The result is the same,
+    /// [`MouseMode::AnyMotion`]. Only Windows' own console on Windows Server
+    /// 2022 does not ask, and this stays [`MouseMode::None`] there. With
+    /// Microsoft's newer console it works on that Windows too
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)).
     #[must_use]
     pub fn mouse_mode(&self) -> MouseMode {
         self.state.mouse
@@ -1195,6 +1207,10 @@ impl Screen {
     /// `DECRQM` answers each tracking mode from this same set, so an
     /// application that probes `?1002` while `?1003` is also on is told
     /// "set" rather than "not recognized".
+    ///
+    /// For an application with crossterm the set has three modes on Linux and
+    /// macOS. On Windows it has one, [`MouseMode::AnyMotion`], because there
+    /// the console asks in the application's place.
     #[must_use]
     pub fn mouse_modes(&self) -> MouseModes {
         self.state.mouse_modes
@@ -1302,6 +1318,10 @@ impl Screen {
     /// The payloads themselves — placement, declared size, format, and with
     /// the `decode` feature the pixels — are on
     /// [`GraphicsSeen::payloads`](crate::GraphicsSeen::payloads).
+    ///
+    /// On Windows this needs Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
+    /// Windows' own passes no picture on.
     #[must_use]
     pub fn graphics(&self) -> GraphicsSeen {
         self.state.graphics.clone()
@@ -1365,8 +1385,9 @@ impl Screen {
     /// A wait that runs out of time names the sequence the output ends in, if
     /// it is one of these: the application may be waiting for an answer.
     ///
-    /// On Windows the record is the console's: ConPTY drops such a sequence
-    /// before termlens sees it.
+    /// On Windows this needs Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
+    /// Windows' own drops such a sequence before termlens sees it.
     // `no_run` for that reason: the doctest suite also runs on Windows. The
     // behaviour is pinned in `tests/unsupported.rs`, which is `ignore`d there.
     #[must_use]

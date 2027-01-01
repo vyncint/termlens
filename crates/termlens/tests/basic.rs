@@ -126,6 +126,8 @@ fn env_clear_hands_the_child_exactly_the_builder_environment() -> termlens::Resu
         .text()
         .lines()
         .filter(|line| line.contains('='))
+        // Windows on ARM puts this one into every process itself.
+        .filter(|line| !(cfg!(windows) && line.starts_with("PROCESSOR_ARCHITECTURE=")))
         .map(str::to_owned)
         .collect();
     vars.sort();
@@ -336,8 +338,15 @@ fn waits_fail_fast_on_eof_instead_of_burning_the_timeout() {
 /// the one of a moment later (#982): this program never stops repainting.
 #[test]
 fn wait_until_returns_the_screen_its_predicate_accepted() -> termlens::Result<()> {
+    // Windows' own console draws some of the pictures only, and can meet the
+    // same one of two each time for seconds.
+    let shown = if cfg!(all(windows, not(newer_conpty))) {
+        "40ms"
+    } else {
+        "1ms"
+    };
     let steps = [
-        "--loop", "--raw", r"\rthis", "--sleep", "1ms", "--raw", r"\rthat", "--sleep", "1ms",
+        "--loop", "--raw", r"\rthis", "--sleep", shown, "--raw", r"\rthat", "--sleep", shown,
     ];
     let mut t = emit(&steps)?;
     for _ in 0..25 {

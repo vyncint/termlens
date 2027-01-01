@@ -45,6 +45,7 @@ shows, then those that only a run shows.
 | `s.contains("q")` is true where the screen shows a `q` with a mark under it | Write the whole character: `s.contains("q\u{353}")`. |
 | `s.contains("\u{353}")` looks for the mark alone | `s.text().contains('\u{353}')` |
 | `s.contains("⚠ Low")` is false where the screen shows `⚠️ Low` | It is true. |
+| on Windows, `s.title()` is the path of the program until that sets a title | It is empty until then. A screen saved as SVG or JSON held the path: look at the difference, then accept the new one. |
 | the line number is cut out of the text of `Error::Parse` | `Error::Parse { line, .. }` has it, as an `Option<usize>`. |
 
 ### Better, and not needed

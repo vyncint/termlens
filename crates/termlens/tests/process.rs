@@ -1702,6 +1702,31 @@ fn a_bare_name_is_found_along_path_however_it_is_spelled() -> termlens::Result<(
     Ok(())
 }
 
+/// How long `wait_exit` waits once the program is gone depends on the
+/// console (#978). Windows' own may still have to draw what the program wrote
+/// last, and gets half a second. Microsoft's newer one has passed all of it
+/// on by then. The fastest of five counts, as a busy machine can add to any.
+#[cfg(windows)]
+#[test]
+fn an_exit_is_waited_for_as_long_as_the_console_needs() -> termlens::Result<()> {
+    let mut fastest = Duration::MAX;
+    for _ in 0..5 {
+        let mut t = common::spawn_emit(
+            Terminal::builder().timeout(Duration::from_secs(30)),
+            &["ready", "--wait", "the last words"],
+        )?;
+        t.wait_until(|s| s.contains("ready"))?;
+        let started = Instant::now();
+        t.send(Key::Enter)?;
+        assert!(t.wait_exit()?.success());
+        fastest = fastest.min(started.elapsed());
+        assert!(t.screen().contains("the last words"), "{}", t.screen());
+    }
+    let most = Duration::from_millis(400);
+    assert_eq!(fastest < most, cfg!(newer_conpty), "{fastest:?}");
+    Ok(())
+}
+
 /// A pseudoconsole never reports EOF while it is open, so on Windows a
 /// reaped child plus the drain grace is the terminal closing — measured from
 /// the reap. Every wait used to restart the grace, so waits shorter than it
@@ -1714,7 +1739,8 @@ fn short_waits_after_the_exit_see_the_terminal_close() -> termlens::Result<()> {
         .args(["/c", "echo done"])
         .spawn("cmd")?;
     t.wait_until(|s| s.contains("done"))?;
-    // Waits of a fifth of the grace each, for four graces in all.
+    // Waits of a fifth of the grace each that Windows' own console has, for
+    // four graces in all.
     for _ in 0..20 {
         match t.wait_until_for(|_| false, Duration::from_millis(100)) {
             Err(Error::Eof { .. }) => {
@@ -1747,8 +1773,8 @@ fn an_exit_ends_a_wait_for_quiet_before_the_quiet_time_is_over() -> termlens::Re
             let screen = t.wait_stable_for(quiet, quiet * 2)?;
             assert!(screen.contains("done"), "{screen}");
         }
-        // The program ends at once, and Windows gives its output half a
-        // second more.
+        // The program ends at once, and with Windows' own console its output
+        // gets half a second more.
         let took = started.elapsed();
         assert!(took < quiet / 2, "{wait} took {took:?}");
     }

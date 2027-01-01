@@ -12,6 +12,10 @@
 //! That sleep is the only nondeterminism in any fixture, and it affects
 //! timing only, never content.
 //!
+//! With `--mouse` it says below the form whether it has the mouse on and
+//! lists every mouse event since the start. F3 switches the mouse off then,
+//! and F4 ends the program as a crash does: with the terminal as it is.
+//!
 //! Fixture rules: deterministic — redraws only in response to input.
 
 use std::io::{self, Write};
@@ -20,7 +24,7 @@ use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-    MouseEvent, MouseEventKind,
+    MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::style::Print;
 use crossterm::terminal::{
@@ -36,6 +40,14 @@ struct App {
     /// A window starts focused, which is why the *unfocused* branch is the
     /// one that needs an event to become reachable.
     focused: bool,
+    /// With `--mouse` only.
+    mouse: Option<Mouse>,
+}
+
+struct Mouse {
+    on: bool,
+    /// Every event so far, each with a space before it.
+    heard: String,
 }
 
 impl Default for App {
@@ -45,6 +57,7 @@ impl Default for App {
             last: String::new(),
             submitted: String::new(),
             focused: true,
+            mouse: None,
         }
     }
 }
@@ -67,6 +80,24 @@ fn describe_mouse(mouse: &MouseEvent) -> Option<String> {
         "mouse:{prefix}{kind}:{},{}",
         mouse.column, mouse.row
     ))
+}
+
+/// The same with the button, for the list of `--mouse`:
+/// `down:left:10,5`.
+fn heard(mouse: &MouseEvent) -> Option<String> {
+    let description = describe_mouse(mouse)?;
+    let (MouseEventKind::Down(button) | MouseEventKind::Up(button) | MouseEventKind::Drag(button)) =
+        mouse.kind
+    else {
+        return Some(description);
+    };
+    let name = match button {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+        MouseButton::Middle => "middle",
+    };
+    let (kind, at) = description.rsplit_once(':')?;
+    Some(format!("{kind}:{name}:{at}"))
 }
 
 /// `ctrl+alt+shift+`, for whichever of the three are held.
@@ -126,7 +157,7 @@ fn describe(key: &KeyEvent) -> String {
 
 fn draw(out: &mut impl Write, app: &App) -> io::Result<()> {
     queue!(out, BeginSynchronizedUpdate)?;
-    let lines = [
+    let mut lines = vec![
         "form-echo ready".to_string(),
         format!("input: {}", app.input),
         format!("last: {}", app.last),
@@ -136,6 +167,10 @@ fn draw(out: &mut impl Write, app: &App) -> io::Result<()> {
         ),
         format!("submitted: {}", app.submitted),
     ];
+    if let Some(mouse) = &app.mouse {
+        lines.push(format!("mouse: {}", if mouse.on { "on" } else { "off" }));
+        lines.push(format!("heard:{}", mouse.heard));
+    }
     for (row, line) in lines.iter().enumerate() {
         queue!(
             out,
@@ -199,6 +234,12 @@ fn main() -> io::Result<()> {
     let _ = event::poll(std::time::Duration::from_secs(0))?;
 
     let mut app = App::default();
+    if std::env::args().any(|arg| arg == "--mouse") {
+        app.mouse = Some(Mouse {
+            on: true,
+            heard: String::new(),
+        });
+    }
     draw(&mut out, &app)?;
 
     loop {
@@ -213,6 +254,10 @@ fn main() -> io::Result<()> {
             Event::Mouse(mouse) => {
                 if let Some(description) = describe_mouse(&mouse) {
                     app.last = description;
+                    if let (Some(all), Some(one)) = (&mut app.mouse, heard(&mouse)) {
+                        all.heard.push(' ');
+                        all.heard.push_str(one.trim_start_matches("mouse:"));
+                    }
                     draw(&mut out, &app)?;
                 }
                 continue;
@@ -257,6 +302,17 @@ fn main() -> io::Result<()> {
         if key.code == KeyCode::F(2) {
             draw_torn(&mut out)?;
             continue;
+        }
+
+        if let Some(mouse) = &mut app.mouse {
+            match key.code {
+                KeyCode::F(3) => {
+                    execute!(out, DisableMouseCapture)?;
+                    mouse.on = false;
+                }
+                KeyCode::F(4) => std::process::exit(101),
+                _ => {}
+            }
         }
 
         match key.code {

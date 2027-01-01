@@ -14,7 +14,7 @@ status=0
 count=0
 
 # A copy of this repository as it is, and then a release of it, whose tag has
-# every file but one page, which is newer.
+# every file but one page and one action, which are newer.
 mkdir "$scratch/released"
 (cd "$root" && git ls-files -z --cached --others --exclude-standard | tar --null -T - -cf -) |
   tar -xf - -C "$scratch/released"
@@ -28,6 +28,8 @@ mkdir "$scratch/released"
     commit -q -m "release"
   git tag v9.8.7
   : > docs/NEWER.md
+  mkdir .github/actions/newer
+  : > .github/actions/newer/action.yml
 )
 
 fresh() {
@@ -91,6 +93,11 @@ echo "[New](https://github.com/vyncint/termlens/blob/main/docs/NEWER.md)" >> "$h
 expect 0 "copies of 9.8.7" "the address of a page that is newer, on main, passes"
 change README.md 's#blob/main/docs/NEWER.md#blob/v9.8.7/docs/NEWER.md#'
 expect 1 "is not in v9.8.7, so link it on" "and in a release that does not have it, fails"
+"$here/tools/version.sh" > /dev/null
+echo "- uses: vyncint/termlens/.github/actions/newer@main" >> "$here/README.md"
+expect 0 "copies of 9.8.7" "an action that is newer, on main, passes"
+change README.md 's#actions/newer@main#actions/newer@v9.8.7#'
+expect 1 "actions/newer is not in v9.8.7" "and in a release that does not have it, fails"
 echo "As of 9.8.7, this line is for a person to look at." >> "$here/docs/DESIGN.md"
 "$here/tools/version.sh" 9.9.0 > "$scratch/set.log"
 expect 0 "copies of 9.9.0" "until the next version names it"
@@ -98,10 +105,16 @@ if ! grep -F "As of 9.8.7, this line" "$scratch/set.log" > /dev/null; then
   echo "  FAIL  the tool does not show what else says the old version" >&2
   status=1
 fi
-if ! grep -F "blob/v9.9.0/docs/NEWER.md" "$here/README.md" > /dev/null; then
-  echo "  FAIL  a new version left the newer page on main" >&2
-  status=1
-fi
+for newer in blob/v9.9.0/docs/NEWER.md actions/newer@v9.9.0; do
+  if ! grep -F "$newer" "$here/README.md" > /dev/null; then
+    echo "  FAIL  a new version does not say $newer" >&2
+    status=1
+  fi
+done
+
+fresh
+change .github/actions/conpty/README.md '1,/conpty@v9.8.7/s/conpty@v9.8.7/conpty@main/'
+expect 1 "name the release, \`v9.8.7\`" "a released action on main fails"
 
 # A clone without the tag, as forks often are, with work since the release.
 fresh

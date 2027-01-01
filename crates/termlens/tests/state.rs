@@ -15,13 +15,13 @@ fn emit(steps: &[&str]) -> termlens::Result<Terminal> {
 
 /// One program walks the whole state surface: set everything, assert, then
 /// unwind everything and assert the way back.
+///
+/// It is in raw mode, as an application with such modes is. Windows' own
+/// console passes the modes of the input on only then (#978).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
-)]
 fn screen_reports_title_alternate_screen_and_input_modes() -> termlens::Result<()> {
     let mut t = emit(&[
+        "--raw-mode",
         "--raw",
         r"\e]0;termlens state\x07",
         "--raw",
@@ -58,6 +58,75 @@ fn screen_reports_title_alternate_screen_and_input_modes() -> termlens::Result<(
 
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// `--cfg newer_conpty` decides which tests are skipped on Windows, and PATH
+/// decides which console they run on. Set for one and not for the other, a
+/// run would skip what it could test, or fail where nothing is wrong. Only
+/// the newer console passes on a mouse mode of a program that reads its input
+/// by the line (#978).
+#[cfg(windows)]
+#[test]
+fn the_tests_are_built_for_the_console_they_run_on() -> termlens::Result<()> {
+    let mut t = emit(&["--csi", "?1000h", "ready", "--wait"])?;
+    t.wait_until(|s| s.contains("ready"))?;
+    let newer = t.screen().mouse_mode() != MouseMode::None;
+    assert_eq!(
+        newer,
+        cfg!(newer_conpty),
+        "the newer console needs its folder on PATH and RUSTFLAGS='--cfg newer_conpty', \
+         Windows' own needs neither"
+    );
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// A Windows console speaks before the program does. Its own gives itself
+/// the path of the program for a title, and the newer one asks what the
+/// terminal is, shows its window and asks for focus reports. None of it is
+/// the program's (#978). Windows' own may ask for focus reports as well, and
+/// keeps the program's request back, so there it stays visible.
+#[test]
+fn a_program_that_sets_nothing_has_nothing_set() -> termlens::Result<()> {
+    let mut t = emit(&["ready", "--wait"])?;
+    t.wait_until(|s| s.contains("ready"))?;
+    let s = t.screen();
+    assert_eq!(s.title(), "");
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+    assert!(!s.focus_events() || cfg!(all(windows, not(newer_conpty))));
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// The newer Windows console asks for focus reports again behind whatever
+/// ends them, and ends them as it closes. What a test sees is the program's
+/// own all the same, after the program is gone as well (#978).
+#[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console keeps a program's request for focus reports back (#978)"
+)]
+fn focus_reports_are_on_only_while_the_program_has_them_on() -> termlens::Result<()> {
+    let mut t = emit(&[
+        "--csi", "?1004h", "on", "--wait", "--csi", "?1004l", "ended", "--wait", "--csi", "?1004h",
+        "again", "--wait", "--esc", "c", "reset", "--wait", "--csi", "?1004h", "last",
+    ])?;
+    for (text, on) in [
+        ("on", true),
+        ("ended", false),
+        ("again", true),
+        ("reset", false),
+    ] {
+        t.wait_until(|s| s.contains(text))?;
+        assert_eq!(t.screen().focus_events(), on, "at {text:?}");
+        t.send(Key::Enter)?;
+    }
+    assert!(t.wait_exit()?.success());
+    assert!(t.screen().contains("last"));
+    assert!(t.screen().focus_events(), "as the program left it");
     Ok(())
 }
 
@@ -116,8 +185,8 @@ fn screen_reports_the_cursor_shape_the_application_asked_for() -> termlens::Resu
 /// emitted nothing.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY forwards an OSC 8 link with an id of its own choosing (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console forwards an OSC 8 link with an id of its own choosing (#149)"
 )]
 fn an_osc8_hyperlink_is_observable_and_a_missing_one_is_not() -> termlens::Result<()> {
     fn run(steps: &[&str]) -> termlens::Result<Screen> {
@@ -160,8 +229,8 @@ fn an_osc8_hyperlink_is_observable_and_a_missing_one_is_not() -> termlens::Resul
 /// run of one character that way (#825).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY forwards an OSC 8 link with an id of its own choosing (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console forwards an OSC 8 link with an id of its own choosing (#149)"
 )]
 fn rep_inside_a_link_is_part_of_its_label() -> termlens::Result<()> {
     let mut t = emit(&[
@@ -234,7 +303,10 @@ fn a_snapshot_keeps_its_own_view_of_the_links() -> termlens::Result<()> {
 /// keeps: bracketed paste, mouse tracking and focus reporting, which xterm
 /// resets only on `RIS`, and the alternate screen.
 #[test]
-#[cfg_attr(windows, ignore = "ConPTY does not forward DECSTR (#149)")]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward DECSTR (#149)"
+)]
 fn a_soft_reset_returns_the_modes_xterm_resets() -> termlens::Result<()> {
     let mut t = emit(&[
         "--raw",
@@ -288,12 +360,9 @@ fn a_soft_reset_returns_the_modes_xterm_resets() -> termlens::Result<()> {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
-)]
 fn mouse_mode_reports_the_exact_tracking_mode() -> termlens::Result<()> {
     let mut t = emit(&[
+        "--raw-mode",
         "--raw",
         r"\e[?9h9\n",
         "--wait",
@@ -322,12 +391,9 @@ fn mouse_mode_reports_the_exact_tracking_mode() -> termlens::Result<()> {
 /// entirely — was indistinguishable from one that never had it (#151). The
 /// input path keeps the collapsed value; the set is reported beside it.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
-)]
 fn mouse_modes_reports_the_set_the_application_asked_for() -> termlens::Result<()> {
     let mut t = emit(&[
+        "--raw-mode",
         "--raw",
         r"\e[?1000h\e[?1002h\e[?1003h\e[?1006h",
         "all three\n",
@@ -457,8 +523,8 @@ fn an_unreadable_clipboard_payload_is_reported_as_such() -> termlens::Result<()>
 /// the new region's top row (#826).
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY applies a resize on its own thread and re-renders the screen itself, so the rows termlens holds after it are conhost's layout (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console applies a resize on its own thread and re-renders the screen itself, so the rows termlens holds after it are conhost's layout (#149)"
 )]
 fn a_resize_ends_origin_mode() -> termlens::Result<()> {
     let mut t = common::spawn_emit(

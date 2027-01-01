@@ -65,3 +65,20 @@ reason:
 - `artifact-dir`, because one step does not see the `env:` of another.
 - A `name` of its own for each leg of a matrix: two uploads of one name are
   refused.
+
+## On Windows
+
+There a console stands between the program and the test. The one that Windows
+has passes on text, colours, the cursor, keys, the size and the mouse. It
+loses frames, pictures, focus and what the program asks the terminal, and on
+Windows Server 2022 the mouse. Microsoft's newer one passes everything on. This
+line brings it. Put it before the step that runs the tests:
+
+```yaml
+- uses: vyncint/termlens/.github/actions/conpty@main
+```
+
+- On Linux and macOS it does nothing.
+- Without that console such a test waits until its time is up. Where the tests
+  also run without it, mark the test `#[cfg_attr(windows, ignore = "…")]`.
+- Signals work with neither console.

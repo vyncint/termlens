@@ -40,6 +40,7 @@ program uses, or in which version.
 | look up a key, a colour, a default | the [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) |
 | look up a method | [docs.rs](https://docs.rs/termlens) |
 | know whether something can be tested, also on Windows | [Limitations](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md) |
+| test frames or pictures on Windows | the [conpty action](https://github.com/vyncint/termlens/blob/main/.github/actions/conpty/README.md): one line in a workflow, and the same for your own PC |
 | know what each line of a saved screen means | [The format of a saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md) |
 | look at a program from the command line | the [`termlens` command](https://github.com/vyncint/termlens/blob/v0.11.16/crates/termlens-cli/README.md) |
 | see the screens of a failed run on GitHub | the [report action](https://github.com/vyncint/termlens/blob/v0.11.16/.github/actions/report/README.md) |
@@ -326,7 +327,7 @@ program   draws title   draws list    draws status             (nothing more)
 | `wait_frame(pred)` | a **complete** frame satisfies `pred`; returns that frame, and each call sees a frame no earlier call did | the application marks where each picture begins and ends, with synchronized updates (DEC 2026, crossterm's `BeginSynchronizedUpdate`) |
 | `snapshot_after(pred)` | `pred` holds and the picture has then held still; returns that screen | a whole-screen snapshot — what `assert_screen_snapshot!` uses |
 | `wait_stable(quiet)` | no cell, cursor or size change for `quiet`; returns the screen | settling after a resize, or without a predicate |
-| `resize_and_wait(cols, rows, pred)` | after the resize, the application has drawn (a printable character, an image, or a changed cell) and `pred` holds; returns that screen | a resize: on Linux and macOS the old screen, still on the grid at the new size, cannot satisfy it, and output that draws nothing (a cursor hide, a query) does not count; on Windows ConPTY repaints the old screen after the resize, so name what only the new layout has |
+| `resize_and_wait(cols, rows, pred)` | after the resize, the application has drawn (a printable character, an image, or a changed cell) and `pred` holds; returns that screen | a resize: the old screen, still on the grid at the new size, cannot satisfy it, and output that draws nothing (a cursor hide, a query) does not count. Windows' own console repaints the old screen after the resize, so name there what only the new layout has |
 | `wait_idle(quiet)` | no **bytes** for `quiet`, not mid-sequence, no update open; returns the screen | output silence is itself the fact; a heuristic, and documented as one |
 | `wait_exit()` | the process ended; returns its `ExitStatus` | the end of a test in which the program quits |
 
@@ -575,18 +576,36 @@ the bug is in the terminal layer — the layer nothing else tests.
 
 ## Platform support
 
-| | Linux | macOS | Windows (ConPTY) |
-| --- | :-: | :-: | :-: |
-| Screen assertions — grid, styles, cursor, modes, title, links, resize, typed input, `wait_until` / `wait_stable` / `snapshot_after`, `bin!` | ✔ | ✔ | ✔ |
-| Frame assertions — `wait_frame`, `frame_timings`, `record` | ✔ | ✔ | — |
-| Graphics, mouse modes, focus events, `Terminal::signal`, the responder's outbound claims | ✔ | ✔ | — |
+On Windows a console stands between your application and termlens, and there
+are two. The one that ships with Windows draws the application's output itself
+and passes only its drawing on. Microsoft's newer one, a separate download,
+passes the output on as the application wrote it.
 
-ConPTY renders the child's output into a screen of its own and re-emits
-that, so what termlens claims on Windows is what survives the re-render.
-The whole suite runs on `windows-latest` as a required check; each test the
-platform cannot honour is `#[cfg_attr(windows, ignore = "…")]` with the
-reason. The measurement is `tests/conpty_probe.rs`; the decision is
-[docs/STABILITY.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/STABILITY.md) §1.
+| | Linux | macOS | Windows, its own console | Windows, the newer console |
+| --- | :-: | :-: | :-: | :-: |
+| Screens: text, styles, cursor, title, links, resize, typed input, `wait_until` / `wait_stable` / `snapshot_after`, `bin!` | ✔ | ✔ | ✔ | ✔ |
+| Frames: `wait_frame`, `frame_timings`, `record` | ✔ | ✔ | — | ✔ |
+| The mouse: `mouse_mode`, `click`, `drag`, `scroll` | ✔ | ✔ | ✔, but not on Windows Server 2022 | ✔ |
+| Graphics, focus events, and answers to what the application asks the terminal | ✔ | ✔ | — | ✔ |
+| `Terminal::signal` | ✔ | ✔ | — | — |
+
+In a GitHub workflow one line brings the newer console. Put it before the step
+that runs the tests:
+
+```yaml
+- uses: vyncint/termlens/.github/actions/conpty@main
+```
+
+On Linux and macOS it does nothing.
+[Its page](https://github.com/vyncint/termlens/blob/main/.github/actions/conpty/README.md)
+has a whole workflow, and the same thing for your own machine. Without the
+newer console termlens works with the one Windows has, as before.
+
+termlens runs its own suite on Windows with each of the two, and a pull
+request needs both to pass. What was measured is in
+[docs/STABILITY.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/STABILITY.md) §1,
+and what each of them cannot do in
+[docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
 
 ## Stability and versioning
 

@@ -4,7 +4,8 @@ NL  CR           a newline / a carriage return
 --text WORD      literal text that begins with `--`, a step name or not
 --esc BYTES      ESC followed by BYTES          `--esc '(0'`  is  ESC ( 0
 --csi BYTES      ESC [ followed by BYTES         `--csi '?2026h'`
---raw SPEC       bytes with escapes: \e \n \r \t \a \\ and \xNN
+--raw SPEC       bytes with escapes: \e \n \r \t \a \\ and \xNN, and
+                 `\{40 \e[6n}` for the same bytes 40 times over
 --sleep DUR      pause for DUR: `250ms`, `1.5s`, `2s`
 --wait           read one line from stdin and discard it — "hold the
                  terminal open until the test sends Enter"
@@ -15,9 +16,12 @@ NL  CR           a newline / a carriage return
 --seq N          the integers 1..=N, one per line
 --cwd            the current directory, as the process sees it
 --pid            this process's id, in decimal
+--now            the time of day, in microseconds since 1970
 --env NAME       the value of environment variable NAME, or `unset`
 --environ        every environment variable as NAME=VALUE, one per
                  line, sorted
+--create PATH    make an empty file, or empty the one there: how far this
+                 program has got, for a test to see outside the terminal
 --exit CODE      exit now with CODE
 --panic MESSAGE  panic with MESSAGE, so the harness has a child that
                  dies the way a Rust program dies
@@ -29,7 +33,8 @@ mouse report, a paste — which need the line discipline out of the way:
 
 --raw-mode       ICANON and ECHO off: bytes arrive as sent, unechoed
                  (what `stty -icanon -echo` did); ICRNL is left on, so
-                 --wait still ends at Enter
+                 --wait still ends at Enter. On Windows the console's line
+                 input and echo off, and its keys as escape sequences
 --no-icrnl       ICRNL off too, so a CR arrives as CR (what raw mode
                  does in an application) — --wait then needs a LF
 --read N         read exactly N bytes and write them, ESC as `E` and
@@ -45,6 +50,8 @@ mouse report, a paste — which need the line discipline out of the way:
 --winsize        the tty's size as the kernel reports it:
                  `COLSxROWS px WIDTHxHEIGHT`; on Windows the console
                  window's, with `0x0` for the pixels
+--resized        wait until the terminal has another size than it had when
+                 the program started
 --kill-self      raise SIGTERM against this process
 --on-term TEXT CODE  on SIGTERM, write TEXT and exit CODE …
 --idle           … and sit here until that happens
