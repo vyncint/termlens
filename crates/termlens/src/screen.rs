@@ -28,16 +28,23 @@ use row::in_rows;
 pub(crate) use row::Row;
 use search::Line;
 
-/// A terminal color, as reported by the emulator.
+/// A colour of a cell.
 ///
-/// Deliberately *not* `#[non_exhaustive]`, unlike [`Key`](crate::Key) and
-/// [`Signal`](crate::Signal). The terminal colour model is closed —
-/// default, a palette index, or 24-bit RGB, which is also exactly what
-/// every VT emulator reports — so there is no fourth variant waiting to be
-/// added, and `Color` is the one enum here that downstream code really
-/// does `match` on. Leaving it exhaustive keeps those matches complete;
-/// equality (`cell.style().fg == Color::Indexed(1)`) is unaffected either
-/// way.
+/// ```
+/// # fn main() -> termlens::Result<()> {
+/// # use termlens::{Color, Screen};
+/// # let s = Screen::parse("size: 5x1  cursor: 0,0\nError\n\nstyles:\n0: 0-4 fg=1")?;
+/// assert_eq!(s.cell(0, 0).unwrap().style().fg, Color::Indexed(1)); // red
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) has the
+/// numbers of the colours, and the names that ratatui and crossterm give them. Take care with
+/// the first eight: "red" is 1 in one library and 9 in another.
+///
+/// A `match` on it is complete with these three. A terminal knows no others.
+#[doc(alias("colour", "foreground", "background", "palette"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(
     feature = "serde",
@@ -45,12 +52,12 @@ use search::Line;
     serde(rename_all = "snake_case")
 )]
 pub enum Color {
-    /// The terminal's default foreground/background.
+    /// The colour that the terminal uses when the program names none.
     #[default]
     Default,
-    /// A palette color (0–255).
+    /// One of the 256 colours that have a number, for example 1 for red.
     Indexed(u8),
-    /// A 24-bit RGB color.
+    /// A colour as red, green and blue, each from 0 to 255.
     Rgb(u8, u8, u8),
 }
 
@@ -73,13 +80,26 @@ impl fmt::Display for Color {
     }
 }
 
-/// Visual attributes of a [`Cell`].
+/// How a cell is drawn: its two colours, bold, underlined, reversed and so on.
 ///
-/// Inspect them per cell via [`Cell::style`], or snapshot them wholesale
-/// with [`Screen::with_styles`] (plain snapshots stay text-only).
-/// More terminal attributes may be added in future releases. To construct a
-/// style for comparison, start from `Style::default()` and assign the fields
-/// relevant to the assertion rather than using a struct literal.
+/// ```
+/// # fn main() -> termlens::Result<()> {
+/// use termlens::{Color, Screen};
+///
+/// # let s = Screen::parse("size: 12x1  cursor: 0,0\nError: full\n\nstyles:\n0: 0-5 fg=1 bold")?;
+/// let style = s.cell(0, 0).expect("inside the screen").style();
+/// assert_eq!(style.fg, Color::Indexed(1)); // red
+/// assert!(style.bold && !style.underline);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// To save the styles of a whole screen, use [`Screen::with_styles`]. To find the selected row
+/// by its style, use [`Screen::find_all_styled`] or [`Screen::runs_where`].
+///
+/// A later version can add a field. So to build one, begin with `Style::default()` and set
+/// the fields.
+#[doc(alias("attribute", "attributes", "highlight", "colour"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 // An attribute that this build does not know is an error and not skipped, in
@@ -92,51 +112,49 @@ impl fmt::Display for Color {
     serde(deny_unknown_fields)
 )]
 pub struct Style {
-    /// Foreground color.
+    /// The colour of the text.
+    #[doc(alias("foreground", "colour"))]
     pub fg: Color,
-    /// Background color.
+    /// The colour behind the text.
+    #[doc(alias("background", "colour"))]
     pub bg: Color,
     // Serde emits fields in declaration order, so this is the JSON key
     // order, and `docs/SNAPSHOT-FORMAT.md` fixes it to SGR order — `blink`
     // before `reverse` is the pair that drifted (#381).
-    /// Bold / increased intensity (`SGR 1`).
-    ///
-    /// A cell can be bold and dim at once. `SGR 1` and `SGR 2` each switch on
-    /// one of the two, and `SGR 22` switches both off.
+    /// Bold (`SGR 1`). A cell can be dim as well.
     pub bold: bool,
-    /// Dim / decreased intensity (`SGR 2`). The cell can be bold as well: see
-    /// [`bold`](Self::bold).
+    /// Dim (`SGR 2`), which most terminals draw in a weaker colour. A cell can be bold as well.
+    #[doc(alias("faint", "grey"))]
     pub dim: bool,
-    /// Italic.
+    /// Italic (`SGR 3`).
     pub italic: bool,
-    /// Underlined, with any kind of line: one (`SGR 4`), two (`SGR 21`), or a
-    /// curly, dotted or dashed one (`SGR 4:3`, `4:4`, `4:5`). Which kind it
-    /// is, is not kept.
+    /// Underlined: with one line (`SGR 4`), with two (`21`), or with a curly, a dotted or a dashed
+    /// one (`4:3` to `4:5`). Which of them it is, is not kept.
+    #[doc(alias = "underlined")]
     pub underline: bool,
-    /// Blinking (`SGR 5`/`6`; the two rates are not distinguished).
+    /// Blinking (`SGR 5` or `6`).
+    #[doc(alias = "blinking")]
     pub blink: bool,
-    /// Reverse video (foreground and background swapped).
+    /// The two colours are swapped (`SGR 7`). Many programs show the selected row this way.
+    #[doc(alias("highlight", "selected", "selection", "inverse", "standout"))]
     pub reverse: bool,
-    /// Concealed: the cell holds text the terminal does not display
-    /// (`SGR 8`) — a masked password field, typically.
+    /// Hidden (`SGR 8`): the text is in the cell, and a terminal does not show it. Some programs
+    /// do that with a password.
     ///
-    /// This is the attribute worth checking explicitly. Without it, a test
-    /// asserting that a field is masked passes just as happily against an
-    /// application that printed the secret in clear, because the two
-    /// renderings are identical in the grid. [`Screen::cell`] still reports
-    /// the underlying text, exactly as a real terminal holds it — what
-    /// changes is that you can now tell the difference.
+    /// So check it for a password field. [`Screen::text`] has the hidden text as well, so it looks
+    /// the same whether the program hides the password or not.
+    #[doc(alias("password", "hidden", "invisible", "secret", "masked"))]
     pub conceal: bool,
-    /// Struck through (`SGR 9`).
+    /// Crossed out (`SGR 9`).
+    #[doc(alias = "crossed out")]
     pub strikethrough: bool,
 }
 
-/// Which mouse events the application asked its terminal to report.
+/// Which events of the mouse the program wants. [`Screen::mouse_mode`] returns it.
 ///
-/// Read it from a snapshot via [`Screen::mouse_mode`];
-/// [`Terminal::click`](crate::Terminal::click) and
-/// [`Terminal::scroll`](crate::Terminal::scroll) consult the same state to
-/// encode exactly what the application expects.
+/// [`Terminal::click`](crate::Terminal::click) and the other methods for the mouse look at it
+/// themselves.
+#[doc(alias("mouse tracking", "mouse capture"))]
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(
@@ -182,34 +200,23 @@ impl MouseMode {
     ];
 }
 
-/// The set of mouse tracking modes an application has enabled since
-/// reporting was last turned off — what it *asked for*, as distinct from
-/// the one protocol the terminal reports in, which is
-/// [`Screen::mouse_mode`]. A reset of any of the four turns reporting off,
-/// as in xterm, and empties the set with it. So does a reset of `?1001`,
-/// highlight tracking, though termlens does not implement that mode and
-/// [`Screen::unsupported`] lists a request to set it.
-///
-/// A terminal reports mouse events in exactly one protocol, so the four
-/// tracking modes collapse into one value on the input path: enabling
-/// `?1003` after `?1002` upgrades the reports, disabling either turns them
-/// off. But an application enables them as a set — crossterm's
-/// `EnableMouseCapture` sends `?1000`, `?1002` and `?1003` together — and
-/// "did it ask for any-motion tracking, or only button-motion?" is a
-/// question about that set. Whether hovering does anything at all hangs on
-/// it, and a regression from `?1003` to `?1002` passes every test that
-/// only reads the collapsed value while the last mode sent stays the same.
-///
-/// Read it from a snapshot via [`Screen::mouse_modes`]:
+/// All mouse modes that the program has switched on. [`Screen::mouse_modes`] returns them.
 ///
 /// ```no_run
 /// # fn main() -> termlens::Result<()> {
 /// # let mut t = termlens::Terminal::builder().spawn("true")?;
 /// use termlens::MouseMode;
+///
 /// t.wait_until(|s| s.mouse_modes().contains(MouseMode::AnyMotion))?;
 /// # Ok(())
 /// # }
 /// ```
+///
+/// A terminal works in one mode at a time, the last one, which is [`Screen::mouse_mode`]. But a
+/// program can ask for several: crossterm's `EnableMouseCapture` asks for three. With this set
+/// a test notices when one of them is missing.
+///
+/// Switching off one mode switches off all, as in xterm, and empties the set.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 // `Deserialize` is written by hand in `serde_impl.rs`, to drop the bits no
 // mode occupies (#582).
@@ -267,20 +274,14 @@ impl fmt::Debug for MouseModes {
     }
 }
 
-/// The shape of the cursor an application asked its terminal for with
-/// `DECSCUSR` (`CSI Ps SP q`).
+/// The shape of the cursor that the program has asked for. [`Screen::cursor_shape`] returns
+/// it, and [`Screen::cursor_blink`] says whether it blinks.
 ///
-/// Read it from a snapshot via [`Screen::cursor_shape`], and whether it
-/// blinks via [`Screen::cursor_blink`] — one parameter carries both, but
-/// they are two facts and a test usually wants only one of them.
-///
-/// The shape is load-bearing behaviour rather than decoration: a modal
-/// editor switches to a bar for insert and back to a block for normal, and
-/// "the mode indicator says INSERT" and "the terminal was actually put into
-/// insert" are different claims. It also makes the *restore* assertable — a
-/// program that changes the cursor and never changes it back leaves the
-/// user's terminal wrong after exit, the same class of defect
-/// [`Screen::alternate_screen`] already catches.
+/// An editor often shows its mode this way. And a program should give the shape back when it
+/// ends, which a test can check too. Most programs do that with `CSI 0 SP q`, in crossterm
+/// `SetCursorStyle::DefaultUserShape`. It makes the cursor a blinking [`Block`](Self::Block), as
+/// in xterm.
+#[doc(alias("caret", "DECSCUSR"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 #[cfg_attr(
@@ -289,13 +290,8 @@ impl fmt::Debug for MouseModes {
     serde(rename_all = "snake_case")
 )]
 pub enum CursorShape {
-    /// The application never sent `DECSCUSR`, so the cursor is whatever the
-    /// terminal draws by default.
-    ///
-    /// Deliberately not folded into [`Block`](CursorShape::Block): a
-    /// terminal's default usually *is* a block, but "never asked" and
-    /// "asked for a block" are different claims about the program, and only
-    /// one of them survives a refactor that drops the escape.
+    /// The program has not asked for a shape, or has reset the terminal since (`ESC c` or
+    /// `CSI ! p`). Most terminals draw a block then.
     #[default]
     Default,
     /// A filled block — `DECSCUSR` 0 and 1 (blinking) or 2 (steady).
@@ -341,22 +337,11 @@ pub(crate) fn with_cursor_blink(style: Option<u8>, blinks: bool) -> Option<u8> {
     Some(if blinks { blinking } else { steady })
 }
 
-/// What a program asked for and termlens does not have, up to a [`Screen`] —
-/// the view [`Screen::unsupported`] returns.
+/// What the program has sent and termlens does not know. [`Screen::unsupported`] returns it,
+/// and has [an example](Screen::unsupported).
 ///
-/// Distinct sequence shapes, first seen first, in the form the timeout
-/// messages use (`^[[?5h` for `CSI ? 5 h`), at most 32 retained;
-/// [`overflow`](Self::overflow) counts the distinct shapes beyond those (each
-/// once, however often it is sent, exact up to 256 of them), so
-/// a stream that invents thousands cannot grow a snapshot and "nothing was
-/// dropped" is one check, [`is_empty`](Self::is_empty).
-///
-/// A view rather than a slice, so how the screen stores the list — cheap to
-/// clone, today — is not part of the public API. `Copy`, borrowing the
-/// screen; compares equal to an array or slice of `&str` when the retained
-/// shapes match in order and nothing overflowed, so a pin reads
-/// `assert_eq!(s.unsupported(), ["^[[53m"])` (for an application that draws
-/// a line above its text, which termlens does not).
+/// Each sequence is listed once, in the form of the error messages: `^[` is the Esc character.
+/// It can be compared with a list of texts, and it is a cheap copy.
 #[derive(Clone, Copy)]
 pub struct Unsupported<'a> {
     retained: &'a [Arc<str>],
@@ -464,11 +449,10 @@ impl PartialEq<&[&str]> for Unsupported<'_> {
     }
 }
 
-/// What an application copied with `OSC 52`, as observed at one snapshot.
+/// What the program has copied to the clipboard (`OSC 52`). [`Screen::clipboard`] returns it,
+/// and has [an example](Screen::clipboard).
 ///
-/// Read it from a snapshot via [`Screen::clipboard`]. A toast on screen
-/// proves the copy path ran; this proves the payload, which is usually the
-/// behaviour actually under test.
+/// A message such as "copied!" on the screen says that something was copied. This says what.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Clipboard {
@@ -511,15 +495,12 @@ impl Clipboard {
     }
 }
 
-/// A hyperlink an application emitted with `OSC 8`, as observed at one
-/// snapshot.
+/// A link that the program has drawn (`OSC 8`). [`Screen::links`] returns them, and has
+/// [an example](Screen::links).
 ///
-/// Read them from a snapshot via [`Screen::links`]. A hyperlink changes no
-/// cell — the label is drawn exactly as unlinked text would be — so without
-/// this a test asserting that a TUI linked an issue, a file or a doc page
-/// **passes identically against an application that emitted no link at all,
-/// or linked the wrong URL**. That is the failure
-/// [`Screen::clipboard`] exists to prevent for `OSC 52`, in the same shape.
+/// On the screen a link looks like any other text. So without this a test does not notice that
+/// a link is missing, or leads to the wrong place.
+#[doc(alias("hyperlink", "url"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Link {
@@ -544,50 +525,35 @@ impl Link {
         self.closed = true;
     }
 
-    /// The URI the application linked to, as it wrote it.
-    ///
-    /// Bytes that are not valid UTF-8 are replaced rather than refused: an
-    /// `OSC 8` target is percent-encoded ASCII by construction, so a URI
-    /// that is not text is already malformed, and a replacement character
-    /// makes it compare unequal to whatever the test expected — which is
-    /// the right outcome — while still showing what arrived.
+    /// Returns the address that the link leads to, as the program wrote it. A byte that is no valid
+    /// UTF-8 is a U+FFFD here, so such an address equals none that a test expects.
     #[must_use]
     pub fn uri(&self) -> &str {
         &self.uri
     }
 
-    /// The `id=` parameter, if the application gave one.
-    ///
-    /// Spans sharing an id are one logical link — the way a terminal knows
-    /// that a path broken across two lines highlights as a single target —
-    /// so grouping by this is how a multi-span link is asserted as one.
+    /// Returns the `id=` of the link, if the program gave one. The parts of a link that goes on in
+    /// another row have the same, so a terminal knows that they belong together, and so does a test.
     #[must_use]
     pub fn id(&self) -> Option<&str> {
         self.id.as_deref()
     }
 
-    /// The text the link wrapped: what a reader sees and clicks.
+    /// Returns the text of the link, which a user sees and clicks.
     ///
-    /// `None` means the label is not knowable, which is two situations that
-    /// [`closed`](Self::closed) tells apart: the span is still open and has
-    /// no final text yet, or the application wrote more while it was open
-    /// than termlens keeps, so what was captured is a prefix and returning
-    /// it as *the* label would be a lie. `Some("")` is a real link around
-    /// no text at all.
-    ///
-    /// Control characters are not part of a label: a newline inside a span
-    /// moves the cursor, it does not spell anything.
+    /// It is `None` while the link is open, see [`closed`](Self::closed), and if the program wrote
+    /// more into it than termlens keeps. `Some("")` is a link without any text. Line breaks and
+    /// other control characters are left out.
     #[must_use]
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()
     }
 
-    /// Whether the application closed the span (`OSC 8 ; ; ST`).
+    /// Says whether the link has ended: by `OSC 8 ; ; ST`, by the next link, or by a reset of the
+    /// terminal.
     ///
-    /// False is worth asserting against. A link left open is not a
-    /// cosmetic slip: in a real terminal every character written afterwards
-    /// joins it, so a whole screen becomes clickable and points at the
-    /// wrong place.
+    /// `false` is worth a check. In a real terminal every character that is written after an open
+    /// link belongs to it, so half the screen can be clicked and leads to the wrong place.
     #[must_use]
     pub fn closed(&self) -> bool {
         self.closed
@@ -710,7 +676,8 @@ impl Default for TermState {
     }
 }
 
-/// One cell of the screen grid.
+/// One cell of the screen: a character and its style. [`Screen::cell`] returns one, and has
+/// [an example](Screen::cell).
 #[derive(Debug, Clone, PartialEq, Eq)]
 // As for `Style`.
 #[cfg_attr(
@@ -746,28 +713,27 @@ impl Cell {
         }
     }
 
-    /// The cell's text: usually a single grapheme (possibly with combining
-    /// characters). Empty for blank cells and for wide-continuation cells.
+    /// The character in the cell, with its accents. An empty cell and the second half of a wide
+    /// character have an empty text.
     #[must_use]
     pub fn contents(&self) -> &str {
         &self.contents
     }
 
-    /// The cell's visual attributes.
+    /// How the cell is drawn.
     #[must_use]
     pub fn style(&self) -> &Style {
         &self.style
     }
 
-    /// True if the cell holds a double-width character (CJK, most emoji).
-    /// The following cell is then a wide-continuation placeholder.
+    /// Says whether the character takes two columns, as Chinese, Japanese and Korean characters
+    /// and most emoji do. The next cell is then its second half.
     #[must_use]
     pub fn is_wide(&self) -> bool {
         self.wide
     }
 
-    /// True if this cell is the placeholder occupying the second column of a
-    /// double-width character.
+    /// Says whether the cell is the second half of a wide character.
     #[must_use]
     pub fn is_wide_continuation(&self) -> bool {
         self.wide_continuation
@@ -789,7 +755,7 @@ pub(crate) fn same_cursor(a: (u16, u16, bool), b: (u16, u16, bool)) -> bool {
     }
 }
 
-/// Where [`Screen::locate`] found a needle.
+/// Where [`Screen::locate`] has found a text. It has [an example](Screen::locate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Location {
     /// On the visible grid, at this `(row, col)` — the same coordinates
@@ -912,6 +878,1350 @@ pub struct Screen {
     state: Arc<TermState>,
 }
 
+/// # Find a text
+///
+/// These look at the visible screen. For rows that have left it at the top, see
+/// [below](#what-has-scrolled-away).
+impl Screen {
+    /// Says whether a text is on the screen.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 20x2  cursor: 0,0\nHello, Ada\n2 new messages")?;
+    /// assert!(s.contains("Hello, Ada"));
+    /// assert!(s.contains("Ada\n2 new"));  // over two rows
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A text is not found when it
+    ///
+    /// - **has left the screen at the top.** Ask [`full_text`](Self::full_text) then. A
+    ///   wait that fails says how many rows have gone;
+    /// - **is wrapped** at the right edge, because there it is two rows. Ask
+    ///   [`logical_text`](Self::logical_text) then;
+    /// - **ends with spaces.** Spaces at the end of a row are not part of its text.
+    ///
+    /// # Which characters are the same
+    ///
+    /// What looks the same is the same. An `é` is found whether the program writes it as
+    /// one code point or as an `e` and an accent, and `⚠` is found with or without the
+    /// selector for its colourful form. But an `e` is not found where the screen shows `é`:
+    /// only whole characters match.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # use termlens::Screen;
+    /// let s = Screen::parse("size: 20x1  cursor: 0,0\ncafe\u{301} ⚠\u{fe0f} Low")?;
+    /// assert!(s.contains("caf\u{e9}"));
+    /// assert!(s.contains("⚠ Low"));
+    /// assert!(!s.contains("cafe"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// To compare the exact code points that the program wrote, use the text itself, for
+    /// example `s.text().contains(…)`.
+    #[doc(alias("has", "includes", "assert", "see", "shows"))]
+    #[must_use]
+    pub fn contains(&self, needle: &str) -> bool {
+        self.find(needle).is_some()
+    }
+
+    /// Says where a text is: its row, then its column, both from 0.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 20x2  cursor: 0,0\nHello\n  [ Save ]")?;
+    /// assert_eq!(s.find("Save"), Some((1, 4)));
+    /// assert_eq!(s.find("Cancel"), None);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// If the text is there more than once, this is the first one, from top to bottom and
+    /// left to right. [`contains`](Self::contains) says which text matches.
+    ///
+    /// **For a click the order is the other way round:**
+    /// [`Terminal::click`](crate::Terminal::click) takes the column first. So take the pair
+    /// apart:
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// let (row, col) = t.screen().find("Save").expect("the button is there");
+    /// t.click(col, row)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A Chinese, Japanese or Korean character takes two columns, and so do most emoji. The
+    /// column counts them so.
+    #[doc(alias("position", "search", "locate", "where", "index"))]
+    #[must_use]
+    pub fn find(&self, needle: &str) -> Option<(u16, u16)> {
+        let mut first = None;
+        self.for_each_match(
+            needle,
+            |_, _| true,
+            |at, _| {
+                first = Some(at);
+                false
+            },
+        );
+        first
+    }
+
+    /// Says where a text is, every time it is there.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 20x3  cursor: 0,0\nitem\nitem\nitem")?;
+    /// assert_eq!(s.find_all("item"), [(0, 0), (1, 0), (2, 0)]);
+    /// assert_eq!(s.find_all("item").len(), 3);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Two places never overlap: in `aaaa` there are two times `aa`.
+    /// [`contains`](Self::contains) says which text matches.
+    #[doc(alias("count", "occurrences"))]
+    #[must_use]
+    pub fn find_all(&self, needle: &str) -> Vec<(u16, u16)> {
+        let mut all = Vec::new();
+        self.for_each_match(
+            needle,
+            |_, _| true,
+            |at, _| {
+                all.push(at);
+                true
+            },
+        );
+        all
+    }
+
+    /// Says whether a row matches a regular expression.
+    ///
+    /// ```
+    /// # #[cfg(feature = "regex")]
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 20x1  cursor: 0,0\nmyapp 1.42.0 ready")?;
+    /// let version = regex::Regex::new(r"\d+\.\d+\.\d+").unwrap();
+    /// assert!(s.matches(&version));
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "regex"))]
+    /// # fn main() {}
+    /// ```
+    ///
+    /// Each row is looked at on its own, without the spaces at its end. So `^` and `$` are
+    /// the begin and the end of a row.
+    #[doc(alias("regex", "pattern"))]
+    #[cfg(feature = "regex")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
+    #[must_use]
+    pub fn matches(&self, re: &regex::Regex) -> bool {
+        self.find_match(re).is_some()
+    }
+
+    /// Finds the first text that matches a regular expression: its row, its column and the
+    /// text.
+    ///
+    /// ```
+    /// # #[cfg(feature = "regex")]
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 20x1  cursor: 0,0\nmyapp 1.42.0 ready")?;
+    /// let version = regex::Regex::new(r"\d+\.\d+\.\d+").unwrap();
+    /// let (row, col, text) = s.find_match(&version).expect("a version");
+    /// assert_eq!((row, col, text.as_str()), (0, 6, "1.42.0"));
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "regex"))]
+    /// # fn main() {}
+    /// ```
+    #[doc(alias("regex", "pattern", "extract", "capture"))]
+    #[cfg(feature = "regex")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
+    #[must_use]
+    pub fn find_match(&self, re: &regex::Regex) -> Option<(u16, u16, String)> {
+        let mut first = None;
+        self.for_each_regex_match(re, |m| {
+            first = Some(m);
+            false
+        });
+        first
+    }
+
+    /// Finds all texts that match a regular expression, each with its row and its column.
+    /// [`find_match`](Self::find_match) has [an example](Self::find_match).
+    #[doc(alias("regex", "pattern"))]
+    #[cfg(feature = "regex")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
+    #[must_use]
+    pub fn find_all_matches(&self, re: &regex::Regex) -> Vec<(u16, u16, String)> {
+        let mut all = Vec::new();
+        self.for_each_regex_match(re, |m| {
+            all.push(m);
+            true
+        });
+        all
+    }
+}
+
+/// # Read the text
+impl Screen {
+    /// Returns the whole screen as text, one line for each row.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 20x2  cursor: 0,0\nName: Ada\nAge:  36")?;
+    /// assert_eq!(s.text(), "Name: Ada\nAge:  36");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Spaces at the end of a row are left out, and empty rows are there as empty lines.
+    #[doc(alias("contents", "string", "to_string", "output"))]
+    #[must_use]
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for (at, row) in self.cells.iter().enumerate() {
+            if at > 0 {
+                out.push('\n');
+            }
+            row.push_trimmed(&mut out);
+        }
+        out
+    }
+
+    /// Returns the text of one row, with the spaces at its end.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 12x2  cursor: 0,0\nName: Ada\nAge:  36")?;
+    /// assert_eq!(s.row_text(1), "Age:  36    ");
+    /// assert_eq!(s.row_text(s.rows() - 1).trim_end(), "Age:  36"); // the last row
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If there is no such row.
+    #[doc(alias("line", "row"))]
+    #[must_use]
+    #[track_caller]
+    pub fn row_text(&self, row: u16) -> String {
+        assert!(
+            row < self.rows,
+            "row_text: row {row} is outside the {}-row screen",
+            self.rows
+        );
+        let mut out = String::with_capacity(usize::from(self.cols));
+        self.cells[usize::from(row)].push_text(&mut out);
+        out
+    }
+
+    /// Returns the text of a part of the screen: first the columns, then the rows.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 20x2  cursor: 0,0\nfiles   | preview\nmain.rs | fn main()")?;
+    /// assert_eq!(s.rect_text(10.., ..), "preview\nfn main()"); // the right half
+    /// assert_eq!(s.rect_text(..7, 1..2), "main.rs");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A range may go over the edge; it then ends there. A wide character belongs to the
+    /// part that has its first column.
+    ///
+    /// # Panics
+    ///
+    /// If a range runs backwards, such as `3..0`. Mostly columns and rows were swapped
+    /// then.
+    #[doc(alias("pane", "region", "column", "area", "window"))]
+    #[must_use]
+    #[track_caller]
+    pub fn rect_text(&self, cols: impl RangeBounds<u16>, rows: impl RangeBounds<u16>) -> String {
+        let (col_start, col_end) = clamp_range(&cols, self.cols, "column", "rect_text");
+        let (row_start, row_end) = clamp_range(&rows, self.rows, "row", "rect_text");
+        let mut out = String::new();
+        for row in row_start..row_end {
+            if row > row_start {
+                out.push('\n');
+            }
+            let mut line = String::new();
+            for col in col_start..col_end {
+                let Some(cell) = self.cell(row, col) else {
+                    break;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                if cell.contents().is_empty() {
+                    line.push(' ');
+                } else {
+                    line.push_str(cell.contents());
+                }
+            }
+            out.push_str(line.trim_end());
+        }
+        out
+    }
+
+    /// Returns the text with long lines joined again, which the terminal had wrapped at the
+    /// right edge.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .size(20, 4)
+    ///     .args(["-c", "echo 'the quick brown fox jumps'; read line"])
+    ///     .spawn("sh")?;
+    /// let s = t.wait_until(|s| s.contains("jumps"))?;
+    /// assert!(!s.contains("fox jumps")); // it is on two rows
+    /// assert!(s.logical_text().contains("fox jumps"));
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Only lines that the terminal wrapped are joined. Most full-screen programs wrap their
+    /// text themselves, and there is no way to see that. And two rows stay joined when a
+    /// program only draws other text over them, without erasing them first.
+    #[doc(alias("wrap", "unwrap", "reflow", "long line"))]
+    #[must_use]
+    pub fn logical_text(&self) -> String {
+        let mut out = String::new();
+        // Where the line begins that is being put together at the end of it.
+        let mut line = 0;
+        for (row, cells) in (0..self.rows).zip(self.cells.iter()) {
+            let last = row + 1 == self.rows;
+            // The last row can say that it goes on too, and nothing is below.
+            if self.row_wrapped(row) && !last {
+                cells.push_drawn(&mut out);
+                continue;
+            }
+            cells.push_trimmed(&mut out);
+            out.truncate(line + out[line..].trim_end().len());
+            if !last {
+                out.push('\n');
+            }
+            line = out.len();
+        }
+        out
+    }
+
+    /// Says whether the line in a row goes on in the next one, because the terminal wrapped
+    /// it. [`logical_text`](Self::logical_text) has [an example](Self::logical_text) of such
+    /// a line.
+    ///
+    /// For a row that does not exist it is `false`. The line ends in this row when the program
+    /// deletes something in it or erases it to the right. Text that is drawn over the row
+    /// changes nothing.
+    #[doc(alias = "wrap")]
+    #[must_use]
+    pub fn row_wrapped(&self, row: u16) -> bool {
+        self.state
+            .wrapped
+            .get(usize::from(row))
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+/// # Look at colours and styles
+impl Screen {
+    /// Finds a text that is drawn in a certain way, such as the selected entry of a list.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// use termlens::{Color, Screen};
+    ///
+    /// // `beta` is selected on the left, and once more, in cyan, on the right.
+    /// let s = Screen::parse(
+    ///     "size: 20x2  cursor: 0,0\n  alpha\n> beta    beta\n\nstyles:\n1: 0-5 reverse; 10-13 fg=6",
+    /// )?;
+    /// assert_eq!(s.find_all("beta"), [(1, 2), (1, 10)]);
+    /// assert_eq!(s.find_all_styled("beta", |c| c.style().reverse), [(1, 2)]);
+    /// assert_eq!(s.find_all_styled("beta", |c| c.style().fg == Color::Indexed(6)), [(1, 10)]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Every character of the text must fit. A text that is bold only in its first half is
+    /// not found by `|c| c.style().bold`. [`Style`] has the list of what can be asked.
+    #[doc(alias("highlight", "selected", "selection", "colour", "color"))]
+    #[must_use]
+    pub fn find_all_styled(&self, needle: &str, style: impl Fn(&Cell) -> bool) -> Vec<(u16, u16)> {
+        let mut all = Vec::new();
+        // Each row's verdicts are worked out once, and only for a row a
+        // match touches: a needle found nowhere costs no call of `style`.
+        let mut verdicts: Vec<Option<Vec<bool>>> = vec![None; usize::from(self.rows)];
+        self.for_each_match(
+            needle,
+            |row, col| {
+                verdicts[usize::from(row)]
+                    .get_or_insert_with(|| self.cells_where(row, &style))
+                    .get(usize::from(col))
+                    .is_some_and(|&taken| taken)
+            },
+            |at, _| {
+                all.push(at);
+                true
+            },
+        );
+        all
+    }
+
+    /// Finds all stretches that are drawn in a certain way, with their text.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # use termlens::Screen;
+    /// # let s = Screen::parse("size: 12x3  cursor: 0,0\n  alpha\n> beta\n  gamma\n\nstyles:\n1: 0-11 reverse")?;
+    /// let selected = s.runs_where(|c| c.style().reverse);
+    /// assert_eq!(selected.len(), 1);          // one row is selected
+    /// assert_eq!(selected[0].row, 1);
+    /// assert_eq!(selected[0].text, "> beta");
+    /// assert_eq!(selected[0].cols, 0..12);    // and it is marked from edge to edge
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Good for a question without a text: which row is selected? A stretch never goes over
+    /// the end of a row.
+    #[doc(alias("highlight", "selected", "selection", "span"))]
+    #[must_use]
+    pub fn runs_where(&self, style: impl Fn(&Cell) -> bool) -> Vec<Run> {
+        let mut runs = Vec::new();
+        for row in 0..self.rows {
+            let taken = self.cells_where(row, &style);
+            let mut col = 0;
+            while col < self.cols {
+                if !taken[usize::from(col)] {
+                    col += 1;
+                    continue;
+                }
+                let start = col;
+                while col < self.cols && taken[usize::from(col)] {
+                    col += 1;
+                }
+                runs.push(Run {
+                    row,
+                    cols: start..col,
+                    text: self.rect_text(start..col, row..=row),
+                });
+            }
+        }
+        runs
+    }
+
+    /// Finds the first cell that fits a condition: its row, then its column.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 12x2  cursor: 0,0\na choice\n\nstyles:\n0: 2-7 reverse")?;
+    /// assert_eq!(s.find_by(|c| c.style().reverse), Some((0, 2)));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Empty cells are asked about too, since they can have a colour.
+    #[doc(alias("highlight", "selected", "selection", "first cell"))]
+    #[must_use]
+    pub fn find_by(&self, mut predicate: impl FnMut(&Cell) -> bool) -> Option<(u16, u16)> {
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                if predicate(self.cell(row, col)?) {
+                    return Some((row, col));
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns one cell, with its character and its style: first the row, then the column.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// use termlens::{Color, Screen};
+    ///
+    /// # let s = Screen::parse("size: 12x1  cursor: 0,0\nError: full\n\nstyles:\n0: 0-5 fg=1 bold")?;
+    /// let (row, col) = s.find("Error").expect("an error");
+    /// let cell = s.cell(row, col).expect("inside the screen");
+    /// assert_eq!(cell.contents(), "E");
+    /// assert_eq!(cell.style().fg, Color::Indexed(1)); // red
+    /// assert!(cell.style().bold);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Outside the screen there is `None`.
+    #[doc(alias("style", "colour", "color", "attribute", "character", "at"))]
+    #[must_use]
+    pub fn cell(&self, row: u16, col: u16) -> Option<&Cell> {
+        self.cells.get(usize::from(row))?.get(usize::from(col))
+    }
+}
+
+/// # Compare, mask, save
+impl Screen {
+    /// Writes the screen with its colours and attributes, for a snapshot that notices them
+    /// too.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 12x1  cursor: 0,0\nError: full\n\nstyles:\n0: 0-5 fg=1 bold")?;
+    /// assert_eq!(
+    ///     s.with_styles().to_string(),
+    ///     "size: 12x1  cursor: 0,0\nError: full\n\nstyles:\n0: 0-5 fg=1 bold"
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// With insta it is `insta::assert_snapshot!(s.with_styles())`. A plain snapshot has the
+    /// text alone, so it does not notice when the highlight moves to another row. The
+    /// [format of a saved
+    /// screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md)
+    /// explains each line.
+    #[doc(alias("snapshot", "colours", "colors"))]
+    #[must_use]
+    pub fn with_styles(&self) -> ScreenWithStyles<'_> {
+        ScreenWithStyles { screen: self }
+    }
+
+    /// Replaces a text that is different in every run, such as a time or a path. The result
+    /// is a screen again.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 20x1  cursor: 0,0\nBuild 12:34:56 ok")?;
+    /// let masked = s.mask_matching("12:34:56", '#');
+    /// assert_eq!(masked.text(), "Build ######## ok");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Each column gets one `fill`, so nothing moves. The colours and the cursor stay as they
+    /// are. A filter on the finished text, as insta has it, would move the rest of the row.
+    ///
+    /// With the `regex` feature, `mask_matches` takes a pattern such as
+    /// `\d\d:\d\d:\d\d`.
+    ///
+    /// # Panics
+    ///
+    /// If `fill` is not one column wide.
+    #[doc(alias("redact", "hide", "clock", "time", "date", "filter", "replace"))]
+    #[must_use]
+    #[track_caller]
+    pub fn mask_matching(&self, pattern: &str, fill: char) -> Screen {
+        // The matches are `find_all`'s: a scan of its own once masked
+        // nothing of a needle that spans rows, which `find_all` reported
+        // (#300).
+        let width = usize::from(self.cols);
+        let mut hits = vec![false; width * self.cells.len()];
+        self.for_each_match(
+            pattern,
+            |_, _| true,
+            |_, cells| {
+                for &(row, cols) in cells {
+                    for &col in cols {
+                        hits[usize::from(row) * width + usize::from(col)] = true;
+                    }
+                }
+                true
+            },
+        );
+        self.apply_mask(hits, Some(fill))
+    }
+
+    /// Replaces everything that matches a regular expression, such as every time of day.
+    ///
+    /// ```
+    /// # #[cfg(feature = "regex")]
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 20x1  cursor: 0,0\nBuild 12:34:56 ok")?;
+    /// let time = regex::Regex::new(r"\d\d:\d\d:\d\d").unwrap();
+    /// assert_eq!(s.mask_matches(&time, '#').text(), "Build ######## ok");
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "regex"))]
+    /// # fn main() {}
+    /// ```
+    ///
+    /// [`mask_matching`](Self::mask_matching) does the same for a fixed text, and says what
+    /// stays as it is.
+    ///
+    /// # Panics
+    ///
+    /// If `fill` is not one column wide.
+    #[doc(alias("regex", "redact", "hide", "clock", "time", "date", "pattern"))]
+    #[cfg(feature = "regex")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
+    #[must_use]
+    #[track_caller]
+    pub fn mask_matches(&self, re: &regex::Regex, fill: char) -> Screen {
+        let re = nfc_regex(re);
+        let width = usize::from(self.cols);
+        let mut hits = vec![false; width * self.cells.len()];
+        for (row, hits) in self.cells.iter().zip(hits.chunks_mut(width)) {
+            let line = row.pattern_line();
+            for m in re.find_iter(line.text()) {
+                for &col in line.cols(m.start()..m.end()) {
+                    hits[usize::from(col)] = true;
+                }
+            }
+        }
+        self.apply_mask(hits, Some(fill))
+    }
+
+    /// Empties a part of the screen that is different in every run: first the columns, then
+    /// the rows.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 20x2  cursor: 0,0\nmyapp       CPU 93%\nready")?;
+    /// assert_eq!(s.mask_rect(12.., 0..1).text(), "myapp\nready");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The colours and the cursor stay. Ranges work as in [`rect_text`](Self::rect_text), but a
+    /// wide character at the edge is emptied as a whole, also if only its second column is in
+    /// the range.
+    ///
+    /// # Panics
+    ///
+    /// If a range runs backwards.
+    #[doc(alias("redact", "hide", "region", "area"))]
+    #[must_use]
+    #[track_caller]
+    pub fn mask_rect(&self, cols: impl RangeBounds<u16>, rows: impl RangeBounds<u16>) -> Screen {
+        let (col_start, col_end) = clamp_range(&cols, self.cols, "column", "mask_rect");
+        let (row_start, row_end) = clamp_range(&rows, self.rows, "row", "mask_rect");
+        self.masked(
+            |row, col, _| {
+                (row_start..row_end).contains(&row) && (col_start..col_end).contains(&col)
+            },
+            None,
+        )
+    }
+
+    /// Empties every cell that fits a condition, such as everything that is drawn dim.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 20x1  cursor: 0,0\nbuilt in 3.2 s\n\nstyles:\n0: 6-13 dim")?;
+    /// assert_eq!(s.mask_cells(|c| c.style().dim).text(), "built");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The colours and the cursor stay.
+    #[doc(alias("redact", "hide"))]
+    #[must_use]
+    pub fn mask_cells(&self, mut predicate: impl FnMut(&Cell) -> bool) -> Screen {
+        self.masked(|_, _, cell| predicate(cell), None)
+    }
+
+    /// Compares two screens, and prints the rows that differ.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # use termlens::Screen;
+    /// # let before = Screen::parse("size: 12x1  cursor: 0,0\nCounter: 1")?;
+    /// # let after = Screen::parse("size: 12x1  cursor: 0,0\nCounter: 2")?;
+    /// let diff = before.diff(&after);
+    /// assert!(!diff.is_empty());
+    /// assert_eq!(diff.changed_rows().collect::<Vec<_>>(), [0]);
+    /// println!("{diff}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// It compares the picture: the size, the cursor and every cell with its style. A title
+    /// or a bell is not part of it. `==` is stricter and compares those too.
+    ///
+    /// A cell that was cleared and one with a space in it do not differ, and neither do other
+    /// kinds of blanks. To tell them apart, compare [`Cell::contents`]. The style of a cell
+    /// counts, also where it is blank. And an `é` that is one character differs from an `e` with
+    /// an accent behind it, though [`contains`](Self::contains) takes them for the same.
+    ///
+    /// If the sizes differ, the part that both have is compared, and the text says what was
+    /// left out.
+    #[doc(alias("compare", "equal", "changes"))]
+    #[must_use]
+    pub fn diff(&self, other: &Screen) -> ScreenDiff {
+        diff::between(self, other)
+    }
+
+    /// Reads a saved screen back: the text that [`Display`](std::fmt::Display) and
+    /// [`with_styles`](Self::with_styles) write.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// use termlens::Screen;
+    ///
+    /// let s = Screen::parse("size: 12x1  cursor: 0,0\nError: full\n\nstyles:\n0: 0-5 fg=1 bold")?;
+    /// assert!(s.contains("Error"));
+    /// assert!(s.cell(0, 0).unwrap().style().bold);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Use it to compare with a file, or to try a check without a program. The size, the
+    /// text, the styles and the cursor come back. The title, the modes and the history are not
+    /// in the file. The [format of a saved
+    /// screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md) has the
+    /// rules, also for files of older versions.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Parse`](crate::Error::Parse) with the number of the line, if the text is not in this format.
+    #[doc(alias("read", "load", "from_str"))]
+    pub fn parse(text: &str) -> crate::Result<Screen> {
+        parse::screen(text)
+    }
+
+    /// Draws the screen as an SVG picture, for a README or a bug report.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// let s = t.wait_until(|s| s.contains("Ready"))?;
+    /// std::fs::write("screen.svg", s.to_svg())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Hidden text is left out, as in a terminal. The font is that of the viewer, a
+    /// fixed-width one, and the text is fitted to the cells. A picture can look a little
+    /// different on another computer, so don't compare it in a test: compare the text.
+    ///
+    /// A blinking text blinks also for somebody who has switched off movement in their system.
+    /// [`to_html`](Self::to_html) respects that.
+    #[doc(alias("screenshot", "image", "picture", "export"))]
+    #[must_use]
+    pub fn to_svg(&self) -> String {
+        render::svg(self)
+    }
+
+    /// Writes the screen as HTML with its colours, for a web page or the summary of a CI run.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// let s = t.wait_until(|s| s.contains("Ready"))?;
+    /// std::fs::write("screen.html", s.to_html())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// It is one `<pre>` element, without a `<body>` around it. Hidden text is left out. A
+    /// blinking text stands still for somebody who has switched off movement in their system.
+    #[doc(alias("screenshot", "export", "web"))]
+    #[must_use]
+    pub fn to_html(&self) -> String {
+        render::html(self)
+    }
+
+    /// Writes the screen as text with colour codes, to show it in a terminal.
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// let s = t.wait_until(|s| s.contains("Ready"))?;
+    /// println!("{}", s.to_ansi());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Hidden text is in it, with the code that hides it.
+    #[doc(alias("escape sequences", "colours", "colors", "print"))]
+    #[must_use]
+    pub fn to_ansi(&self) -> String {
+        render::ansi(self)
+    }
+}
+
+/// # What has scrolled away
+///
+/// A terminal keeps rows that have left the screen at the top, 1000 unless
+/// [`scrollback`](crate::TerminalBuilder::scrollback) says otherwise.
+impl Screen {
+    /// Returns the history and the screen as one text. Use it for a program that prints more
+    /// than fits.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .size(20, 3)
+    ///     .args(["-c", "for i in 1 2 3 4 5; do echo \"step $i\"; done; read line"])
+    ///     .spawn("sh")?;
+    /// let s = t.wait_until(|s| s.full_text().contains("step 5"))?;
+    /// assert!(!s.contains("step 1"));
+    /// assert!(s.full_text().contains("step 1"));
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// It is a plain text, so it is compared byte by byte, unlike
+    /// [`contains`](Self::contains).
+    #[doc(alias("history", "scrollback", "log", "all output"))]
+    #[must_use]
+    pub fn full_text(&self) -> String {
+        let mut out = self.scrollback_text();
+        // Ask for rows, not for text: one blank history row has empty text
+        // and still needs its line break (#964).
+        if self.scrollback_rows() != 0 {
+            out.push('\n');
+        }
+        out.push_str(&self.text());
+        out
+    }
+
+    /// Returns the history alone, the oldest row first. [`full_text`](Self::full_text) has
+    /// [an example](Self::full_text), and the screen as well.
+    ///
+    /// A row keeps the width it had when it left the screen. The alternate screen, which
+    /// full-screen programs use, has no history.
+    #[doc(alias = "history")]
+    #[must_use]
+    pub fn scrollback_text(&self) -> String {
+        let mut out = String::new();
+        for (i, row) in self.state.scrollback.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(row);
+        }
+        out
+    }
+
+    /// Says how many rows are in the history.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// # let mut t = termlens::Terminal::builder()
+    /// #     .size(20, 3)
+    /// #     .args(["-c", "for i in 1 2 3 4 5; do echo \"step $i\"; done; read line"])
+    /// #     .spawn("sh")?;
+    /// let s = t.wait_until(|s| s.contains("step 5"))?;
+    /// assert_eq!(s.scrollback_rows(), 3); // steps 1 to 3
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// When the history is full, the oldest rows go, and the number stays the same.
+    #[doc(alias = "history")]
+    #[must_use]
+    pub fn scrollback_rows(&self) -> usize {
+        self.state.scrollback.len()
+    }
+
+    /// Finds a text on the screen or in the history, and says in which of them.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// # let mut t = termlens::Terminal::builder()
+    /// #     .size(20, 3)
+    /// #     .args(["-c", "for i in 1 2 3 4 5; do echo \"step $i\"; done; read line"])
+    /// #     .spawn("sh")?;
+    /// use termlens::Location;
+    ///
+    /// let s = t.wait_until(|s| s.contains("step 5"))?;
+    /// assert_eq!(s.locate("step 1"), Some(Location::History { row: 0, col: 0 }));
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The screen is searched first, then the history from its oldest row. Row 0 of the
+    /// history is the oldest one. A text over several rows is found on the screen only.
+    #[doc(alias("find", "history", "where"))]
+    #[must_use]
+    pub fn locate(&self, needle: &str) -> Option<Location> {
+        if let Some((row, col)) = self.find(needle) {
+            return Some(Location::Screen { row, col });
+        }
+        let needle = search::literal(needle).filter(|needle| !needle.contains('\n'))?;
+        let mut history = self.state.scrollback.iter().enumerate();
+        history.find_map(|(row, line)| {
+            let line = Line::of_history(line);
+            let found = line.find(&needle, 0)?;
+            let col = line.col(found.start)?;
+            Some(Location::History { row, col })
+        })
+    }
+
+    /// Returns a cell of the history, with its style. The terminal must have been built with
+    /// [`scrollback_styles`](crate::TerminalBuilder::scrollback_styles), which has
+    /// [an example](crate::TerminalBuilder::scrollback_styles). Without it there is always
+    /// `None`.
+    ///
+    /// Row 0 is the oldest one.
+    #[doc(alias = "history colours")]
+    #[must_use]
+    pub fn scrollback_cell(&self, row: usize, col: u16) -> Option<&Cell> {
+        self.state
+            .scrollback_cells
+            .as_ref()?
+            .get(row)?
+            .get(usize::from(col))
+    }
+
+    /// Says whether the history has styles, that is, whether
+    /// [`scrollback_cell`](Self::scrollback_cell) can answer. The
+    /// [builder](crate::TerminalBuilder::scrollback_styles) decides that, and has
+    /// [an example](crate::TerminalBuilder::scrollback_styles).
+    #[must_use]
+    pub fn styled_scrollback(&self) -> bool {
+        self.state.scrollback_cells.is_some()
+    }
+}
+
+/// # Size, cursor and modes
+impl Screen {
+    /// Returns the size: the columns, then the rows.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 80x24  cursor: 0,0")?;
+    /// assert_eq!(s.size(), (80, 24));
+    /// assert_eq!((s.cols(), s.rows()), (80, 24));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[doc(alias("width", "height", "geometry", "dimensions"))]
+    #[must_use]
+    pub fn size(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
+    /// Returns the number of columns. [`size`](Self::size) has [an example](Self::size).
+    #[doc(alias("width", "columns"))]
+    #[must_use]
+    pub fn cols(&self) -> u16 {
+        self.cols
+    }
+
+    /// Returns the number of rows. [`size`](Self::size) has [an example](Self::size).
+    #[doc(alias("height", "lines"))]
+    #[must_use]
+    pub fn rows(&self) -> u16 {
+        self.rows
+    }
+
+    /// Returns the cursor: its row, its column, and whether it can be seen.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 20x1  cursor: 0,6\nName:")?;
+    /// assert_eq!(s.cursor(), (0, 6, true)); // behind "Name: "
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[doc(alias("caret", "position"))]
+    #[must_use]
+    pub fn cursor(&self) -> (u16, u16, bool) {
+        (self.cursor_row, self.cursor_col, self.cursor_visible)
+    }
+
+    /// Says whether the cursor can be seen.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # let s = termlens::Screen::parse("size: 20x1  cursor: hidden\n> alpha")?;
+    /// assert!(!s.cursor_visible(), "a list hides the cursor");
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[doc(alias("caret", "hidden cursor"))]
+    #[must_use]
+    pub fn cursor_visible(&self) -> bool {
+        self.cursor_visible
+    }
+
+    /// Returns the shape that the program has given the cursor.
+    ///
+    /// ```no_run
+    /// # use termlens::{CursorShape, Key};
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.send(Key::Char('i'))?;
+    /// t.wait_until(|s| s.cursor_shape() == CursorShape::Bar)?; // it is in insert mode now
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`CursorShape::Default`] means that the program has not asked for one, or has reset the
+    /// terminal since. A program that gives the shape back at its end mostly makes it a [`Block`](CursorShape::Block). The shape is
+    /// not in a snapshot.
+    #[doc(alias("caret", "bar", "beam", "block", "underline", "insert mode", "vim"))]
+    #[must_use]
+    pub fn cursor_shape(&self) -> CursorShape {
+        match self.state.cursor_style {
+            None => CursorShape::Default,
+            Some(0..=2) => CursorShape::Block,
+            Some(3..=4) => CursorShape::Underline,
+            Some(5..=6) => CursorShape::Bar,
+            // Mode 12 alone, which names no shape. The tracker stores
+            // nothing else; another value would be one it declined to
+            // interpret, and guessing a shape here is the one thing this
+            // accessor must not do.
+            Some(_) => CursorShape::Default,
+        }
+    }
+
+    /// Says whether the program wants a blinking cursor, or `None` if it has not said
+    /// anything. [`cursor_shape`](Self::cursor_shape) has
+    /// [an example](Self::cursor_shape) of the same kind.
+    ///
+    /// Two sequences decide that, the one for the shape and the mode 12, and the last one
+    /// counts.
+    #[doc(alias("caret", "blinking"))]
+    #[must_use]
+    pub fn cursor_blink(&self) -> Option<bool> {
+        cursor_blinks(self.state.cursor_style)
+    }
+
+    /// Says whether the program is on the alternate screen, the one for full-screen programs.
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.wait_until(|s| s.alternate_screen())?;
+    /// t.send(termlens::Key::Char('q'))?;
+    /// t.wait_exit()?;
+    /// assert!(!t.screen().alternate_screen(), "it has given the screen back");
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[doc(alias("fullscreen", "full screen", "smcup", "1049"))]
+    #[must_use]
+    pub fn alternate_screen(&self) -> bool {
+        self.state.alternate_screen
+    }
+
+    /// Says whether the program wants a paste as one piece (mode 2004).
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.wait_until(|s| s.bracketed_paste())?;
+    /// t.paste("two\nlines")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`Terminal::paste`](crate::Terminal::paste) looks at this itself.
+    #[doc(alias("mode 2004", "clipboard"))]
+    #[must_use]
+    pub fn bracketed_paste(&self) -> bool {
+        self.state.bracketed_paste
+    }
+
+    /// Says which events of the mouse the program wants, or [`MouseMode::None`].
+    ///
+    /// ```no_run
+    /// # use termlens::MouseMode;
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.wait_until(|s| s.mouse_mode() != MouseMode::None)?; // a click is possible now
+    /// t.click(10, 4)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A terminal knows one such mode at a time, and the last one counts.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    #[doc(alias("mouse tracking", "mouse capture"))]
+    #[must_use]
+    pub fn mouse_mode(&self) -> MouseMode {
+        self.state.mouse
+    }
+
+    /// Returns all mouse modes that the program has switched on, as a set.
+    /// [`mouse_mode`](Self::mouse_mode) has [an example](Self::mouse_mode), and is what
+    /// mostly is needed.
+    ///
+    /// Use the set to test that a program asks for no more than it needs. Switching off one
+    /// of them switches off all, as in xterm.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    #[doc(alias("mouse tracking", "mouse capture"))]
+    #[must_use]
+    pub fn mouse_modes(&self) -> MouseModes {
+        self.state.mouse_modes
+    }
+
+    /// Says whether the program wants to know when its window gets or loses the focus (mode
+    /// 1004). [`Terminal::focus_out`](crate::Terminal::focus_out) has
+    /// [an example](crate::Terminal::focus_out).
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    #[doc(alias("mode 1004", "blur"))]
+    #[must_use]
+    pub fn focus_events(&self) -> bool {
+        self.state.focus_events
+    }
+
+    /// Says whether the program wants the arrow keys in their other form (DECCKM).
+    /// [`Terminal::send`](crate::Terminal::send) looks at this itself, and has
+    /// [an example](crate::Terminal::send) with an arrow key.
+    #[doc(alias("DECCKM", "arrow keys"))]
+    #[must_use]
+    pub fn application_cursor(&self) -> bool {
+        self.state.application_cursor
+    }
+
+    /// Says whether a new character pushes the rest of its row to the right (IRM).
+    /// [`alternate_screen`](Self::alternate_screen) has
+    /// [an example](Self::alternate_screen) of a check that a mode is off at the end.
+    ///
+    /// This is a mode of the terminal, and not the one of an editor such as vim.
+    #[doc(alias = "IRM")]
+    #[must_use]
+    pub fn insert_mode(&self) -> bool {
+        self.state.insert_mode
+    }
+
+    /// Says whether a line that is too long goes on in the next row (DECAWM). It does so at
+    /// first. A program can switch that off, and then such a line ends in the last column.
+    ///
+    /// Some programs, such as `fzf`, switch it off while they draw. One that ends without
+    /// switching it on again leaves a shell behind that cuts long lines off. A test finds that:
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// # let mut t = termlens::Terminal::builder()
+    /// #     .args(["-c", r"printf '\033[?7ldrawn'; read line; printf '\033[?7h'"]).spawn("sh")?;
+    /// # t.wait_until(|s| !s.line_wrap())?;
+    /// # t.send(termlens::Key::Enter)?;
+    /// t.wait_exit()?;
+    /// assert!(t.screen().line_wrap(), "long lines are still cut off");
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[doc(alias("autowrap", "DECAWM", "long line", "overflow"))]
+    #[must_use]
+    pub fn line_wrap(&self) -> bool {
+        self.state.line_wrap
+    }
+}
+
+/// # Title, links, clipboard, bell, pictures
+///
+/// These are not part of the picture, and so not of a snapshot either. Ask for them by
+/// name.
+impl Screen {
+    /// Returns the title of the window, or an empty text while the program has set none.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// # let mut t = termlens::Terminal::builder()
+    /// #     .args(["-c", r"printf '\033]0;draft.txt - editor\007'; read line"])
+    /// #     .spawn("sh")?;
+    /// let s = t.wait_until(|s| !s.title().is_empty())?;
+    /// assert_eq!(s.title(), "draft.txt - editor");
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Most full-screen programs put the title aside at their start and give it back at their
+    /// end (`CSI 22 t` and `CSI 23 t`). After such a program, this is the title from before it
+    /// again.
+    ///
+    /// Of a title longer than 64 KiB only the beginning is kept, and
+    /// [`unsupported`](Self::unsupported) lists it.
+    #[doc(alias("window title", "tab"))]
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.state.title
+    }
+
+    /// Returns the links that the program has drawn, the oldest first. On the screen a link
+    /// looks like any other text, so this is the only way to see where it leads.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// # let mut t = termlens::Terminal::builder()
+    /// #     .args(["-c", r"printf 'see \033]8;;https://example.com/a\033\\docs\033]8;;\033\\ here'; read line"])
+    /// #     .spawn("sh")?;
+    /// let s = t.wait_until(|s| s.contains("see docs here"))?;
+    /// assert!(s.links().iter().any(|l| {
+    ///     l.label() == Some("docs") && l.uri() == "https://example.com/a"
+    /// }));
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A program that draws again adds its links again. So ask with `any`, as here, and not
+    /// for the number. The last 64 are kept. A link longer than 64 KiB is left out, and
+    /// [`unsupported`](Self::unsupported) lists it.
+    #[doc(alias("hyperlink", "url", "OSC 8", "uri"))]
+    #[must_use]
+    pub fn links(&self) -> &[Link] {
+        &self.state.links
+    }
+
+    /// Returns what the program has copied to the clipboard last, or `None`.
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.send(termlens::Key::Char('y'))?; // copy
+    /// t.wait_until(|s| s.clipboard().is_some_and(|c| c.text() == Some("the title")))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// It works for programs that send the text to the terminal (`OSC 52`). Your own clipboard
+    /// stays as it is. If a program wants to read the clipboard, it gets no answer, and a wait
+    /// that fails names the question.
+    #[doc(alias("copy", "OSC 52", "yank"))]
+    #[must_use]
+    pub fn clipboard(&self) -> Option<&Clipboard> {
+        self.state.clipboard.as_deref()
+    }
+
+    /// Counts how often the program has rung the bell.
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// let before = t.screen().bells();
+    /// t.send(termlens::Key::Char('x'))?; // no such command
+    /// t.wait_until(|s| s.bells() == before + 1)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Often it is the only answer to a wrong key.
+    #[doc(alias("beep", "BEL", "sound"))]
+    #[must_use]
+    pub fn bells(&self) -> u64 {
+        self.state.bells
+    }
+
+    /// Counts how often the program has made the screen flash, instead of a beep.
+    /// [`bells`](Self::bells) has [an example](Self::bells) of such a count.
+    ///
+    /// `flash()` of ncurses and `tput flash` swap the colours of the whole screen for a moment
+    /// (`CSI ? 5 h`, then `CSI ? 5 l`), and that counts once the colours are back. In tmux they
+    /// send `ESC g`, which counts too.
+    #[doc(alias = "flash")]
+    #[must_use]
+    pub fn visual_bells(&self) -> u64 {
+        self.state.visual_bells
+    }
+
+    /// Returns the pictures that the program has sent, as sixel or in the way of kitty.
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// let s = t.wait_until(|s| s.contains("diagram"))?;
+    /// assert!(s.graphics().is_empty(), "no pictures on a terminal without them");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// They are not drawn into the screen. To test a program that draws some, tell it that it
+    /// may: [`TerminalBuilder::graphics`](crate::TerminalBuilder::graphics).
+    /// [`GraphicsSeen`](crate::GraphicsSeen) has the place, the size and the data of each.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    #[doc(alias("sixel", "kitty", "image", "picture"))]
+    #[must_use]
+    pub fn graphics(&self) -> GraphicsSeen {
+        self.state.graphics.clone()
+    }
+
+    /// Counts the complete pictures that the program has drawn.
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// let before = t.screen().repaints();
+    /// t.scroll(0, 0, termlens::Scroll::Down)?;
+    /// let frame = t.wait_frame(|s| s.contains("row 2"))?;
+    /// assert_eq!(frame.repaints() - before, 1, "one step of the wheel, one picture");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// So a test can notice that a program draws five times for one key, which nobody sees on
+    /// the screen. A picture in which nothing has changed counts as well.
+    ///
+    /// Only programs that mark their complete pictures can be counted, as for
+    /// [`wait_frame`](crate::Terminal::wait_frame). For others it is 0.
+    #[doc(alias("frames", "synchronized update", "redraw", "flicker"))]
+    #[must_use]
+    pub fn repaints(&self) -> u64 {
+        self.state.repaints
+    }
+
+    /// Lists what the program has sent and termlens does not know. The screen can then differ
+    /// from that of a real terminal.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// # let mut t = termlens::Terminal::builder()
+    /// #     .args(["-c", r"printf '\033[5itext'; read line"]).spawn("sh")?;
+    /// let s = t.wait_until(|s| s.contains("text"))?;
+    /// assert_eq!(s.unsupported(), ["^[[5i"]); // `^[` is the Esc character
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// With `assert!(s.unsupported().is_empty())` a test notices that a program begins to use
+    /// such a sequence.
+    ///
+    /// Each sequence is listed once, the first 32, and
+    /// [`overflow`](Unsupported::overflow) counts the rest. Long ones are cut. A sequence that
+    /// changes nothing is not listed: many programs switch off what was never on. A request for
+    /// another window size is, because the test decides the size. So is a title, a link or a
+    /// copied text that is too long to be kept.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    #[doc(alias("unknown sequence", "escape sequence", "ignored"))]
+    // `no_run` for that reason: the doctest suite also runs on Windows. The
+    // behaviour is pinned in `tests/unsupported.rs`, which is `ignore`d there.
+    #[must_use]
+    pub fn unsupported(&self) -> Unsupported<'_> {
+        Unsupported {
+            retained: &self.state.unsupported,
+            overflow: self.state.unsupported_overflow,
+        }
+    }
+}
+
 impl Screen {
     pub(crate) fn from_parts(
         cols: u16,
@@ -1000,587 +2310,6 @@ impl Screen {
         self
     }
 
-    /// Number of columns (the screen's width).
-    #[must_use]
-    pub fn cols(&self) -> u16 {
-        self.cols
-    }
-
-    /// Number of rows (the screen's height).
-    #[must_use]
-    pub fn rows(&self) -> u16 {
-        self.rows
-    }
-
-    /// Screen size as ([`cols`](Self::cols), [`rows`](Self::rows)) — width ×
-    /// height, matching [`TerminalBuilder::size`](crate::TerminalBuilder::size).
-    /// Note the order differs from cell addressing, which is `(row, col)`;
-    /// prefer the named accessors when in doubt.
-    #[must_use]
-    pub fn size(&self) -> (u16, u16) {
-        (self.cols, self.rows)
-    }
-
-    /// Cursor position and visibility: `(row, col, visible)`.
-    ///
-    /// The position is what most callers want; for the visibility alone,
-    /// [`cursor_visible`](Self::cursor_visible) says so at the call site
-    /// instead of `.2`.
-    #[must_use]
-    pub fn cursor(&self) -> (u16, u16, bool) {
-        (self.cursor_row, self.cursor_col, self.cursor_visible)
-    }
-
-    /// Whether the cursor is shown (`DECTCEM`, `CSI ? 25 h`/`l`) — the
-    /// third element of [`cursor`](Self::cursor), on its own, so an
-    /// assertion reads as what it checks:
-    ///
-    /// ```text
-    /// assert!(!s.cursor_visible(), "a list view hides the cursor: {s}");
-    /// ```
-    ///
-    /// The snapshot header renders this as `cursor: hidden`; a hidden
-    /// cursor's position is still reported by `cursor()` but is not part
-    /// of the picture [`diff`](Self::diff) compares.
-    #[must_use]
-    pub fn cursor_visible(&self) -> bool {
-        self.cursor_visible
-    }
-
-    /// The cursor shape the application asked for with `DECSCUSR`
-    /// (`CSI Ps SP q`), or [`CursorShape::Default`] while it has never
-    /// asked — which is a real state, and not the same as asking for a
-    /// block.
-    ///
-    /// Like all out-of-band state this is invisible in the
-    /// [`Display`](fmt::Display) rendering, so assert on it directly:
-    ///
-    /// ```text
-    /// t.wait_until(|s| s.cursor_shape() == CursorShape::Bar)?;   // insert mode
-    /// t.send(Key::Esc)?;
-    /// t.wait_until(|s| s.cursor_shape() == CursorShape::Block)?; // and back
-    /// ```
-    ///
-    /// A hard reset (`RIS`, `ESC c`) returns this to
-    /// [`CursorShape::Default`] — a program that restores the cursor that
-    /// way really has handed the terminal back its own default, and
-    /// reporting the last `DECSCUSR` would claim otherwise.
-    #[must_use]
-    pub fn cursor_shape(&self) -> CursorShape {
-        match self.state.cursor_style {
-            None => CursorShape::Default,
-            Some(0..=2) => CursorShape::Block,
-            Some(3..=4) => CursorShape::Underline,
-            Some(5..=6) => CursorShape::Bar,
-            // Mode 12 alone, which names no shape. The tracker stores
-            // nothing else; another value would be one it declined to
-            // interpret, and guessing a shape here is the one thing this
-            // accessor must not do.
-            Some(_) => CursorShape::Default,
-        }
-    }
-
-    /// Whether the cursor the application asked for blinks.
-    ///
-    /// An application says so in two ways, and the last one counts, as in
-    /// xterm: a `DECSCUSR` parameter, which carries the shape as well, and
-    /// DEC private mode 12, which starts (`CSI ? 12 h`) and stops
-    /// (`CSI ? 12 l`) the blinking and leaves the shape alone. ncurses
-    /// sends the mode for `curs_set`, so an application that never sent a
-    /// `DECSCUSR` can have an answer here while
-    /// [`cursor_shape`](Self::cursor_shape) is [`CursorShape::Default`].
-    ///
-    /// `None` while the application has said neither, and again after a
-    /// reset (`RIS` or `DECSTR`): the terminal's own default rate is not
-    /// ours to claim. Shape and blink are two independent facts — an editor
-    /// that wants a steady bar and gets a blinking one has a real bug, and
-    /// it is invisible in the grid.
-    #[must_use]
-    pub fn cursor_blink(&self) -> Option<bool> {
-        cursor_blinks(self.state.cursor_style)
-    }
-
-    /// The `OSC 8` hyperlinks the application emitted, oldest first.
-    ///
-    /// A hyperlink leaves the grid identical, so this is the only place the
-    /// URL exists — the label renders as ordinary text and
-    /// [`row_text`](Self::row_text) never sees the target:
-    ///
-    /// ```text
-    /// $ printf 'see \033]8;;https://example.invalid/a\033\\docs\033]8;;\033\\ here\n'
-    /// s.row_text(0).trim_end()           == "see docs here"
-    /// s.links()[0].label()               == Some("docs")
-    /// s.links()[0].uri()                 == "https://example.invalid/a"
-    /// ```
-    ///
-    /// One entry per span *emitted*, not per distinct target: an
-    /// application that redraws its links on every repaint appends them
-    /// again each time. The log is bounded at the most recent 64 spans and
-    /// evicts oldest-first, so the current frame's links are always present
-    /// and an application that leaks links cannot grow this without limit.
-    /// Assert with `.iter().any(…)` rather than on the length. A link of more
-    /// than 64 KiB is left out, and [`unsupported`](Self::unsupported) lists
-    /// it.
-    ///
-    /// Like all out-of-band state, links are invisible in the
-    /// [`Display`](fmt::Display) rendering.
-    #[must_use]
-    pub fn links(&self) -> &[Link] {
-        &self.state.links
-    }
-
-    /// The window title, as the application most recently set it (`OSC 0`
-    /// or `OSC 2` — crossterm's `SetTitle`). Empty until the application
-    /// sets one; `OSC 1` (icon name only) is ignored. termlens tracks the
-    /// title itself, so it works regardless of the emulator backend. It keeps
-    /// the first 64 KiB of one, and [`unsupported`](Self::unsupported) lists a
-    /// title that is longer.
-    ///
-    /// Most full-screen programs put the title aside before they set their
-    /// own (`CSI 22 t`) and give it back at their end (`CSI 23 t`). Then it
-    /// is the one from before the program again. Ten titles can be put aside,
-    /// as in xterm.
-    ///
-    /// Like all out-of-band state, the title is not part of the
-    /// [`Display`](fmt::Display) rendering — assert on it directly:
-    /// `wait_until(|s| s.title() == "editor — draft.txt")`.
-    #[must_use]
-    pub fn title(&self) -> &str {
-        &self.state.title
-    }
-
-    /// True while the application has the alternate screen active (modes 47,
-    /// 1047 and 1049) — the buffer full-screen TUIs switch to on startup and
-    /// leave on exit, restoring the shell's scrollback.
-    #[must_use]
-    pub fn alternate_screen(&self) -> bool {
-        self.state.alternate_screen
-    }
-
-    /// True while bracketed paste (mode 2004) is enabled.
-    /// [`Terminal::paste`](crate::Terminal::paste) consults this: the text
-    /// then arrives as one paste event instead of a burst of key presses.
-    #[must_use]
-    pub fn bracketed_paste(&self) -> bool {
-        self.state.bracketed_paste
-    }
-
-    /// True while application cursor mode (DECCKM) is set.
-    /// [`Terminal::send`](crate::Terminal::send) consults this: arrow keys
-    /// then use their `ESC O` application forms.
-    #[must_use]
-    pub fn application_cursor(&self) -> bool {
-        self.state.application_cursor
-    }
-
-    /// True while the application has focus reporting (mode 1004) enabled.
-    /// [`Terminal::focus_in`](crate::Terminal::focus_in) and
-    /// [`Terminal::focus_out`](crate::Terminal::focus_out) consult the same
-    /// state, so a test can assert the application asked for focus events
-    /// before trying to deliver one.
-    ///
-    /// On Windows this needs Microsoft's newer console
-    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)).
-    /// Windows' own keeps the request back since Windows Server 2025 and makes
-    /// one itself, so it says nothing about the application there.
-    #[must_use]
-    pub fn focus_events(&self) -> bool {
-        self.state.focus_events
-    }
-
-    /// The protocol mouse events are reported in — [`MouseMode::None`]
-    /// until the application enables a tracking mode.
-    /// [`Terminal::click`](crate::Terminal::click) and
-    /// [`Terminal::scroll`](crate::Terminal::scroll) consult the same
-    /// state, so their reports always match what the application expects.
-    ///
-    /// One value, because a terminal reports in one protocol: the four
-    /// tracking modes are mutually exclusive on the wire, the last one
-    /// enabled wins, and disabling any of them turns reporting off. For the
-    /// *set* the application asked for — which distinguishes an
-    /// application that enabled `?1002` and `?1003` from one that enabled
-    /// `?1003` alone — see [`mouse_modes`](Self::mouse_modes).
-    ///
-    /// On Windows an application with crossterm asks the console for the
-    /// mouse, and the console asks the terminal. The result is the same,
-    /// [`MouseMode::AnyMotion`]. Only Windows' own console on Windows Server
-    /// 2022 does not ask, and this stays [`MouseMode::None`] there. With
-    /// Microsoft's newer console it works on that Windows too
-    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)).
-    #[must_use]
-    pub fn mouse_mode(&self) -> MouseMode {
-        self.state.mouse
-    }
-
-    /// Every mouse tracking mode the application has enabled since
-    /// reporting was last turned off, as a set — see [`MouseModes`] for why
-    /// the set and the reporting protocol are two different facts. A reset
-    /// of any of the four (`CSI ? 1000 l`), or of `?1001`, ends reporting
-    /// and empties the set, as xterm then holds no tracking mode (#832,
-    /// #962).
-    ///
-    /// `DECRQM` answers each tracking mode from this same set, so an
-    /// application that probes `?1002` while `?1003` is also on is told
-    /// "set" rather than "not recognized".
-    ///
-    /// For an application with crossterm the set has three modes on Linux and
-    /// macOS. On Windows it has one, [`MouseMode::AnyMotion`], because there
-    /// the console asks in the application's place.
-    #[must_use]
-    pub fn mouse_modes(&self) -> MouseModes {
-        self.state.mouse_modes
-    }
-
-    /// The most recent `OSC 52` clipboard write observed at this snapshot,
-    /// or `None` if the application has not copied anything yet.
-    ///
-    /// Snapshot state, so it follows snapshot rules: the value is what the
-    /// clipboard held at this observation, which makes a
-    /// [`wait_frame`](crate::Terminal::wait_frame) or
-    /// [`wait_until`](crate::Terminal::wait_until) predicate over a
-    /// clipboard write well-defined.
-    ///
-    /// ```no_run
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// t.wait_until(|s| s.clipboard().is_some_and(|c| c.text() == Some("the title")))?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// Clipboard *reads* (`OSC 52 ; c ; ?`) are a different sequence and
-    /// are not answered: they stay named in timeout errors, so an
-    /// application blocked on one is diagnosed rather than left hanging.
-    #[must_use]
-    pub fn clipboard(&self) -> Option<&Clipboard> {
-        self.state.clipboard.as_deref()
-    }
-
-    /// How many times the application has **completed a repaint** — a DEC
-    /// 2026 synchronized update begun and ended — as of this observation.
-    ///
-    /// Monotonic, so the natural use is a delta around an action:
-    ///
-    /// ```no_run
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// let before = t.screen().repaints();
-    /// t.scroll(0, 0, termlens::Scroll::Down)?;
-    /// let frame = t.wait_frame(|s| s.contains("row 2"))?;
-    /// // One wheel notch must not become five repaints.
-    /// assert_eq!(frame.repaints() - before, 1);
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// **It counts repaints, not changes.** A Begin/End pair that altered no
-    /// cell still counts, exactly as [`wait_frame`](crate::Terminal::wait_frame)
-    /// treats it — and that is the property an amplification test depends
-    /// on. "One input produced four repaints" is invisible to any content
-    /// predicate, because every intermediate frame shows correct content.
-    /// Only the count sees it.
-    ///
-    /// Zero for an application that never emits synchronized updates; there
-    /// is nothing to count, not even its redraws.
-    ///
-    /// On a frame that [`wait_frame`](crate::Terminal::wait_frame) handed
-    /// back, this is also the staleness check: the frame's count against
-    /// `screen().repaints()` says how many repaints the live screen is
-    /// ahead of the one you are asserting on.
-    #[must_use]
-    pub fn repaints(&self) -> u64 {
-        self.state.repaints
-    }
-
-    /// How many times the application has rung the bell (`BEL`, `0x07`) as
-    /// of this observation.
-    ///
-    /// A count rather than a flag, so "rang twice" is distinguishable from
-    /// "rang once", and monotonic like [`repaints`](Self::repaints) so a test
-    /// can take a delta around one action.
-    ///
-    /// The bell is often the *only* feedback a rejected input produces:
-    /// "pressing an invalid key does nothing" and "pressing an invalid key is
-    /// refused with a bell" are different behaviours, and without this they
-    /// are the same screen.
-    ///
-    /// Only a `BEL` in ground state counts. The one that terminates an
-    /// `OSC` string is punctuation, not a bell, and a `BEL` inside a
-    /// DCS-class string is payload.
-    #[must_use]
-    pub fn bells(&self) -> u64 {
-        self.state.bells
-    }
-
-    /// Inline graphics payloads the application has transmitted — kitty
-    /// (`APC G … ST`) and sixel (`DCS q … ST`) — as of this observation.
-    ///
-    /// ```no_run
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// t.wait_until(|s| s.contains("diagram"))?;
-    /// // A diagram must render as box art in every terminal, so it must
-    /// // never go out as an image.
-    /// assert!(t.screen().graphics().is_empty());
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// Observing is not rendering, and not a claim of support: DA1 goes on
-    /// declining both protocols, which is precisely why an application that
-    /// transmits one anyway is worth catching.
-    ///
-    /// The payloads themselves — placement, declared size, format, and with
-    /// the `decode` feature the pixels — are on
-    /// [`GraphicsSeen::payloads`](crate::GraphicsSeen::payloads).
-    ///
-    /// On Windows this needs Microsoft's newer console
-    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
-    /// Windows' own passes no picture on.
-    #[must_use]
-    pub fn graphics(&self) -> GraphicsSeen {
-        self.state.graphics.clone()
-    }
-
-    /// Escape sequences that asked for something termlens does not have, so
-    /// the grid may not be what a terminal would show — as an
-    /// [`Unsupported`] view: distinct shapes, first seen first, in the form
-    /// the timeout messages use (`^[[?5h` for `CSI ? 5 h`), at most 32
-    /// retained, with [`overflow`](Unsupported::overflow) counting the rest.
-    /// A sequence is listed by the numbers in it: `CSI 053 m` is `^[[53m`,
-    /// and one past 65535 is 65535. An SGR that has a `:` in it, or a colour
-    /// termlens writes in another form for its backend, such as `58;5;3`, is
-    /// listed with its parameters as the application wrote them, empty
-    /// sub-parameters and all. Any other control with a `:` in it is not
-    /// carried out, so it is always listed.
-    ///
-    /// Empty for an application that uses only what the emulator renders,
-    /// which is what makes it worth asserting: the failure this catches is
-    /// the one where a test passes against a plausible-looking wrong screen
-    /// because the sequence that would have made it right was dropped.
-    ///
-    /// A sequence that asks for what there is anyway is not listed. Many
-    /// applications switch off what was never on: one made with `ratatui`
-    /// takes the colour of underlines back in every frame (`CSI 59 m`), and
-    /// `tput reset` asks for 80 columns instead of 132 (`CSI ? 3 l`). termlens
-    /// has neither, so the screen is as in a terminal that has them. What
-    /// switches such a thing on is listed.
-    ///
-    /// Sequences termlens handles itself — the character sets, tab stops,
-    /// insert mode, the queries it answers or names, the modes it tracks —
-    /// are not listed, since the screen does show their effect. A request to
-    /// resize the window (`CSI 8 ; rows ; cols t`) *is* listed: the grid's
-    /// size is the test's to set, so the request is recorded rather than
-    /// honoured.
-    ///
-    /// An operating system command (`OSC`) is kept to the first 64 bytes of
-    /// its content, which hold its number and first parameters, and to its
-    /// first sixteen parameters, the most the backend reads, and ends in
-    /// `…` where it was cut, so an iTerm2 inline image (`OSC 1337 ;
-    /// File=…`) is listed by its number, its first parameters and the start
-    /// of its payload, not by the whole payload. Two that agree in what is
-    /// kept are one entry.
-    ///
-    /// So is a `DCS`, `APC`, `PM` or `SOS` string that is no picture and no
-    /// question: a tmux passthrough is `^[Ptmux;…`, the older synchronized
-    /// update `^[P=1s`. A picture or a question is listed where the string
-    /// was cut short, by an ESC that starts another sequence, by CAN or by
-    /// SUB, since nothing carried it out then either. Control characters in
-    /// one are written out, as `^J`.
-    ///
-    /// ```no_run
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder()
-    /// #     .args(["-c", "printf '\\033[?5htext'; read q"]).spawn("sh")?;
-    /// # t.wait_until(|s| s.contains("text"))?;
-    /// // The program wanted the whole screen in swapped colours.
-    /// let s = t.screen();
-    /// assert_eq!(s.unsupported(), ["^[[?5h"]);
-    /// assert!(s.unsupported().contains("^[[?5h"));
-    /// assert_eq!(s.unsupported().overflow(), 0);
-    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?; Ok(())
-    /// # }
-    /// ```
-    ///
-    /// A wait that runs out of time names the sequence the output ends in, if
-    /// it is one of these: the application may be waiting for an answer.
-    ///
-    /// On Windows this needs Microsoft's newer console
-    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
-    /// Windows' own drops such a sequence before termlens sees it.
-    // `no_run` for that reason: the doctest suite also runs on Windows. The
-    // behaviour is pinned in `tests/unsupported.rs`, which is `ignore`d there.
-    #[must_use]
-    pub fn unsupported(&self) -> Unsupported<'_> {
-        Unsupported {
-            retained: &self.state.unsupported,
-            overflow: self.state.unsupported_overflow,
-        }
-    }
-
-    /// How often the application made the screen flash, which is a different
-    /// event from a beep ([`bells`](Self::bells)). An application that flashes
-    /// on an invalid key can be tested for it.
-    ///
-    /// Two ways to flash are counted, those of `flash()` in ncurses and of
-    /// `tput flash`. For xterm they swap the colours of the whole screen and,
-    /// after a short pause, swap them back (`CSI ? 5 h`, `CSI ? 5 l`). For tmux
-    /// they send `ESC g`. The first counts when the colours are back, however
-    /// long that took. No cell shows them swapped, so
-    /// [`unsupported`](Self::unsupported) lists the `CSI ? 5 h`.
-    #[must_use]
-    pub fn visual_bells(&self) -> u64 {
-        self.state.visual_bells
-    }
-
-    /// Whether the application has the terminal in insert mode (`IRM`,
-    /// `CSI 4 h`): a printed character pushes the rest of its row right
-    /// rather than overwriting. The same shape of assertion as
-    /// [`alternate_screen`](Self::alternate_screen) — "the application set
-    /// a mode and left it there" — and cleared by `RIS` and `DECSTR`.
-    #[must_use]
-    pub fn insert_mode(&self) -> bool {
-        self.state.insert_mode
-    }
-
-    /// Whether a line that is too long goes on in the next row (`DECAWM`).
-    /// It does so at first, and an application can switch that off with
-    /// `CSI ? 7 l`. What is too long then ends in the last column, where each
-    /// character takes the place of the one before.
-    ///
-    /// Some programs, such as `fzf`, switch it off while they draw. One that
-    /// ends without switching it on again leaves its user a shell that cuts
-    /// long lines off. `assert!(screen.line_wrap())` after the program's end
-    /// finds that. `RIS` and `DECSTR` switch it on.
-    #[must_use]
-    pub fn line_wrap(&self) -> bool {
-        self.state.line_wrap
-    }
-
-    /// Whether `row` ended in a **soft wrap** rather than in a line end: the
-    /// next character did not fit into it, and the terminal went on with it in
-    /// the next row. `false` for a row outside the screen.
-    ///
-    /// [`logical_text`](Self::logical_text) joins rows by this. It is kept as
-    /// xterm keeps it. The line ends in this row after a deletion in it
-    /// (`CSI P`), after an erase from the cursor to the right (`CSI K`,
-    /// `CSI X`, `CSI J`), and after any `CSI J` that clears the whole row. An
-    /// insertion, text drawn over the row, and a
-    /// [`resize`](crate::Terminal::resize) leave it as it was.
-    #[must_use]
-    pub fn row_wrapped(&self, row: u16) -> bool {
-        self.state
-            .wrapped
-            .get(usize::from(row))
-            .copied()
-            .unwrap_or(false)
-    }
-
-    /// The grid as the application wrote it: soft-wrapped rows joined with
-    /// nothing, every other row ending in `\n`, trailing whitespace stripped
-    /// per logical line — [`text`](Self::text) with the wraps undone, blank
-    /// rows above and below the content included as blank lines just as
-    /// there.
-    ///
-    /// A row that goes on in the next one counts up to the last cell with
-    /// something in it. The cells behind that are empty where a wide character
-    /// did not fit, and after a resize to a wider screen, and the line has no
-    /// gap there. A resize to a narrower screen cuts the characters off that
-    /// have no column any more, and they are missing here too.
-    ///
-    /// A line long enough to wrap is two rows on the grid, and a needle
-    /// spanning the wrap is not found by [`contains`](Self::contains) or
-    /// [`find`](Self::find), which read the grid row by row. This is the
-    /// accessor for that assertion: on a 20-column screen showing
-    /// `the quick brown fox` over `jumps`,
-    /// `logical_text().contains("brown fox jumps")` is true. It is `str`
-    /// matching from here on — byte-exact, no NFC fold — like
-    /// [`full_text`](Self::full_text).
-    #[must_use]
-    pub fn logical_text(&self) -> String {
-        let mut out = String::new();
-        // Where the line begins that is being put together at the end of it.
-        let mut line = 0;
-        for (row, cells) in (0..self.rows).zip(self.cells.iter()) {
-            let last = row + 1 == self.rows;
-            // The last row can say that it goes on too, and nothing is below.
-            if self.row_wrapped(row) && !last {
-                cells.push_drawn(&mut out);
-                continue;
-            }
-            cells.push_trimmed(&mut out);
-            out.truncate(line + out[line..].trim_end().len());
-            if !last {
-                out.push('\n');
-            }
-            line = out.len();
-        }
-        out
-    }
-
-    /// The cell at `(row, col)`, or `None` when out of bounds.
-    ///
-    /// Coordinates are row-first, the opposite of [`size`](Self::size), which
-    /// is `(cols, rows)` like the `size: 4x1` header below: 4 columns, 1 row.
-    /// On that screen, holding `hi`, `h` sits at `(0, 0)` and `i` at `(0, 1)`:
-    ///
-    /// ```
-    /// use termlens::Screen;
-    ///
-    /// let screen = Screen::parse("size: 4x1  cursor: 0,0\nhi")?;
-    /// assert_eq!(screen.cell(0, 0).map(|c| c.contents()), Some("h"));
-    /// assert_eq!(screen.cell(0, 1).map(|c| c.contents()), Some("i"));
-    /// // Row 1 does not exist on a one-row screen:
-    /// assert!(screen.cell(1, 0).is_none());
-    /// # Ok::<(), termlens::Error>(())
-    /// ```
-    #[must_use]
-    pub fn cell(&self, row: u16, col: u16) -> Option<&Cell> {
-        self.cells.get(usize::from(row))?.get(usize::from(col))
-    }
-
-    /// The text of one row, blank cells rendered as spaces, trailing
-    /// whitespace **included**.
-    ///
-    /// Wide characters contribute their character once; their continuation
-    /// cell contributes nothing (so the string's *display width* matches the
-    /// row, not its `char` count).
-    ///
-    /// # Panics
-    ///
-    /// Panics when `row` is outside the screen. Unlike the clamped ranges
-    /// accepted by [`rect_text`](Self::rect_text), a single invalid index is
-    /// a caller mistake; returning an empty string would make it
-    /// indistinguishable from a blank row. Use [`cell`](Self::cell) when an
-    /// out-of-bounds result is expected and should be represented by `None`.
-    #[must_use]
-    #[track_caller]
-    pub fn row_text(&self, row: u16) -> String {
-        assert!(
-            row < self.rows,
-            "row_text: row {row} is outside the {}-row screen",
-            self.rows
-        );
-        let mut out = String::with_capacity(usize::from(self.cols));
-        self.cells[usize::from(row)].push_text(&mut out);
-        out
-    }
-
-    /// The whole grid as text: one line per row, trailing whitespace
-    /// stripped per line, rows joined with `\n`. This is exactly the body of
-    /// the [`Display`](fmt::Display) rendering, without the header.
-    #[must_use]
-    pub fn text(&self) -> String {
-        let mut out = String::new();
-        for (at, row) in self.cells.iter().enumerate() {
-            if at > 0 {
-                out.push('\n');
-            }
-            row.push_trimmed(&mut out);
-        }
-        out
-    }
-
     /// Where history row `row` is stored, so a test can tell a history two
     /// snapshots share from two equal copies (#856).
     #[cfg(test)]
@@ -1623,431 +2352,6 @@ impl Screen {
     /// (#955).
     pub(crate) fn rows_scrolled_off(&self) -> u64 {
         self.state.scrollback.scrolled_off()
-    }
-
-    /// How many rows have scrolled off the top and are still retained.
-    ///
-    /// Zero when nothing has scrolled — or when the terminal was built with
-    /// [`scrollback(0)`](crate::TerminalBuilder::scrollback). Caps at the
-    /// configured length: past that, the oldest rows are dropped, and this
-    /// stops growing rather than reporting everything the application ever
-    /// wrote.
-    #[must_use]
-    pub fn scrollback_rows(&self) -> usize {
-        self.state.scrollback.len()
-    }
-
-    /// The retained history as text: one line per scrolled-off row, oldest
-    /// first, trailing whitespace stripped, joined with `\n`.
-    ///
-    /// Empty when nothing has scrolled. This is the text alone. A terminal
-    /// built with
-    /// [`scrollback_styles(true)`](crate::TerminalBuilder::scrollback_styles)
-    /// keeps the cells of a scrolled row too, and
-    /// [`scrollback_cell`](Self::scrollback_cell) gives each with its
-    /// [`Style`].
-    ///
-    /// A line scrolls off the main screen when a line feed or `CSI S`
-    /// moves the screen up past it, and also when the application deletes
-    /// it from the first row (`CSI H`, `CSI M`), as in xterm. Neither
-    /// happens where a scroll region leaves the first row out, or on the
-    /// alternate screen.
-    ///
-    /// Each row keeps the width it was captured at. A
-    /// [`resize`](crate::Terminal::resize) does not reflow history, so
-    /// after a narrowing resize the rows captured before it are wider than
-    /// the rows captured after — see there for why that is the chosen
-    /// behaviour.
-    #[must_use]
-    pub fn scrollback_text(&self) -> String {
-        let mut out = String::new();
-        for (i, row) in self.state.scrollback.iter().enumerate() {
-            if i > 0 {
-                out.push('\n');
-            }
-            out.push_str(row);
-        }
-        out
-    }
-
-    /// Whether this terminal retains **styles** in history —
-    /// [`TerminalBuilder::scrollback_styles`](crate::TerminalBuilder::scrollback_styles)
-    /// — so [`scrollback_cell`](Self::scrollback_cell) answers.
-    #[must_use]
-    pub fn styled_scrollback(&self) -> bool {
-        self.state.scrollback_cells.is_some()
-    }
-
-    /// The cell at `(row, col)` of the retained history, row 0 the oldest,
-    /// or `None` out of range — and `None` for every cell unless the
-    /// terminal was built with
-    /// [`scrollback_styles(true)`](crate::TerminalBuilder::scrollback_styles).
-    ///
-    /// This is what keeps the masked-password assertion alive once the line
-    /// scrolls: `scrollback_cell(row, col).unwrap().style().conceal` is the
-    /// same question [`cell`](Self::cell) answers on the grid. The column is
-    /// the one the row was captured at — history is not reflowed, so after a
-    /// narrowing resize the rows captured before it are wider than the grid
-    /// is now.
-    #[must_use]
-    pub fn scrollback_cell(&self, row: usize, col: u16) -> Option<&Cell> {
-        self.state
-            .scrollback_cells
-            .as_ref()?
-            .get(row)?
-            .get(usize::from(col))
-    }
-
-    /// Where `needle` is, on the visible screen or in the retained history
-    /// — the search that spans both and says which region it found the
-    /// needle in, so a wait can be written that does not depend on where a
-    /// block currently sits.
-    ///
-    /// The grid is searched first, as [`find`](Self::find) searches it; then
-    /// history, oldest row first, by the same rules, so a line is found
-    /// before and after it scrolls off, or not at all. A history column is
-    /// a display column of the row **as it was captured**, the one `find`
-    /// gave the needle while the row was on screen: history is not
-    /// reflowed, so it does not survive a narrowing resize, and it is not a
-    /// grid coordinate — nothing here promises one. Multi-row needles are
-    /// searched on the grid only.
-    ///
-    /// ```
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder().size(20, 3)
-    /// #     .args(["-c", "printf 'SECRET\na\nb\nc\nd\n'; read q"]).spawn("sh")?;
-    /// # t.wait_until(|s| s.scrollback_rows() > 0)?;
-    /// use termlens::Location;
-    /// match t.screen().locate("SECRET") {
-    ///     Some(Location::History { row, col }) => assert_eq!((row, col), (0, 0)),
-    ///     other => panic!("scrolled off, so it is in history: {other:?}"),
-    /// }
-    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?; Ok(())
-    /// # }
-    /// ```
-    #[must_use]
-    pub fn locate(&self, needle: &str) -> Option<Location> {
-        if let Some((row, col)) = self.find(needle) {
-            return Some(Location::Screen { row, col });
-        }
-        let needle = search::literal(needle).filter(|needle| !needle.contains('\n'))?;
-        let mut history = self.state.scrollback.iter().enumerate();
-        history.find_map(|(row, line)| {
-            let line = Line::of_history(line);
-            let found = line.find(&needle, 0)?;
-            let col = line.col(found.start)?;
-            Some(Location::History { row, col })
-        })
-    }
-
-    /// History **and** visible screen, as one text block: the retained
-    /// scrolled-off rows followed by [`text`](Self::text).
-    ///
-    /// This is the accessor for the assertion an author actually writes —
-    /// "this block reached the terminal, wherever it currently sits". An
-    /// application that commits finished output into scrollback and keeps a
-    /// small live region moves content between the two regions as it goes,
-    /// so a test that has to know which region to look in is a test that
-    /// breaks when the application scrolls one line further.
-    #[must_use]
-    pub fn full_text(&self) -> String {
-        let mut out = self.scrollback_text();
-        // Ask for rows, not for text: one blank history row has empty text
-        // and still needs its line break (#964).
-        if self.scrollback_rows() != 0 {
-            out.push('\n');
-        }
-        out.push_str(&self.text());
-        out
-    }
-
-    /// True if `needle` occurs in the rendered text ([`Screen::text`]).
-    ///
-    /// Because rows are joined with `\n`, multi-line needles match across
-    /// consecutive rows (with trailing whitespace stripped per row).
-    ///
-    /// The **visible screen only** — like every other query on this type.
-    /// For content that may already have scrolled off, use
-    /// [`full_text`](Self::full_text) (history and screen) or
-    /// [`scrollback_text`](Self::scrollback_text) (history alone). This is
-    /// the trap in the most-copied line in these docs: a
-    /// `wait_until(|s| s.contains("done"))` on text the application printed
-    /// and then scrolled away in the same burst can never succeed, and the
-    /// screen embedded in the timeout will not show the text either. The
-    /// timeout therefore says how many rows have scrolled off whenever any
-    /// have, and how many of them are kept
-    /// ([`TerminalBuilder::scrollback`](crate::TerminalBuilder::scrollback)).
-    ///
-    /// The same trap one row lower: a line long enough to **wrap** is two
-    /// rows here, and a needle spanning the wrap is not found even though a
-    /// reader plainly sees it. [`logical_text`](Self::logical_text) joins
-    /// soft-wrapped rows back together, using the wrap record the backend
-    /// keeps ([`row_wrapped`](Self::row_wrapped)).
-    ///
-    /// # Which text matches
-    ///
-    /// A needle is compared with what the terminal draws and not with how it
-    /// is spelled:
-    ///
-    /// - **Whole characters.** A match begins where a cell begins and ends
-    ///   where a cell ends. Where the screen shows `e\u{301}` or `q\u{353}`,
-    ///   no `e` and no `q` is found: the mark makes it another character.
-    /// - **NFC on both sides.** `caf\u{e9}` in one character and
-    ///   `cafe\u{301}` in two look alike, and each finds the other. An editor
-    ///   writes the first; file names, git author names and input on macOS
-    ///   are often the second.
-    /// - **Without the presentation selectors**, U+FE0E and U+FE0F, on both
-    ///   sides. `⚠` and `⚠\u{fe0f}` are hard to tell apart in an editor, and
-    ///   each finds the other.
-    /// - What **shows nothing of its own** at the end of a cell, such as a
-    ///   joiner (U+200D, U+200C) or a direction mark, does not stand in the
-    ///   way of a match that ends before it. So the first person of a family
-    ///   emoji is found, and a Persian word in front of its plural ending.
-    ///   Between two characters of the needle it is compared as written.
-    ///
-    /// ```
-    /// # fn main() -> termlens::Result<()> {
-    /// use termlens::Screen;
-    ///
-    /// let s = Screen::parse("size: 12x2  cursor: 0,0\ncafe\u{301} q\u{353}\n⚠\u{fe0f} Low\n")?;
-    /// assert!(s.contains("caf\u{e9}"));
-    /// assert!(!s.contains("cafe"), "the screen shows caf\u{e9}");
-    /// assert!(!s.contains("q"), "the screen shows q with a mark under it");
-    /// assert!(s.contains("q\u{353}"));
-    /// assert!(s.contains("⚠ Low"), "typed without the selector");
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// So a needle that is a mark alone, or a selector, is found nowhere. To
-    /// ask for a code point and not for a character, ask the text:
-    /// [`text`](Self::text), [`row_text`](Self::row_text),
-    /// [`rect_text`](Self::rect_text), [`cell`](Self::cell) and
-    /// [`title`](Self::title) return exactly the code points that the
-    /// application sent.
-    ///
-    /// Text pulled out as a `String` and matched with `str` methods —
-    /// `full_text().contains(..)` — is byte-exact, since the comparison is
-    /// then `std`'s and not ours.
-    ///
-    /// Trailing whitespace is trimmed per row first, so the blank padding
-    /// past a row's last glyph is never matched — and neither is a trailing
-    /// U+00A0 or U+3000 the application drew, which the trim cannot tell
-    /// from padding. [`find`](Self::find) trims identically, so the two
-    /// never disagree; [`cell`](Self::cell) still reports the character.
-    #[must_use]
-    pub fn contains(&self, needle: &str) -> bool {
-        self.find(needle).is_some()
-    }
-
-    /// Locate the first occurrence of `needle` scanning rows top to bottom;
-    /// returns the `(row, col)` of its first character.
-    /// Mouse methods such as [`Terminal::drag`](crate::Terminal::drag) take
-    /// columns first, so destructure this pair before using it as mouse input.
-    ///
-    /// The **visible screen only**, like [`contains`](Self::contains): a
-    /// needle that has scrolled into history is not found here, however
-    /// recently it left. [`full_text`](Self::full_text) spans history and
-    /// screen, [`scrollback_text`](Self::scrollback_text) the history alone.
-    /// A needle spanning a soft wrap is not found either — a match across a
-    /// wrap has no single row and column to report — and
-    /// [`logical_text`](Self::logical_text) is the accessor for that.
-    ///
-    /// Needles containing `\n` match across consecutive rows with exactly
-    /// the semantics of [`Screen::contains`] (trailing whitespace stripped
-    /// per row): a multi-row needle is found wherever `contains` would be
-    /// true. A needle that *begins* with `\n` reports the position of its
-    /// first character after those newlines.
-    ///
-    /// Columns account for double-width characters: a match after a CJK
-    /// character reports the real terminal column.
-    ///
-    /// [`contains`](Self::contains) says which text matches: whole
-    /// characters, however they are spelled. A needle is found here
-    /// precisely when `contains` is true, and the column is that of the cell
-    /// the match begins with.
-    ///
-    /// Trailing whitespace is trimmed per row before either searches, so
-    /// the blank padding past a row's last glyph is never matched: on a
-    /// row reading `Total:`, `find("Total: ")` is `None`, as `contains`
-    /// says. The same trim treats a trailing U+00A0 or U+3000 the
-    /// application genuinely drew as padding — a decision, so that the two
-    /// searches agree; [`cell`](Self::cell) still reports the character.
-    #[must_use]
-    pub fn find(&self, needle: &str) -> Option<(u16, u16)> {
-        let mut first = None;
-        self.for_each_match(
-            needle,
-            |_, _| true,
-            |at, _| {
-                first = Some(at);
-                false
-            },
-        );
-        first
-    }
-
-    /// Every occurrence of `needle`, in reading order — the `(row, col)` of
-    /// each match's first character. Matching is identical to
-    /// [`find`](Self::find), which is the first element of this same scan:
-    /// whole characters as [`contains`](Self::contains) compares them,
-    /// trailing whitespace trimmed per row, real columns across double-width
-    /// characters, the visible screen only.
-    ///
-    /// Two decisions, written down so they need not be discovered:
-    ///
-    /// - **Matches do not overlap.** `find_all("aa")` on a row reading
-    ///   `aaaa` is two matches, not three — each match advances past its
-    ///   own end, as `str::matches` does.
-    /// - **Multi-row needles are supported**, with exactly the semantics of
-    ///   `find`: a needle containing `\n` matches across consecutive rows,
-    ///   and those matches do not overlap either. The scan resumes on the
-    ///   row a match ended on, where the next match may start only in a
-    ///   column after the last cell the previous one used there — grid
-    ///   columns, so a wide character is used in both of its. On four rows
-    ///   reading `a`, `find_all("a\na")` is `(0, 0)` and `(2, 0)`; on rows
-    ///   reading `xxxa`, `axxxa` and `axxx` it is `(0, 3)` and `(1, 4)`,
-    ///   which share row 1 but no cell.
-    ///
-    /// A `Vec` rather than an iterator: a screen holds at most a few
-    /// thousand cells, so allocation is not the concern, and a `Vec` is what
-    /// `.len()` — "this warning appears exactly once" — and indexing —
-    /// "click the second item" — want. There is deliberately no count
-    /// method; `find_all(x).len()` reads fine and one scan is easier to keep
-    /// honest than two.
-    ///
-    /// ```
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder()
-    /// #     .args(["-c", r"printf 'item\nitem\nitem'; read q"]).spawn("sh")?;
-    /// # t.wait_until(|s| s.find_all("item").len() == 3)?;
-    /// let s = t.screen();
-    /// assert_eq!(s.find_all("item"), [(0, 0), (1, 0), (2, 0)]);
-    /// let (row, col) = s.find_all("item")[1];   // the second one, for a click
-    /// # assert_eq!((row, col), (1, 0));
-    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?; Ok(())
-    /// # }
-    /// ```
-    #[must_use]
-    pub fn find_all(&self, needle: &str) -> Vec<(u16, u16)> {
-        let mut all = Vec::new();
-        self.for_each_match(
-            needle,
-            |_, _| true,
-            |at, _| {
-                all.push(at);
-                true
-            },
-        );
-        all
-    }
-
-    /// Every occurrence of `needle` whose cells all satisfy `style`, in
-    /// reading order — the `(row, col)` of each match's first character,
-    /// as [`find_all`](Self::find_all) reports it. "Which `beta` is the
-    /// selected one?" is the question this answers, where `find_all` sees
-    /// two of the same text and [`find_by`](Self::find_by) one cell with
-    /// none:
-    ///
-    /// ```
-    /// use termlens::{Color, Screen};
-    ///
-    /// // `beta` selected (reversed) in a list, and again, cyan, in a pane.
-    /// let s = Screen::parse(
-    ///     "size: 20x2  cursor: 0,0\n  alpha\n> beta    beta\n\nstyles:\n1: 0-5 reverse; 10-13 fg=6",
-    /// )?;
-    /// assert_eq!(s.find_all("beta"), [(1, 2), (1, 10)]);
-    /// assert_eq!(s.find_all_styled("beta", |c| c.style().reverse), [(1, 2)]);
-    /// assert_eq!(s.find_all_styled("beta", |c| c.style().fg == Color::Indexed(6)), [(1, 10)]);
-    /// # Ok::<(), termlens::Error>(())
-    /// ```
-    ///
-    /// Matching is `find_all`'s: whole characters however they are spelled,
-    /// trailing whitespace trimmed, real columns across double-width
-    /// characters, multi-row needles as `contains` reads them, the visible
-    /// screen only. `style` is asked about each cell the match
-    /// covers, the cell holding a character with all its marks, and a wide
-    /// character is judged by the cell that holds it: its second column
-    /// goes with it. One cell `style` refuses and the occurrence is not a
-    /// match — so a needle drawn half bold is not found by
-    /// `|c| c.style().bold` — while one spanning two styles that both pass,
-    /// say red then green under `|c| c.style().fg != Color::Default`, is.
-    ///
-    /// Matches do not overlap, as in `find_all`, and only matches use up
-    /// cells. On a row reading `aaa`, the first `a` plain and the other two
-    /// reversed, `find_all("aa")` is `(0, 0)` alone, and
-    /// `find_all_styled("aa", |c| c.style().reverse)` is `(0, 1)`: the
-    /// plain occurrence covering it is no match here, so it hides nothing.
-    #[must_use]
-    pub fn find_all_styled(&self, needle: &str, style: impl Fn(&Cell) -> bool) -> Vec<(u16, u16)> {
-        let mut all = Vec::new();
-        // Each row's verdicts are worked out once, and only for a row a
-        // match touches: a needle found nowhere costs no call of `style`.
-        let mut verdicts: Vec<Option<Vec<bool>>> = vec![None; usize::from(self.rows)];
-        self.for_each_match(
-            needle,
-            |row, col| {
-                verdicts[usize::from(row)]
-                    .get_or_insert_with(|| self.cells_where(row, &style))
-                    .get(usize::from(col))
-                    .is_some_and(|&taken| taken)
-            },
-            |at, _| {
-                all.push(at);
-                true
-            },
-        );
-        all
-    }
-
-    /// The runs of cells satisfying `style`, row by row: each stretch of a
-    /// row whose cells all pass, as long as it goes, with its columns and
-    /// its text — "which row is selected?", "what does the error colour
-    /// cover?":
-    ///
-    /// ```
-    /// use termlens::Screen;
-    ///
-    /// let s = Screen::parse(
-    ///     "size: 12x3  cursor: 0,0\n  alpha\n> beta\n  gamma\n\nstyles:\n1: 0-11 reverse",
-    /// )?;
-    /// let selected = s.runs_where(|c| c.style().reverse);
-    /// assert_eq!(selected.len(), 1, "one highlighted row");
-    /// assert_eq!((selected[0].row, selected[0].text.as_str()), (1, "> beta"));
-    /// assert_eq!(selected[0].cols, 0..12, "the highlight spans the row");
-    /// # Ok::<(), termlens::Error>(())
-    /// ```
-    ///
-    /// In reading order, top to bottom and left to right; a run never
-    /// spans rows. `style` is asked about every cell, blanks included, and
-    /// a wide character is judged by the cell that holds it, its second
-    /// column going with it, so a run covers a wide character whole or not
-    /// at all — [`find_all_styled`](Self::find_all_styled) judges the cells
-    /// of a match the same way. [`Run`] says how its text is read; for one
-    /// cell rather than a stretch, [`find_by`](Self::find_by).
-    #[must_use]
-    pub fn runs_where(&self, style: impl Fn(&Cell) -> bool) -> Vec<Run> {
-        let mut runs = Vec::new();
-        for row in 0..self.rows {
-            let taken = self.cells_where(row, &style);
-            let mut col = 0;
-            while col < self.cols {
-                if !taken[usize::from(col)] {
-                    col += 1;
-                    continue;
-                }
-                let start = col;
-                while col < self.cols && taken[usize::from(col)] {
-                    col += 1;
-                }
-                runs.push(Run {
-                    row,
-                    cols: start..col,
-                    text: self.rect_text(start..col, row..=row),
-                });
-            }
-        }
-        runs
     }
 
     /// Per column of `row`, whether its cell satisfies `style`. A wide
@@ -2231,99 +2535,6 @@ impl Screen {
         }
     }
 
-    /// A copy of this screen with every cell in the rectangle blanked —
-    /// the given columns of the given rows, the same range arguments and
-    /// clamping as [`rect_text`](Self::rect_text), **columns first**.
-    ///
-    /// # Masks change contents and nothing else
-    ///
-    /// Mask the grid, not the text, because width is meaning in a terminal.
-    /// A snapshot of a screen with a clock in the title bar fails on every
-    /// run, and a text filter over the rendering — insta's — turns an
-    /// eight-column `12:34:56` into a six-column `[time]` and moves every
-    /// cell after it, while the `styles:` block still names the original
-    /// columns. These three methods replace cell *contents* and keep the
-    /// size, the cursor, every style and the wide-character structure, so
-    /// the masked screen is an ordinary [`Screen`]: it snapshots, `find`s
-    /// and compares like any other, and a colour regression stays visible
-    /// through the redaction. A masked cell renders as its fill.
-    ///
-    /// # Panics
-    ///
-    /// If either range runs backwards, as [`rect_text`](Self::rect_text)
-    /// does and for the same reason.
-    #[must_use]
-    #[track_caller]
-    pub fn mask_rect(&self, cols: impl RangeBounds<u16>, rows: impl RangeBounds<u16>) -> Screen {
-        let (col_start, col_end) = clamp_range(&cols, self.cols, "column", "mask_rect");
-        let (row_start, row_end) = clamp_range(&rows, self.rows, "row", "mask_rect");
-        self.masked(
-            |row, col, _| {
-                (row_start..row_end).contains(&row) && (col_start..col_end).contains(&col)
-            },
-            None,
-        )
-    }
-
-    /// A copy of this screen with the cells covered by every match of
-    /// `pattern` — a literal, matched the way [`find_all`](Self::find_all)
-    /// matches — replaced by `fill`, one per column, so an eight-column
-    /// time stays eight columns of `▒`. A wide character under a match
-    /// becomes two fill cells — one, if it is a stranded character an old
-    /// file holds without its second column. See
-    /// [`mask_rect`](Self::mask_rect) for what a mask keeps.
-    ///
-    /// With the `regex` feature, `mask_matches` takes a pattern instead; the
-    /// two share one engine.
-    ///
-    /// Mask a clock so a snapshot stops changing on every run. The masked
-    /// time keeps its eight columns, so nothing after it moves:
-    ///
-    /// ```
-    /// use termlens::Screen;
-    ///
-    /// let screen = Screen::parse("size: 20x1  cursor: 0,0\nBuild 12:34:56 ok")?;
-    /// let masked = screen.mask_matching("12:34:56", '#');
-    /// assert_eq!(masked.text(), "Build ######## ok");
-    /// assert_eq!(masked.size(), screen.size());
-    /// # Ok::<(), termlens::Error>(())
-    /// ```
-    ///
-    /// # Panics
-    ///
-    /// If `fill` is not one column wide: a wide fill would change the
-    /// row's width, which is the one thing a mask exists not to do.
-    #[must_use]
-    #[track_caller]
-    pub fn mask_matching(&self, pattern: &str, fill: char) -> Screen {
-        // The matches are `find_all`'s: a scan of its own once masked
-        // nothing of a needle that spans rows, which `find_all` reported
-        // (#300).
-        let width = usize::from(self.cols);
-        let mut hits = vec![false; width * self.cells.len()];
-        self.for_each_match(
-            pattern,
-            |_, _| true,
-            |_, cells| {
-                for &(row, cols) in cells {
-                    for &col in cols {
-                        hits[usize::from(row) * width + usize::from(col)] = true;
-                    }
-                }
-                true
-            },
-        );
-        self.apply_mask(hits, Some(fill))
-    }
-
-    /// A copy of this screen with every cell for which `predicate` holds
-    /// blanked — everything dim, say, or everything in a given colour. See
-    /// [`mask_rect`](Self::mask_rect) for what a mask keeps.
-    #[must_use]
-    pub fn mask_cells(&self, mut predicate: impl FnMut(&Cell) -> bool) -> Screen {
-        self.masked(|_, _, cell| predicate(cell), None)
-    }
-
     /// The masks' shared core: `hit(row, col, cell)` decides, `fill` is the
     /// replacement (`None` for a blank cell).
     fn masked(&self, mut hit: impl FnMut(u16, u16, &Cell) -> bool, fill: Option<char>) -> Screen {
@@ -2396,137 +2607,9 @@ impl Screen {
         }
     }
 
-    /// The text within a rectangle: the given columns of the given rows,
-    /// one line per row, trailing whitespace stripped per line (the same
-    /// rule as [`Screen::text`]). Ranges take any range expression and are
-    /// clamped to the screen:
-    ///
-    /// ```
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder()
-    /// #     .args(["-c", "printf 'left | right'; read q"]).spawn("sh")?;
-    /// # t.wait_until(|s| s.contains("right"))?;
-    /// let s = t.screen();
-    /// let right_pane = s.rect_text(7.., ..);   // columns 7 → end, all rows
-    /// assert!(right_pane.contains("right"));
-    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?; Ok(())
-    /// # }
-    /// ```
-    ///
-    /// Cells contribute as in [`Screen::row_text`]: blanks render as
-    /// spaces, and a wide character contributes where its leading cell
-    /// sits — even when the rectangle cuts it in half.
-    ///
-    /// # Panics
-    ///
-    /// If either range runs backwards (`3..0`). Note the argument order:
-    /// **columns first**, like every API here that speaks of terminal
-    /// geometry or a mouse position —
-    /// [`TerminalBuilder::size`](crate::TerminalBuilder::size),
-    /// [`Terminal::resize`](crate::Terminal::resize),
-    /// [`Terminal::click`](crate::Terminal::click) and its `click_with`,
-    /// `drag`, `scroll` and `scroll_with` siblings, and [`size`](Self::size).
-    /// Everything that addresses a cell in the grid is row-first:
-    /// [`cell`](Self::cell), [`row_text`](Self::row_text), and the
-    /// `(row, col)` that [`find`](Self::find), [`find_by`](Self::find_by)
-    /// and [`cursor`](Self::cursor) return. Swapping the two is therefore
-    /// the mistake to expect, and a swap can invert a range.
-    ///
-    /// A panic rather than an error, deliberately, and for the same reason
-    /// `&slice[3..0]` panics: a backwards range is not a fact about the
-    /// terminal discovered at runtime, it is a mistake in the calling
-    /// source. Returned quietly it read as `""` — "this pane is empty",
-    /// a perfectly plausible assertion outcome — so a mis-ordered call
-    /// passed for the wrong reason and kept passing. Clippy's
-    /// `reversed_empty_ranges` already refuses a written-out `3..0`; this
-    /// covers the computed bounds it cannot see. Out-of-*range* bounds are
-    /// different and stay clamped: asking for more screen than exists is a
-    /// reasonable thing to do. That includes an open end: `split..` runs to
-    /// the edge wherever it is, so once the terminal is narrowed below
-    /// `split` it reads an empty column range rather than panicking (#644).
-    #[must_use]
-    #[track_caller]
-    pub fn rect_text(&self, cols: impl RangeBounds<u16>, rows: impl RangeBounds<u16>) -> String {
-        let (col_start, col_end) = clamp_range(&cols, self.cols, "column", "rect_text");
-        let (row_start, row_end) = clamp_range(&rows, self.rows, "row", "rect_text");
-        let mut out = String::new();
-        for row in row_start..row_end {
-            if row > row_start {
-                out.push('\n');
-            }
-            let mut line = String::new();
-            for col in col_start..col_end {
-                let Some(cell) = self.cell(row, col) else {
-                    break;
-                };
-                if cell.is_wide_continuation() {
-                    continue;
-                }
-                if cell.contents().is_empty() {
-                    line.push(' ');
-                } else {
-                    line.push_str(cell.contents());
-                }
-            }
-            out.push_str(line.trim_end());
-        }
-        out
-    }
-
-    /// The first cell satisfying `predicate` (scanning rows top to bottom,
-    /// columns left to right), as `(row, col)`.
-    ///
-    /// This is the tool for "where did the highlight go":
-    ///
-    /// ```
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder()
-    /// #     .args(["-c", r"printf 'a \033[7mchoice\033[0m'; read q"]).spawn("sh")?;
-    /// # t.wait_until(|s| s.contains("choice"))?;
-    /// let s = t.screen();
-    /// assert_eq!(s.find_by(|c| c.style().reverse), Some((0, 2)));
-    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?; Ok(())
-    /// # }
-    /// ```
-    ///
-    /// Every cell is scanned, including blanks and wide-character
-    /// continuation cells (they carry their character's style).
-    #[must_use]
-    pub fn find_by(&self, mut predicate: impl FnMut(&Cell) -> bool) -> Option<(u16, u16)> {
-        for row in 0..self.rows {
-            for col in 0..self.cols {
-                if predicate(self.cell(row, col)?) {
-                    return Some((row, col));
-                }
-            }
-        }
-        None
-    }
-
     /// The rows as a literal needle is looked for in them, from the top.
     fn lines(&self) -> impl Iterator<Item = &Line> {
         self.cells.iter().map(|row| row.line())
-    }
-
-    /// This screen rendered **with its styles**: the normal
-    /// [`Display`](fmt::Display) output followed by a `styles:` block
-    /// listing every non-default span ([the format of a saved
-    /// screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md)).
-    /// Style-only regressions — a highlight moving
-    /// to another row, a color changing — become visible snapshot diffs:
-    ///
-    /// ```no_run
-    /// # fn main() -> termlens::Result<()> {
-    /// # let t = termlens::Terminal::builder().spawn("true")?;
-    /// insta::assert_snapshot!(t.screen().with_styles());
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// Plain snapshots stay text-only; this is the opt-in.
-    #[must_use]
-    pub fn with_styles(&self) -> ScreenWithStyles<'_> {
-        ScreenWithStyles { screen: self }
     }
 }
 
@@ -2563,75 +2646,6 @@ impl Screen {
 #[cfg(feature = "regex")]
 #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
 impl Screen {
-    /// The first match of `re` in reading order: `(row, col, matched text)`,
-    /// the column being that of the match's first character.
-    ///
-    /// ```
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder()
-    /// #     .args(["-c", r"printf 'myapp v1.42.0 ready'; read q"]).spawn("sh")?;
-    /// # t.wait_until(|s| s.contains("ready"))?;
-    /// let version = regex::Regex::new(r"v\d+\.\d+\.\d+").unwrap();
-    /// let (row, col, text) = t.screen().find_match(&version).expect("a version");
-    /// assert_eq!((row, col, text.as_str()), (0, 6, "v1.42.0"));
-    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?; Ok(())
-    /// # }
-    /// ```
-    #[must_use]
-    pub fn find_match(&self, re: &regex::Regex) -> Option<(u16, u16, String)> {
-        let mut first = None;
-        self.for_each_regex_match(re, |m| {
-            first = Some(m);
-            false
-        });
-        first
-    }
-
-    /// Every match of `re`, in reading order, non-overlapping within a row
-    /// as [`regex::Regex::find_iter`] is: `(row, col, matched text)` each.
-    #[must_use]
-    pub fn find_all_matches(&self, re: &regex::Regex) -> Vec<(u16, u16, String)> {
-        let mut all = Vec::new();
-        self.for_each_regex_match(re, |m| {
-            all.push(m);
-            true
-        });
-        all
-    }
-
-    /// True if some row matches `re` — the pattern-shaped
-    /// [`contains`](Self::contains), and what
-    /// [`Terminal::wait_until_matches`](crate::Terminal::wait_until_matches)
-    /// waits on.
-    #[must_use]
-    pub fn matches(&self, re: &regex::Regex) -> bool {
-        self.find_match(re).is_some()
-    }
-
-    /// [`mask_matching`](Self::mask_matching) with a pattern: the cells
-    /// covered by every match of `re` in every row become `fill`, one per
-    /// column, so a `\d{2}:\d{2}:\d{2}` clock stays eight columns wide.
-    ///
-    /// # Panics
-    ///
-    /// If `fill` is not one column wide, as `mask_matching` does.
-    #[must_use]
-    #[track_caller]
-    pub fn mask_matches(&self, re: &regex::Regex, fill: char) -> Screen {
-        let re = nfc_regex(re);
-        let width = usize::from(self.cols);
-        let mut hits = vec![false; width * self.cells.len()];
-        for (row, hits) in self.cells.iter().zip(hits.chunks_mut(width)) {
-            let line = row.pattern_line();
-            for m in re.find_iter(line.text()) {
-                for &col in line.cols(m.start()..m.end()) {
-                    hits[usize::from(col)] = true;
-                }
-            }
-        }
-        self.apply_mask(hits, Some(fill))
-    }
-
     fn for_each_regex_match(
         &self,
         re: &regex::Regex,
@@ -3030,24 +3044,18 @@ impl fmt::Display for ScreenWithStyles<'_> {
 }
 
 impl fmt::Debug for Screen {
-    /// Deliberately compact: the header plus the rendered text, as
-    /// [`Display`](fmt::Display) writes them, inside `Screen(…)`. The
-    /// derived alternative — thousands of [`Cell`]s on one line — would be
-    /// unreadable, and long enough that CI log pipelines drop the line
-    /// entirely. Use [`Screen::cell`] to inspect individual cells.
-    ///
-    /// The text has lines of its own, so that it can be copied out of a log
-    /// into `termlens render`: a `)` behind the last row was read as part of
-    /// it (#1001).
+    /// Writes the screen as text, in lines of its own inside `Screen(…)`, and not each cell by
+    /// itself. So a failed assertion stays readable, and its screen can be copied into a file for
+    /// `termlens render`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Screen(\n{self}\n)")
     }
 }
 
 impl fmt::Display for Screen {
-    /// The snapshot text format: `size: <cols>x<rows>  cursor: <row>,<col>`
-    /// (or `cursor: hidden`), then the grid verbatim, one terminal row per
-    /// line with trailing whitespace stripped.
+    /// Writes the screen in the format of a [saved
+    /// screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md), without its
+    /// styles: a line with the size and the cursor, and then the rows.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "size: {}x{}  cursor: ", self.cols, self.rows)?;
         if self.cursor_visible {

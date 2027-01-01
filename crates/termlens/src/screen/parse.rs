@@ -17,176 +17,77 @@ use super::{in_rows, Cell, Color, Screen, Style, TermState};
 use crate::terminal::MAX_DIMENSION;
 use crate::{Error, Result};
 
-impl Screen {
-    /// Parse the snapshot text format back into a `Screen`.
-    ///
-    /// Accepts what [`Display`](std::fmt::Display) and
-    /// [`with_styles`](Self::with_styles) write: the `size:`/`cursor:`
-    /// header, the grid one row per line with trailing blanks stripped
-    /// (missing trailing rows and columns are blank), and optionally a blank
-    /// line, `styles:` and its span lines (or `(none)`). The reader is
-    /// looser than the writer, and reads each of these shapes they never
-    /// write into the screen its canonical form gives:
-    ///
-    /// - **Whitespace.** Lines may end in `\r\n`. In the header any
-    ///   whitespace, or none, may stand between the size and `cursor:`,
-    ///   after `cursor:` and at the end of the line. Any number of blank or
-    ///   whitespace-only lines may stand before `styles:`, or none, and
-    ///   between span lines; `styles:` and a span line may end in
-    ///   whitespace, and a span line may start with it, have it before its
-    ///   `:`, and have any run of it between a span's tokens and before or
-    ///   after the `; ` that separates two spans.
-    /// - **Numbers.** The size, the cursor, a span's row and columns and a
-    ///   colour index are read as Rust reads an unsigned integer, so a `+`
-    ///   sign and leading zeros are accepted (`+0`, `007`); a hex colour
-    ///   may be upper case.
-    /// - **Spans.** A row's spans may be split over several lines and the
-    ///   rows given in any order, `(none)` may stand among them, a
-    ///   one-column range may be written `0-0`, a token may be repeated or
-    ///   out of order, and a span may have no token (the default style).
-    ///
-    /// Spans are applied in the order they are read, and each sets the
-    /// whole style of the cells it covers. Where two cover the same cell the
-    /// later one's style replaces the earlier one's rather than adding to
-    /// it: `0: 0-1 bold; 1 italic` makes column 1 italic and not bold, and
-    /// a span with no token resets its cells. The rest is fixed: the header
-    /// starts `size: `, a span line's row is followed by `: ` and its spans
-    /// are separated by `; `, and an unknown token, a malformed number or
-    /// colour, a span past the grid, or text after the grid that is not a
-    /// `styles:` block is an [`Error::Parse`] naming its line. A file that
-    /// parses is therefore not proof that termlens wrote it; rendering it
-    /// back gives the canonical form.
-    ///
-    /// **The header's row count decides where the grid ends**, so a grid may
-    /// contain the words `styles:` or `(none)` as ordinary content. The one
-    /// ambiguous input is a snapshot whose trailing blank rows were trimmed
-    /// by hand *and* which carries a styles block: its block falls inside
-    /// the declared row count and is read as content. Content wins, on
-    /// purpose — a wrong row of text shows up in a diff, a silently dropped
-    /// one does not.
-    ///
-    /// A hidden cursor's position is not in the text format, so it comes
-    /// back at `0,0`. That is not a difference anyone can see, and
-    /// [`diff`](Self::diff) does not report it as one.
-    ///
-    /// The round trip is exact for what the format carries: the parsed
-    /// screen renders to the same text, with the same `styles:` block, and
-    /// [`diff`](Self::diff)s empty against the original. It does not
-    /// compare `==` to the original — the title, the modes, the counters
-    /// and the history are not in the text and come back default.
-    ///
-    /// Whitespace at the end of a row is not carried, whichever whitespace
-    /// it is. The format strips a no-break space (U+00A0) or an ideographic
-    /// space (U+3000) an application drew there together with the blank
-    /// padding, so the cell comes back blank, and U+3000, which is two
-    /// columns wide, as two blank cells. A terminal shows a blank for each,
-    /// and [`diff`](Self::diff) does not report one as a difference. The
-    /// JSON (`serde` feature) keeps the character.
-    ///
-    /// An emoji with a presentation selector (U+FE0F, `⚠️`) is read two
-    /// columns wide, as releases since 0.11.7 write it. Earlier releases
-    /// gave it one column, and the text does not say which layout a file
-    /// is in. A row that only fits at one column is read that way; a row
-    /// with room after the emoji is read at two, so for a file an earlier
-    /// release wrote every cell after the emoji is one column right of
-    /// where its writer drew it, while the `styles:` spans and the cursor
-    /// keep their column numbers and so land one character left of what
-    /// they marked. The file still renders back byte for byte, but its
-    /// [`diff`](Self::diff) against the screen its JSON twin holds is not
-    /// empty. Keep the JSON where an old file's columns matter
-    /// ([Files of older versions](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md#files-of-older-versions)).
-    ///
-    /// ```
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder()
-    /// #     .args(["-c", "printf '\\033[1;31mError:\\033[0m disk full'; read q"]).spawn("sh")?;
-    /// # t.wait_until(|s| s.contains("disk full"))?;
-    /// let saved = t.screen().with_styles().to_string();
-    /// let parsed = termlens::Screen::parse(&saved)?;
-    /// assert_eq!(parsed.with_styles().to_string(), saved);
-    /// assert!(t.screen().diff(&parsed).is_empty());
-    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?; Ok(())
-    /// # }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Parse`] when `text` is not the snapshot text format — a
-    /// header that is not `size: COLSxROWS  cursor: ROW,COL`, a row wider than
-    /// the header declares or text after the grid that is not a `styles:`
-    /// block, a control character, a malformed span — with the number of the
-    /// line it failed on.
-    pub fn parse(text: &str) -> Result<Screen> {
-        let mut lines = text.lines();
-        let header = lines
-            .next()
-            .ok_or_else(|| Error::parse(None, "empty input; expected a `size: …` header"))?;
-        let (cols, rows, cursor) = parse_header(header)?;
+/// [`Screen::parse`].
+pub(super) fn screen(text: &str) -> Result<Screen> {
+    let mut lines = text.lines();
+    let header = lines
+        .next()
+        .ok_or_else(|| Error::parse(None, "empty input; expected a `size: …` header"))?;
+    let (cols, rows, cursor) = parse_header(header)?;
 
-        // The grid is the number of lines the header declares, and nothing
-        // else decides that. `Display` writes every row — blank ones
-        // included — before `with_styles` adds its block, so counting is
-        // unambiguous for text this crate produced. Deliberately *not* a
-        // search for the `styles:` marker: a grid can contain that word as
-        // ordinary content, and reading content as metadata silently
-        // deleted it (#296).
-        //
-        // Fewer lines than rows is a snapshot whose trailing blank rows were
-        // trimmed; the remainder pads out blank. The cost of the rule is at
-        // the other end: in a *trimmed* snapshot that also carries a styles
-        // block, the block's lines are within the declared row count and are
-        // read as grid content. Content wins ties, on purpose — a wrong row
-        // of text is visible in a diff, a silently dropped one is not.
-        //
-        // The lines are walked, never gathered: a 1x1 screen followed by
-        // 200 MB of blank lines kept a pointer for each, 17 times the text,
-        // and aborted `termlens render` (#779). What the parse holds is the
-        // grid the header declares.
-        let mut cells = vec![
-            Cell::new(String::new(), Style::default(), false, false);
-            usize::from(cols) * usize::from(rows)
-        ];
-        let mut grid = 0;
-        for (index, line) in lines.by_ref().take(usize::from(rows)).enumerate() {
-            parse_row(
-                line,
-                index + 2,
-                cols,
-                &mut cells[index * usize::from(cols)..][..usize::from(cols)],
-            )?;
-            grid = index + 1;
-        }
-
-        let mut screen = Screen::from_parts(
+    // The grid is the number of lines the header declares, and nothing
+    // else decides that. `Display` writes every row — blank ones
+    // included — before `with_styles` adds its block, so counting is
+    // unambiguous for text this crate produced. Deliberately *not* a
+    // search for the `styles:` marker: a grid can contain that word as
+    // ordinary content, and reading content as metadata silently
+    // deleted it (#296).
+    //
+    // Fewer lines than rows is a snapshot whose trailing blank rows were
+    // trimmed; the remainder pads out blank. The cost of the rule is at
+    // the other end: in a *trimmed* snapshot that also carries a styles
+    // block, the block's lines are within the declared row count and are
+    // read as grid content. Content wins ties, on purpose — a wrong row
+    // of text is visible in a diff, a silently dropped one is not.
+    //
+    // The lines are walked, never gathered: a 1x1 screen followed by
+    // 200 MB of blank lines kept a pointer for each, 17 times the text,
+    // and aborted `termlens render` (#779). What the parse holds is the
+    // grid the header declares.
+    let mut cells = vec![
+        Cell::new(String::new(), Style::default(), false, false);
+        usize::from(cols) * usize::from(rows)
+    ];
+    let mut grid = 0;
+    for (index, line) in lines.by_ref().take(usize::from(rows)).enumerate() {
+        parse_row(
+            line,
+            index + 2,
             cols,
-            rows,
-            cursor.0,
-            cursor.1,
-            cursor.2,
-            cells,
-            TermState::default(),
-        );
-
-        // After the grid: blank separator lines, then `styles:` and its
-        // spans, or nothing at all. Each line with its 1-based number.
-        let mut rest = lines
-            .enumerate()
-            .map(|(offset, line)| (grid + offset + 2, line));
-        if let Some((number, line)) = rest.find(|(_, line)| !line.trim().is_empty()) {
-            if line.trim_end() != "styles:" {
-                let got = Quoted(line);
-                return Err(Error::parse(
-                    number,
-                    format!(
-                        "expected `styles:` or the end of the text after the {rows}-row grid, \
-                         got {got}"
-                    ),
-                ));
-            }
-            parse_styles(rest, &mut screen)?;
-        }
-        Ok(screen)
+            &mut cells[index * usize::from(cols)..][..usize::from(cols)],
+        )?;
+        grid = index + 1;
     }
+
+    let mut screen = Screen::from_parts(
+        cols,
+        rows,
+        cursor.0,
+        cursor.1,
+        cursor.2,
+        cells,
+        TermState::default(),
+    );
+
+    // After the grid: blank separator lines, then `styles:` and its
+    // spans, or nothing at all. Each line with its 1-based number.
+    let mut rest = lines
+        .enumerate()
+        .map(|(offset, line)| (grid + offset + 2, line));
+    if let Some((number, line)) = rest.find(|(_, line)| !line.trim().is_empty()) {
+        if line.trim_end() != "styles:" {
+            let got = Quoted(line);
+            return Err(Error::parse(
+                number,
+                format!(
+                    "expected `styles:` or the end of the text after the {rows}-row grid, \
+                     got {got}"
+                ),
+            ));
+        }
+        parse_styles(rest, &mut screen)?;
+    }
+    Ok(screen)
 }
 
 /// What an error says behind a name that this build does not know, in the

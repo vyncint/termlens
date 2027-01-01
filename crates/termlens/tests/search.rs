@@ -455,7 +455,7 @@ fn a_mask_covers_a_needle_that_spans_rows() -> termlens::Result<()> {
         "--wait",
     ])?;
     // `KEEP ME` is the third line, not the last: the last thing painted is
-    // the final `\r\n`, which parks the cursor on row 5 (DESIGN §2).
+    // the final `\r\n`, which parks the cursor on row 5 (docs/DESIGN.md, "The three rules").
     t.wait_until(|s| s.cursor().0 == 5)?;
     let screen = t.screen();
 

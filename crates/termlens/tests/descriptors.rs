@@ -120,7 +120,7 @@ fn nothing_is_inherited() -> termlens::Result<()> {
 
     for program in common::each_way(std::path::Path::new("/bin/sh")) {
         // The child reads a line before it exits, so its answer cannot be
-        // lost to a teardown racing the read (DESIGN.md §2).
+        // lost to a teardown racing the read.
         let mut t = Terminal::builder()
             .timeout(Duration::from_secs(10))
             .env_clear()

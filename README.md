@@ -284,8 +284,8 @@ There are four layers:
   position, the window's size and the background colour. So a program that asks
   first does not hang. What stays unanswered is named in the next timeout.
 - **The emulator** turns the output into a picture, as a terminal does. It is the
-  source of the crate [`vt100`](https://crates.io/crates/vt100) by Jesse Luehrs,
-  which termlens carries inside. Blink, conceal and strikethrough were added.
+  source of the crate [`vt100`](https://crates.io/crates/vt100) by Jesse Luehrs.
+  termlens carries it inside, and changed it where xterm does something else.
 - **A `Screen`** is one picture, and it never changes. It is taken while the
   reader waits, so everything in it belongs to one moment.
 
@@ -369,21 +369,6 @@ line discipline's read buffer holds, it says "at least" that many.
    `snapshot_after(pred)` and `assert_screen_snapshot!` do that for you: they
    wait until nothing has changed for 100 ms, and use that screen.
    `snapshot_after` is all three rules in one call.
-
-On a large screen, `wait_stable` and its siblings have limits in a debug build
-that a release build does not have. A screen that is repainted all the time may
-never come to rest, and a picture shown briefly between two others may be
-missed. [docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md)
-has the figures. You need not run your tests with `--release` for that: Cargo can
-optimize a single dependency, in the `Cargo.toml` of the workspace root:
-
-```toml
-[profile.dev.package.termlens]
-opt-level = 3
-```
-
-This holds for `cargo test` too, whose profile inherits from `dev`, and
-the project's own code stays unoptimized.
 
 ### When the screen does not stand still
 
@@ -579,42 +564,39 @@ the bug is in the terminal layer — the layer nothing else tests.
 
 ## Platform support
 
-On Windows a console stands between your application and termlens, and there
-are two. The one that ships with Windows draws the application's output itself
-and passes only its drawing on. Microsoft's newer one, a separate download,
-passes the output on as the application wrote it.
+Linux and macOS can do everything. On Windows a console stands between your
+program and termlens, and there are two. The one that ships with Windows draws
+the program's output itself, and passes only its drawing on. Microsoft's newer
+one is a separate download, and passes the output on as the program wrote it.
 
-| | Linux | macOS | Windows, its own console | Windows, the newer console |
-| --- | :-: | :-: | :-: | :-: |
-| Screens: text, styles, cursor, title, links, resize, typed input, `wait_until` / `wait_stable` / `snapshot_after`, `bin!` | ✔ | ✔ | ✔ | ✔ |
-| Frames: `wait_frame`, `frame_timings`, `record` | ✔ | ✔ | — | ✔ |
-| The mouse: `mouse_mode`, `click`, `drag`, `scroll` | ✔ | ✔ | ✔, but not on Windows Server 2022 | ✔ |
-| Graphics, focus events, and answers to what the application asks the terminal | ✔ | ✔ | — | ✔ |
-| `Terminal::signal` | ✔ | ✔ | — | — |
+| | Linux, macOS | Windows, its own console | Windows, the newer console |
+| --- | :-: | :-: | :-: |
+| Screens: text, colours, cursor, title, links, another size, typed input, and every wait but `wait_frame` | ✔ | ✔ | ✔ |
+| Clicks, dragging and the wheel | ✔ | ✔, but not on Windows Server 2022 | ✔ |
+| Pictures, single frames, what the program asks its terminal | ✔ | — | ✔ |
+| `Terminal::signal` | ✔ | — | — |
 
 In a GitHub workflow one line brings the newer console. Put it before the step
-that runs the tests:
+that runs the tests. On Linux and macOS it does nothing:
 
 ```yaml
 - uses: vyncint/termlens/.github/actions/conpty@main
 ```
 
-On Linux and macOS it does nothing.
 [Its page](https://github.com/vyncint/termlens/blob/main/.github/actions/conpty/README.md)
-has a whole workflow, and the same thing for your own machine. Without the
-newer console termlens works with the one Windows has, as before.
+shows a whole workflow, and how to get it on your own machine. Without it
+termlens works with the console that Windows has.
+[Limitations](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows)
+has a table with each method.
 
-termlens runs its own suite on Windows with each of the two, and a pull
-request needs both to pass. What was measured is in
-[docs/STABILITY.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/STABILITY.md) §1,
-and what each of them cannot do in
-[docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+Every change to termlens has to pass its tests on all three systems, and on
+Windows with both consoles.
 
 ## Stability and versioning
 
-**0.11.0 is the stability candidate**: from that release no promised item
+**0.12.0 is the stability candidate**: from that release no promised item
 changes incompatibly before 1.0. A change that must break one ships as a
-new candidate (0.12.0) with a migration table and restarts the observation
+new candidate (0.13.0) with a migration table and restarts the observation
 window of the [1.0 readiness criteria](https://github.com/vyncint/termlens/blob/v0.11.16/docs/STABILITY.md#the-10-readiness-criteria);
 a patch release does not. 1.0 follows those criteria, not a date.
 
@@ -636,21 +618,21 @@ ratatui does. They are not part of the published crate.
 
 ## Limitations
 
-The short list; the full one, with the reason behind each entry, is
-[docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md).
+The short list.
+[Limitations](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md)
+has all of them, with what you can do instead. It begins with a table of what can
+be tested.
 
-- Terminal dimensions are 2–1000 cells per axis.
-- `wait_frame` needs the application to bracket repaints in DEC 2026
-  synchronized updates; the last 8 completed frames are retained.
-- Scrollback is bounded (1,000 rows by default, or as many as
-  `scrollback(rows)` says), text-only unless asked, and **not reflowed** on
-  resize.
-- Graphics are captured and decodable, never composited onto the grid;
-  PNG payloads are reported as unsupported rather than decoded.
-- Hyperlinks are recorded as spans, not attributed to cells.
-- Overline is not modelled, and the kind of an underline is not kept.
-- A child that writes and exits within its first milliseconds can lose
-  output to PTY teardown (macOS especially); end such scripts with a `read`.
+- **The window** has 2 to 1000 columns and rows.
+- **The history** has 1000 rows, and only their text. You can ask for more rows,
+  and for their colours. Another size of the window does not wrap them again.
+- **`wait_frame`** needs a program that marks its frames. The last 8 are kept.
+- **Pictures** are kept, and can be decoded to pixels. They are not drawn into
+  the screen. A PNG is not decoded.
+- **Links** are known by their text, and not by their cells.
+- **An overline** is not known, nor whether an underline is straight or curly.
+- **A program that prints and ends at once** can lose its output, above all on
+  macOS. Let such a script end with a `read`.
 
 ## For coding agents
 

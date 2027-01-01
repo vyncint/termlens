@@ -171,15 +171,6 @@ Only `insta` is on by default, for `assert_screen_snapshot!`.
 | `serde` | a `Screen` as JSON and back |
 | `decode` | the pixels of the pictures a program draws |
 
-In a debug build, `wait_stable`, `snapshot_after` and the macro are slow on a
-large window. Do not use `--release` for that. Compile only termlens with
-optimization, in the `Cargo.toml` of the workspace:
-
-```toml
-[profile.dev.package.termlens]
-opt-level = 3
-```
-
 ## A complete test with many of them
 
 `myapp` is the list of tasks from the [cookbook](cookbook.md):

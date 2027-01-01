@@ -24,7 +24,7 @@ name: windows
 #
 # The logs are the artifact; the pass count and the probe's figures go to the
 # job summary so no download is needed. Run it when a claim about Windows in
-# docs/STABILITY.md §1 or a pause in `console.rs` needs re-measuring, when the
+# docs/STABILITY.md or a pause in `console.rs` needs re-measuring, when the
 # version in .github/actions/conpty changes, or to see the ignored-test count
 # for a branch before opening the PR.
 

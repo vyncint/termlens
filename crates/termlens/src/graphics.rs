@@ -48,7 +48,7 @@ pub(crate) const DEFAULT_CAPTURE: usize = 4 << 20;
 /// about.
 pub(crate) const HISTORY: usize = 512;
 
-/// Which protocol carried a payload.
+/// In which of the two ways a program sends its pictures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 #[cfg_attr(
@@ -57,9 +57,9 @@ pub(crate) const HISTORY: usize = 512;
     serde(rename_all = "snake_case")
 )]
 pub enum GraphicsProtocol {
-    /// The kitty graphics protocol: `APC G <control> ; <base64> ST`.
+    /// The way of the terminal kitty: `ESC _ G …`.
     Kitty,
-    /// Sixel: `DCS <params> q <data> ST`.
+    /// Sixel: `ESC P … q …`.
     Sixel,
 }
 
@@ -72,14 +72,8 @@ impl fmt::Display for GraphicsProtocol {
     }
 }
 
-/// What the application asked the terminal to *do* with an image.
-///
-/// Only kitty distinguishes these; a sixel is always drawn where the cursor
-/// stands, so it reports [`TransmitAndPlace`](Self::TransmitAndPlace).
-///
-/// The distinction is not cosmetic: a delete carries no picture, and counting
-/// one as an image transmitted makes "how many images did this frame send?"
-/// answer with the number of *escapes* instead.
+/// What the program wants done with a picture. Only kitty knows several actions. A sixel is
+/// always shown where the cursor is, so it is [`TransmitAndPlace`](Self::TransmitAndPlace).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 #[cfg_attr(
@@ -105,8 +99,8 @@ pub enum GraphicsAction {
 }
 
 impl GraphicsAction {
-    /// Whether this action carries image data — the question
-    /// [`GraphicsSeen::total`] is counting.
+    /// Says whether a picture comes with this action. Deleting one, for example, brings none.
+    /// [`GraphicsSeen::total`] counts those that do.
     #[must_use]
     pub fn carries_image(self) -> bool {
         matches!(
@@ -116,7 +110,7 @@ impl GraphicsAction {
     }
 }
 
-/// How the pixels in a payload are encoded.
+/// How the pixels of a picture are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 #[cfg_attr(
@@ -129,9 +123,7 @@ pub enum GraphicsFormat {
     Rgb,
     /// kitty `f=32`: four bytes a pixel.
     Rgba,
-    /// kitty `f=100`: a PNG file. Decoding one is out of scope — termlens
-    /// carries no image codec — so `GraphicsPayload::decode` reports it
-    /// as unsupported rather than guessing.
+    /// A PNG file (kitty `f=100`). termlens cannot decode it, and `GraphicsPayload::decode` says so.
     Png,
     /// The sixel data stream itself.
     Sixel,
@@ -151,18 +143,15 @@ impl fmt::Display for GraphicsFormat {
     }
 }
 
-/// Where a kitty transmission says its bytes are (`t=`).
+/// Where the data of a kitty picture is (`t=`).
 ///
-/// Only [`Direct`](Self::Direct) carries the image in the escape itself.
-/// The rest name something outside the stream — a path, or a shared-memory
-/// object — so the payload body is a *name*, not pixels, and
-/// `GraphicsPayload::decode` refuses it rather than decoding the name
-/// (#402). termlens never opens the path or the mapping: what an
-/// application under test points at is not something a harness should read.
+/// Only with [`Direct`](Self::Direct) the picture itself is in the output. The others name a
+/// file or a piece of shared memory. Then [`GraphicsPayload::data`] has that name, in base64
+/// as the program wrote it, and `GraphicsPayload::decode` refuses it. termlens never opens
+/// what a program under test points at.
 ///
-/// Its JSON is the variant's name, `"File"`, where the other graphics enums
-/// write `snake_case`: 0.11.2 to 0.11.16 refuse a whole saved screen over
-/// any other spelling. Both are read (#984).
+/// In JSON this is the name of the variant, such as `"File"`. The form `"file"`, as the other
+/// enums here have it, is read as well.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -181,9 +170,8 @@ pub enum GraphicsTransmission {
     /// kitty `t=s`: the body is the name of a POSIX shared-memory object.
     #[cfg_attr(feature = "serde", serde(alias = "shared_memory"))]
     SharedMemory,
-    /// A kitty `t=` value this crate does not know. Decoding refuses it:
-    /// an unknown medium is exactly as likely to be indirect as not, and
-    /// guessing is how the body of one got decoded as pixels to begin with.
+    /// Another letter than kitty knows. It cannot be decoded, because nobody can say what the data
+    /// is then.
     #[cfg_attr(feature = "serde", serde(alias = "other"))]
     Other(u8),
 }
@@ -218,11 +206,24 @@ impl fmt::Display for GraphicsTransmission {
     }
 }
 
-/// One inline image an application transmitted, as observed on the wire.
+/// One picture that the program has sent, or one command about a picture, such as the one
+/// that deletes it: [`action`](Self::action) says which. [`GraphicsSeen::payloads`] returns
+/// them.
 ///
-/// Read the list from [`GraphicsSeen::payloads`]. Every field is a fact the
-/// application stated or the wire carried — nothing here is inferred from a
-/// rendering, because there is no rendering.
+/// ```no_run
+/// # fn main() -> termlens::Result<()> {
+/// # let mut t = termlens::Terminal::builder().spawn("true")?;
+/// let s = t.wait_until(|s| !s.graphics().is_empty())?;
+/// let pictures = s.graphics();
+/// let picture = pictures.last().expect("one picture");
+/// assert_eq!(picture.cells(), Some((20, 5)), "20 columns wide and 5 rows high");
+/// assert_eq!(picture.at(), (2, 0), "below the title");
+/// # Ok(())
+/// # }
+/// ```
+///
+/// It says what the program wrote, and not how a terminal would show it.
+#[doc(alias("image", "picture", "sixel", "kitty"))]
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 pub struct GraphicsPayload {
@@ -333,111 +334,95 @@ impl fmt::Debug for GraphicsPayload {
 }
 
 impl GraphicsPayload {
-    /// Which protocol carried it.
+    /// Says whether it came as a sixel or in the way of kitty.
     #[must_use]
     pub fn protocol(&self) -> GraphicsProtocol {
         self.protocol
     }
 
-    /// What the application asked the terminal to do with it.
+    /// Returns what the program wants done with it.
     #[must_use]
     pub fn action(&self) -> GraphicsAction {
         self.action
     }
 
-    /// How the pixels are encoded.
+    /// Returns how its pixels are written.
     #[must_use]
     pub fn format(&self) -> GraphicsFormat {
         self.format
     }
 
-    /// Whether the data is zlib-compressed (kitty `o=z`).
+    /// Says whether its data is compressed with zlib (kitty `o=z`).
     #[must_use]
     pub fn compressed(&self) -> bool {
         self.compressed
     }
 
-    /// Where the application said this transmission's bytes are (kitty
-    /// `t=`), or `None` when it named no medium — which kitty defines as
+    /// Says where its data is (kitty `t=`). It is `None` if the program did not say, which means
     /// [`Direct`](GraphicsTransmission::Direct).
     #[must_use]
     pub fn transmission(&self) -> Option<GraphicsTransmission> {
         self.transmission
     }
 
-    /// The image id the application gave it (kitty `i=`), if any.
+    /// Returns the number that the program gave it (kitty `i=`).
     #[must_use]
     pub fn id(&self) -> Option<u32> {
         self.id
     }
 
-    /// The image's size in pixels, as the application *declared* it — kitty
-    /// `s=`/`v=`, or a sixel's raster attributes, as xterm reads them: a side
-    /// that is 0 or left empty is 1, and of several the larger of each side
-    /// counts, wherever in the data they stand.
+    /// Returns the size in pixels that the program declared, width first. That is `s=` and `v=` of
+    /// kitty, and the raster attributes of a sixel.
     ///
-    /// `None` when nothing declared both sides, which for sixel means the
-    /// size is implicit in the data; `GraphicsPayload::decode` computes it
-    /// there.
-    /// A sixel that paints past its declared size decodes to everything it
-    /// painted, as xterm draws it, while this stays what was declared.
+    /// It is `None` if the program declared none. A sixel need not do so, and may also paint more
+    /// than it declared. `GraphicsPayload::decode` finds the real size.
+    #[doc(alias("width", "height", "dimensions", "pixels"))]
     #[must_use]
     pub fn size(&self) -> Option<(u32, u32)> {
         self.size
     }
 
-    /// The placement the application pinned, in character cells (kitty
-    /// `c=`/`r=`), as `(cols, rows)`.
+    /// Returns how many cells the picture takes, columns first (kitty `c=` and `r=`). It is `None`
+    /// if the program did not say. If it gave one of the two, the other is 0: the terminal works
+    /// that one out.
     ///
-    /// A side is 0 when the application gave the other one alone: it leaves
-    /// that side to the terminal, which keeps the proportions of the image.
-    /// `None` when it gave neither, and for an escape about the frames of an
-    /// animation, where `c=` and `r=` are the numbers of two frames.
-    ///
-    /// This is the field that keeps an image in step with the text around it:
-    /// an application that lays out a grid in cells and then transmits an
-    /// image of the wrong cell extent draws a picture that slides out from
-    /// under its own labels, and nothing on screen says so.
+    /// So a test can notice a picture that no longer fits the text around it. On the screen of a
+    /// test nothing looks wrong then.
+    #[doc(alias("columns", "rows", "placement"))]
     #[must_use]
     pub fn cells(&self) -> Option<(u16, u16)> {
         self.cells
     }
 
-    /// Where the cursor stood when the payload completed, as `(row, col)` —
-    /// which for both protocols is the image's top-left corner. A terminal
-    /// that speaks the protocol moves the cursor past the image afterwards,
-    /// and so does a termlens terminal declared to
-    /// ([`graphics`](crate::TerminalBuilder::graphics)); text that scrolls
-    /// later leaves this where the image was placed.
+    /// Returns where the cursor was when the picture was sent, as `(row, col)`. That is the
+    /// picture's corner at the top left. It does not change when the text scrolls later.
+    #[doc(alias("position", "row", "column", "where"))]
     #[must_use]
     pub fn at(&self) -> (u16, u16) {
         self.at
     }
 
-    /// Escapes the transmission was split across. Kitty caps a payload at
-    /// 4096 bytes and continues with `m=1`, so any image of consequence
-    /// arrives in several; they are one payload here.
+    /// Returns in how many pieces it was sent. kitty takes at most 4096 bytes at a time, so a large
+    /// picture has many.
     #[must_use]
     pub fn chunks(&self) -> u32 {
         self.chunks
     }
 
-    /// Bytes this payload occupied on the wire, summed over its chunks:
-    /// everything between introducer and terminator, control blocks
-    /// included, since that is what the application actually spent.
+    /// Returns how many bytes the program wrote for it: the data, and the keys before the data.
+    /// Only the `ESC _` or `ESC P` at the beginning of each piece, and the `ESC \` at its end, are
+    /// not counted.
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
 
-    /// The image data as it arrived: the base64 body for kitty with the
-    /// control blocks stripped and the chunks joined, and everything after
-    /// the `q` that closes the header for sixel.
+    /// Returns the data as it was sent: base64 for kitty, with the pieces joined, and the text after
+    /// the `q` for sixel.
     ///
-    /// `None` when the payload fell past the capture bound — see
-    /// [`TerminalBuilder::capture_graphics`](crate::TerminalBuilder::capture_graphics).
-    /// Deliberately distinct from `Some(&[])`, which is a real transmission
-    /// of nothing.
+    /// It is `None` if the data was not kept, because
+    /// [`capture_graphics`](crate::TerminalBuilder::capture_graphics) allows no more. An empty
+    /// answer is something else: the program sent a picture without data.
     #[must_use]
     pub fn data(&self) -> Option<&[u8]> {
         self.data.as_deref()
@@ -596,12 +581,21 @@ impl GraphicsPayload {
     }
 }
 
-/// The pixels one payload depicted.
+/// The pixels of a picture. `GraphicsPayload::decode` returns it, with the feature `decode`.
 ///
-/// A decoded image, not a rendering: termlens never composites this onto the
-/// screen grid, and the grid never mentions it. It exists so an assertion can
-/// be about the picture — "the day at week 30 is Primer's brightest green" —
-/// rather than about its size in bytes.
+/// ```no_run
+/// # #[cfg(feature = "decode")]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let mut t = termlens::Terminal::builder().spawn("true")?;
+/// let s = t.wait_until(|s| !s.graphics().is_empty())?;
+/// let picture = s.graphics().last().expect("one picture").decode()?;
+/// assert_eq!(picture.pixel(0, 0), Some([0x21, 0x6e, 0x39, 0xff]), "dark green in the corner");
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "decode"))]
+/// # fn main() {}
+/// ```
+#[doc(alias("image", "pixels", "rgba"))]
 #[cfg(feature = "decode")]
 #[cfg_attr(docsrs, doc(cfg(feature = "decode")))]
 #[derive(Clone, PartialEq, Eq)]
@@ -622,31 +616,28 @@ impl fmt::Debug for Bitmap {
 
 #[cfg(feature = "decode")]
 impl Bitmap {
-    /// Width in pixels.
+    /// Returns the width in pixels.
     #[must_use]
     pub fn width(&self) -> u32 {
         self.width
     }
 
-    /// Height in pixels.
+    /// Returns the height in pixels.
     #[must_use]
     pub fn height(&self) -> u32 {
         self.height
     }
 
-    /// The pixel at `(x, y)` as RGBA, or `None` when out of bounds.
+    /// Returns the pixel in column `x` of row `y`, as red, green, blue and opacity. It is `None`
+    /// outside the picture.
     ///
-    /// Alpha is `0` for a sixel pixel the terminal leaves as it found it —
-    /// sixel has no alpha channel, so "transparent" there means "left as
-    /// the terminal found it", which is exactly the distinction an
-    /// assertion about a rounded corner needs. Which pixels those are is
-    /// the header's choice, its background select (`P2`) (#766). At 1
-    /// (`ESC P 0;1;0 q`), every pixel no sixel painted. Otherwise, as in
-    /// `ESC P q`, xterm and Windows Terminal first fill the area that the
-    /// raster attributes before the first sixel declare with colour
-    /// register 0 — opaque black unless the image redefines it — and only
-    /// what no sixel painted outside that area is left. An application
-    /// that forgets `P2=1` has its corners drawn, and decoded, black.
+    /// In a sixel an opacity of 0 means that nothing was painted there, so the terminal shows what
+    /// was there before. Which pixels those are depends on the beginning of the sixel. After
+    /// `ESC P 0;1;0 q` it is every one that the program did not paint. After `ESC P q` the terminal
+    /// first fills the declared area with the picture's colour 0, which is black unless the program
+    /// says otherwise. So a program that forgets the `1` gets black corners, and here they are
+    /// black too.
+    #[doc(alias("colour", "color", "rgba", "transparent"))]
     #[must_use]
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         if x >= self.width || y >= self.height {
@@ -656,18 +647,11 @@ impl Bitmap {
         self.pixels.get(index).copied()
     }
 
-    /// Every distinct colour in the image, with how many pixels carry it,
-    /// most common first.
+    /// Returns every colour in the picture and how many pixels have it, the most frequent first.
     ///
-    /// The shape of most assertions about a chart: how many greens, and is
-    /// the brightest one the one the palette names.
-    ///
-    /// **Ties are broken by first appearance**, in raster order (left to
-    /// right, top to bottom), so the result is fully determined by the image
-    /// and `colours()[0]` has one answer — a test harness must not hand back
-    /// a different order on a different run. Linear in the pixel count: a
-    /// 512x512 screenshot costs milliseconds, not the seconds a per-pixel
-    /// scan of the distinct set used to.
+    /// Of two that are equally frequent the one comes first that is found first, row by row. So the
+    /// order is the same in every run.
+    #[doc(alias("colors", "histogram", "palette"))]
     #[must_use]
     pub fn colours(&self) -> Vec<([u8; 4], u32)> {
         use std::collections::HashMap;
@@ -733,15 +717,14 @@ const KITTY_RAW_SLACK: usize = 10;
 #[cfg(feature = "decode")]
 const KITTY_COMPRESSED_SLACK: usize = 1024;
 
-/// Why a payload could not be decoded.
+/// Why a picture could not be decoded.
 #[cfg(feature = "decode")]
 #[cfg_attr(docsrs, doc(cfg(feature = "decode")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DecodeError {
-    /// The payload fell past the capture bound, so its bytes were counted
-    /// but not kept. Raise the bound with
-    /// [`TerminalBuilder::capture_graphics`](crate::TerminalBuilder::capture_graphics).
+    /// Its data was not kept, because there was too much of it. A larger
+    /// [`capture_graphics`](crate::TerminalBuilder::capture_graphics) keeps more.
     NotCaptured,
     /// The action carries no image at all — a delete, or a bare placement of
     /// something transmitted earlier.
@@ -995,14 +978,12 @@ fn decode_sixel(data: &[u8], background: bool) -> Result<Bitmap, DecodeError> {
     })
 }
 
-/// Inline graphics payloads the application transmitted, as observed at one
-/// snapshot.
+/// The pictures that the program has sent. [`Screen::graphics`](crate::Screen::graphics) returns
+/// it.
 ///
-/// Read it from a [`Screen`](crate::Screen) via
-/// [`Screen::graphics`](crate::Screen::graphics). The counters are
-/// cumulative and monotonic, so a test takes a delta around an action rather
-/// than resetting a gauge; [`payloads`](Self::payloads) is the bounded tail
-/// of what was captured.
+/// Its numbers only grow. So to test what one key does, take them before and after it. The
+/// pictures themselves are in [`payloads`](Self::payloads), the newest ones only.
+#[doc(alias("images", "pictures", "sixel", "kitty"))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GraphicsSeen {
@@ -1046,75 +1027,59 @@ impl GraphicsCounts {
 }
 
 impl GraphicsSeen {
-    /// Kitty images transmitted (`APC G … ST`).
+    /// Counts the pictures that came in the way of kitty.
     ///
-    /// **Images, not escapes.** A transmission split across the protocol's
-    /// 4096-byte chunks is one image, and an action carrying no picture — a
-    /// delete above all — is not one at all. Nor is an upload abandoned
-    /// before its last chunk: a delete aborts one, as the protocol requires,
-    /// and so does a sixel or a hard reset (`RIS`) arriving in the middle —
-    /// and so does a query with `m=1`, after which kitty refuses the next
-    /// chunk as well.
+    /// A picture in many pieces counts once. What brings no picture, such as deleting one, does not
+    /// count, and neither does a picture whose last piece never came.
     #[must_use]
     pub fn kitty(&self) -> u32 {
         self.counts.kitty
     }
 
-    /// Sixel images transmitted (`DCS q … ST`).
+    /// Counts the pictures that came as sixels.
     #[must_use]
     pub fn sixel(&self) -> u32 {
         self.counts.sixel
     }
 
-    /// Images of either protocol.
+    /// Counts all pictures.
     #[must_use]
     pub fn total(&self) -> u32 {
         self.counts.kitty + self.counts.sixel
     }
 
-    /// Kitty delete commands (`a=d`) — images taken *off* the screen.
-    ///
-    /// Counted apart from [`total`](Self::total) because a delete carries no
-    /// picture: an application that tears down what it drew and one that
-    /// draws twice as much are opposite behaviours, and folding them
-    /// together made the difference invisible.
+    /// Counts how often the program has deleted a picture (kitty `a=d`).
     #[must_use]
     pub fn deletes(&self) -> u32 {
         self.counts.deletes
     }
 
-    /// True when the application has transmitted no inline graphics at all.
-    ///
-    /// Deletes do not count: an application whose only graphics traffic is a
-    /// teardown has drawn nothing.
+    /// Says whether the program has sent no picture at all.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.total() == 0
     }
 
-    /// Total payload bytes across both protocols and every action, counted
-    /// the same way for each: everything between the introducer and the
-    /// terminator. The chunks of an abandoned upload count too, since they
-    /// crossed the wire.
+    /// Counts the bytes that the program wrote for pictures, as [`GraphicsPayload::bytes`] does.
+    /// What it wrote to delete one counts too. And so does a picture that it never finished, once
+    /// something else has ended that.
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.counts.bytes
     }
 
-    /// The payloads themselves, oldest first — what went out, where it was
-    /// placed, and, with the `decode` feature, what it depicted.
+    /// Returns what the program wrote for pictures, the oldest first: each picture, and each
+    /// command that deletes one or shows it again. [`GraphicsPayload::action`] says which it is.
     ///
-    /// Bounded, like scrollback: the most recent payloads within the capture
-    /// bound, which
-    /// [`TerminalBuilder::capture_graphics`](crate::TerminalBuilder::capture_graphics)
-    /// sets. The counters above stay truthful whatever the bound, so a test
-    /// that only counts is never affected by one.
+    /// Only the newest are kept. [`capture_graphics`](crate::TerminalBuilder::capture_graphics) says
+    /// how much. The counts above are right in any case.
     #[must_use]
     pub fn payloads(&self) -> &[GraphicsPayload] {
         &self.payloads
     }
 
-    /// The most recent payload, if any.
+    /// Returns the newest of [`payloads`](Self::payloads). If the program has deleted a picture
+    /// since, that is the command that did it.
     #[must_use]
     pub fn last(&self) -> Option<&GraphicsPayload> {
         self.payloads.last()

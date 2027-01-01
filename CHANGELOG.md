@@ -5,9 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-**0.11.0 is the stability candidate**: from that release no promised item
+**0.12.0 is the stability candidate**: from that release no promised item
 changes incompatibly before 1.0. A change that must break one ships as a
-new candidate (0.12.0) with a migration table and restarts the observation
+new candidate (0.13.0) with a migration table and restarts the observation
 window of the [1.0 readiness criteria](https://github.com/vyncint/termlens/blob/main/docs/STABILITY.md#the-10-readiness-criteria);
 a patch release does not. 1.0 follows those criteria, not a date.
 
@@ -19,12 +19,16 @@ reads that marker.
 
 ### In short
 
-**New:** a wait returns the screen it accepted, and a failed one names its line
-in your test. On Windows, tests can have complete frames and pictures, with
-Microsoft's newer console and one line in GitHub Actions.
+**New:** on Windows, tests have complete frames, pictures and answers to a
+program's questions, with Microsoft's newer console and one line in GitHub
+Actions. A wait returns the screen it accepted. A failed one names its line in
+your test, and says how the program ended. CI holds the screen against a real
+xterm.
 
-**Look at your snapshots if you** save screens as SVG or JSON on Windows. A
-title that the program never set is gone from them.
+**Faster:** one step of a test takes 0.1 ms where it took 3, in a debug build.
+
+**Look at your snapshots if you** save screens as SVG or HTML, whose rows are
+lower now, as JSON, or with their colours and styles.
 
 **Look at your tests if they** match on `Error`, end a helper function with a
 wait, look for a letter without the mark on it, or pin what `unsupported()`
@@ -32,11 +36,38 @@ lists.
 [docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md)
 shows what to write instead.
 
-**Better without a change of yours:** a terminal starts and ends faster on
-Linux. A program file that is empty, or built for another processor, is an
-error of `spawn`. Before, a test could pass with it.
+It works beside `ratatui` 0.29 again.
 
 ### Changed
+
+- **Breaking:** the quiet time of `wait_idle`, `wait_stable`, `snapshot_after`
+  and `assert_screen_snapshot!` counts from the last output or the last input,
+  whichever came later, and it does not begin before the program has drawn
+  something. On a screen at rest the four returned at once after a key, with
+  the picture from before it. So a test could record that picture as the
+  answer to the key, and pass for good. And a program that took longer than
+  the quiet time to its first text was recorded as a blank screen. A timeout
+  now says so where the program has drawn nothing since it was started.
+  (#988)
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `t.send(key)?; t.wait_stable(q)?;` could return at once, with the screen from before the key | takes `q` at least, and returns the screen with the answer if that begins within `q`. A snapshot that was recorded too early fails: look at the difference, and accept the new one |
+  | `t.wait_idle(q)?;` as a pause before the first input to a program that draws nothing, such as `cat` | times out. Send at once: the terminal keeps the input until the program reads it |
+
+- **Breaking:** `wait_until` and `wait_until_for` return the `Screen` that
+  the predicate accepted, and `wait_idle` and `wait_idle_for` the one that was
+  quiet, as every other wait for a picture does. A test that looked at
+  `screen()` next looked at another instant, and the program could have drawn
+  in between. `t.wait_until(…)?;` compiles as before, without a new warning.
+  (#982)
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `t.wait_until(a)?; assert!(!t.screen().contains("b"));` | still compiles; better is `let s = t.wait_until(a)?; assert!(!s.contains("b"));` |
+  | `t.wait_until(a)` as the last expression of a helper that returns `Result<()>` | `t.wait_until(a).map(drop)`, or return the `Screen` |
+  | an arm `Ok(()) => …` | `Ok(_) => …` |
+  | `.map(\|()\| t.screen())` | nothing: the wait returns that screen |
 
 - **Breaking:** a needle matches whole characters. `contains`, `find`,
   `find_all`, `find_all_styled`, `locate` and `mask_matching` found a base
@@ -53,35 +84,6 @@ error of `spawn`. Before, a test could pass with it.
   | `s.contains("\u{353}")` looks for a mark alone | `s.text().contains('\u{353}')` |
   | `s.contains("⚠ Low")` is false where the screen shows `⚠️ Low` | true |
 
-- **Breaking:** `GraphicsTransmission` is `#[non_exhaustive]`, like
-  `GraphicsProtocol`, `GraphicsAction` and `GraphicsFormat` (#984). It came
-  later than the three (#429) and missed the attribute, so a variant for a
-  medium that kitty adds would have broken every exhaustive `match` on it.
-  None of the 21 public projects that use termlens (2026-12-22) matches on
-  it.
-
-  | 0.11 | 0.12 |
-  | --- | --- |
-  | a `match` on a `GraphicsTransmission` that names all five variants | needs a `_` arm: a minor release can add a variant |
-
-- The JSON of a `GraphicsTransmission` reads in both spellings, `"File"`
-  and the `"file"` that the other graphics enums use (#984). It is still
-  written as `"File"`, because 0.11.2 to 0.11.16 refuse a whole saved
-  screen over the other one.
-- **Breaking:** `wait_until` and `wait_until_for` return the `Screen` that
-  the predicate accepted, and `wait_idle` and `wait_idle_for` the one that was
-  quiet, as every other wait for a picture does. A test that looked at
-  `screen()` next looked at another instant, and the program could have drawn
-  in between. `t.wait_until(…)?;` compiles as before, without a new warning.
-  (#982)
-
-  | 0.11 | 0.12 |
-  | --- | --- |
-  | `t.wait_until(a)?; assert!(!t.screen().contains("b"));` | still compiles; better is `let s = t.wait_until(a)?; assert!(!s.contains("b"));` |
-  | `t.wait_until(a)` as the last expression of a helper that returns `Result<()>` | `t.wait_until(a).map(drop)`, or return the `Screen` |
-  | an arm `Ok(()) => …` | `Ok(_) => …` |
-  | `.map(\|()\| t.screen())` | nothing: the wait returns that screen |
-
 - **Breaking:** the variants of `Error` have named fields and are
   `#[non_exhaustive]`, all but `Io`, so that one can get a further field
   without breaking a test that matches it. `Pty`, `Size`, `Input` and `Parse`,
@@ -96,20 +98,18 @@ error of `spawn`. Before, a test could pass with it.
   | the line number cut out of the text of `Error::Parse(text)` | `Error::Parse { line, .. }`, an `Option<usize>` |
   | a test that builds such a variant itself | not possible outside of termlens; call something that fails that way |
 
-- **Breaking:** the quiet time of `wait_idle`, `wait_stable`, `snapshot_after`
-  and `assert_screen_snapshot!` counts from the last output or the last input,
-  whichever came later, and it does not begin before the program has drawn
-  something. On a screen at rest the four returned at once after a key, with
-  the picture from before it. So a test could record that picture as the
-  answer to the key, and pass for good. And a program that took longer than
-  the quiet time to its first text was recorded as a blank screen. A timeout
-  now says so where the program has drawn nothing since it was started.
-  (#988)
+- **Breaking:** `Screen::unsupported()` no longer lists a sequence that only
+  switches off what was never on. A program made with `ratatui` takes the
+  colour of underlines back in every frame (`CSI 59 m`), and `tput reset` asks
+  for 80 columns instead of 132 (`CSI ? 3 l`). termlens has neither, so its
+  screen is right, and a test had to name such a sequence for nothing. What
+  switches the thing on is listed as before.
 
   | 0.11 | 0.12 |
   | --- | --- |
-  | `t.send(key)?; t.wait_stable(q)?;` could return at once, with the screen from before the key | takes `q` at least, and returns the screen with the answer if that begins within `q`. A snapshot that was recorded too early fails: look at the difference, and accept the new one |
-  | `t.wait_idle(q)?;` as a pause before the first input to a program that draws nothing, such as `cat` | times out. Send at once: the terminal keeps the input until the program reads it |
+  | `assert_eq!(s.unsupported(), ["^[[59m"]);` after a program made with `ratatui` | `assert!(s.unsupported().is_empty());` |
+  | `^[[?3;4l`, `^[[>4;0m`, `^[[<1u` or `^[]104` in such a list | leave it out |
+  | a screen saved as JSON has one of them under `unsupported` | the new one has not: accept it |
 
 - **Breaking:** `Screen::title()` is the title from before a program again,
   once the program has given it back. Every curses program puts the title aside
@@ -148,32 +148,25 @@ error of `spawn`. Before, a test could pass with it.
   | `assert_eq!(s.unsupported(), ["^[[s", "^[[u"]);` after such a program | `assert!(s.unsupported().is_empty());` |
   | what it writes after `CSI u` begins where the cursor was | it begins where the program saved the cursor. A snapshot can change: look at the difference, then accept the new one |
 
-- **Breaking:** `Screen::unsupported()` no longer lists a sequence that only
-  switches off what was never on. A program made with `ratatui` takes the
-  colour of underlines back in every frame (`CSI 59 m`), and `tput reset` asks
-  for 80 columns instead of 132 (`CSI ? 3 l`). termlens has neither, so its
-  screen is right, and a test had to name such a sequence for nothing. What
-  switches the thing on is listed as before.
+- **Breaking:** on Windows, `Screen::title()` is empty until the program sets
+  a title, as its documentation says. It began with the path of the program,
+  which Windows' own console gives itself. An SVG or JSON snapshot of a
+  program that sets no title held that path, so accept it once more on
+  Windows. (#978)
+- **Breaking:** `GraphicsTransmission` is `#[non_exhaustive]`, like
+  `GraphicsProtocol`, `GraphicsAction` and `GraphicsFormat` (#984). It came
+  later than the three (#429) and missed the attribute, so a variant for a
+  medium that kitty adds would have broken every exhaustive `match` on it.
+  None of the 21 public projects that use termlens (2026-12-22) matches on
+  it.
 
   | 0.11 | 0.12 |
   | --- | --- |
-  | `assert_eq!(s.unsupported(), ["^[[59m"]);` after a program made with `ratatui` | `assert!(s.unsupported().is_empty());` |
-  | `^[[?3;4l`, `^[[>4;0m`, `^[[<1u` or `^[]104` in such a list | leave it out |
-  | a screen saved as JSON has one of them under `unsupported` | the new one has not: accept it |
+  | a `match` on a `GraphicsTransmission` that names all five variants | needs a `_` arm: a minor release can add a variant |
 
-- A saved screen in JSON is refused over a key that termlens does not know in
-  a cell or a style. The message names the key and says that a newer termlens
-  may have written the file, and so does the one for an unknown token in the
-  text format. The key was skipped, so `termlens diff` would have said "no
-  difference" about two pictures that differ in an attribute of a later
-  release. No release has written such a key. (#991)
-- The `report` action installs the version of the `termlens` command that it
-  was released with, where it installed the newest one. An action pinned to a
-  commit or a tag now runs the same program every day. `cli-version: latest`
-  asks for the newest release. (#1010)
-- A failed wait names the file and line that called it at the end of its
-  first line, so a test with several waits that ends in `?` says which one
-  failed; with `assert_screen_snapshot!` it is the line of the macro, and a
+- A failed wait names the file and line that called it, at the end of its
+  first line. So a test with several waits that ends in `?` says which one
+  failed. With `assert_screen_snapshot!` it is the line of the macro, and a
   helper marked `#[track_caller]` names its own caller. The two most common
   messages are in plainer words: ``timed out after 1s: the condition of
   `wait_until` never became true`` and ``terminal closed (EOF) before the
@@ -191,11 +184,6 @@ error of `spawn`. Before, a test could pass with it.
   stops helpers that were left behind, as before. An exit code of Windows with
   the first bit set, its way to report a crash, is written as `0xc0000005`.
   (#996)
-- A wait that runs out of time names the last thing the application wrote,
-  where that is a sequence that termlens does not carry out: the application
-  may be waiting for an answer to it. Only the questions that termlens knows
-  were named, and a program blocked on any other looked as if it hung by
-  itself. (#993)
 - All errors of a `Terminal` but `Error::Io` name the file and line of the
   call, as the failed waits do: a key, a paste, the mouse, the focus, a signal
   and a resize, and so does `Recorder::stop`. In the message of a failed send
@@ -203,45 +191,43 @@ error of `spawn`. Before, a test could pass with it.
   has ended: exit code 7 (tests/app.rs:12)``. A command or a pattern of several
   lines is named on one, with `\n` for each break, so that the first line says it
   all. (#996)
-- The `report` action heads each screen with the name of its test and what
-  happened, such as `main_screen`: changed, where it showed the path of the
-  file; the path now stands below. The first screen is open, and a `styles:`
-  block has a line that says how to read it. The action's page shows such a
-  result, a whole workflow, where to click and the questions people ask first,
-  and the README links it. (#1028)
+- A wait that runs out of time names the last thing the application wrote,
+  where that is a sequence that termlens does not carry out: the application
+  may be waiting for an answer to it. Only the questions that termlens knows
+  were named, and a program blocked on any other looked as if it hung by
+  itself. (#993)
 - `wait_frame` and `wait_frame_for` ask the predicate once about each frame
-  in a call, where a frame that arrived apart from the ones before it asked
-  about those again: with five frames 30 ms apart, a predicate that counted
-  to three was answered by the second frame, after fifteen questions for
-  five frames. A predicate that counts or keeps state sees different
-  frames than it did, and one that depends on the frame alone is
-  unaffected. A frame a call refused is still offered to the next call. The
+  in a call. A frame that arrived apart from the ones before it made them ask
+  about those again. So with five frames 30 ms apart, a predicate that counted
+  to three was answered by the second. One that counts or keeps state sees
+  other frames than it did, and for one that depends on the frame alone nothing
+  changes. A frame that a call refused is still offered to the next call. The
   rustdoc now says the predicate should depend on the frame alone, and that
   it can be asked about up to eight frames after the deadline, so it should
   be quick. (#990)
 - A wait looks at the screen after each read of the program's output, and a
-  look now costs what has changed since the last one, where it read every cell
-  again. One step of a test, a key and a wait for the picture that follows,
-  takes 0.1 ms instead of 3 at 80x24 in a debug build if two rows change, and
-  0.2 ms instead of 44 at 300x100; a picture that is drawn anew takes 0.7 ms
-  instead of 4, and 8 instead of 76. `wait_stable` compares only the rows
-  that were written to, as well. Screens that a test, `wait_frame` or a
-  recording keeps share the rows that are the same. (#1006)
+  look now costs what has changed since the last one. It read every cell again.
+  `wait_stable` compares only the rows that were written to, as well. Screens
+  that a test, `wait_frame` or a recording keeps share the rows that are the
+  same. (#1006)
+
+  | One step of a test, a key and the wait for its picture, in a debug build | 0.11 | 0.12 |
+  | --- | --- | --- |
+  | two rows change, 80x24 | 3 ms | 0.1 ms |
+  | two rows change, 300x100 | 44 ms | 0.2 ms |
+  | the whole picture is drawn again, 80x24 | 4 ms | 0.7 ms |
+  | the whole picture is drawn again, 300x100 | 76 ms | 8 ms |
+
 - What a program writes is taken in faster, and a program that writes much waits
-  for it: lines of plain text at 15 MB/s instead of 1.7 in a debug build, and at
-  69 instead of 14 in a release build; whole pictures in 24-bit colours at 13
-  instead of 3.9, and at 69 instead of 21. (#1007)
-- The skill for coding agents is a folder. An agent reads its `SKILL.md` for
-  every task, and that is a fifth of its former size. Seven pages in
-  `references/` are read when a task needs them: the cookbook, all messages,
-  all methods, faults to look for in a review, and more. Install it again with
-  the command in the README, because the one file alone is no longer enough.
-  (#1029)
-- The help of the `termlens` command is shorter, shows examples and fits a
-  window of 80x24, where the main help had lines of 89 columns and `inspect
-  --help` had 34 lines. The command's page is in a new order, with real
-  output, a table of every option and how to read a saved screen, and the
-  README links it. (#1027)
+  for it. (#1007)
+
+  | A second takes in | 0.11 | 0.12 |
+  | --- | --- | --- |
+  | lines of plain text, in a debug build | 1.7 MB | 15 MB |
+  | the same, in a release build | 14 MB | 69 MB |
+  | pictures in 24-bit colours, in a debug build | 3.9 MB | 13 MB |
+  | the same, in a release build | 21 MB | 69 MB |
+
 - A terminal starts faster on Linux with glibc 2.34 or newer: in 1.4 ms,
   where it took 2 ms in a small test process and 29 ms in one that held a
   gigabyte, and no other terminal could start or end meanwhile. termlens used
@@ -261,19 +247,40 @@ error of `spawn`. Before, a test could pass with it.
   own console still gets the longer times: it draws the output itself, and is
   later with it. A helper that the program leaves behind is not waited for with
   the newer one. (#978)
-- **Breaking:** on Windows, `Screen::title()` is empty until the program sets
-  a title, as its documentation says. It began with the path of the program,
-  which Windows' own console gives itself. An SVG or JSON snapshot of a
-  program that sets no title held that path, so accept it once more on
-  Windows. (#978)
+- A saved screen in JSON is refused over a key that termlens does not know in
+  a cell or a style. The message names the key and says that a newer termlens
+  may have written the file, and so does the one for an unknown token in the
+  text format. The key was skipped, so `termlens diff` would have said "no
+  difference" about two pictures that differ in an attribute of a later
+  release. No release has written such a key. (#991)
+- The JSON of a `GraphicsTransmission` reads in both spellings, `"File"`
+  and the `"file"` that the other graphics enums use (#984). It is still
+  written as `"File"`, because 0.11.2 to 0.11.16 refuse a whole saved
+  screen over the other one.
+- The `report` action heads each screen with the name of its test and what
+  happened, such as `main_screen`: changed, where it showed the path of the
+  file; the path now stands below. The first screen is open, and a `styles:`
+  block has a line that says how to read it. The action's page shows such a
+  result, a whole workflow, where to click and the questions people ask first,
+  and the README links it. (#1028)
+- The `report` action installs the version of the `termlens` command that it
+  was released with, where it installed the newest one. An action pinned to a
+  commit or a tag now runs the same program every day. `cli-version: latest`
+  asks for the newest release. (#1010)
+- The help of the `termlens` command is shorter, shows examples and fits a
+  window of 80x24, where the main help had lines of 89 columns and `inspect
+  --help` had 34 lines. The command's page is in a new order, with real
+  output, a table of every option and how to read a saved screen, and the
+  README links it. (#1027)
+- The skill for coding agents is a folder. An agent reads its `SKILL.md` for
+  every task, and that is a fifth of its former size. Seven pages in
+  `references/` are read when a task needs them: the cookbook, all messages,
+  all methods, faults to look for in a review, and more. Install it again with
+  the command in the README, because the one file alone is no longer enough.
+  (#1029)
 
 ### Added
 
-- `Screen::line_wrap()` says whether a line that is too long goes on in the next
-  row. A program that switches this off and ends without switching it on again
-  leaves its user a shell that cuts long lines off. A test finds that with
-  `assert!(s.line_wrap())`. A saved screen in JSON has the key `line_wrap` only
-  where it is off.
 - **Windows with Microsoft's newer console.** The console that ships with
   Windows draws a program's output again before a test sees it. Frames,
   pictures and the program's questions get lost there. Microsoft publishes a
@@ -290,55 +297,71 @@ error of `spawn`. Before, a test could pass with it.
   byte. The program has then not started, and the empty screen is not its
   fault. In the first four seconds the advice is to wait longer, and after
   that to run the test again. (#978)
+- `Screen::line_wrap()` says whether a line that is too long goes on in the next
+  row. A program that switches this off and ends without switching it on again
+  leaves its user a shell that cuts long lines off. A test finds that with
+  `assert!(s.line_wrap())`. A saved screen in JSON has the key `line_wrap` only
+  where it is off.
+- `assert_screen_snapshot!` takes `after = …` and `styles = …` in either order.
+  With `styles` first, the compiler refused the other.
+- `termlens inspect` reaches a screen behind a key: `--wait TEXT`, `--press KEY`
+  and `--type TEXT` are done in the order in which they are written, and then
+  the screen is printed. If the text does not come or a key cannot be sent, the
+  exit code is 1, nothing goes to standard output, and the message and the
+  screen go to standard error. (#1034)
+- A cookbook (`docs/COOKBOOK.md`): eleven everyday jobs, such as a form, the
+  mouse, a clock or a crash, each with its screen, a complete test to copy and
+  what goes wrong most often. CI runs the tests on the page against a small
+  program, `fixtures/cookbook`, and compares the page's screens with what it
+  draws. (#1023)
+- `docs/WHEN-A-TEST-FAILS.md` says for each message what happened and what to
+  do. It also explains a saved screen part by part, helps with a test that
+  fails only now and then, and lists which failures leave a file for the
+  report. Tests provoke the failures and compare the messages with the page.
+  (#1021)
+- `docs/UPGRADING.md` shows what to change in your tests for a new version,
+  before and now, and the notes of a release begin with a part "In short": what
+  is new, and when to look at your snapshots and tests. (#1030)
 - The README begins with a table of what one may want to do and where it is
   described, and `docs/README.md` is an index of all documents. Every long
   page begins with links to its sections. The pages on crates.io and docs.rs,
   `termlens --help` and the agent skill link the documents of their own
   release, where they linked the ones on `main`, which can describe something
   that is not released yet. (#1031)
-- `docs/WHEN-A-TEST-FAILS.md` says for each message what happened and what to
-  do. It also explains a saved screen part by part, helps with a test that
-  fails only now and then, and lists which failures leave a file for the
-  report. Tests provoke the failures and compare the messages with the page.
-  (#1021)
-- `docs/SNAPSHOT-FORMAT.md` says what each line of a saved screen means, as text
-  and as JSON, what the two readers accept, and how the files of older versions
-  are read. A test holds each of its rules to what termlens does. The reasons
-  behind them stay in `docs/DESIGN.md`. (#1033)
 - The README and the start page on docs.rs begin with a picture of a program
   and five lines of a test. The README also explains its first saved screen
   part by part, and shows a failed test as two pictures. termlens draws them
   itself, and CI compares them with what the program shows. (#1019)
-- A cookbook (`docs/COOKBOOK.md`): eleven everyday jobs, such as a form, the
-  mouse, a clock or a crash, each with its screen, a complete test to copy and
-  what goes wrong most often. CI runs the tests on the page against a small
-  program, `fixtures/cookbook`, and compares the page's screens with what it
-  draws. (#1023)
-- `termlens inspect` reaches a screen behind a key: `--wait TEXT`, `--press KEY`
-  and `--type TEXT` are done in the order in which they are written, and then
-  the screen is printed. If the text does not come or a key cannot be sent, the
-  exit code is 1, nothing goes to standard output, and the message and the
-  screen go to standard error. (#1034)
 - The README answers "which wait?" with a picture and a time line, states the
   three rules for race-free waits itself, and shows what to do with a screen
   that never stands still, a message that is visible only for a short time,
-  and a picture of such a moment. The README, the rustdoc of `wait_until` and
-  DESIGN §2 now name the same calls for the third rule, `snapshot_after` and
+  and a picture of such a moment. The README and the rustdoc of `wait_until` now
+  name the same calls for the third rule, `snapshot_after` and
   `assert_screen_snapshot!`, where the rustdoc said `wait_idle`. (#1020)
 - A cheat sheet (`docs/CHEATSHEET.md`) covering keys, coordinate orders,
   colour numbers, environment variables and defaults on one page, backed by
   integration tests and linked from `README.md`, `docs.rs` and `SKILL.md`. (#1022)
-- `docs/UPGRADING.md` shows what to change in your tests for a new version,
-  before and now, and the notes of a release begin with a part "In short": what
-  is new, and when to look at your snapshots and tests. (#1030)
+- On docs.rs, the methods of `Terminal`, `Screen` and `TerminalBuilder` stand in
+  groups with headings, and the ones that a newcomer needs come first. Each has
+  an example, or a link to one. The search also finds them by words that are not
+  in their names, such as `hover` or `window size`. (#1026)
+- `docs/LIMITATIONS.md` begins with a table that answers "Can I test …?". Below
+  it stands one entry for each limit: what you notice, why, and what to do
+  instead. What needs Microsoft's newer console on Windows is in one table
+  there and at each method on docs.rs, and CI compares the two. (#1025)
+- `docs/STABILITY.md` says what is promised, what checks each promise, and when
+  1.0 comes. `docs/DESIGN.md` is for those who change termlens now: what a test
+  has to know stands at the method or in the README. (#1033)
+- `docs/SNAPSHOT-FORMAT.md` says what each line of a saved screen means, as text
+  and as JSON, what the two readers accept, and how the files of older versions
+  are read. A test holds each of its rules to what termlens does. The reasons
+  behind them stay in `docs/DESIGN.md`. (#1033)
 - A page that shows how to test a program written in any language, with a
   Python program as the example. CI follows it. `termlens inspect` also asks
   whether you meant a command without quotes when you pass a whole command
   line as one word. (#1024)
 - The documentation now explains what a failed test can disclose in
   logs and artifacts, including text hidden by SGR 8. (#1011)
-- `assert_screen_snapshot!` takes `after = …` and `styles = …` in either order.
-  With `styles` first, the compiler refused the other.
 
 ### Fixed
 
@@ -349,151 +372,9 @@ error of `spawn`. Before, a test could pass with it.
   who work on termlens itself were affected.
   [#1078](https://github.com/vyncint/termlens/issues/1078) says how to see it,
   and what may still bring the old lines back. (#1078)
-- The text of `termlens::bin!` said that nothing of your machine reaches the
-  program. But a program finds your home folder without `HOME` too, because the
-  system knows it. So a test of one that keeps settings there depended on those
-  of whoever ran it, and could change them. The documents say so now, and
-  recipe 10 of the cookbook tests such a program in a folder of its own.
-  (#1078)
-- On Windows, a program started with `answer_queries(false)` never showed
-  anything: the console asks the terminal a question of its own before it
-  starts the program, and that went unanswered too. termlens now answers the
-  console's own questions always, and no timeout names them. (#978)
-- An Esc sent while termlens answers a question of the program arrives as the
-  Escape key and nothing else. The answer begins with the same byte and went
-  out right behind it, so a program could read both at once. One with crossterm
-  then got the rest of the answer as typed text. With Microsoft's newer console
-  on Windows, which asks such a question after a resize, the key was lost. The
-  answer now waits until the Esc has been read, 50 ms at the most. (#978)
-- The documentation said that with Windows' own console no test learns that a
-  program has the mouse on. Since Windows Server 2025 a test does, and `click`,
-  `drag` and `scroll` reach the program. `docs/LIMITATIONS.md` says what
-  remains on Windows: Server 2022, the cells that a `drag` crosses, and the
-  set that `mouse_modes` returns. (#978)
-- On Windows Server 2022, with the console that ships with Windows, two things
-  were drawn wrong since 0.11.12. The row below one that the program filled to
-  the right edge stood a column too far to the left. And the highlight of a
-  list could end with its text, and not at the edge of the list. That console
-  erases where the program wrote spaces, and means something else by it than
-  xterm. termlens now takes its erases as it means them. (#978)
 - The sides of a box are unbroken lines in a screen drawn as SVG or HTML. Each
   row was higher than a line character, so every side was a dashed line. An
   SVG row is 16 px high now, and was 18. (#1019)
-- The `report` action reads regular files only. A link named like a new
-  snapshot, `*.snap.new`, put the first line of the file it points at into the
-  log of the job. (#1010)
-- Corrected fourteen documentation inaccuracies and omissions across
-  `README.md`, `skills/termlens/SKILL.md`, `docs/LIMITATIONS.md`,
-  `docs/STABILITY.md`, and the rustdoc of `Screen` and `Terminal`
-  (raw-mode observation, `wait_frame` and rule 1, `bin!` vs.
-  `Terminal::builder()` environment inheritance, `wait_stable` mid-repaint
-  queries, `FrameTiming` measurement factors, `Screen::links()` and
-  `Screen::size()` rustdoc, `insta` `redactions` feature, `unicode-width`
-  and builder defaults in `STABILITY.md`, `unsupported()` with `ratatui`
-  0.30, trailing spaces in `contains`, `HPR`/`VPR`/`DECALN` in
-  `LIMITATIONS.md`, and the `ratatui` 0.29 workaround). (#998)
-- `wait_frame` after a `resize`, and `resize_and_wait`, no longer return a
-  picture that the application had finished before the resize. What it had
-  written, and termlens had not read yet, counted as drawn after it: at 80x24
-  that went wrong in 12 to 20 of 20 runs, and on larger screens in nearly all.
-  A resize now takes that output in first. Mostly there is none, and it costs
-  nothing, or 2 ms with Microsoft's newer console on Windows; it waits for a
-  second at most. With Windows' own console nothing changes, as it draws the
-  old screen again after a resize. (#989)
-- `resize_and_wait` takes an image for the answer to a resize. It timed out
-  on a program that draws its new layout as one sixel or kitty image, without
-  a character. (#988)
-- A panic over a wrong argument names the line that made the call, not a
-  line inside termlens: `send` and `send_after` with a key that has no
-  encoding, `Screen::row_text` with a row off the screen, `rect_text` and
-  `mask_rect` with a backwards range, and `mask_matching` and
-  `mask_matches` with a fill that is not one column wide. `send` and
-  `send_after` now document their panic. (#999)
-- `spawn` no longer hangs in a test binary whose memory allocator takes a
-  lock, as a heap profiler's does. Between `fork` and the start of the
-  program, termlens asked that allocator for memory. When another thread held
-  its lock at that moment, the new process waited for ever, `spawn` with it,
-  and every other test that wanted a terminal. No timeout covers that. Nothing
-  there asks for memory now, on any system. (#1003)
-- On musl, a script without a `#!` line runs. `/bin/sh` reads it, as on every
-  other system, where `spawn` gave `Exec format error`. (#1003)
-- A file that is no program for this machine is an error of `spawn`. An empty
-  file, as an interrupted build leaves it, "started" and exited with code 0,
-  so a test that asked no more passed. A program built for another processor
-  "started" and ended in a syntax error of the shell. Both now say `Exec
-  format error` and why. A script without a `#!` line still runs. (#1002)
-- `spawn` no longer says "it does not exist" of a program that is there. With
-  `./x` or an absolute path it did so when a directory on the way may not be
-  entered, and when the path is a link to itself. The error now has the
-  system's own reason, as with `sub/x` since 0.11.8. (#1002)
-- On Linux and macOS, a program that is not installed is an error of one line:
-  ``failed to spawn `myapp`: there is no program `myapp` on PATH (PATH is …)``.
-  That line ended in `because:`, and the reason stood on the next one, which a
-  short log leaves out. A file of that name that cannot be run is named too.
-- In a test process that ignores `SIGCHLD`, a program that cannot be executed
-  is an error of `spawn` on Linux with glibc 2.34 or newer. It looked like a
-  program that had started and died. (#1003)
-- On Linux, a helper that a program's `SIGHUP` handler starts to save the state
-  has the same 200 ms at the drop of the `Terminal` as the handler itself. If
-  the program had no other process, the helper was killed at once, and the
-  state was lost. And helpers that the handler starts in process groups of
-  their own are stopped now, where they ran on. (#1009)
-- On Linux, dropping a `Terminal` no longer signals a program that has nothing
-  to do with it. That could happen in two cases. One is a sandbox with process
-  numbers of its own that shows the `/proc` of the system outside. The other is
-  a test process that ignores `SIGCHLD`, once the number of a program that had
-  ended belonged to another, even to the program of another terminal.
-  `Terminal::signal` could reach that one too. For the same reason a helper
-  that the program starts only as it is hung up is left alone in such a test
-  process. (#1009, #1008)
-- Dropping a `Terminal` runs the `SIGHUP` handler of a program that is stopped
-  at that moment. A stopped program handles a signal only once it goes on, and
-  nothing continued it. So it was killed 200 ms later, its state unsaved. The
-  drop continues it now, as the system does when a terminal window closes.
-  (#1000)
-- A program that the test may not signal, such as one started through `sudo`,
-  no longer makes every drop take two seconds and leave a zombie process. The
-  drop now closes its terminal first, which tells it to end. And
-  `Terminal::signal` says which signal it could not deliver to which program,
-  where it only said `Operation not permitted`. Compare the `kind()` of that
-  error, which is as before: its `raw_os_error()` is `None` now. (#1000)
-- `cargo add --dev termlens` works in a project with `ratatui` 0.29. It ended
-  in ``failed to select a version for `unicode-width` ``, because that version
-  of `ratatui` allows `unicode-width` 0.2.0 only and the crate `vt100`, which
-  termlens draws its screens with, asks for 0.2.2. termlens now carries the
-  source of `vt100` 0.18.1, by Jesse Luehrs and under MIT, as a private module,
-  and takes any `unicode-width` 0.2. The library's licence field therefore
-  reads `(MIT OR Apache-2.0) AND MIT`. If your `Cargo.toml` has the lines
-  `[profile.dev.package.vt100]`, take them out: Cargo warns that they match
-  nothing, and `[profile.dev.package.termlens]` alone is as fast. (#987)
-- The colours of blank cells are xterm's in three more places. The row that
-  comes in at the bottom where text wraps has the background in force to its
-  end, as it does after a line feed. The alternate screen has it when
-  `CSI ? 1049 h` opens it. And when a character is drawn over half of a wide
-  one, the other half is a blank in the colours in force, where it kept bold,
-  reverse and the other attributes too. A snapshot with a `styles:` block can
-  change: look at the difference, then accept the new one. (#818, #822, #997)
-- Text with two lines below it (`CSI 21 m`), or with a curly, dotted or dashed
-  one (`CSI 4:3 m` to `4:5`), has `underline` in its `Style`, and `CSI 4:0 m`
-  ends it. Neovim writes the curly one, and so does crossterm's `Undercurled`.
-  `Screen::unsupported()` listed these, and nothing else was left of them. Which
-  kind of line it is, is not kept. A snapshot with styles can change: look at the
-  difference, then accept the new one. (#997)
-- `Screen::visual_bells()` counts a flash that `flash()` of ncurses or
-  `tput flash` makes. With `TERM=xterm-256color`, which termlens sets, they swap
-  the colours of the whole screen and, after a short pause, swap them back
-  (`CSI ? 5 h`, `CSI ? 5 l`). Only `ESC g` was counted, which they send for tmux.
-- New line mode (`CSI 20 h`) is carried out as in xterm. A line feed goes to the
-  start of the next row, where each line began in the column that the one before
-  had ended in. `Key::Enter` sends `\r\n` while it is on, and a program that asks
-  for the mode (`CSI 20 $ p`) is told how it stands. `Screen::unsupported()`
-  listed it.
-- Three sequences that `Screen::unsupported()` listed are carried out as in
-  xterm: `CSI a` and `CSI e` move the cursor to the right and down from where it
-  is, and `ESC # 8` fills the screen with an `E` in every cell.
-- Insert mode pushes the row to the right in two more cases, where the row was
-  drawn over: for the characters that REP (`CSI n b`) repeats, and for one that
-  wraps in the last row, below the scroll region. (#997)
 - The cursor is where xterm has it in the last cases that differed. When a row
   is full, the next character starts a new one. That now holds after a back tab
   (`CSI Z`) and after a resize to a wider screen too. A resize in the middle of
@@ -516,14 +397,44 @@ error of `spawn`. Before, a test could pass with it.
   a while. If the text was in the history meanwhile, `ESC 8` went to a row too
   far down. And a program that has saved nothing goes to the top left corner,
   also when a taller window has brought rows back from the history.
-- The comparison of two screens of different widths, `Screen::diff`, looks at
-  the styles in the part that both have, as it does at the text. So
-  `ScreenDiff::style_changes` has no row any more in which only the wider screen
-  goes on.
-- An SVG's `<title>` and the JSON of `termlens render --json` hold no DEL and no
-  character from U+0080 to U+009F any more, which a window title can have. The
-  SVG has U+FFFD there, as for the control characters below U+0020. The JSON
-  writes them out, as `\u009b`, and reads back the same.
+- The colours of blank cells are xterm's in three more places. The row that
+  comes in at the bottom where text wraps has the background in force to its
+  end, as it does after a line feed. The alternate screen has it when
+  `CSI ? 1049 h` opens it. And when a character is drawn over half of a wide
+  one, the other half is a blank in the colours in force, where it kept bold,
+  reverse and the other attributes too. A snapshot with a `styles:` block can
+  change: look at the difference, then accept the new one. (#818, #822, #997)
+- A cell can be bold and dim at once, as in xterm. After `CSI 1 ; 2 m` it was
+  dim only, and after `CSI 2 ; 1 m` bold only. `CSI 22 m` ends both, as before.
+  A snapshot with a `styles:` block can change: look at the difference, then
+  accept the new one.
+- Text with two lines below it (`CSI 21 m`), or with a curly, dotted or dashed
+  one (`CSI 4:3 m` to `4:5`), has `underline` in its `Style`, and `CSI 4:0 m`
+  ends it. Neovim writes the curly one, and so does crossterm's `Undercurled`.
+  `Screen::unsupported()` listed these, and nothing else was left of them. Which
+  kind of line it is, is not kept. A snapshot with styles can change: look at the
+  difference, then accept the new one. (#997)
+- Insert mode pushes the row to the right in two more cases, where the row was
+  drawn over: for the characters that REP (`CSI n b`) repeats, and for one that
+  wraps in the last row, below the scroll region. (#997)
+- A wide emoji keeps its two columns behind both of its selectors, `👍` with
+  U+FE0E and then U+FE0F. It became narrow there, and left its second half alone
+  in the next column.
+- A character set that xterm does not know, such as `ESC ( z`, leaves the one in
+  force, and `Screen::unsupported()` lists it. It put ASCII there, so the lines
+  that a program drew after it came out as letters. (#997)
+- New line mode (`CSI 20 h`) is carried out as in xterm. A line feed goes to the
+  start of the next row, where each line began in the column that the one before
+  had ended in. `Key::Enter` sends `\r\n` while it is on, and a program that asks
+  for the mode (`CSI 20 $ p`) is told how it stands. `Screen::unsupported()`
+  listed it.
+- Three sequences that `Screen::unsupported()` listed are carried out as in
+  xterm: `CSI a` and `CSI e` move the cursor to the right and down from where it
+  is, and `ESC # 8` fills the screen with an `E` in every cell.
+- `Screen::visual_bells()` counts a flash that `flash()` of ncurses or
+  `tput flash` makes. With `TERM=xterm-256color`, which termlens sets, they swap
+  the colours of the whole screen and, after a short pause, swap them back
+  (`CSI ? 5 h`, `CSI ? 5 l`). Only `ESC g` was counted, which they send for tmux.
 - A large repeat count (`CSI n b`) does no more than a few screens full of
   characters do. 400 times `CSI 65535 b`, 4 KB in one write, held up a wait of
   500 ms for 11.7 s in a debug build. Now it takes the emulator 0.1 s. The
@@ -531,39 +442,153 @@ error of `spawn`. Before, a test could pass with it.
   (#997)
 - `CSI n b` repeats nothing after a character that only steers the text, such as
   U+200D, as in xterm. It repeated the character before that one. (#997)
-- `Screen::unsupported()` lists a title, a link or a copied text of more than
-  64 KiB. termlens keeps the first 64 KiB of such a title and refuses the others,
-  as before. Only the copied text showed that something was missing. (#997)
-- A character set that xterm does not know, such as `ESC ( z`, leaves the one in
-  force, and `Screen::unsupported()` lists it. It put ASCII there, so the lines
-  that a program drew after it came out as letters. (#997)
-- `GraphicsPayload::cells()` has the one side that an application gives a kitty
-  image, with 0 for the other: `c=4` alone is `Some((4, 0))`. It was `None`, and
-  `c=4,r=0`, which asks kitty for the same, was not. With neither side it is
-  `None`, also where both are written as 0. So it is in the escapes about an
-  animation, where the two keys are numbers of frames. A saved screen can differ
-  by this. (#997)
-- `Screen::unsupported()` lists a request for another size of the window as the
-  application wrote it. `CSI 8 t` was `^[[8;6;40t` on a screen of 6 rows, with
-  numbers that nobody had sent. (#997)
 - A control with a colon among its numbers, such as `CSI 2:3 H`, is left out and
   listed by `Screen::unsupported()`. Only SGR has such numbers. termlens took the
   one before the colon and carried the control out, so a test did not notice the
   typo. `CSI 2:1 b` did nothing and was not listed. The entry is what the
   application wrote, also where there is nothing behind the colon: `^[[2:J`.
   (#997)
-- A cell can be bold and dim at once, as in xterm. After `CSI 1 ; 2 m` it was
-  dim only, and after `CSI 2 ; 1 m` bold only. `CSI 22 m` ends both, as before.
-  A snapshot with a `styles:` block can change: look at the difference, then
-  accept the new one.
-- A wide emoji keeps its two columns behind both of its selectors, `👍` with
-  U+FE0E and then U+FE0F. It became narrow there, and left its second half alone
-  in the next column.
 - `Screen::unsupported()` names a colour that is cut short or malformed, such
   as `CSI 48 m`. Such a colour changes nothing, and the list said so only when
   blink, conceal or strikethrough stood in the same sequence. These three are
   now read like bold and the other attributes: not behind such a colour, and
   not past the 32nd parameter of a sequence. (#987)
+- `Screen::unsupported()` lists a title, a link or a copied text of more than
+  64 KiB. termlens keeps the first 64 KiB of such a title and refuses the others,
+  as before. Only the copied text showed that something was missing. (#997)
+- `Screen::unsupported()` lists a request for another size of the window as the
+  application wrote it. `CSI 8 t` was `^[[8;6;40t` on a screen of 6 rows, with
+  numbers that nobody had sent. (#997)
+- `GraphicsPayload::cells()` has the one side that an application gives a kitty
+  image, with 0 for the other: `c=4` alone is `Some((4, 0))`. It was `None`, and
+  `c=4,r=0`, which asks kitty for the same, was not. With neither side it is
+  `None`, also where both are written as 0. So it is in the escapes about an
+  animation, where the two keys are numbers of frames. A saved screen can differ
+  by this. (#997)
+- An SVG's `<title>` and the JSON of `termlens render --json` hold no DEL and no
+  character from U+0080 to U+009F any more, which a window title can have. The
+  SVG has U+FFFD there, as for the control characters below U+0020. The JSON
+  writes them out, as `\u009b`, and reads back the same.
+- The comparison of two screens of different widths, `Screen::diff`, looks at
+  the styles in the part that both have, as it does at the text. So
+  `ScreenDiff::style_changes` has no row any more in which only the wider screen
+  goes on.
+- On Windows Server 2022, with the console that ships with Windows, two things
+  were drawn wrong since 0.11.12. The row below one that the program filled to
+  the right edge stood a column too far to the left. And the highlight of a
+  list could end with its text, and not at the edge of the list. That console
+  erases where the program wrote spaces, and means something else by it than
+  xterm. termlens now takes its erases as it means them. (#978)
+- On Windows, a program started with `answer_queries(false)` never showed
+  anything: the console asks the terminal a question of its own before it
+  starts the program, and that went unanswered too. termlens now answers the
+  console's own questions always, and no timeout names them. (#978)
+- An Esc sent while termlens answers a question of the program arrives as the
+  Escape key and nothing else. The answer begins with the same byte and went
+  out right behind it, so a program could read both at once. One with crossterm
+  then got the rest of the answer as typed text. With Microsoft's newer console
+  on Windows, which asks such a question after a resize, the key was lost. The
+  answer now waits until the Esc has been read, 50 ms at the most. (#978)
+- The documentation said that with Windows' own console no test learns that a
+  program has the mouse on. Since Windows Server 2025 a test does, and `click`,
+  `drag` and `scroll` reach the program. `docs/LIMITATIONS.md` says what
+  remains on Windows: Server 2022, the cells that a `drag` crosses, and the
+  set that `mouse_modes` returns. (#978)
+- `wait_frame` after a `resize`, and `resize_and_wait`, no longer return a
+  picture that the application had finished before the resize. What it had
+  written, and termlens had not read yet, counted as drawn after it: at 80x24
+  that went wrong in 12 to 20 of 20 runs, and on larger screens in nearly all.
+  A resize now takes that output in first. Mostly there is none, and it costs
+  nothing, or 2 ms with Microsoft's newer console on Windows; it waits for a
+  second at most. With Windows' own console nothing changes, as it draws the
+  old screen again after a resize. (#989)
+- `resize_and_wait` takes an image for the answer to a resize. It timed out
+  on a program that draws its new layout as one sixel or kitty image, without
+  a character. (#988)
+- `spawn` no longer hangs in a test binary whose memory allocator takes a
+  lock, as a heap profiler's does. Between `fork` and the start of the
+  program, termlens asked that allocator for memory. When another thread held
+  its lock at that moment, the new process waited for ever, `spawn` with it,
+  and every other test that wanted a terminal. No timeout covers that. Nothing
+  there asks for memory now, on any system. (#1003)
+- A file that is no program for this machine is an error of `spawn`. An empty
+  file, as an interrupted build leaves it, "started" and exited with code 0,
+  so a test that asked no more passed. A program built for another processor
+  "started" and ended in a syntax error of the shell. Both now say `Exec
+  format error` and why. A script without a `#!` line still runs. (#1002)
+- `spawn` no longer says "it does not exist" of a program that is there. With
+  `./x` or an absolute path it did so when a directory on the way may not be
+  entered, and when the path is a link to itself. The error now has the
+  system's own reason, as with `sub/x` since 0.11.8. So has the one for a program
+  that is not there: ``cannot execute ./x: No such file or directory (os error
+  2)``. (#1002)
+- On Linux and macOS, a program that is not installed is an error of one line:
+  ``failed to spawn `myapp`: there is no program `myapp` on PATH (PATH is …)``.
+  That line ended in `because:`, and the reason stood on the next one, which a
+  short log leaves out. A file of that name that cannot be run is named too.
+- In a test process that ignores `SIGCHLD`, a program that cannot be executed
+  is an error of `spawn` on Linux with glibc 2.34 or newer. It looked like a
+  program that had started and died. (#1003)
+- On musl, a script without a `#!` line runs. `/bin/sh` reads it, as on every
+  other system, where `spawn` gave `Exec format error`. (#1003)
+- Dropping a `Terminal` runs the `SIGHUP` handler of a program that is stopped
+  at that moment. A stopped program handles a signal only once it goes on, and
+  nothing continued it. So it was killed 200 ms later, its state unsaved. The
+  drop continues it now, as the system does when a terminal window closes.
+  (#1000)
+- On Linux, a helper that a program's `SIGHUP` handler starts to save the state
+  has the same 200 ms at the drop of the `Terminal` as the handler itself. If
+  the program had no other process, the helper was killed at once, and the
+  state was lost. And helpers that the handler starts in process groups of
+  their own are stopped now, where they ran on. (#1009)
+- On Linux, dropping a `Terminal` no longer signals a program that has nothing
+  to do with it. That could happen in two cases. One is a sandbox with process
+  numbers of its own that shows the `/proc` of the system outside. The other is
+  a test process that ignores `SIGCHLD`, once the number of a program that had
+  ended belonged to another, even to the program of another terminal.
+  `Terminal::signal` could reach that one too. For the same reason a helper
+  that the program starts only as it is hung up is left alone in such a test
+  process. (#1009, #1008)
+- A program that the test may not signal, such as one started through `sudo`,
+  no longer makes every drop take two seconds and leave a zombie process. The
+  drop now closes its terminal first, which tells it to end. And
+  `Terminal::signal` says which signal it could not deliver to which program,
+  where it only said `Operation not permitted`. Compare the `kind()` of that
+  error, which is as before: its `raw_os_error()` is `None` now. (#1000)
+- A panic over a wrong argument names the line that made the call, not a
+  line inside termlens. That is a key without an encoding for `send` and
+  `send_after`, and a row off the screen for `Screen::row_text`. For
+  `rect_text` and `mask_rect` it is a backwards range, and for `mask_matching`
+  and `mask_matches` a fill that is not one column wide. `send` and
+  `send_after` now document their panic. (#999)
+- The text of `termlens::bin!` said that nothing of your machine reaches the
+  program. But a program finds your home folder without `HOME` too, because the
+  system knows it. So a test of one that keeps settings there depended on those
+  of whoever ran it, and could change them. The documents say so now, and
+  recipe 10 of the cookbook tests such a program in a folder of its own.
+  (#1078)
+- `cargo add --dev termlens` works in a project with `ratatui` 0.29. It ended
+  in ``failed to select a version for `unicode-width` ``, because that version
+  of `ratatui` allows `unicode-width` 0.2.0 only and the crate `vt100`, which
+  termlens draws its screens with, asks for 0.2.2. termlens now carries the
+  source of `vt100` 0.18.1, by Jesse Luehrs and under MIT, as a private module,
+  and takes any `unicode-width` 0.2. The library's licence field therefore
+  reads `(MIT OR Apache-2.0) AND MIT`. If your `Cargo.toml` has the lines
+  `[profile.dev.package.vt100]`, take them out: Cargo warns that they match
+  nothing, and `[profile.dev.package.termlens]` alone is as fast. (#987)
+- The `report` action reads regular files only. A link named like a new
+  snapshot, `*.snap.new`, put the first line of the file it points at into the
+  log of the job. (#1010)
+- Corrected fourteen documentation inaccuracies and omissions across
+  `README.md`, `skills/termlens/SKILL.md`, `docs/LIMITATIONS.md`,
+  `docs/STABILITY.md`, and the rustdoc of `Screen` and `Terminal`
+  (raw-mode observation, `wait_frame` and rule 1, `bin!` vs.
+  `Terminal::builder()` environment inheritance, `wait_stable` mid-repaint
+  queries, `FrameTiming` measurement factors, `Screen::links()` and
+  `Screen::size()` rustdoc, `insta` `redactions` feature, `unicode-width`
+  and builder defaults in `STABILITY.md`, `unsupported()` with `ratatui`
+  0.30, trailing spaces in `contains`, `HPR`/`VPR`/`DECALN` in
+  `LIMITATIONS.md`, and the `ratatui` 0.29 workaround). (#998)
 
 ## [0.11.16] - 2026-12-23
 

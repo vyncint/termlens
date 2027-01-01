@@ -245,39 +245,20 @@ const FRAME_HISTORY: usize = 8;
 /// suite holding a p99 line wants a run's worth, not the last eight.
 const FRAME_TIMING_HISTORY: usize = 512;
 
-/// What one completed repaint cost.
+/// How long the program took for one complete picture. [`Terminal::frame_timings`] returns them,
+/// and has [an example](Terminal::frame_timings).
 ///
-/// Read the series with [`Terminal::frame_timings`].
+/// The time goes from the mark with which the program begins a picture to the mark with which it
+/// ends it. Three things are in it:
 ///
-/// # What the span does and does not include
+/// - the time in which the program computes and writes;
+/// - the time in which termlens reads and draws what comes between. That is longer in a debug
+///   build, for more output, and while the test is in a wait for a quiet screen;
+/// - what the system does in the meantime.
 ///
-/// The duration is the wall-clock time between the application's **own
-/// markers** — its `BeginSynchronizedUpdate` and `EndSynchronizedUpdate` —
-/// observed through a PTY. Both ends are stamped at the byte that carried the
-/// marker, not when the read arrived, so a burst delivered in one read is
-/// still measured per frame.
-///
-/// That means it includes the application's write pacing, not just its render
-/// cost: a program that computes a frame quickly and then dribbles it out in
-/// small writes measures slow, correctly, because that is what a terminal on
-/// the other end experiences. It is not a render benchmark, and treating it as
-/// one will mislead you. What it is good for is a *trend*: the same
-/// application, the same fixture, a p99 that grew.
-///
-/// It is also, precisely, the span between **our observations** of the two
-/// markers rather than the application's own clock. Alongside the read
-/// latency at either end, it includes the time termlens spends processing
-/// and drawing what lies between the two markers — which depends on the
-/// build profile, on how much the frame writes, and on how the *test* is
-/// waiting. In a debug build, a 3 KB frame the application writes in
-/// 0.01 ms has measured 0.25 ms while the test sleeps and 1.15 ms while it
-/// is in [`Terminal::wait_stable`]; an 8 KB frame written in 0.02 ms has
-/// measured 2.0 ms and 3.3 ms. A repaint that slept 150ms inside its
-/// update has measured 149.72ms here — the opening bytes reached the reader a
-/// fraction late while the End still arrived 150ms after the application's
-/// flush. So compare spans with a tolerance, and treat a p99 trend as
-/// comparable only within the same build profile and the same way of
-/// waiting; an exact expectation is a statement about scheduling.
+/// So it is good for noticing that a program becomes slower over time, and not for measuring how
+/// fast it draws. Compare such times only within the same kind of build and with room to spare.
+#[doc(alias("performance", "fps", "speed"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameTiming {
     index: u64,
@@ -286,26 +267,22 @@ pub struct FrameTiming {
 }
 
 impl FrameTiming {
-    /// Which repaint this was, counting from 1 — the same numbering
-    /// [`Screen::repaints`](crate::Screen::repaints) reports.
+    /// Returns which picture it was, counted from 1, as [`Screen::repaints`](crate::Screen::repaints)
+    /// counts them.
     #[must_use]
     pub fn index(&self) -> u64 {
         self.index
     }
 
-    /// Wall-clock time between the application's Begin and End markers. See
-    /// the type docs for what that includes.
+    /// Returns the time from the first mark to the second. [What it includes](FrameTiming) stands
+    /// above.
     #[must_use]
     pub fn duration(&self) -> Duration {
         self.duration
     }
 
-    /// Printable characters the application wrote inside this repaint.
-    ///
-    /// The other half of a performance regression: a repaint can get slower,
-    /// or it can get *bigger*, and no content predicate sees either. Counted
-    /// per character rather than per byte, so a screen of CJK does not read as
-    /// three times the work.
+    /// Counts the characters that the program drew for this picture. So a test can notice that a
+    /// program draws much more than it has to, which costs time as well.
     #[must_use]
     pub fn printable_chars(&self) -> u32 {
         self.printable
@@ -1357,17 +1334,13 @@ impl RecordingState {
     }
 }
 
-/// A recording in progress: every complete frame from
-/// [`Terminal::record`] on, timestamped, until [`stop`](Self::stop).
+/// A recording that is going on. [`Terminal::record`] starts one, and has
+/// [an example](Terminal::record). [`stop`](Self::stop) ends it and returns the pictures.
 ///
-/// Dropping it also stops the recording, so a recorder abandoned by an
-/// early return or a `?` before `stop` does not leave the reader thread
-/// cloning every repaint into a buffer no one can read (#396). The frames
-/// are dropped with it; only `stop` hands back a [`Recording`].
-///
-/// Holds no borrow of the terminal, so the test drives it — `send`,
-/// `wait_frame` — while the recording runs. A wait's predicate may stop or
-/// drop it too, to end the recording with the screen it waited for.
+/// It does not borrow the terminal. So the test can press keys and wait meanwhile, and even stop
+/// it in the condition of a wait. Without `stop` the recording is thrown away when this value
+/// goes.
+#[doc(alias("recording", "asciinema", "asciicast"))]
 pub struct Recorder {
     /// The only strong handle that lasts: the terminal's is weak, so the
     /// recording leaves the terminal as the recorder goes.
@@ -1411,18 +1384,14 @@ impl fmt::Debug for Recorder {
 }
 
 impl Recorder {
-    /// Stop recording and hand back every frame collected, oldest first.
+    /// Ends the recording and returns its pictures, the oldest first.
     ///
     /// # Errors
     ///
-    /// [`Error::Input`] when the application has never completed a DEC 2026
-    /// synchronized update — the diagnosis [`wait_frame`](Terminal::wait_frame)
-    /// gives, which names an update begun and not yet ended apart from one
-    /// never emitted. A recording is made of complete frames; sampling the grid on a
-    /// timer instead would be the torn-frame problem in a new hat.
-    /// [`Error::Emulator`] once the emulation has failed, as every wait
-    /// returns it: no frame after the failure was seen, so the recording
-    /// would end there without saying so.
+    /// [`Error::Input`] if the program has never drawn a complete picture that it marked as one. The
+    /// message says whether it has begun one and not ended it. Use [`Terminal::snapshot_after`] for
+    /// such a program. [`Error::Emulator`] if termlens failed on the output, because the recording
+    /// would end there without a word.
     #[track_caller]
     pub fn stop(self) -> Result<Recording> {
         let state = self.take();
@@ -1479,8 +1448,8 @@ impl Drop for Recorder {
     }
 }
 
-/// What a [`Recorder`] collected: complete frames with the time each ended,
-/// measured from [`Terminal::record`], oldest first.
+/// The pictures of a recording, each with its time. [`Recorder::stop`] returns it.
+#[doc(alias("asciinema", "asciicast", "frames"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recording {
     frames: Vec<(Duration, Screen)>,
@@ -1489,67 +1458,48 @@ pub struct Recording {
 }
 
 impl Recording {
-    /// The frames, oldest first, each with the time its synchronized update
-    /// ended, measured from the moment recording started.
+    /// Returns the pictures, the oldest first, each with the time that had passed since the recording
+    /// began.
     #[must_use]
     pub fn frames(&self) -> &[(Duration, Screen)] {
         &self.frames
     }
 
-    /// How many frames are here.
+    /// Counts the pictures.
     #[must_use]
     pub fn len(&self) -> usize {
         self.frames.len()
     }
 
-    /// Whether no frame was recorded.
+    /// Says whether there is no picture.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.frames.is_empty()
     }
 
-    /// Frames dropped to stay within [`TerminalBuilder::record_budget`], for
-    /// their cells and the history rows that only they still hold, or within
-    /// [`TerminalBuilder::capture_graphics`] for the image data they keep —
-    /// the oldest ones, so the recording is honest about being a tail.
+    /// Counts the pictures that had to go, because there were too many. The oldest go first.
+    /// [`record_budget`](TerminalBuilder::record_budget) says how much is kept, and
+    /// [`capture_graphics`](TerminalBuilder::capture_graphics) does for pictures in the terminal.
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
 
-    /// How long the recording spans: the timestamp of its last frame, and
-    /// [`Duration::ZERO`] when no frame was recorded.
-    ///
-    /// The span is measured between [`Terminal::record`] and the end of the
-    /// last **complete** frame — not the program's lifetime. A program that
-    /// draws its final repaint and then sits at a prompt for a second has a
-    /// recording a second shorter than its run, and one whose last repaint
-    /// was never bracketed by DEC 2026 markers has no frame to end at.
+    /// Returns the time of the last picture. A program that then waits for a key makes the recording
+    /// no longer.
     #[must_use]
     pub fn duration(&self) -> Duration {
         self.frames.last().map_or(Duration::ZERO, |(at, _)| *at)
     }
 
-    /// The recording as an [asciicast v2] document: a header line, then one
-    /// output event per frame at its timestamp, each a full repaint —
-    /// home, clear, then the frame through [`Screen::to_ansi`], then the
-    /// frame's cursor moved into place and shown or hidden as the test saw
-    /// it — which is what the format expects and what `asciinema play` and
-    /// `agg` render.
-    /// A frame whose geometry differs from the one before it is preceded
-    /// by a resize event, so a recording that spans a `resize` replays at
-    /// the size each frame was drawn at rather than the first frame's.
-    /// termlens ships no image encoder; this is the file those tools turn
-    /// into a GIF.
+    /// Returns the recording in the format of asciinema, [asciicast v2]. `asciinema play` shows it,
+    /// and `agg` makes a GIF of it.
     ///
-    /// The header's `width` and `height` are the first frame's size, or the
-    /// terminal's size at [`Terminal::record`] when no frame was recorded;
-    /// `timestamp` is the second `record` was called in, the "beginning of
-    /// the recording session" the format defines, so exporting one
-    /// recording twice writes the same document; `env.TERM` is the `TERM`
-    /// the child was given; `title` is the command.
+    /// Each picture stands in it as a whole, and a change of the size too. The time of the beginning
+    /// is part of the file, so the same recording always gives the same text.
     ///
     /// [asciicast v2]: https://docs.asciinema.org/manual/asciicast/v2/
+    #[doc(alias("asciinema", "agg", "gif", "video"))]
     #[must_use]
     pub fn to_asciicast(&self) -> String {
         let (cols, rows) = self
@@ -1620,11 +1570,11 @@ impl Recording {
         out
     }
 
-    /// Write [`to_asciicast`](Self::to_asciicast) to `path`.
+    /// Writes [`to_asciicast`](Self::to_asciicast) to a file.
     ///
     /// # Errors
     ///
-    /// The I/O error, if the file cannot be written.
+    /// The error of the system, if the file cannot be written.
     pub fn write_asciicast(&self, path: impl AsRef<Path>) -> io::Result<()> {
         std::fs::write(path, self.to_asciicast())
     }
@@ -1649,7 +1599,9 @@ fn json_string(text: &str) -> String {
     out
 }
 
-/// Exit status of the child process.
+/// How the program ended. [`Terminal::wait_exit`] returns it, and has
+/// [an example](Terminal::wait_exit).
+#[doc(alias("exit code", "return code"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExitStatus {
     code: Option<u32>,
@@ -1670,38 +1622,29 @@ impl ExitStatus {
         }
     }
 
-    /// True if the child exited successfully (code 0, no fatal signal).
+    /// Says whether all went well: the program ended by itself, with the code 0.
     #[must_use]
     pub fn success(&self) -> bool {
         self.success
     }
 
-    /// The exit code, or `None` when a signal killed the child.
+    /// The exit code, or `None` if a signal ended the program. [`signal`](Self::signal) says which
+    /// one then.
     ///
-    /// POSIX gives a process *either* an exit status *or* a terminating
-    /// signal, never both, so `None` is the honest answer rather than a
-    /// gap in the API. The OS does put a placeholder (1) in the code slot
-    /// for a signalled child, and returning it made
-    /// `assert_eq!(status.code(), 1)` pass on a `SIGTERM` path — which
-    /// would keep passing if the application later started exiting 1 for a
-    /// real reason, a different event entirely.
-    ///
-    /// Mirrors [`std::process::ExitStatus::code`], which is `Option` for
-    /// the same reason. [`signal`](Self::signal) has the answer when this
-    /// is `None`, and [`Display`](fmt::Display) prints whichever applies.
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// let mut t = termlens::Terminal::builder().args(["-c", "exit 3"]).spawn("sh")?;
+    /// assert_eq!(t.wait_exit()?.code(), Some(3));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[doc(alias("exit code", "return code", "status"))]
     #[must_use]
     pub fn code(&self) -> Option<u32> {
         self.code
     }
 
-    /// The signal that terminated the child, if it died from one, as the
-    /// host C library describes it — `strsignal(3)`. `None` for a normal
-    /// exit.
-    ///
-    /// The spelling is the platform's, not this crate's: `SIGTERM` reads
-    /// `"Terminated"` on glibc and `"Terminated: 15"` on macOS, `SIGKILL`
-    /// `"Killed"` and `"Killed: 9"`. A portable assertion therefore uses
-    /// `contains`, never `==`:
+    /// The signal that ended the program, or `None` if it ended by itself.
     ///
     /// ```no_run
     /// # fn main() -> termlens::Result<()> {
@@ -1709,20 +1652,16 @@ impl ExitStatus {
     /// # let mut t = termlens::Terminal::builder().args(["-c", "sleep 30"]).spawn("sh")?;
     /// t.signal(termlens::Signal::Term)?;
     /// let status = t.wait_exit()?;
-    /// let signal = status.signal().expect("killed, not exited");
-    /// assert!(signal.contains("Terminated"), "status: {status}");
+    /// let signal = status.signal().expect("a signal ended it");
+    /// assert!(signal.contains("Terminated"), "{status}");
     /// # }
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// Always `None` on Windows, which has no signals; the example is Unix
-    /// for that reason.
-    ///
-    /// Distinguishing "the app exited 1" from "something killed the app" is
-    /// the difference between a failing test and a failing test *harness* —
-    /// always assert with the full status in the message, e.g.
-    /// `assert_eq!(status.code(), Some(7), "status: {status}")`.
+    /// The words are those of the system: `Terminated` on Linux is `Terminated: 15` on macOS. So
+    /// compare with `contains`.
+    #[doc(alias("killed", "crash", "segfault"))]
     #[must_use]
     pub fn signal(&self) -> Option<&str> {
         self.signal.as_deref()
@@ -2804,7 +2743,7 @@ impl EmuState {
     }
 }
 
-/// Configures and spawns a [`Terminal`].
+/// Says how a program is started: its arguments, its environment, the size of the window.
 ///
 /// ```
 /// use std::time::Duration;
@@ -2814,13 +2753,16 @@ impl EmuState {
 /// let mut t = Terminal::builder()
 ///     .size(80, 24)
 ///     .timeout(Duration::from_secs(10))
-///     .args(["-c", "echo builder-doc; read quit"])
+///     .args(["-c", "echo ready; read line"])
 ///     .spawn("sh")?;
-/// t.wait_until(|s| s.contains("builder-doc"))?;
-/// # t.send(termlens::Key::Enter)?; // release `read quit`
-/// # t.wait_exit()?; Ok(())
+/// t.wait_until(|s| s.contains("ready"))?;
+/// # t.send(termlens::Key::Enter)?; t.wait_exit()?; Ok(())
 /// # }
 /// ```
+///
+/// Only [`spawn`](Self::spawn) is needed. For a program of your own package
+/// [`bin!`](crate::bin) is shorter.
+#[doc(alias("options", "config", "configuration"))]
 #[derive(Debug, Clone)]
 pub struct TerminalBuilder {
     cols: u16,
@@ -2864,484 +2806,43 @@ impl Default for TerminalBuilder {
     }
 }
 
+/// # Start
 impl TerminalBuilder {
-    /// Terminal size as columns × rows. Defaults to 80×24.
-    ///
-    /// Both dimensions must be at least **2** and at most **1000**;
-    /// [`spawn`](Self::spawn) rejects anything else with [`Error::Size`]
-    /// rather than letting the emulator meet a size no terminal can have,
-    /// or one it can only serve slowly enough to look broken. In a single
-    /// column there is no room for a double-width character.
-    ///
-    /// # What a large grid costs
-    ///
-    /// [`screen()`](Terminal::screen), and every look that a wait takes,
-    /// reads the rows that were written to since the last look and shares the
-    /// others with it. So a change of a few rows is cheap on any grid, and a
-    /// grid that is drawn anew costs each of its cells, the same for
-    /// `1000x100` as for `100x1000`. Repeat reads of an unchanged screen are
-    /// free. Measured: a look after two rows have changed, a look after every
-    /// cell has, and the first [`wait_until`](Terminal::wait_until) through one
-    /// paint of every cell (about cols × rows bytes) to a mark drawn last:
-    ///
-    /// | size | cells | two rows, release | debug | every cell, release | debug | paint waited through, release | debug |
-    /// |---|---|---|---|---|---|---|---|
-    /// | 80x24 | 1.9k | 0.01ms | 0.04ms | 0.03ms | 0.20ms | 0.3ms | 2ms |
-    /// | 200x60 | 12k | 0.01ms | 0.05ms | 0.2ms | 1.3ms | 1.3ms | 7ms |
-    /// | 500x500 | 250k | 0.03ms | 0.15ms | 5ms | 21ms | 35ms | 0.2s |
-    /// | 1000x1000 | 1M | 0.09ms | 0.25ms | 19ms | 100ms | 0.3s | 1.1s |
-    ///
-    /// On an Intel Core i5-13500 under Linux, by `tools/speed/run.sh` of the
-    /// repository. CI runners take two to three times as long.
-    ///
-    /// A wait looks at the screen under the lock the reader needs, to
-    /// evaluate its predicate or to compare the picture, so once one look
-    /// costs 5 ms or more the next is put off by as long again, and the
-    /// reader keeps at least half the lock's time (#854).
-    ///
-    /// The debug columns are the ones most suites see, since `cargo test`
-    /// builds unoptimized by default. Ordinary terminal sizes are cheap in
-    /// either; a deliberately huge grid is a known trade-off rather than a
-    /// surprise, and past 1000 per axis it stops being a trade-off — hence
-    /// the limit. A suite need not run with `--release` to leave the debug
-    /// column behind, though: Cargo can optimize a single dependency, in
-    /// the `Cargo.toml` of the workspace root —
-    ///
-    /// ```toml
-    /// [profile.dev.package.termlens]
-    /// opt-level = 3
-    /// ```
-    ///
-    /// This holds for `cargo test` too, whose profile inherits from
-    /// `dev`, and the project's own code stays unoptimized. It also lifts
-    /// the large-screen limits `wait_stable` and its siblings have in a
-    /// debug build.
-    #[must_use]
-    pub fn size(mut self, cols: u16, rows: u16) -> Self {
-        self.cols = cols;
-        self.rows = rows;
-        self
-    }
-
-    /// Default deadline applied to **every** `wait_*` call. Defaults to 5s.
-    ///
-    /// It is also how long a send waits for its bytes to be written before
-    /// it reports the application as not reading, or as reading too slowly,
-    /// though never less than a tenth of a second: the write happens on
-    /// another thread, and a shorter wait reported writes that were merely
-    /// not yet done (#632). A send whose application releases the terminal
-    /// meanwhile fails then, without waiting the rest (#770).
-    #[must_use]
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    /// Append one argument for the spawned program.
-    #[must_use]
-    pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
-        self.args.push(arg.as_ref().to_os_string());
-        self
-    }
-
-    /// Append several arguments for the spawned program.
-    #[must_use]
-    pub fn args<I, S>(mut self, args: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        self.args
-            .extend(args.into_iter().map(|a| a.as_ref().to_os_string()));
-        self
-    }
-
-    /// Set an environment variable for the child.
-    ///
-    /// Variables set here always reach the child, regardless of call order
-    /// relative to [`env_clear`](Self::env_clear). That includes `COLUMNS`
-    /// and `LINES`, the two the child never inherits (see
-    /// [`spawn`](Self::spawn)).
-    #[must_use]
-    pub fn env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
-        self.envs
-            .push((key.as_ref().to_os_string(), value.as_ref().to_os_string()));
-        self
-    }
-
-    /// Set several environment variables for the child.
-    ///
-    /// Variables are applied in iteration order, so a later value for the
-    /// same key wins, including across calls to [`env`](Self::env). Entries
-    /// set here always reach the child, regardless of call order relative to
-    /// [`env_clear`](Self::env_clear).
-    #[must_use]
-    pub fn envs<I, K, V>(mut self, vars: I) -> Self
-    where
-        I: IntoIterator<Item = (K, V)>,
-        K: AsRef<OsStr>,
-        V: AsRef<OsStr>,
-    {
-        self.envs.extend(
-            vars.into_iter()
-                .map(|(key, value)| (key.as_ref().to_os_string(), value.as_ref().to_os_string())),
-        );
-        self
-    }
-
-    /// Don't inherit the parent process environment: the child sees exactly
-    /// the variables set via [`env`](Self::env) or [`envs`](Self::envs), plus
-    /// the two the harness pins itself unless you set them —
-    /// `TERM=xterm-256color` and `SHELL=/bin/sh` (see [`spawn`](Self::spawn)).
-    /// Nothing else, on any machine: a developer's exotic `LS_COLORS` should
-    /// never change a snapshot, and neither should their login shell. A
-    /// hermetic environment is not a hermetic machine, though. The child
-    /// still starts in the test process's directory unless
-    /// [`current_dir`](Self::current_dir) says otherwise. And it finds the
-    /// home folder without `HOME` too, because the system knows it: a shell
-    /// writes its history there, and an application its settings. Set a
-    /// `HOME` for one that does.
-    ///
-    /// Clearing the environment removes `PATH` with everything else, so a
-    /// bare program name has nothing to resolve against. [`spawn`](Self::spawn)
-    /// refuses one with an [`Error::Spawn`] that names the two ways out — an
-    /// absolute path, or a `PATH` of your own via [`env`](Self::env) — rather
-    /// than letting the PTY layer report "Unable to resolve the PATH".
-    ///
-    /// Note this differs from `std::process::Command::env_clear`, which also
-    /// discards explicitly set variables; here `env()` and `envs()` entries
-    /// survive.
-    #[must_use]
-    pub fn env_clear(mut self) -> Self {
-        self.env_clear = true;
-        self
-    }
-
-    /// Run the program with `dir` as its working directory. The default is
-    /// the test process's own — what `std::process::Command` does — so a
-    /// relative program path or a directory-sensitive program behaves as it
-    /// would under any other Rust process API, and no `cd … && …` through a
-    /// shell is needed. (Before 0.9 the default was the PTY layer's
-    /// fallback, `$HOME`, while this text claimed otherwise: #215.) That
-    /// holds for a directory that has been deleted too: the child inherits
-    /// it, and finds nothing in it.
-    ///
-    /// A relative `dir` is relative to the test process's working directory,
-    /// as with `std::process::Command`, and a program named with a directory
-    /// part — `./myapp`, `target/debug/app` — is then found inside `dir`,
-    /// where the child runs; a bare name is searched for along `PATH`. That
-    /// is the Unix rule (#592); on Windows the pseudoconsole layer finds the
-    /// program by its own.
-    ///
-    /// [`spawn`](Self::spawn) fails with [`Error::Spawn`] if `dir` is not
-    /// an existing directory — running somewhere else instead would make
-    /// a directory-sensitive test pass against the wrong tree.
-    #[must_use]
-    pub fn current_dir(mut self, dir: impl AsRef<Path>) -> Self {
-        self.cwd = Some(dir.as_ref().to_path_buf());
-        self
-    }
-
-    /// How many rows of scrolled-off history to retain. Defaults to
-    /// **1000**; `0` disables it.
-    ///
-    /// Content that scrolls off the top of the screen is otherwise
-    /// unrecoverable, which rules out testing any application that hands
-    /// finished output *back* to the terminal instead of owning its own
-    /// viewport — a pager, a log view, a TUI that commits completed blocks
-    /// into native scrollback and keeps a small live region. Read the
-    /// history from a snapshot with
-    /// [`Screen::scrollback_text`](crate::Screen::scrollback_text) or, for
-    /// the assertion you usually want,
-    /// [`Screen::full_text`](crate::Screen::full_text).
-    ///
-    /// ```
-    /// # fn main() -> termlens::Result<()> {
-    /// let mut t = termlens::Terminal::builder()
-    ///     .size(20, 3)
-    ///     .scrollback(100)
-    ///     .args(["-c", r"printf 'a\nb\nc\nd\ne\n'; read done"])
-    ///     .spawn("sh")?;
-    /// // "a" has scrolled off a 3-row screen; "e" is still visible.
-    /// t.wait_until(|s| s.full_text().contains("a") && s.contains("e"))?;
-    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?; Ok(())
-    /// # }
-    /// ```
-    ///
-    /// Two limits hold and are not papered over: history is bounded by this
-    /// length, so a longer run drops its oldest rows; and a
-    /// [`resize`](Terminal::resize) does not reflow, so rows captured at one
-    /// width keep that width. History is kept as text, without styles or
-    /// cell addressing, unless
-    /// [`scrollback_styles(true)`](Self::scrollback_styles) asks for them;
-    /// what they cost is given there.
-    #[must_use]
-    pub fn scrollback(mut self, rows: usize) -> Self {
-        self.scrollback = rows;
-        self
-    }
-
-    /// Retain **styles** in history as well as text (off by default), so
-    /// [`Screen::scrollback_cell`] answers and a masked-password assertion
-    /// keeps working after the line scrolls off (#146).
-    ///
-    /// Off by default because it is not free, and the cost is in the one
-    /// place a test suite feels it: every read that scrolls captures the
-    /// scrolled rows as cells — one `Cell` per column instead of one string
-    /// per row. Measured on 20,000 lines through an 80x24 screen with the
-    /// default 1,000-row history, release build: about 70 ms text-only,
-    /// about 90 ms styled, on a workload well past what a test drives. In
-    /// memory a row of 80 columns takes 4 to 6 KB as cells and 0.1 KB as
-    /// text.
-    ///
-    /// A snapshot shares the retained history, styled or not, rather than
-    /// copying it (#856): one refcount while no row has scrolled since the
-    /// last snapshot, and once one has, one pointer per 256 rows and a copy
-    /// of at most 255. So the cost of a wait barely grows with the depth of
-    /// history. It used to pay one refcount per retained row, about 10 µs
-    /// for every 1,000 rows.
-    ///
-    /// Every attribute is retained, so a concealed field is still concealed
-    /// in row 700 of history.
-    #[must_use]
-    pub fn scrollback_styles(mut self, retain: bool) -> Self {
-        self.scrollback_styles = retain;
-        self
-    }
-
-    /// How many bytes of inline graphics payload to keep for inspection.
-    ///
-    /// [`GraphicsSeen::payloads`](crate::GraphicsSeen::payloads) hands back
-    /// the images an application transmitted — where each was placed, how
-    /// big it declared itself, and with the `decode` feature what it
-    /// depicted. Keeping them costs memory, so the newest are kept within
-    /// this budget and older ones are dropped; a single payload larger than
-    /// the whole budget is counted but not kept, and says so rather than
-    /// decoding a prefix of itself into a plausible wrong picture.
-    ///
-    /// The default is 4 MiB. `0` keeps no data at all — the counters and
-    /// every declared fact stay exact, which is all a test that only asks
-    /// "did an image go out?" ever reads.
-    ///
-    /// The bound holds for a [`record`](Terminal::record)ing too. Every
-    /// recorded frame keeps the images the terminal held when it completed,
-    /// so a recording drops its oldest frames, and reports them dropped, to
-    /// keep no more image data than this across all its frames, each image
-    /// counted once however many frames share it.
-    #[must_use]
-    pub fn capture_graphics(mut self, bytes: usize) -> Self {
-        self.capture_graphics = bytes;
-        self
-    }
-
-    /// How much a [`record`](Terminal::record)ing may hold, in **cells**
-    /// (frames × grid size), before its oldest frames are dropped — and
-    /// reported as dropped. The default, two million cells, is about a
-    /// thousand 80x24 frames; an animation test wants a few, a session
-    /// recording wants them all and knows how long it runs.
-    ///
-    /// A recorded frame keeps the inline images the terminal held when it
-    /// completed, as well as its cells. Their data is bounded by
-    /// [`capture_graphics`](Self::capture_graphics), not by this: the
-    /// oldest frames are dropped for whichever bound is passed first.
-    ///
-    /// A frame holds the [`scrollback`](Self::scrollback) history too, which
-    /// it shares with the terminal and the other frames (#856). A row that
-    /// the terminal has dropped since then lasts for as long as a frame has
-    /// it, so it counts against this budget, once however many frames share
-    /// it, as the cells that take as much memory (#922): two or three for 80
-    /// columns of text, and its width besides with
-    /// [`scrollback_styles`](Self::scrollback_styles). Of an application
-    /// that scrolls 200 rows before each 80x24 frame, the default budget has
-    /// room for about 800 frames, and for about 110 with styles.
-    ///
-    /// A row is counted once the next frame completes without it. So the
-    /// history the newest frame holds, which was the terminal's own as it
-    /// completed, is not, and neither is each frame's index of the history:
-    /// one pointer per 256 rows and one for each of the newest 255 at most,
-    /// about 6 KiB at 32,000 rows, and twice that with styles.
-    #[must_use]
-    pub fn record_budget(mut self, cells: usize) -> Self {
-        self.record_budget = cells;
-        self
-    }
-
-    /// Answer terminal queries from the application (on by default).
-    ///
-    /// Real terminals answer questions like `CSI 6 n` (cursor position),
-    /// `CSI c` (device attributes) and `OSC 11 ; ?` (background color) —
-    /// so does termlens, because an application blocked on a probe reply
-    /// would otherwise hang until the test times out. Disable only to
-    /// test how your app behaves against a mute terminal; unanswered
-    /// queries are then named inside wait-timeout errors.
-    ///
-    /// On Windows this needs Microsoft's newer console
-    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
-    /// Windows' own answers most of them itself. What a console asks for
-    /// itself as it starts is answered always. With the newer one and `false`,
-    /// an application can wait half a second after a resize, as
-    /// `docs/LIMITATIONS.md` explains.
-    #[must_use]
-    pub fn answer_queries(mut self, answer: bool) -> Self {
-        self.answer_queries = answer;
-        self
-    }
-
-    /// The background color reported to `OSC 11` queries (light/dark
-    /// detection). Defaults to black.
-    #[must_use]
-    pub fn background_rgb(mut self, r: u8, g: u8, b: u8) -> Self {
-        self.background = (r, g, b);
-        self
-    }
-
-    /// The foreground color reported to `OSC 10` queries. Defaults to
-    /// white.
-    ///
-    /// Applications that choose a theme by comparing foreground and
-    /// background luminance need both ends configurable; with only
-    /// [`background_rgb`](Self::background_rgb) they always saw
-    /// white-on-*your-background*, so one branch of that logic could
-    /// never be exercised.
-    #[must_use]
-    pub fn foreground_rgb(mut self, r: u8, g: u8, b: u8) -> Self {
-        self.foreground = (r, g, b);
-        self
-    }
-
-    /// Pixels per character cell, which is the one number every layout
-    /// decision in an image-drawing application rests on.
-    ///
-    /// Unset by default, and then `CSI 14 t` (window size in pixels) and
-    /// `CSI 16 t` (cell size in pixels) stay unanswered and named in the next
-    /// timeout, while `TIOCGWINSZ` reports zero pixels. That is not a gap
-    /// dressed up as a default: zero is exactly what a real terminal reports
-    /// when it has no pixel geometry to give, and applications are written to
-    /// read it as "unknown". Leaving it unset also keeps an existing suite on
-    /// the path its application takes today rather than moving it onto a
-    /// pixel branch.
-    ///
-    /// Setting it makes all three agree — the two escape replies and the
-    /// ioctl — and a [`resize`](Terminal::resize) recomputes them:
+    /// Starts the program in a terminal of its own, and returns the [`Terminal`] to
+    /// test it with.
     ///
     /// ```no_run
     /// # fn main() -> termlens::Result<()> {
     /// let mut t = termlens::Terminal::builder()
     ///     .size(80, 24)
-    ///     .cell_size(10, 20)                       // px per cell
-    ///     .graphics(termlens::Graphics::Sixel)     // and a way to draw
-    ///     .spawn("./my-app")?;
+    ///     .args(["--config", "test.toml"])
+    ///     .spawn("target/debug/myapp")?;
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// This is arithmetic, not rendering: answering claims nothing the
-    /// emulator cannot do, and DA1 goes on declining graphics unless
-    /// [`graphics`](Self::graphics) says otherwise.
-    #[must_use]
-    pub fn cell_size(mut self, width: u16, height: u16) -> Self {
-        self.cell_size = Some((width, height));
-        self
-    }
-
-    /// Declare the inline-graphics support the simulated terminal has.
-    /// Defaults to [`Graphics::None`] — nothing claimed.
+    /// For a program of your own package [`bin!`](crate::bin) is shorter: it knows the
+    /// path.
     ///
-    /// See [`Graphics`] for why declaring is not the harness lying, and pair
-    /// it with [`cell_size`](Self::cell_size). A declared terminal also moves
-    /// the cursor past an image it places, as that terminal does — kitty to
-    /// the placement's last row, one column past it; xterm's sixel to the
-    /// image's last text row — so text the application writes next lands
-    /// where it would there (#588). `docs/LIMITATIONS.md` says what the move
-    /// cannot know.
-    #[must_use]
-    pub fn graphics(mut self, graphics: Graphics) -> Self {
-        self.graphics = graphics;
-        self
-    }
-
-    /// Reject configurations that cannot produce a working terminal.
+    /// # What the program finds
     ///
-    /// These are all programming errors in the test, and each has a
-    /// failure mode elsewhere that is far harder to read than a typed
-    /// error here: an empty program name becomes a page of PATH search
-    /// output from the PTY layer, and a missing working directory becomes
-    /// no error at all — the child just runs somewhere else.
-    fn validate(&self, command_desc: &str, program: &OsStr) -> Result<()> {
-        let spawn_err = |reason: String| {
-            Err(Error::Spawn {
-                command: command_desc.to_owned(),
-                reason: on_one_line(&reason),
-            })
-        };
-        if program.is_empty() {
-            return spawn_err("no program name given (the program argument was empty)".into());
-        }
-        // env_clear removes PATH with everything else, and a bare name then
-        // has nothing to resolve against; the PTY layer's "Unable to resolve
-        // the PATH" named neither the cause nor a remedy (#222).
-        //
-        // "Bare" is "has no directory part", asked of the path rather than
-        // of the string: `D:\\a\\x.exe` contains no `/` and is not bare, and
-        // the first Windows run said it was (#149).
-        let bare = std::path::Path::new(program)
-            .parent()
-            .is_none_or(|dir| dir.as_os_str().is_empty());
-        if self.env_clear && variable(&self.envs, "PATH").is_none() && bare {
-            return spawn_err(format!(
-                "`{}` is a bare program name and env_clear() removed PATH, so nothing can \
-                 resolve it — give an absolute path, or set a PATH with .env(\"PATH\", …)",
-                program.to_string_lossy()
-            ));
-        }
-        check_size(self.cols, self.rows)?;
-        // portable-pty filters the cwd through is_dir() and silently falls
-        // back to the home directory. Sensible for a terminal emulator,
-        // which must always open somewhere; wrong for a test harness,
-        // where "run it there" is part of the assertion.
-        if let Some(dir) = &self.cwd {
-            if !dir.is_dir() {
-                return spawn_err(format!(
-                    "current_dir({}) is not an existing directory",
-                    dir.display()
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Spawn `program` inside a fresh PTY and start draining its output.
-    ///
-    /// Unless a `TERM` variable was set explicitly, the child gets
-    /// `TERM=xterm-256color` — matching the escape sequences the emulator
-    /// speaks, and deterministic regardless of the host environment.
-    ///
-    /// The child starts in the test process's working directory unless
-    /// [`current_dir`](Self::current_dir) names another. Under
-    /// [`env_clear`](Self::env_clear) it also gets `SHELL=/bin/sh` unless
-    /// `SHELL` was set explicitly, so its environment is a function of the
-    /// builder alone rather than of the machine's login shell.
-    ///
-    /// Otherwise the child inherits the test process's environment, but for
-    /// `COLUMNS` and `LINES`. curses and `tput` prefer those to the
-    /// terminal's own size, so an inherited pair, exported by the shell
-    /// that ran the tests, laid the program out at that shell's size rather
-    /// than at [`size`](Self::size), and kept it there after a
-    /// [`resize`](Terminal::resize). Without them the program asks the PTY.
-    /// Set either with [`env`](Self::env) and it reaches the child as given
-    /// (before 0.11.9 both were inherited: #709).
+    /// - **Its folder** is that of the test process, unless
+    ///   [`current_dir`](Self::current_dir) names another.
+    /// - **Its environment** is that of the test process, unless
+    ///   [`env_clear`](Self::env_clear) empties it. Two variables are left out, `COLUMNS`
+    ///   and `LINES`. Many programs believe them more than the terminal, and would draw
+    ///   at the size of the window that the tests run in. Set them with
+    ///   [`env`](Self::env) if you want them.
+    /// - **`TERM` is `xterm-256color`,** unless you set it. That is the terminal that
+    ///   termlens imitates.
     ///
     /// # Errors
     ///
-    /// [`Error::Spawn`] when the configuration cannot produce a runnable
-    /// command (empty program name, missing
-    /// [`current_dir`](Self::current_dir), a bare program name under
-    /// [`env_clear`](Self::env_clear) with no `PATH` to resolve it) or the
-    /// program cannot be executed, with the reason the OS gave (on Unix a
-    /// missing `#!` interpreter is named, and a file that is empty or built
-    /// for another processor is said to be that); [`Error::Size`] when the
-    /// configured [`size`](Self::size) has a dimension below 2 or past the
-    /// 1000-per-axis limit; [`Error::Pty`] when the PTY cannot be opened.
+    /// [`Error::Spawn`] when the program cannot be started, with the reason: it is not
+    /// there, it is not executable, it is empty or built for another processor, or its
+    /// folder is missing. [`Error::Size`] when the [`size`](Self::size) is outside 2 to
+    /// 1000. [`Error::Pty`] when the system has no terminal to give.
+    #[doc(alias("run", "launch", "start", "execute"))]
     pub fn spawn(self, program: impl AsRef<OsStr>) -> Result<Terminal> {
         let program = program.as_ref();
         let command_desc = std::iter::once(program)
@@ -3422,7 +2923,8 @@ impl TerminalBuilder {
         // Attach the reader thread BEFORE spawning the child: a program that
         // writes and exits within its first millisecond must find a drain
         // already running. (macOS's PTY layer can discard output still
-        // buffered at teardown — see docs/DESIGN.md §2 — so the window
+        // buffered at teardown, see "The instant-exit caveat" in
+        // docs/DESIGN.md. So the window
         // between child start and first read must be as close to zero as
         // userspace can make it.)
         #[cfg(test)]
@@ -3598,6 +3100,522 @@ impl TerminalBuilder {
             cell_size: self.cell_size,
             mouse_held: Vec::new(),
         })
+    }
+}
+
+/// # The program
+impl TerminalBuilder {
+    /// Gives the program its arguments, one string for each.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .args(["-c", "echo ready; read line"])
+    ///     .spawn("sh")?;
+    /// t.wait_until(|s| s.contains("ready"))?;
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// No shell reads them, so nothing has to be quoted. A second call adds more.
+    #[doc(alias("argument", "arguments", "parameters", "flags"))]
+    #[must_use]
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.args
+            .extend(args.into_iter().map(|a| a.as_ref().to_os_string()));
+        self
+    }
+
+    /// Gives the program one more argument. [`args`](Self::args) takes several, and has
+    /// [an example](Self::args).
+    #[doc(alias = "argument")]
+    #[must_use]
+    pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
+        self.args.push(arg.as_ref().to_os_string());
+        self
+    }
+
+    /// Sets an environment variable for the program.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .env("NO_COLOR", "1")
+    ///     .args(["-c", "echo \"colour off: $NO_COLOR\"; read line"])
+    ///     .spawn("sh")?;
+    /// t.wait_until(|s| s.contains("colour off: 1"))?;
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// It reaches the program in any case, whether [`env_clear`](Self::env_clear) is
+    /// called before or after it.
+    ///
+    /// **Set `HOME` for a program that saves something.** Otherwise it works in your own
+    /// home folder: a shell adds to your history, and an application reads and writes
+    /// your settings. That is so without a `HOME` too, because the system knows the
+    /// folder. On Windows the variable is `USERPROFILE`.
+    #[doc(alias("environment", "variable"))]
+    #[must_use]
+    pub fn env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
+        self.envs
+            .push((key.as_ref().to_os_string(), value.as_ref().to_os_string()));
+        self
+    }
+
+    /// Sets several environment variables for the program. If a name comes twice, the
+    /// last value counts, also after a call of [`env`](Self::env), which has
+    /// [an example](Self::env).
+    #[doc(alias("environment", "variables"))]
+    #[must_use]
+    pub fn envs<I, K, V>(mut self, vars: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        self.envs.extend(
+            vars.into_iter()
+                .map(|(key, value)| (key.as_ref().to_os_string(), value.as_ref().to_os_string())),
+        );
+        self
+    }
+
+    /// Gives the program an empty environment, so that a test does not depend on the
+    /// machine it runs on.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .env_clear()
+    ///     .env("LANG", "C.UTF-8")
+    ///     .args(["-c", "echo \"home: [$HOME]\"; read line"])
+    ///     .spawn("/bin/sh")?;
+    /// t.wait_until(|s| s.contains("home: []"))?;
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The program gets what you set with [`env`](Self::env) and [`envs`](Self::envs),
+    /// before or after this call. It also gets `TERM=xterm-256color` and
+    /// `SHELL=/bin/sh`, unless you set them. So a colourful `LS_COLORS` of a developer
+    /// changes no snapshot. It still finds the home folder of who runs the test:
+    /// [`env`](Self::env) says what to do about it.
+    ///
+    /// `PATH` is gone too. So name the program with its whole path, or set a `PATH` of
+    /// your own. [`spawn`](Self::spawn) says so if you forget.
+    ///
+    /// The folder stays that of the test process. [`current_dir`](Self::current_dir)
+    /// sets another.
+    ///
+    /// `std::process::Command::env_clear` is different: it also drops what was set
+    /// before.
+    #[doc(alias("hermetic", "clean environment"))]
+    #[must_use]
+    pub fn env_clear(mut self) -> Self {
+        self.env_clear = true;
+        self
+    }
+
+    /// Starts the program in another folder. The default is the folder of the test
+    /// process, which for `cargo test` is that of the package.
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .current_dir("tests/data/project")
+    ///     .spawn("/usr/bin/git")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A relative folder counts from the folder of the test process. On Unix a program
+    /// given with a relative path, such as `./myapp`, is then looked for inside `dir`. A
+    /// program given by its name alone is looked for on `PATH`.
+    ///
+    /// If the folder does not exist, [`spawn`](Self::spawn) fails with
+    /// [`Error::Spawn`].
+    #[doc(alias("cwd", "folder", "directory", "working directory", "chdir"))]
+    #[must_use]
+    pub fn current_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.cwd = Some(dir.as_ref().to_path_buf());
+        self
+    }
+}
+
+/// # The screen
+impl TerminalBuilder {
+    /// Sets the size of the terminal: columns first, then rows. The default is 80x24.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .size(100, 30)
+    ///     .args(["-c", "stty size; read line"])
+    ///     .spawn("sh")?;
+    /// t.wait_until(|s| s.contains("30 100"))?; // `stty` says the rows first
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Both must be between 2 and 1000. [`spawn`](Self::spawn) refuses other sizes with
+    /// [`Error::Size`].
+    ///
+    /// # What a large screen costs
+    ///
+    /// A wait looks at the screen after each output, and a look reads the rows that have
+    /// changed. At the usual sizes you will not notice it. This is one look, on an Intel Core
+    /// i5-13500, in the debug build that `cargo test` makes and in a release build:
+    ///
+    /// | size | a few rows have changed | | everything is drawn anew | |
+    /// |---|---|---|---|---|
+    /// | | debug build | release | debug build | release |
+    /// | 80x24 | 0.03 ms | 0.01 ms | 0.2 ms | 0.03 ms |
+    /// | 200x60 | 0.03 ms | 0.01 ms | 1 ms | 0.3 ms |
+    /// | 500x500 | 0.1 ms | 0.01 ms | 20 ms | 5 ms |
+    /// | 1000x1000 | 0.2 ms | 0.02 ms | 80 ms | 18 ms |
+    ///
+    /// After a look that took 5 ms or more, a wait leaves the time to the program's output
+    /// for as long again. So on a very large screen it looks less often.
+    ///
+    /// If that is too slow for your tests, let Cargo optimize termlens alone. It takes one
+    /// entry in the `Cargo.toml` of the workspace, and `cargo test` uses it too:
+    ///
+    /// ```toml
+    /// [profile.dev.package.termlens]
+    /// opt-level = 3
+    /// ```
+    #[doc(alias("columns", "rows", "width", "height", "geometry", "window"))]
+    #[must_use]
+    pub fn size(mut self, cols: u16, rows: u16) -> Self {
+        self.cols = cols;
+        self.rows = rows;
+        self
+    }
+
+    /// Sets how many rows are kept after they have left the screen at the top. The
+    /// default is 1000, and 0 keeps none.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .size(20, 3)
+    ///     .scrollback(100)
+    ///     .args(["-c", r"printf 'one\ntwo\nthree\nfour\n'; read line"])
+    ///     .spawn("sh")?;
+    /// let s = t.wait_until(|s| s.contains("four"))?;
+    /// assert!(!s.contains("one"));             // no longer on the screen
+    /// assert!(s.full_text().contains("one"));  // but still in the history
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`Screen::full_text`] has the history and the screen in one text. Use it for a
+    /// program that prints more than fits, such as a build or a log.
+    ///
+    /// When there are more rows, the oldest go. A row keeps the width it had when it left the
+    /// screen, also after a [`resize`](Terminal::resize). Colours are kept only with
+    /// [`scrollback_styles`](Self::scrollback_styles).
+    #[doc(alias("history", "scroll"))]
+    #[must_use]
+    pub fn scrollback(mut self, rows: usize) -> Self {
+        self.scrollback = rows;
+        self
+    }
+
+    /// Keeps the colours and attributes of the history too, not only its text. Off by
+    /// default.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .size(20, 2)
+    ///     .scrollback_styles(true)
+    ///     .args(["-c", r"printf '\033[31mfailed\033[0m\n\n\n'; read line"])
+    ///     .spawn("sh")?;
+    /// let s = t.wait_until(|s| s.scrollback_rows() > 0)?;
+    /// let cell = s.scrollback_cell(0, 0).expect("the history has styles");
+    /// assert_eq!(cell.style().fg, termlens::Color::Indexed(1)); // red
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// It costs memory: a row of 80 columns takes 4 to 6 KB with its styles, and 0.1 KB
+    /// without. Output that scrolls a lot is read about a third slower.
+    #[doc(alias = "history colours")]
+    #[must_use]
+    pub fn scrollback_styles(mut self, retain: bool) -> Self {
+        self.scrollback_styles = retain;
+        self
+    }
+}
+
+/// # Time
+impl TerminalBuilder {
+    /// Sets how long a wait may take before it fails. The default is 5 seconds.
+    ///
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # fn main() -> termlens::Result<()> {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .timeout(Duration::from_secs(10))
+    ///     .spawn("target/debug/myapp")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A wait ends as soon as it has seen what it waits for. So a long limit costs
+    /// nothing as long as the tests pass, and it helps on a slow CI machine. For one slow
+    /// moment, use the `_for` form of a wait, such as
+    /// [`wait_until_for`](Terminal::wait_until_for).
+    ///
+    /// A key or a paste also fails after this time, if the program does not take it. It
+    /// gets a tenth of a second at least.
+    #[doc(alias("deadline", "time limit"))]
+    #[must_use]
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+/// # What the terminal says about itself
+///
+/// A program can ask its terminal things: how large a cell is, what the background
+/// is, whether it can show pictures. These methods decide the answers.
+impl TerminalBuilder {
+    /// Sets the background colour that the terminal reports. The default is black.
+    ///
+    /// Many programs ask for it, to choose between a dark and a light theme:
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .background_rgb(255, 255, 255)
+    ///     .foreground_rgb(0, 0, 0)
+    ///     .spawn("target/debug/myapp")?;
+    /// t.wait_until(|s| s.contains("theme: light"))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The question is `OSC 11 ; ?`. It changes nothing in the screen that you test.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    #[doc(alias("dark mode", "light mode", "theme"))]
+    #[must_use]
+    pub fn background_rgb(mut self, r: u8, g: u8, b: u8) -> Self {
+        self.background = (r, g, b);
+        self
+    }
+
+    /// Sets the text colour that the terminal reports, as an answer to `OSC 10 ; ?`. The
+    /// default is white. [`background_rgb`](Self::background_rgb) has
+    /// [an example](Self::background_rgb) with both: some programs compare the two.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    #[doc(alias("dark mode", "light mode", "theme"))]
+    #[must_use]
+    pub fn foreground_rgb(mut self, r: u8, g: u8, b: u8) -> Self {
+        self.foreground = (r, g, b);
+        self
+    }
+
+    /// Says that the terminal can show pictures, as sixel or in the way of kitty. The
+    /// default is [`Graphics::None`].
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .graphics(termlens::Graphics::Kitty)
+    ///     .cell_size(10, 20)
+    ///     .spawn("target/debug/viewer")?;
+    /// t.wait_until(|s| !s.graphics().is_empty())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`Screen::graphics`] then has the pictures that the program sent. They are not
+    /// drawn into the screen. But the cursor moves past them as on such a terminal, so
+    /// that the text after a picture is in the right place. That needs
+    /// [`cell_size`](Self::cell_size) too. What the move cannot know is in the
+    /// [list of limitations](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md).
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    #[doc(alias("sixel", "kitty", "image", "picture"))]
+    #[must_use]
+    pub fn graphics(mut self, graphics: Graphics) -> Self {
+        self.graphics = graphics;
+        self
+    }
+
+    /// Sets how many pixels a cell has, width first. A program that draws pictures needs
+    /// that to choose their size. [`graphics`](Self::graphics) has
+    /// [an example](Self::graphics).
+    ///
+    /// Without it the terminal says that it does not know: the questions `CSI 14 t` and
+    /// `CSI 16 t` get no answer, and the system reports zero pixels. That is also what
+    /// many real terminals do. A [`resize`](Terminal::resize) changes the size of the
+    /// window in pixels, and not that of a cell.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    #[doc(alias = "pixels")]
+    #[must_use]
+    pub fn cell_size(mut self, width: u16, height: u16) -> Self {
+        self.cell_size = Some((width, height));
+        self
+    }
+
+    /// Sets how many bytes of pictures are kept. The default is 4 MiB.
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .graphics(termlens::Graphics::Sixel)
+    ///     .capture_graphics(32 * 1024 * 1024)
+    ///     .spawn("target/debug/viewer")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// When there is more, the oldest go. A single picture that is larger is counted and
+    /// described, but its data is not kept. With 0 nothing is kept, and
+    /// [`Screen::graphics`] still counts.
+    ///
+    /// The limit is also that for the pictures in all frames of a
+    /// [`record`](Terminal::record)ing together.
+    #[doc(alias("image", "picture"))]
+    #[must_use]
+    pub fn capture_graphics(mut self, bytes: usize) -> Self {
+        self.capture_graphics = bytes;
+        self
+    }
+
+    /// Decides whether the terminal answers questions at all. It does by default.
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .answer_queries(false)
+    ///     .spawn("target/debug/myapp")?;
+    /// // Does it start on a terminal that says nothing?
+    /// t.wait_until(|s| s.contains("Ready"))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A program that waits for an answer would hang otherwise. Turn it off only to test
+    /// how your program does without one. A wait that runs out of time then names the
+    /// questions.
+    ///
+    /// **Windows:** the console of Windows answers most questions itself, whatever you say
+    /// here. [Microsoft's newer one](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) leaves them to termlens.
+    #[doc(alias = "queries")]
+    #[must_use]
+    pub fn answer_queries(mut self, answer: bool) -> Self {
+        self.answer_queries = answer;
+        self
+    }
+}
+
+/// # Recording
+impl TerminalBuilder {
+    /// Sets how much a [`record`](Terminal::record)ing may keep, counted in cells. The
+    /// default is two million, which is about a thousand frames of 80x24.
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .record_budget(20_000_000)
+    ///     .spawn("target/debug/myapp")?;
+    /// let recorder = t.record();
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// When there is more, the oldest frames go, and
+    /// [`Recording::dropped`](crate::Recording::dropped) says how many. The history that
+    /// only old frames still hold counts as well. Pictures have a limit of their own,
+    /// [`capture_graphics`](Self::capture_graphics).
+    #[doc(alias("recording", "memory"))]
+    #[must_use]
+    pub fn record_budget(mut self, cells: usize) -> Self {
+        self.record_budget = cells;
+        self
+    }
+}
+
+impl TerminalBuilder {
+    /// Reject configurations that cannot produce a working terminal.
+    ///
+    /// These are all programming errors in the test, and each has a
+    /// failure mode elsewhere that is far harder to read than a typed
+    /// error here: an empty program name becomes a page of PATH search
+    /// output from the PTY layer, and a missing working directory becomes
+    /// no error at all — the child just runs somewhere else.
+    fn validate(&self, command_desc: &str, program: &OsStr) -> Result<()> {
+        let spawn_err = |reason: String| {
+            Err(Error::Spawn {
+                command: command_desc.to_owned(),
+                reason: on_one_line(&reason),
+            })
+        };
+        if program.is_empty() {
+            return spawn_err("no program name given (the program argument was empty)".into());
+        }
+        // env_clear removes PATH with everything else, and a bare name then
+        // has nothing to resolve against; the PTY layer's "Unable to resolve
+        // the PATH" named neither the cause nor a remedy (#222).
+        //
+        // "Bare" is "has no directory part", asked of the path rather than
+        // of the string: `D:\\a\\x.exe` contains no `/` and is not bare, and
+        // the first Windows run said it was (#149).
+        let bare = std::path::Path::new(program)
+            .parent()
+            .is_none_or(|dir| dir.as_os_str().is_empty());
+        if self.env_clear && variable(&self.envs, "PATH").is_none() && bare {
+            return spawn_err(format!(
+                "`{}` is a bare program name and env_clear() removed PATH, so nothing can \
+                 resolve it — give an absolute path, or set a PATH with .env(\"PATH\", …)",
+                program.to_string_lossy()
+            ));
+        }
+        check_size(self.cols, self.rows)?;
+        // portable-pty filters the cwd through is_dir() and silently falls
+        // back to the home directory. Sensible for a terminal emulator,
+        // which must always open somewhere; wrong for a test harness,
+        // where "run it there" is part of the assertion.
+        if let Some(dir) = &self.cwd {
+            if !dir.is_dir() {
+                return spawn_err(format!(
+                    "current_dir({}) is not an existing directory",
+                    dir.display()
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -4694,11 +4712,25 @@ enum Undrawn {
     NothingDrawn,
 }
 
-/// A program running inside a real PTY, observed through an emulated screen.
+/// A program that runs in a terminal of its own. The test presses its keys, and waits for what
+/// it shows.
 ///
-/// See the crate-level docs for a full example. Dropping a `Terminal` kills
-/// and reaps the child — tests never leak zombies, even on panic — and on
-/// Unix kills what is left of the child's process group.
+/// ```
+/// use termlens::{Key, Terminal};
+///
+/// # fn main() -> termlens::Result<()> {
+/// let mut t = Terminal::builder()
+///     .args(["-c", r#"read name; echo "Hello, $name"; read line"#])
+///     .spawn("sh")?;
+/// t.send_str("Ada")?;
+/// t.send(Key::Enter)?;
+/// t.wait_until(|s| s.contains("Hello, Ada"))?;
+/// # t.send(Key::Enter)?; t.wait_exit()?; Ok(())
+/// # }
+/// ```
+///
+/// When a test ends, also by a panic, its program is ended too. See [`Drop`](#method.drop) for
+/// how.
 pub struct Terminal {
     child: PtyChild,
     /// What to signal it by. `None` where the platform reports no pid.
@@ -4788,176 +4820,546 @@ pub struct Terminal {
     mouse_held: Vec<MouseChord>,
 }
 
+/// # Start
 impl Terminal {
-    /// Start configuring a terminal. See [`TerminalBuilder`].
+    /// Begins a terminal. Say what the program needs, then start it:
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .size(80, 24)
+    ///     .args(["--config", "test.toml"])
+    ///     .spawn("target/debug/myapp")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`TerminalBuilder`] has the list of what can be set. For a program of your own
+    /// package [`bin!`](crate::bin) is shorter.
+    #[doc(alias("new", "open", "launch"))]
     #[must_use]
     pub fn builder() -> TerminalBuilder {
         TerminalBuilder::default()
     }
+}
 
-    /// Snapshot the current screen.
+/// # Wait for the program
+///
+/// Each wait ends as soon as its condition is true, and fails with a picture of the
+/// screen when the time is up. No test needs a `sleep`.
+impl Terminal {
+    /// Waits until the screen shows what you ask for, and returns that screen.
     ///
-    /// Taken under the reader lock: the snapshot is a consistent view of
-    /// everything the child had written up to this instant.
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// # let mut t = termlens::Terminal::builder()
+    /// #     .args(["-c", "echo 'Status: main'; read line"]).spawn("sh")?;
+    /// let s = t.wait_until(|s| s.contains("Status: main"))?;
+    /// assert!(!s.contains("Loading"));
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
-    /// # It may be a half-painted frame
+    /// This is the wait to begin with. Its condition is asked again whenever output
+    /// comes.
     ///
-    /// "Up to this instant" is the literal truth, and the instant can fall
-    /// **inside** a repaint. An application that brackets every repaint in
-    /// DEC 2026 synchronized updates is no exception: `screen()` returns
-    /// the live grid unconditionally, so if the application has opened an
-    /// update and painted three of its five rows, that is what you get.
-    /// Only [`wait_frame`](Self::wait_frame) is frame-gated, and it is
-    /// frame-gated *because* this is not.
+    /// # Three rules
     ///
-    /// This is deliberate — a torn read is exactly what you want when
-    /// diagnosing an application hung mid-repaint, which is why timeout
-    /// and [`Error::Eof`](crate::Error::Eof) screens keep showing it — but
-    /// it means a whole-screen assertion needs one of:
+    /// A program draws its picture piece by piece, and nothing says when it is finished.
+    /// So the wait can end when half of it is there.
     ///
-    /// - the `Screen` returned by [`wait_frame`](Self::wait_frame), for an
-    ///   application that emits synchronized updates: it is the frame the
-    ///   predicate matched, complete by construction;
-    /// - [`wait_idle`](Self::wait_idle) first, which will not call a
-    ///   terminal idle while an update is open (see there) — the "settle
-    ///   before whole-screen snapshots" rule on
-    ///   [`wait_until`](Self::wait_until);
-    /// - or a predicate naming the last thing the application paints, so
-    ///   that its truth implies the repaint finished.
+    /// 1. **Look at the screen that the wait returned,** not at a new one. In between the
+    ///    program may have gone on.
+    /// 2. **Wait for what is drawn last,** such as the line at the bottom. Then the rest
+    ///    is there too.
+    /// 3. **To compare the whole screen, use [`snapshot_after`](Self::snapshot_after).**
+    ///    It also waits until the picture holds still.
+    ///
+    /// Programs that mark each complete picture can be waited for with
+    /// [`wait_frame`](Self::wait_frame). After a resize, use
+    /// [`resize_and_wait`](Self::resize_and_wait).
+    ///
+    /// On a very large screen the condition is asked less often: see
+    /// [`TerminalBuilder::size`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] when the time is up, and [`Error::Eof`] as soon as the program
+    /// has ended and the condition is still false. Both show the screen.
+    #[doc(alias("expect", "wait_for", "sleep", "eventually", "poll"))]
+    #[track_caller]
+    pub fn wait_until(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<Screen> {
+        placed(
+            self.wait_until_deadline(predicate, self.default_timeout),
+            Location::caller(),
+        )
+    }
+
+    /// Waits for a text, then until the picture has been at rest for 100 ms, and returns
+    /// it. Use it for every snapshot of a whole screen.
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// let screen = t.snapshot_after(|s| s.contains("Ready"))?;
+    /// insta::assert_snapshot!(screen);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Shorter still: [`assert_screen_snapshot!`](crate::assert_screen_snapshot) does
+    /// both.
+    ///
+    /// The 100 ms count from the last change or the last input. So the answer to a key is
+    /// waited for too, if it comes within that time. For a program that is slower than
+    /// that, name what the key changes.
+    ///
+    /// A picture that is at rest may still be unfinished: that is a good sign and no
+    /// proof. [`wait_stable`](Self::wait_stable) says more.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] when the text does not come, or the picture does not come to
+    /// rest. The message says which. [`Error::Eof`] when the program has ended without
+    /// showing the text. The text and the rest have the whole [`timeout`] each.
+    ///
+    /// [`timeout`]: TerminalBuilder::timeout
+    #[doc(alias("screenshot", "settle", "snapshot"))]
+    #[track_caller]
+    pub fn snapshot_after(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<Screen> {
+        placed(
+            self.snapshot_after_deadline(predicate, self.default_timeout),
+            Location::caller(),
+        )
+    }
+
+    /// Waits until the program has ended, and returns how.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// let mut t = termlens::Terminal::builder()
+    ///     .args(["-c", "echo 'no such file'; exit 2"])
+    ///     .spawn("sh")?;
+    /// let status = t.wait_exit()?;
+    /// assert_eq!(status.code(), Some(2));
+    /// assert!(t.screen().contains("no such file")); // its last words are there
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The screen then has all that the program wrote. Only one that ends within its first
+    /// milliseconds can [lose its
+    /// output](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#the-start-and-the-end-of-a-program),
+    /// above all on macOS. If a helper of the program still
+    /// uses the terminal, the wait goes on for half a second, for what the helper
+    /// writes. On Windows it always goes on for a moment, because nothing says there that
+    /// the output has ended.
+    ///
+    /// A second call returns the same status.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] with the screen, if the program is still running when the time
+    /// is up. [`Error::Io`] if the system cannot say how it ended.
+    #[doc(alias("join", "exit status", "quit"))]
+    #[track_caller]
+    pub fn wait_exit(&mut self) -> Result<ExitStatus> {
+        placed(
+            self.wait_exit_deadline(self.default_timeout),
+            Location::caller(),
+        )
+    }
+
+    /// Waits for a complete picture, in programs that say when one is complete.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// # let mut t = termlens::Terminal::builder()
+    /// #     .args(["-c", r"printf '\033[?2026hCounter: 1\033[?2026l'; read line"]).spawn("sh")?;
+    /// let frame = t.wait_frame(|s| s.contains("Counter: 1"))?;
+    /// assert!(frame.contains("Counter: 1"));
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Such a program puts marks around each picture, a *synchronized update* (DEC 2026).
+    /// In crossterm they are `BeginSynchronizedUpdate` and `EndSynchronizedUpdate`. The
+    /// condition is asked only about pictures between such marks, so never about half a
+    /// picture. If a program sends no marks, this wait cannot succeed, and its message
+    /// says so. Use [`wait_until`](Self::wait_until) then.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    ///
+    /// # Which picture you get
+    ///
+    /// Each call looks at the pictures that came after the one you got last, the oldest
+    /// first. So two calls never give the same one, and three steps that were drawn at
+    /// once can be seen one after the other. The last 8 are kept.
+    ///
+    /// That has a consequence after a key. A picture from before the key is offered too,
+    /// if no call has returned it yet. So **name what the key changes**:
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// # let mut t = termlens::Terminal::builder()
+    /// #     .args(["-c", r"printf '\033[?2026hcount 1\033[?2026l'; read k; printf '\033[?2026h count 2\033[?2026l'; read quit"])
+    /// #     .spawn("sh")?;
+    /// t.wait_until(|s| s.contains("count 1"))?;
+    /// t.send(termlens::Key::Enter)?;
+    /// let frame = t.wait_frame(|s| s.contains("count 2"))?; // not just "count"
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A [`resize`](Self::resize) to another size makes all earlier pictures old: only
+    /// one that was begun after it is offered.
+    ///
+    /// Within a call each picture is asked about once. An update in which nothing changed
+    /// counts as a picture too.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] when the time is up. The message says if the program has sent
+    /// no marks at all, or has begun a picture and not finished it. [`Error::Eof`] as
+    /// soon as the program has ended and no picture matches.
+    #[doc(alias("synchronized update", "frame", "2026"))]
+    #[track_caller]
+    pub fn wait_frame(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<Screen> {
+        placed(
+            self.wait_frame_deadline(predicate, self.default_timeout),
+            Location::caller(),
+        )
+    }
+
+    /// Waits until the picture has not changed for a while, and returns it.
+    ///
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// let screen = t.wait_stable(Duration::from_millis(100))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Use it when you don't know a text to wait for. If you know one, use
+    /// [`snapshot_after`](Self::snapshot_after): it does both.
+    ///
+    /// # When the time starts
+    ///
+    /// It counts from the last change or the last input, whichever came later. An input
+    /// is a key, a text, a paste, the mouse, the focus, a signal or a resize. So the
+    /// screen from before a key is not taken for the answer to it, unless the program
+    /// needs longer than `quiet` to answer.
+    ///
+    /// It also waits for a program that has not drawn anything yet, and does not take it
+    /// for one with an empty screen.
+    ///
+    /// # What counts as a change
+    ///
+    /// Another character, another colour, another place of the cursor. Output that leaves
+    /// the picture as it is does not count: a bell, or the same text once more. So a
+    /// program that draws the same picture again and again comes to rest here, and not in
+    /// [`wait_idle`](Self::wait_idle). A spinner does not come to rest, also when it looks
+    /// the same each time the harness looks.
+    ///
+    /// In a synchronized update a terminal goes on showing the picture from before it,
+    /// and so does this wait.
+    ///
+    /// A picture at rest is a good sign that the program has finished, and no proof.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] when the time is up. The message says what was wrong: the
+    /// picture kept changing, the program has drawn nothing yet, or it is in the middle of
+    /// an update.
+    #[doc(alias("sleep", "settle", "still"))]
+    #[track_caller]
+    pub fn wait_stable(&mut self, quiet: Duration) -> Result<Screen> {
+        placed(
+            self.wait_stable_deadline(quiet, self.default_timeout),
+            Location::caller(),
+        )
+    }
+
+    /// Waits until the program has written nothing for a while, and returns the screen.
+    ///
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// let screen = t.wait_idle(Duration::from_millis(100))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`wait_stable`](Self::wait_stable) is the better choice mostly. It looks at the
+    /// picture, while this one looks at the output: a program that writes without changing
+    /// anything never becomes idle. Use this one when that is what you want to test.
+    ///
+    /// The time counts from the last output or the last input, and not before the program
+    /// has drawn something. While a synchronized update or an escape sequence is
+    /// unfinished, the terminal is not idle. So the screen is never half a picture of
+    /// such an update.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] when the time is up, with the reason in the message.
+    #[doc(alias("sleep", "quiet", "silence"))]
+    #[track_caller]
+    pub fn wait_idle(&mut self, quiet: Duration) -> Result<Screen> {
+        placed(
+            self.wait_idle_deadline(quiet, self.default_timeout),
+            Location::caller(),
+        )
+    }
+
+    /// Waits until a row of the screen matches a regular expression, and returns that
+    /// screen.
+    ///
+    /// ```
+    /// # #[cfg(feature = "regex")]
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// # let mut t = termlens::Terminal::builder()
+    /// #     .args(["-c", "echo 'version 1.24.0'; read line"]).spawn("sh")?;
+    /// let version = regex::Regex::new(r"version \d+\.\d+").unwrap();
+    /// let screen = t.wait_until_matches(&version)?;
+    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "regex"))]
+    /// # fn main() {}
+    /// ```
+    ///
+    /// Each row is looked at on its own, as [`Screen::matches`] does. The rules of
+    /// [`wait_until`](Self::wait_until) hold here too.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] and [`Error::Eof`], both with the screen.
+    #[doc(alias("regex", "pattern", "expect"))]
+    #[cfg(feature = "regex")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
+    #[track_caller]
+    pub fn wait_until_matches(&mut self, re: &regex::Regex) -> Result<Screen> {
+        self.wait_until_matches_for(re, self.default_timeout)
+    }
+
+    /// [`wait_until`](Self::wait_until) with a time limit of its own, for the one slow
+    /// moment of a test.
+    ///
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.wait_until_for(|s| s.contains("index built"), Duration::from_secs(60))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// All other waits keep the limit of the [builder](TerminalBuilder::timeout).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`wait_until`](Self::wait_until).
+    #[doc(alias("timeout", "deadline"))]
+    #[track_caller]
+    pub fn wait_until_for(
+        &mut self,
+        predicate: impl FnMut(&Screen) -> bool,
+        timeout: Duration,
+    ) -> Result<Screen> {
+        placed(
+            self.wait_until_deadline(predicate, timeout),
+            Location::caller(),
+        )
+    }
+
+    /// [`snapshot_after`](Self::snapshot_after) with a time limit of its own. The text
+    /// and the rest have the whole limit each.
+    /// [`wait_until_for`](Self::wait_until_for) has [an example](Self::wait_until_for).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`snapshot_after`](Self::snapshot_after).
+    #[track_caller]
+    pub fn snapshot_after_for(
+        &mut self,
+        predicate: impl FnMut(&Screen) -> bool,
+        timeout: Duration,
+    ) -> Result<Screen> {
+        placed(
+            self.snapshot_after_deadline(predicate, timeout),
+            Location::caller(),
+        )
+    }
+
+    /// [`wait_exit`](Self::wait_exit) with a time limit of its own, for a program that
+    /// takes long to shut down. [`wait_until_for`](Self::wait_until_for) has
+    /// [an example](Self::wait_until_for).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`wait_exit`](Self::wait_exit).
+    #[track_caller]
+    pub fn wait_exit_for(&mut self, timeout: Duration) -> Result<ExitStatus> {
+        placed(self.wait_exit_deadline(timeout), Location::caller())
+    }
+
+    /// [`wait_frame`](Self::wait_frame) with a time limit of its own.
+    /// [`wait_until_for`](Self::wait_until_for) has [an example](Self::wait_until_for).
+    ///
+    /// With [`Duration::ZERO`] it looks once at the pictures that are there already.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`wait_frame`](Self::wait_frame).
+    #[track_caller]
+    pub fn wait_frame_for(
+        &mut self,
+        predicate: impl FnMut(&Screen) -> bool,
+        timeout: Duration,
+    ) -> Result<Screen> {
+        placed(
+            self.wait_frame_deadline(predicate, timeout),
+            Location::caller(),
+        )
+    }
+
+    /// [`wait_stable`](Self::wait_stable) with a time limit of its own: first how long the
+    /// picture has to be at rest, then how long to wait for that.
+    /// [`wait_idle_for`](Self::wait_idle_for) has [an example](Self::wait_idle_for) with
+    /// both times.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`wait_stable`](Self::wait_stable).
+    #[track_caller]
+    pub fn wait_stable_for(&mut self, quiet: Duration, timeout: Duration) -> Result<Screen> {
+        placed(
+            self.wait_stable_deadline(quiet, timeout),
+            Location::caller(),
+        )
+    }
+
+    /// [`wait_idle`](Self::wait_idle) with a time limit of its own: first the silence to
+    /// wait for, then how long to wait for it.
+    ///
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// // 100 ms of silence, and up to 30 s until it comes.
+    /// t.wait_idle_for(Duration::from_millis(100), Duration::from_secs(30))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The first must be the smaller one. Otherwise the time is always up first.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`wait_idle`](Self::wait_idle).
+    #[track_caller]
+    pub fn wait_idle_for(&mut self, quiet: Duration, timeout: Duration) -> Result<Screen> {
+        placed(self.wait_idle_deadline(quiet, timeout), Location::caller())
+    }
+
+    /// [`wait_until_matches`](Self::wait_until_matches) with a time limit of its own.
+    /// [`wait_until_for`](Self::wait_until_for) has [an example](Self::wait_until_for).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`wait_until_matches`](Self::wait_until_matches).
+    #[cfg(feature = "regex")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
+    #[track_caller]
+    pub fn wait_until_matches_for(
+        &mut self,
+        re: &regex::Regex,
+        timeout: Duration,
+    ) -> Result<Screen> {
+        // The timeout names the pattern: a closure cannot be described,
+        // but a pattern can, and a CI log of a failed regex wait should
+        // say which one it was (#840).
+        let what = format!("a row matching `{}`", on_one_line(re.as_str()));
+        placed(
+            self.wait_screen_described(|screen| screen.matches(re), timeout, what),
+            Location::caller(),
+        )
+    }
+
+    /// Returns the screen as it is now, without waiting.
+    ///
+    /// ```
+    /// # fn main() -> termlens::Result<()> {
+    /// # #[cfg(unix)] {
+    /// # let mut t = termlens::Terminal::builder()
+    /// #     .args(["-c", "echo done"]).spawn("sh")?;
+    /// t.wait_exit()?;
+    /// assert!(t.screen().contains("done"));
+    /// # }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Good after [`wait_exit`](Self::wait_exit), when nothing can change any more. While
+    /// the program runs, use the screen that a wait returns. This one may show half a
+    /// picture, also of a program that marks its complete ones.
+    #[doc(alias("snapshot", "look", "read", "current"))]
     #[must_use]
     pub fn screen(&self) -> Screen {
         self.shared.lock().snapshot()
     }
+}
 
-    /// Start recording every complete frame from now on, timestamped.
+/// # Send keys and text
+impl Terminal {
+    /// Presses a key, alone or together with Ctrl, Alt or Shift.
     ///
     /// ```no_run
+    /// # use termlens::Key;
     /// # fn main() -> termlens::Result<()> {
     /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// let rec = t.record();                              // every complete frame from here on
-    /// t.send(termlens::Key::Char('j'))?;
-    /// let frame = t.wait_frame(|s| s.contains("Counter: 1"))?;
-    /// let frames = rec.stop()?;                          // oldest first, with timestamps
-    /// assert_eq!(frames.len(), 1, "one keystroke, one repaint");
-    /// frames.write_asciicast("counter.cast")?;           // render with `agg`
+    /// t.send(Key::Down)?;
+    /// t.send(Key::Char('j'))?;
+    /// t.send(Key::Ctrl('c'))?;
+    /// t.send(Key::Left.ctrl())?;
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// Two uses share this: asserting on the *sequence* of repaints an
-    /// animation, a progress bar or a multi-step redraw went through — every
-    /// intermediate frame, not the one a predicate happened to name — and
-    /// recording a session for a bug report or a README, which
-    /// [`Recording::write_asciicast`] turns into a file `asciinema` plays and
-    /// `agg` renders.
+    /// [`Key`](crate::Key) has the list of keys, and the bytes that each one sends. For a whole text
+    /// use [`send_str`](Self::send_str).
     ///
-    /// The recorder receives what the frame ring receives: complete DEC 2026
-    /// synchronized updates, and only those. Bounded by
-    /// [`record_budget`](TerminalBuilder::record_budget) in cells and by
-    /// [`capture_graphics`](TerminalBuilder::capture_graphics) in the image
-    /// data the frames keep, oldest frames dropped and the drop reported. The recorder holds no borrow of the
-    /// terminal; drive the application as usual while it runs, and drop it
-    /// — or [`stop`](Recorder::stop) it — when the recording is over; a
-    /// recorder that goes out of scope stops collecting.
-    ///
-    /// On Windows this needs Microsoft's newer console
-    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
-    /// Windows' own ends an update before it sends what was drawn in it.
-    pub fn record(&mut self) -> Recorder {
-        let mut state = RecordingState::new(self.record_budget, self.capture_graphics);
-        let started = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .ok()
-            .map(|since_epoch| since_epoch.as_secs());
-        let (state, term, size) = self.shared.mutate(|shared| {
-            state.note(shared);
-            let state = Arc::new(Mutex::new(state));
-            // Ones ended since the last read would add up without one.
-            shared.live_recorders();
-            shared.recorders.push(Arc::downgrade(&state));
-            (state, shared.term_name.clone(), shared.size())
-        });
-        Recorder {
-            state,
-            header: CastHeader {
-                title: self.command_desc.clone(),
-                term,
-                size,
-                started,
-            },
-        }
-    }
-
-    /// Per-frame cost for every repaint this terminal has seen, oldest
-    /// first — the wall-clock span between the application's own
-    /// synchronized-update markers, and how much it drew inside them.
-    ///
-    /// This is what lets a suite hold a performance line as well as a
-    /// correctness one. A TUI's most common regression is not wrong output; it
-    /// is a repaint that got slower or larger, and no content predicate can
-    /// see either.
-    ///
-    /// ```no_run
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// t.wait_frame(|s| s.contains("ready"))?;
-    /// let mut spans: Vec<_> = t.frame_timings().iter().map(|f| f.duration()).collect();
-    /// spans.sort_unstable();
-    /// let p99 = spans[spans.len() * 99 / 100];
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// Read [`FrameTiming`] for what the span includes — it is measured
-    /// through a PTY and covers the application's write pacing, so it is a
-    /// trend to watch rather than a render benchmark.
-    ///
-    /// The series is bounded at the last **512** repaints, independently of
-    /// the eight frames [`wait_frame`](Self::wait_frame) retains: a timing is
-    /// three words where a frame is a whole grid, so there is no reason for a
-    /// cost to be forgotten as soon as its content ages out.
-    ///
-    /// On Windows this needs Microsoft's newer console, as
-    /// [`wait_frame`](Self::wait_frame) does.
-    #[must_use]
-    pub fn frame_timings(&self) -> Vec<FrameTiming> {
-        self.shared.lock().timings.iter().copied().collect()
-    }
-
-    /// Send one key press or modifier [`Chord`](crate::Chord). See
-    /// [`Key`](crate::Key) for the encodings.
+    /// A program answers in its own time. So after a key, wait for what it changes.
     ///
     /// # Errors
     ///
-    /// [`Error::Write`] when the bytes cannot be handed to the child — it
-    /// released the terminal, or it stopped reading its input, or reads it
-    /// more slowly than the deadline allows, and the write gave up at the
-    /// terminal's deadline rather than blocking forever; the error says
-    /// which, and for a slow reader how many bytes went (on Windows, where
-    /// ConPTY takes input in whether or not the application reads it, only
-    /// that the input was still going in, and how much went). A
-    /// write still blocked when the child releases the terminal fails then,
-    /// naming the exit, rather than at the deadline. The error embeds the
-    /// screen, so a CI log shows what the application was displaying when
-    /// the keystroke had nowhere to go. A write that gave up is not
-    /// withdrawn: [`Error::Write`] says what happens to its bytes.
+    /// [`Error::Write`] when the program did not take the key: it has ended, or it does
+    /// not read its input. The message says which, and shows the screen. So a key never
+    /// gets lost in silence.
     ///
-    /// This is the same answer on every platform. A raw write to a closed
-    /// terminal fails with `EIO` on macOS and *succeeds* on Linux, where
-    /// the bytes queue up for a reader that no longer exists; termlens
-    /// checks first, so a keystroke is never silently swallowed on one OS
-    /// and reported on another.
-    ///
-    /// [`send_str`](Self::send_str), [`paste`](Self::paste),
-    /// [`click`](Self::click), [`drag`](Self::drag),
-    /// [`scroll`](Self::scroll), [`mouse_move`](Self::mouse_move),
-    /// [`mouse_down`](Self::mouse_down) and [`mouse_up`](Self::mouse_up)
-    /// share this contract.
+    /// All methods that send something share this.
     ///
     /// # Panics
     ///
-    /// Panics for a key with no encoding: `Key::F(n)` outside F1–F12, or
-    /// `Key::Ctrl(c)` for a character with no control code.
+    /// For a key that has no code in a terminal: `Key::F(n)` other than F1 to F12, or
+    /// `Key::Ctrl(c)` with a character that has no control code.
+    #[doc(alias("press", "type", "keypress", "key", "keyboard", "input"))]
     #[track_caller]
     pub fn send(&mut self, key: impl Input + fmt::Debug) -> Result<()> {
         let what = format!("{key:?}");
@@ -4970,103 +5372,61 @@ impl Terminal {
         self.write_input(&bytes, &what)
     }
 
-    /// Wait `delay`, then send one key — so this write and the previous one
-    /// land in **separate reads**.
+    /// Types a text, as if somebody typed it on the keyboard.
     ///
-    /// The remedy for the [`Esc`](crate::Key::Esc) wire ambiguity when the
-    /// `Esc` has no observable effect to wait for. `Esc` followed
-    /// immediately by another key is byte-identical to an `Alt` chord, and
-    /// whether the application sees one chord or two presses depends on
-    /// whether its input loop happens to read both writes together. A
-    /// vim-style TUI where `Esc` leaves insert mode silently and `j` then
-    /// moves down cannot otherwise be driven at all:
-    ///
-    /// ```no_run
-    /// # use std::time::Duration;
+    /// ```
+    /// # use termlens::Key;
     /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// t.send(termlens::Key::Esc)?;
-    /// // Two presses, not Alt+j — the delay is what makes it so.
-    /// t.send_after(Duration::from_millis(20), termlens::Key::Char('j'))?;
+    /// # #[cfg(unix)] {
+    /// # let mut t = termlens::Terminal::builder()
+    /// #     .args(["-c", "read name; echo \"Hello, $name\"; read quit"]).spawn("sh")?;
+    /// t.send_str("Ada")?;
+    /// t.send(Key::Enter)?;
+    /// t.wait_until(|s| s.contains("Hello, Ada"))?;
+    /// # t.send(Key::Enter)?; t.wait_exit()?;
+    /// # }
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// # This is a heuristic, and the delay is deliberately at the call site
-    ///
-    /// It works by making the application's *read* boundary fall between the
-    /// two writes, and nothing here can force that: an application that
-    /// polls slowly, or is descheduled at the wrong moment, can still merge
-    /// them. So the delay is a named argument rather than a hidden constant
-    /// — a test that only passes because of a sleep should say the sleep out
-    /// loud.
-    ///
-    /// For the same reason `send(Key::Esc)` does **not** carry a default
-    /// separation. Most suites send `Esc` where nothing follows it, and a
-    /// hidden sleep would slow every one of them for a hazard they do not
-    /// have — while making the tests that *do* depend on it work for a
-    /// reason invisible at the call site.
-    ///
-    /// `delay` is a plain sleep on the calling thread and is **not** bounded
-    /// by the terminal's deadline: it is time you asked to spend, not a wait
-    /// for something to happen.
+    /// It does not press Enter at the end. A `\n` in the text is sent as it is, which is
+    /// not what the Enter key sends. So send [`Key::Enter`](crate::Key::Enter) for a new line, or use
+    /// [`paste`](Self::paste) for a text with several.
     ///
     /// # Errors
     ///
-    /// Same contract as [`send`](Self::send), evaluated after the delay.
-    ///
-    /// # Panics
-    ///
-    /// As [`send`](Self::send) does, after the delay.
-    #[track_caller]
-    pub fn send_after(&mut self, delay: Duration, key: impl Input + fmt::Debug) -> Result<()> {
-        thread::sleep(delay);
-        self.send(key)
-    }
-
-    /// Send a string literally as UTF-8 bytes, with no key mapping or appended
-    /// newline. Any `\n` already in `s` is sent as LF (`0x0A`), unlike
-    /// [`crate::Key::Enter`], which sends the CR (`\r`) a terminal produces for Enter.
-    /// Use [`paste`](Self::paste) when you want terminal-style line-break
-    /// handling.
-    ///
-    /// # Errors
-    ///
-    /// Same contract as [`send`](Self::send).
+    /// Those of [`send`](Self::send).
+    #[doc(alias("type", "write", "text", "input", "enter text"))]
     #[track_caller]
     pub fn send_str(&mut self, s: &str) -> Result<()> {
         self.ensure_deliverable("literal text")?;
         self.write_input(s.as_bytes(), "literal text")
     }
 
-    /// Paste text, the way a terminal pastes.
+    /// Pastes a text, as a terminal does it with Ctrl+Shift+V.
     ///
-    /// When the application has enabled bracketed paste (mode 2004 —
-    /// crossterm's `EnableBracketedPaste`), the text arrives wrapped in
-    /// `ESC[200~ … ESC[201~` and the application sees **one paste
-    /// event**, not a burst of key presses. When it hasn't, the bytes
-    /// arrive unwrapped — exactly like a real terminal.
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.paste("first line\nsecond line")?;
+    /// t.wait_until(|s| s.contains("second line"))?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
-    /// Two transformations make the paste behave like a real one, both
-    /// applied to the text itself:
+    /// If the program has asked for *bracketed paste*, it gets the text as one piece. In
+    /// crossterm that is `EnableBracketedPaste` and `Event::Paste`. If not, it gets one
+    /// key after the other, as on a real terminal.
     ///
-    /// - **Line breaks become `\r`**, the byte the Enter key produces.
-    ///   Applications in raw mode (which clears `ICRNL`) never see `\n`
-    ///   from a terminal, so a pasted `"a\nb"` would otherwise be a line
-    ///   break the application does not recognize.
-    /// - **Paste markers inside the text are removed** while bracketed
-    ///   paste is active, repeatedly until none remain. Otherwise an
-    ///   embedded `ESC[201~` would end the paste early and the remainder
-    ///   would arrive as ordinary key presses — the classic paste
-    ///   injection, and a silent way for a test to exercise something
-    ///   other than what it wrote.
-    ///
-    /// To send bytes with no transformation at all, use
-    /// [`send_str`](Self::send_str) and write the brackets yourself.
+    /// Two things are changed on the way, as real terminals do. A line break becomes a `\r`, as
+    /// the Enter key sends it. And marks for the end of a paste inside the text are taken
+    /// out, so that a text cannot break out of its own paste. To send bytes as they are,
+    /// use [`send_str`](Self::send_str).
     ///
     /// # Errors
     ///
-    /// Same contract as [`send`](Self::send).
+    /// Those of [`send`](Self::send).
+    #[doc(alias("bracketed paste", "clipboard", "insert"))]
     #[track_caller]
     pub fn paste(&mut self, text: &str) -> Result<()> {
         self.ensure_deliverable("a paste")?;
@@ -5083,26 +5443,46 @@ impl Terminal {
         }
     }
 
-    /// Tell the application the window **gained** focus (`ESC [ I`).
+    /// Waits a moment, then presses a key. Mostly for a key after Esc.
     ///
-    /// Mode-aware in the way every other input is: sent only when the
-    /// application enabled focus reporting (`CSI ?1004 h`), and a typed
-    /// error when it did not. That is the same contract
-    /// [`click`](Self::click) uses for mouse tracking, and the same
-    /// reasoning — a real terminal does not send an application events it
-    /// never asked for, and bytes it did not ask for would be misparsed as
-    /// keys.
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # use termlens::Key;
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.send(Key::Esc)?;
+    /// t.send_after(Duration::from_millis(20), Key::Char('j'))?; // two keys, not Alt+j
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
-    /// Real TUIs use focus to pause animations, dim their chrome or drop a
-    /// cursor block, and without a way to deliver the event the unfocused
-    /// branch of that code is unreachable rather than merely unasserted.
-    /// [`Screen::focus_events`](crate::Screen::focus_events) reads the mode
-    /// back, so a test can assert the application asked in the first place.
+    /// On the wire, Esc followed at once by `j` is the same as Alt+j. A program tells them
+    /// apart by the time between them. So leave some, if there is nothing on the screen
+    /// that you could wait for after the Esc.
+    ///
+    /// It is a real pause, which the time limit does not cover. And it is a guess: a
+    /// program that is slow to read may still see both keys together.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`send`](Self::send).
+    ///
+    /// # Panics
+    ///
+    /// Those of [`send`](Self::send).
+    #[doc(alias("delay", "escape"))]
+    #[track_caller]
+    pub fn send_after(&mut self, delay: Duration, key: impl Input + fmt::Debug) -> Result<()> {
+        thread::sleep(delay);
+        self.send(key)
+    }
+
+    /// Tells the program that its window is no longer the active one.
     ///
     /// ```no_run
     /// # fn main() -> termlens::Result<()> {
     /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// t.wait_until(|s| s.focus_events())?;   // it asked
+    /// t.wait_until(|s| s.focus_events())?; // the program has asked for it
     /// t.focus_out()?;
     /// t.wait_until(|s| s.contains("paused"))?;
     /// t.focus_in()?;
@@ -5110,101 +5490,89 @@ impl Terminal {
     /// # }
     /// ```
     ///
-    /// # Errors
+    /// Some programs then stop an animation or draw in grey.
     ///
-    /// [`Error::Write`] when the child is gone, then [`Error::Input`] when
-    /// the application has not enabled focus reporting.
-    #[track_caller]
-    pub fn focus_in(&mut self) -> Result<()> {
-        self.focus(true)
-    }
-
-    /// Tell the application the window **lost** focus (`ESC [ O`).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
     ///
     /// # Errors
     ///
-    /// Same conditions as [`focus_in`](Self::focus_in).
+    /// [`Error::Input`] if the program has not asked for these reports
+    /// (`CSI ? 1004 h`). A real terminal sends none then. [`Error::Write`] as for
+    /// [`send`](Self::send).
+    #[doc(alias("blur", "unfocus"))]
     #[track_caller]
     pub fn focus_out(&mut self) -> Result<()> {
         self.focus(false)
     }
 
+    /// Tells the program that its window is active again. [`focus_out`](Self::focus_out)
+    /// has [an example](Self::focus_out) with both.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`focus_out`](Self::focus_out).
+    #[doc(alias = "focus")]
     #[track_caller]
-    fn focus(&mut self, gained: bool) -> Result<()> {
-        let what = if gained { "focus-in" } else { "focus-out" };
-        self.ensure_deliverable(what)?;
-        if !self.input_modes().focus_events {
-            return Err(refused(
-                "the application has not enabled focus reporting \
-                 (no CSI ?1004 h was seen)",
-            ));
-        }
-        let bytes: &[u8] = if gained { b"\x1b[I" } else { b"\x1b[O" };
-        self.write_input(bytes, what)
+    pub fn focus_in(&mut self) -> Result<()> {
+        self.focus(true)
     }
+}
 
-    /// Click the primary button at `(col, row)` — **column first**, 0-based:
-    /// the geometry order of [`TerminalBuilder::size`] and [`Screen::size`],
-    /// and the reverse of the `(row, col)` that [`Screen::find`] and
-    /// [`Screen::cell`] use for cell addresses. The hand-off from a search
-    /// to a click is where the two orders meet, so write the swap out:
+/// # Use the mouse
+///
+/// Positions are the column first, then the row, both from 0. [`Screen::find`] says the
+/// row first. The program must have asked for the mouse; otherwise a click is an error,
+/// because a real terminal would send nothing.
+impl Terminal {
+    /// Clicks with the left button.
     ///
     /// ```no_run
     /// # fn main() -> termlens::Result<()> {
     /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// let s = t.screen();
-    /// let (row, col) = s.find("MENU").expect("the menu is on screen");
-    /// t.click(col, row)?; // find gives (row, col); click takes (col, row)
+    /// let s = t.wait_until(|s| s.contains("Save"))?;
+    /// let (row, col) = s.find("Save").expect("the button is there");
+    /// t.click(col, row)?; // `find` says the row first, `click` the column
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// Sends a press — and, when the application's
-    /// tracking mode reports them, a release — encoded exactly as the
-    /// tracking mode and encoding **the application enabled** (SGR 1006,
-    /// urxvt 1015, UTF-8 1005, or the legacy byte form when none is).
+    /// The program gets a press and a release, in the code that it has asked for.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
-    /// [`Error::Write`] when the child is gone, checked *first* so a
-    /// reaped child is named as such instead of being reported as a
-    /// missing tracking mode. Then [`Error::Input`] when the application
-    /// has not enabled mouse tracking (feeding it mouse bytes anyway would
-    /// be misparsed as garbage keys), when `(col, row)` is outside the
-    /// current grid, or when the position is unrepresentable in the legacy
-    /// encoding (columns/rows beyond 222).
-    ///
-    /// Under X10 tracking (`CSI ? 9 h`) the report carries the button
-    /// alone, as xterm's does: modifiers given to
-    /// [`click_with`](Self::click_with) are not sent.
+    /// [`Error::Input`] if the program has not asked for the mouse, or if the position is
+    /// outside the screen. In the oldest code there is also no way to say a position
+    /// beyond column or row 222. [`Error::Write`] as for [`send`](Self::send).
+    #[doc(alias("mouse", "tap", "button"))]
     #[track_caller]
     pub fn click(&mut self, col: u16, row: u16) -> Result<()> {
         self.click_with(MouseButton::Left, col, row)
     }
 
-    /// Click a specific button, optionally with modifiers, at
-    /// `(col, row)`.
-    ///
-    /// Takes a [`MouseButton`] or a [`MouseChord`], the same way
-    /// [`send`](Self::send) takes a [`Key`](crate::Key) or a
-    /// [`Chord`](crate::Chord):
+    /// Clicks with another button, or together with Ctrl, Alt or Shift.
     ///
     /// ```no_run
     /// # use termlens::MouseButton;
     /// # fn main() -> termlens::Result<()> {
     /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// t.click_with(MouseButton::Right, 10, 4)?;          // context menu
-    /// t.click_with(MouseButton::Left.ctrl(), 10, 4)?;    // multi-select
+    /// t.click_with(MouseButton::Right, 10, 4)?;       // the context menu
+    /// t.click_with(MouseButton::Left.ctrl(), 10, 4)?; // one more in the selection
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// The modifiers are reported on the release as well as on the press,
-    /// in every encoding, as xterm reports them.
+    /// In the old X10 mode (`CSI ? 9 h`) the keys are left out, as in xterm.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
-    /// Same conditions as [`click`](Self::click).
+    /// Those of [`click`](Self::click).
+    #[doc(alias("right click", "middle click", "context menu"))]
     #[track_caller]
     pub fn click_with(&mut self, button: impl Into<MouseChord>, col: u16, row: u16) -> Result<()> {
         self.ensure_deliverable("a mouse click")?;
@@ -5232,52 +5600,103 @@ impl Terminal {
         self.write_input(&bytes, "a mouse click")
     }
 
-    /// Drag from `(from_col, from_row)` to `(to_col, to_row)`: press, a
-    /// motion report **per cell crossed**, release. A drag whose ends are
-    /// the same cell crosses none, so it is a press and a release, as a
-    /// terminal reports a click.
+    /// Turns the wheel by one step, at a position.
     ///
-    /// Coordinates are columns first, matching [`click`](Self::click) and
-    /// the other mouse methods. [`Screen::find`](crate::Screen::find) returns
-    /// `(row, col)` instead, so destructure its result before passing it here.
+    /// ```no_run
+    /// # use termlens::Scroll;
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.scroll(10, 4, Scroll::Down)?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
-    /// The path is a straight line, interpolated on both axes for a diagonal
-    /// drag. A real pointer's exact path is not reproducible and does not
-    /// need to be; what matters is that every intervening cell is reported,
-    /// because an application may act on the path and not just its ends — a
-    /// drawing surface painting each crossed cell, a selection highlighting
-    /// incrementally, a drag that has to cross a pane edge to register.
-    ///
-    /// The motion reports name this button, or a lower-numbered one that
-    /// [`mouse_down`](Self::mouse_down) holds meanwhile, as those of
-    /// [`mouse_move`](Self::mouse_move) do.
-    ///
-    /// What actually reaches the application depends on what it asked
-    /// for, as always. Under button-event or any-event tracking
-    /// (`?1002`/`?1003`) the motion reports are included; under plain
-    /// `?1000` the application asked not to hear about motion, so it
-    /// receives the press and release alone — the endpoints, which is
-    /// what selection handling usually needs. Under X10 (`?9`) there is
-    /// no release at all, so a drag cannot be expressed and this is a
-    /// typed error rather than a misleading half-gesture.
-    ///
-    /// On Windows the console puts moves together that the application has
-    /// not read yet, so one with crossterm can hear the press, the last cell
-    /// and the release alone. If the cells on the way matter, use
-    /// [`mouse_down`](Self::mouse_down), [`mouse_move`](Self::mouse_move) and
-    /// [`mouse_up`](Self::mouse_up), and wait for the effect of each move.
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
-    /// [`Error::Write`] when the child is gone (checked first, as on
-    /// [`click`](Self::click)), then [`Error::Input`] when no mouse
-    /// tracking is enabled, when the tracking mode is X10, when either
-    /// endpoint is outside the current grid, or when a position is
-    /// unrepresentable in the encoding the application selected.
+    /// Those of [`click`](Self::click). Also [`Error::Input`] in the old X10 mode
+    /// (`CSI ? 9 h`), which has no wheel.
+    #[doc(alias("wheel", "mouse wheel"))]
+    #[track_caller]
+    pub fn scroll(&mut self, col: u16, row: u16, direction: Scroll) -> Result<()> {
+        self.scroll_with(direction, col, row)
+    }
+
+    /// Turns the wheel together with Ctrl, Alt or Shift. Here the direction comes first.
     ///
-    /// Only the endpoints are checked against the grid. The interpolated
-    /// path stays between them on both axes, so an interior step cannot
-    /// leave the grid unless an endpoint already has.
+    /// ```no_run
+    /// # use termlens::Scroll;
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.scroll_with(Scroll::Up.ctrl(), 10, 4)?;    // often: larger
+    /// t.scroll_with(Scroll::Down.shift(), 10, 4)?; // often: to the right
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`scroll`](Self::scroll).
+    #[doc(alias("zoom", "horizontal scroll"))]
+    #[track_caller]
+    pub fn scroll_with(
+        &mut self,
+        direction: impl Into<ScrollChord>,
+        col: u16,
+        row: u16,
+    ) -> Result<()> {
+        self.ensure_deliverable("a mouse scroll")?;
+        let chord = direction.into();
+        let modes = self.input_modes();
+        match modes.mouse {
+            MouseMode::None => return Err(no_mouse_tracking()),
+            // xterm reports buttons 1 to 3 alone in X10 mode, so a wheel
+            // notch never reaches an application that asked for it (#642).
+            MouseMode::Press => {
+                return Err(refused(
+                    "the application enabled X10 mouse tracking (CSI ?9 h), which \
+                     reports button presses only — a terminal sends no wheel \
+                     events in that mode",
+                ))
+            }
+            MouseMode::PressRelease | MouseMode::ButtonMotion | MouseMode::AnyMotion => {}
+        }
+        let (cols, rows) = self.shared.lock().size();
+        check_mouse_in_grid(col, row, cols, rows)?;
+        // Wheel events are presses only; there is no release.
+        let bytes = self.mouse_report(&modes, chord.code(), col, row, true)?;
+        self.write_input(&bytes, "a mouse scroll")
+    }
+
+    /// Presses a button, moves to another position, and lets go.
+    ///
+    /// ```no_run
+    /// # use termlens::MouseButton;
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.drag(MouseButton::Left, 2, 5, 20, 5)?; // from column 2 to column 20, in row 5
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The program hears of each cell on the way, in a straight line, if it has asked for
+    /// moves (`?1002` or `?1003`). With `?1000` it hears of the press and the release only.
+    /// On Windows, a program made with crossterm may hear only of the press, the last cell
+    /// and the release.
+    ///
+    /// To look at the screen in the middle of it, use [`mouse_down`](Self::mouse_down),
+    /// [`mouse_move`](Self::mouse_move) and [`mouse_up`](Self::mouse_up).
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`click`](Self::click), for both ends. Also [`Error::Input`] in the old
+    /// X10 mode (`CSI ? 9 h`), which has no release.
+    #[doc(alias("select", "drag and drop"))]
     #[track_caller]
     pub fn drag(
         &mut self,
@@ -5334,41 +5753,29 @@ impl Terminal {
         self.write_input(&bytes, "a mouse drag")
     }
 
-    /// Move the pointer to `(col, row)` — columns first, like
-    /// [`click`](Self::click) — with no button held: a hover. Or, with a
-    /// button [`mouse_down`](Self::mouse_down) pressed and not yet released,
-    /// one step of a drag driven by hand.
+    /// Moves the pointer to a position, without a button or with the one that is held.
     ///
     /// ```no_run
     /// # fn main() -> termlens::Result<()> {
     /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// t.mouse_move(10, 4)?;                          // hover over a button
-    /// t.wait_until(|s| s.contains("Save (ctrl+s)"))?; // its tooltip
+    /// t.mouse_move(10, 4)?;
+    /// t.wait_until(|s| s.contains("Save (Ctrl+S)"))?; // the help text of the button
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// The report is the motion a terminal sends: the button code of the
-    /// press still held, with the modifiers it went down with, or `3`, no
-    /// button, plus 32, as xterm writes it. With several held, the button is
-    /// the lowest-numbered of them, left before middle before right, which
-    /// is the one xterm reports (`FirstBitN` over the buttons it holds, in
-    /// its `button.c`): the encodings cannot name two. With no button that
-    /// is SGR `CSI < 35 ; col ; row M`, which crossterm reads as `Moved`;
-    /// with the left button held, `CSI < 32 ; … M`, `Drag(Left)`. It is
-    /// encoded as `click` encodes, in the encoding the application enabled.
+    /// With a button held by [`mouse_down`](Self::mouse_down) it is a step of a drag. With
+    /// several held, the program hears of the left one before the middle one before the
+    /// right one, as in xterm.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
-    /// [`Error::Write`] when the child is gone, checked first as on `click`.
-    /// Then [`Error::Input`] when the application's tracking mode does not
-    /// report this motion, as a terminal would not: a move with no button
-    /// held needs any-event tracking (`CSI ? 1003 h`), and one with a button
-    /// held that or button-event tracking (`?1002`); press-and-release
-    /// tracking (`?1000`) and X10 (`?9`) report no motion at all. Then, as
-    /// on `click`, when no tracking is enabled, when `(col, row)` is outside
-    /// the current grid, or when the position is unrepresentable in the
-    /// legacy encoding (columns/rows beyond 222).
+    /// [`Error::Input`] if the program has not asked for this move. Without a button it
+    /// needs the mode `?1003`, with one `?1002` or `?1003`. Otherwise those of
+    /// [`click`](Self::click).
+    #[doc(alias("hover", "pointer", "tooltip"))]
     #[track_caller]
     pub fn mouse_move(&mut self, col: u16, row: u16) -> Result<()> {
         self.ensure_deliverable("a mouse move")?;
@@ -5416,39 +5823,28 @@ impl Terminal {
         self.write_input(&bytes, "a mouse move")
     }
 
-    /// Press `button` at `(col, row)` and hold it: the first half of
-    /// [`click_with`](Self::click_with), for a gesture a test drives step
-    /// by step — press, [`mouse_move`](Self::mouse_move), look at the
-    /// screen mid-drag, [`mouse_up`](Self::mouse_up):
+    /// Presses a button and holds it, for a drag that you lead step by step.
     ///
     /// ```no_run
     /// # use termlens::MouseButton;
     /// # fn main() -> termlens::Result<()> {
     /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// t.mouse_down(MouseButton::Left, 2, 5)?;          // grab the splitter
-    /// t.mouse_move(20, 5)?;                            // Drag(Left)
-    /// t.wait_until(|s| s.contains("width: 20"))?;      // mid-gesture
+    /// t.mouse_down(MouseButton::Left, 2, 5)?;
+    /// t.mouse_move(20, 5)?;
+    /// t.wait_until(|s| s.contains("width: 20"))?; // in the middle of it
     /// t.mouse_up(MouseButton::Left, 20, 5)?;
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// The press is encoded as `click_with` encodes its press, and under
-    /// X10 (`CSI ? 9 h`) it carries the button alone, as xterm's does. The
-    /// button counts as held, with these modifiers, until `mouse_up`
-    /// releases it: a motion in between reports it, or, with buttons held
-    /// together, the lowest-numbered of them (see
-    /// [`mouse_move`](Self::mouse_move)). Under `?1002` or
-    /// `?1003`, a press, a move to each cell on the way and a release of
-    /// the same chord send exactly what [`drag`](Self::drag) sends. A
-    /// button pressed again while held is pressed again, as written, and
-    /// is held from then on with the new modifiers.
+    /// For a drag without a look in between, [`drag`](Self::drag) is shorter.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
-    /// Same conditions as [`click`](Self::click). A press whose write gave
-    /// up is held all the same: [`Error::Write`] says its bytes stay queued
-    /// for the application.
+    /// Those of [`click`](Self::click).
+    #[doc(alias("press", "hold"))]
     #[track_caller]
     pub fn mouse_down(&mut self, button: impl Into<MouseChord>, col: u16, row: u16) -> Result<()> {
         self.ensure_deliverable("a mouse press")?;
@@ -5470,24 +5866,18 @@ impl Terminal {
         self.write_input(&bytes, "a mouse press")
     }
 
-    /// Release `button` at `(col, row)`: the second half of
-    /// [`click_with`](Self::click_with), ending a gesture
-    /// [`mouse_down`](Self::mouse_down) began, wherever the pointer has
-    /// moved since. See `mouse_down` for an example.
+    /// Lets go of a button. [`mouse_down`](Self::mouse_down) has
+    /// [an example](Self::mouse_down).
     ///
-    /// The release is encoded as `click_with` encodes its release: SGR
-    /// repeats the button code with a final `m`, and the other encodings
-    /// send button `3` plus the modifier bits, which is why the button
-    /// released is not on the wire there. The modifiers are the ones given
-    /// here. A button that is not held is released all the same, as
-    /// written; a motion after the release reports the press still held, if
-    /// any.
+    /// Say the same Ctrl, Alt or Shift as for the press, if they are still held.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
-    /// Same conditions as [`click`](Self::click), and [`Error::Input`] under
-    /// X10 tracking (`CSI ? 9 h`), in which a terminal reports no release.
-    /// The button is then still held.
+    /// Those of [`click`](Self::click). Also [`Error::Input`] in the old X10 mode
+    /// (`CSI ? 9 h`), which has no release.
+    #[doc(alias = "release")]
     #[track_caller]
     pub fn mouse_up(&mut self, button: impl Into<MouseChord>, col: u16, row: u16) -> Result<()> {
         self.ensure_deliverable("a mouse release")?;
@@ -5509,76 +5899,331 @@ impl Terminal {
         self.mouse_held.retain(|held| held.button != chord.button);
         self.write_input(&bytes, "a mouse release")
     }
+}
 
-    /// Scroll the wheel one notch at `(col, row)` (0-based).
+/// # Resize, stop, end
+impl Terminal {
+    /// Gives the window another size, and waits until the program has drawn for it.
     ///
-    /// The unmodified case of [`scroll_with`](Self::scroll_with), exactly as
-    /// [`click`](Self::click) is of [`click_with`](Self::click_with).
-    ///
-    /// # Errors
-    ///
-    /// Same conditions as [`scroll_with`](Self::scroll_with).
-    #[track_caller]
-    pub fn scroll(&mut self, col: u16, row: u16, direction: Scroll) -> Result<()> {
-        self.scroll_with(direction, col, row)
-    }
-
-    /// Scroll the wheel one notch at `(col, row)`, optionally with
-    /// modifiers.
-    ///
-    /// Takes a [`Scroll`] or a [`ScrollChord`], the same way
-    /// [`click_with`](Self::click_with) takes a [`MouseButton`] or a
-    /// [`MouseChord`] — and in the same argument order, gesture first:
-    ///
-    /// ```no_run
-    /// # use termlens::Scroll;
+    /// ```
     /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// t.scroll_with(Scroll::Up.ctrl(), 10, 4)?;      // zoom in
-    /// t.scroll_with(Scroll::Down.shift(), 10, 4)?;   // horizontal scroll
+    /// # #[cfg(unix)] {
+    /// # let mut t = termlens::Terminal::builder()
+    /// #     .timeout(std::time::Duration::from_secs(10))
+    /// #     .args(["-c", r#"show() { printf '\r\033[Ksize %s' "$(stty size)"; }
+    /// #                     trap show WINCH; show; while :; do sleep 0.05; done"#])
+    /// #     .spawn("sh")?;
+    /// t.wait_until(|s| s.contains("size 24 80"))?;
+    /// let s = t.resize_and_wait(100, 30, |s| s.contains("30 100"))?;
+    /// assert_eq!(s.size(), (100, 30));
+    /// # }
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// `Ctrl`-wheel is zoom and `Shift`-wheel is horizontal scrolling in a
-    /// large share of terminal applications, and before this neither could
-    /// be sent at all — so the binding most likely to be wired to the wrong
-    /// handler was the one with no coverage. On the wire the modifiers ride
-    /// on the wheel's button code exactly as they do on a click: `+4`
-    /// shift, `+8` alt, `+16` ctrl.
+    /// The condition is not asked about the old picture, which is still there when the
+    /// window already has its new size. It is asked as soon as the program has drawn
+    /// something after the resize. The screen returned is the first on which the condition
+    /// is true, and the rest may still be on its way. So:
+    ///
+    /// | You want | Write |
+    /// |---|---|
+    /// | a snapshot of the new layout | `t.resize(60, 14)?;`, then `assert_screen_snapshot!(t, after = \|s\| s.contains("60x14"));` |
+    /// | one fact about the new layout | `t.resize_and_wait(60, 14, \|s\| s.contains("60x14") && s.contains("q quits"))?;` with the text that is drawn last |
+    ///
+    /// **Before the first resize, show that the program is listening**: press a key and wait
+    /// for its effect. [`resize`](Self::resize) says why.
+    ///
+    /// **Name what only the new layout has,** if the program also draws by itself, such as a
+    /// clock. It may draw the old layout once more before it hears of the new size. On
+    /// Windows always do so, unless the tests have
+    /// [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows). The one that Windows has draws the old text
+    /// again after a resize, all by itself.
+    ///
+    /// To the size that the window already has, nothing is sent, and the condition is asked
+    /// about the screen as it is.
     ///
     /// # Errors
     ///
-    /// Same conditions as [`click`](Self::click), and [`Error::Input`] under
-    /// X10 tracking (`CSI ? 9 h`), in which a terminal reports no wheel.
+    /// Those of [`resize`](Self::resize). [`Error::Timeout`] when the time is up; the
+    /// message says if the program has drawn nothing at all. [`Error::Eof`] if it has
+    /// ended.
+    #[doc(alias("window size", "responsive", "SIGWINCH"))]
     #[track_caller]
-    pub fn scroll_with(
+    pub fn resize_and_wait(
         &mut self,
-        direction: impl Into<ScrollChord>,
-        col: u16,
-        row: u16,
-    ) -> Result<()> {
-        self.ensure_deliverable("a mouse scroll")?;
-        let chord = direction.into();
-        let modes = self.input_modes();
-        match modes.mouse {
-            MouseMode::None => return Err(no_mouse_tracking()),
-            // xterm reports buttons 1 to 3 alone in X10 mode, so a wheel
-            // notch never reaches an application that asked for it (#642).
-            MouseMode::Press => {
-                return Err(refused(
-                    "the application enabled X10 mouse tracking (CSI ?9 h), which \
-                     reports button presses only — a terminal sends no wheel \
-                     events in that mode",
-                ))
-            }
-            MouseMode::PressRelease | MouseMode::ButtonMotion | MouseMode::AnyMotion => {}
+        cols: u16,
+        rows: u16,
+        predicate: impl FnMut(&Screen) -> bool,
+    ) -> Result<Screen> {
+        self.resize_and_wait_for(cols, rows, predicate, self.default_timeout)
+    }
+
+    /// Gives the window another size: columns first, then rows.
+    ///
+    /// ```no_run
+    /// # use termlens::Key;
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.send(Key::Char('j'))?;
+    /// t.wait_until(|s| s.contains("> Second"))?; // it reads its input now
+    /// t.resize(60, 14)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// To look at the new layout afterwards, [`resize_and_wait`](Self::resize_and_wait) is
+    /// the method to use. It does not fall into the trap below.
+    ///
+    /// # Before the first resize
+    ///
+    /// Show that the program is listening: press a key and wait for its effect. A program
+    /// that uses crossterm hears of a new size only once it has begun to read events, a
+    /// moment after its first picture. A resize before that is lost.
+    ///
+    /// The program itself can close this gap, also for its users, with one
+    /// `event::poll(Duration::ZERO)?` before it draws for the first time.
+    ///
+    /// # The trap after a resize
+    ///
+    /// The window has its new size at once. The text in it is still the old one, cut off,
+    /// until the program has drawn again. So this wait ends too early:
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.resize(50, 20)?;
+    /// t.wait_until(|s| s.cols() == 50 && s.contains("tasks (10)"))?; // true before it has drawn
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Before the next key
+    ///
+    /// Wait until the program has drawn for the new size. A key that comes together with the
+    /// news of a resize can be lost in crossterm 0.29, until another key comes. On a real
+    /// terminal that can happen too, but people are slower than a test.
+    ///
+    /// # What happens to the text
+    ///
+    /// - **Its width:** nothing is wrapped anew. The rows of the window are cut off or filled up.
+    ///   Those of the history stay as they are, until they come back into the window.
+    /// - **A lower window:** rows below the cursor go first, then rows at the top go into the
+    ///   history. **A higher window:** the newest rows of the history come back.
+    /// - **The alternate screen,** which full-screen programs use, has no history. Rows that
+    ///   it loses at the top are gone.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Size`] if a side is not between 2 and 1000. [`Error::Write`] if the program
+    /// has ended: nobody could draw for the new size. [`Error::Pty`] if the system refuses.
+    #[doc(alias("window size", "SIGWINCH", "TIOCSWINSZ"))]
+    #[track_caller]
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        self.resize_counted(cols, rows, false, self.default_timeout)
+            .map(drop)
+    }
+
+    /// [`resize_and_wait`](Self::resize_and_wait) with a time limit of its own.
+    /// [`wait_until_for`](Self::wait_until_for) has [an example](Self::wait_until_for) for
+    /// such a limit.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`resize_and_wait`](Self::resize_and_wait).
+    #[track_caller]
+    pub fn resize_and_wait_for(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        predicate: impl FnMut(&Screen) -> bool,
+        timeout: Duration,
+    ) -> Result<Screen> {
+        let resized = self.resize_counted(cols, rows, true, timeout)?;
+        placed(
+            self.wait_screen_deadline(predicate, timeout, resized, "resize_and_wait"),
+            Location::caller(),
+        )
+    }
+
+    /// Sends the program a signal. Use it to test that it shuts down properly. Unix only.
+    ///
+    /// ```
+    /// # use termlens::Signal;
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder()
+    /// #     .timeout(std::time::Duration::from_secs(10))
+    /// #     .args(["-c", "trap 'echo saved; exit 0' TERM; echo up; while :; do sleep 0.05; done"])
+    /// #     .spawn("sh")?;
+    /// t.wait_until(|s| s.contains("up"))?;
+    /// t.signal(Signal::Term)?;
+    /// t.wait_until(|s| s.contains("saved"))?;
+    /// assert!(t.wait_exit()?.success());
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Ctrl+C on the keyboard is a key, not a signal: `t.send(Key::Ctrl('c'))`. What the
+    /// program makes of it is its own affair.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Input`] if the program has ended already. Otherwise a test of a clean
+    /// shutdown could pass for a program that has quit by itself. [`Error::Io`] if the
+    /// system refuses, as it does for a program of another user, such as one that `sudo`
+    /// started.
+    #[doc(alias("kill", "SIGTERM", "SIGINT", "terminate", "interrupt", "stop"))]
+    #[cfg(unix)]
+    #[track_caller]
+    pub fn signal(&mut self, signal: Signal) -> Result<()> {
+        // Looked at, and not reaped: its status is `wait_exit`'s to report,
+        // and its zombie holds its group's id for `Drop`.
+        let fate = self.fate_by(Instant::now());
+        let why = match fate {
+            Fate::Running => None,
+            Fate::Ended(_) => Some(""),
+            Fate::Lost => Some(", so its pid may be another process's now"),
+        };
+        if let Some(why) = why {
+            return Err(refused(format!(
+                "cannot deliver {signal:?} to `{}`: {fate}{why}",
+                self.command_desc
+            )));
         }
-        let (cols, rows) = self.shared.lock().size();
-        check_mouse_in_grid(col, row, cols, rows)?;
-        // Wheel events are presses only; there is no release.
-        let bytes = self.mouse_report(&modes, chord.code(), col, row, true)?;
-        self.write_input(&bytes, "a mouse scroll")
+        let Some(pid) = self.pid() else {
+            return Err(refused(format!(
+                "cannot deliver {signal:?} to `{}`: the platform reports no pid",
+                self.command_desc
+            )));
+        };
+        let pid = libc::pid_t::try_from(pid)
+            .map_err(|_| Error::input(format!("pid {pid} exceeds the platform's pid range")))?;
+        // Our own un-reaped child, guarded above.
+        send_signal(pid, signal.raw()).map_err(|error| {
+            Error::Io(io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot deliver {signal:?} to `{}`: {error}",
+                    self.command_desc
+                ),
+            ))
+        })?;
+        self.last_input = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Returns the number of the process, to look at it with other tools.
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let t = termlens::Terminal::builder().spawn("true")?;
+    /// if let Some(pid) = t.pid() {
+    ///     println!("look at it with: lsof -p {pid}");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Don't use it to send a signal: after the program has ended, the number may belong to
+    /// another one. [`signal`](Self::signal) takes care of that.
+    #[doc(alias = "process id")]
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+}
+
+/// # Record
+impl Terminal {
+    /// Records every complete picture from now on, with its time.
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// let recorder = t.record();
+    /// t.send(termlens::Key::Char('j'))?;
+    /// t.wait_frame(|s| s.contains("Counter: 1"))?;
+    /// let frames = recorder.stop()?; // the oldest first
+    /// assert_eq!(frames.len(), 1, "one key, one picture");
+    /// frames.write_asciicast("counter.cast")?; // play it with asciinema, draw it with agg
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Use it to look at each step of an animation, or to have a recording for a README or a
+    /// bug report.
+    ///
+    /// Only programs that mark their complete pictures can be recorded, as for
+    /// [`wait_frame`](Self::wait_frame). Two limits say how much is kept,
+    /// [`record_budget`](TerminalBuilder::record_budget) and, for pictures inside the
+    /// terminal, [`capture_graphics`](TerminalBuilder::capture_graphics).
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    #[doc(alias("recording", "asciinema", "asciicast", "video", "gif"))]
+    pub fn record(&mut self) -> Recorder {
+        let mut state = RecordingState::new(self.record_budget, self.capture_graphics);
+        let started = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .map(|since_epoch| since_epoch.as_secs());
+        let (state, term, size) = self.shared.mutate(|shared| {
+            state.note(shared);
+            let state = Arc::new(Mutex::new(state));
+            // Ones ended since the last read would add up without one.
+            shared.live_recorders();
+            shared.recorders.push(Arc::downgrade(&state));
+            (state, shared.term_name.clone(), shared.size())
+        });
+        Recorder {
+            state,
+            header: CastHeader {
+                title: self.command_desc.clone(),
+                term,
+                size,
+                started,
+            },
+        }
+    }
+
+    /// Says how long the program took for each complete picture, and how much it drew.
+    ///
+    /// ```no_run
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// t.wait_frame(|s| s.contains("ready"))?;
+    /// let slowest = t.frame_timings().iter().map(|f| f.duration()).max();
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// So a test can notice when drawing becomes slower, or when much more is drawn than
+    /// before, while the screen stays the same.
+    ///
+    /// Only programs that mark their complete pictures have such times, as for
+    /// [`wait_frame`](Self::wait_frame). The last 512 are kept. [`FrameTiming`] says what
+    /// the time includes: it is good for a trend and not for an exact measurement.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    #[doc(alias("performance", "fps", "frame time", "speed"))]
+    #[must_use]
+    pub fn frame_timings(&self) -> Vec<FrameTiming> {
+        self.shared.lock().timings.iter().copied().collect()
+    }
+}
+
+impl Terminal {
+    #[track_caller]
+    fn focus(&mut self, gained: bool) -> Result<()> {
+        let what = if gained { "focus-in" } else { "focus-out" };
+        self.ensure_deliverable(what)?;
+        if !self.input_modes().focus_events {
+            return Err(refused(
+                "the application has not enabled focus reporting \
+                 (no CSI ?1004 h was seen)",
+            ));
+        }
+        let bytes: &[u8] = if gained { b"\x1b[I" } else { b"\x1b[O" };
+        self.write_input(bytes, what)
     }
 
     fn input_modes(&self) -> InputModes {
@@ -5813,8 +6458,7 @@ impl Terminal {
     /// then blocks anyway, and only Linux answers ([`PtyInput::room`]). So
     /// the write happens on the writer thread and this one waits for an
     /// acknowledgement with a deadline: the test gets a screen-carrying
-    /// failure naming the real cause instead of the six-hour CI job
-    /// `docs/DESIGN.md` §2 exists to prevent.
+    /// failure naming the real cause instead of a CI job that hangs for hours.
     fn write_within_deadline(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         let written = Arc::new(AtomicUsize::new(0));
@@ -5935,99 +6579,6 @@ impl Terminal {
             )),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err("the terminal is closed".to_owned()),
         }
-    }
-
-    /// Block until `predicate` holds on the screen, and return that screen.
-    ///
-    /// The predicate is re-evaluated whenever new output arrives. Fails with
-    /// [`Error::Timeout`] at the deadline (builder `timeout`), or
-    /// [`Error::Eof`] as soon as the PTY closes with the predicate still
-    /// false — both embed the screen for debugging.
-    ///
-    /// On a grid large enough that one evaluation costs 5 ms or more (the
-    /// table under [`TerminalBuilder::size`]), the next is put off until as
-    /// long again has passed, and then looks at the screen as it is by then,
-    /// whether or not more output arrives: evaluating after every read held
-    /// the lock the reader needs for every read, and a 1000x1000 paint took
-    /// longer to wait through than the default timeout (#854).
-    ///
-    /// # Race-free waiting
-    ///
-    /// The guarantee is precise: every byte up to and including the ones
-    /// that made the predicate true has been processed — and nothing more,
-    /// except on such a large grid, where an evaluation put off also sees
-    /// what was read while it waited.
-    /// No byte marks where a repaint ends, so a predicate can fire on a
-    /// half-painted screen, including half a row. Three rules (with the
-    /// field stories behind them: `docs/DESIGN.md` §2):
-    ///
-    /// 1. **Assert on the screen that the wait returned.** A
-    ///    [`Screen`] is one consistent instant; `wait_until(a)` followed by
-    ///    `assert!(screen().b)` is a race between two instants. What the
-    ///    program may paint a moment after `a` belongs into the predicate.
-    /// 2. **Wait on the last thing your app paints** (the rightmost text
-    ///    of the bottom row, the cursor's resting position) before
-    ///    snapshotting a whole screen — not on a line drawn midway.
-    /// 3. **Let the screen come to rest before you compare all of it**: a
-    ///    snapshot asserts on cells no predicate named, so take it with
-    ///    [`snapshot_after`](Self::snapshot_after) or
-    ///    `assert_screen_snapshot!`, which wait for the predicate, then for
-    ///    100 ms without a change, and use that screen. This is also what
-    ///    keeps such a snapshot from being torn: a predicate here can become
-    ///    true *inside* a repaint, and [`screen`](Self::screen) taken at that
-    ///    moment is half-painted — including for an application that brackets
-    ///    every repaint correctly. `snapshot_after` judges the picture a
-    ///    terminal shows, which inside an open update is the one from before
-    ///    it. It is all three rules as one call.
-    ///
-    /// An application that emits DEC 2026 synchronized updates needs no
-    /// settling: [`wait_frame`](Self::wait_frame) sees only complete frames
-    /// and hands back the one it matched. The predicate still has to say
-    /// what you mean, since one that is also true of an earlier frame
-    /// returns that frame (`docs/DESIGN.md` §2, the note on `wait_frame`
-    /// under the rules).
-    /// After a [`resize`](Self::resize), also see the stale-frame trap
-    /// documented there.
-    ///
-    /// ```no_run
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// let s = t.wait_until(|s| s.contains("Status: main"))?;
-    /// assert!(!s.contains("Loading"));
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Timeout`] / [`Error::Eof`], each carrying the screen.
-    /// [`Error::Emulator`] if the emulation itself failed, in which case the
-    /// grid stopped advancing and no predicate over it means anything.
-    #[track_caller]
-    pub fn wait_until(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<Screen> {
-        placed(
-            self.wait_until_deadline(predicate, self.default_timeout),
-            Location::caller(),
-        )
-    }
-
-    /// [`wait_until`](Self::wait_until) with a per-call timeout — for the
-    /// one known-slow moment (a first compile, a large fixture load) that
-    /// shouldn't force every other wait in the suite to the slow value.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Timeout`] / [`Error::Eof`], each carrying the screen.
-    #[track_caller]
-    pub fn wait_until_for(
-        &mut self,
-        predicate: impl FnMut(&Screen) -> bool,
-        timeout: Duration,
-    ) -> Result<Screen> {
-        placed(
-            self.wait_until_deadline(predicate, timeout),
-            Location::caller(),
-        )
     }
 
     fn wait_until_deadline(
@@ -6195,166 +6746,6 @@ impl Terminal {
                 .recorded())
             }
         }
-    }
-
-    /// Block until a **complete frame** satisfies `predicate`.
-    ///
-    /// For applications that bracket repaints in DEC 2026 synchronized
-    /// updates (`BeginSynchronizedUpdate` / `EndSynchronizedUpdate` in
-    /// crossterm), the predicate is evaluated only on screens exactly as
-    /// they stood when an update ended — never on a torn, half-painted
-    /// frame. This removes the torn-frame half of the discipline
-    /// [`wait_until`](Self::wait_until) demands (waiting on the last-painted
-    /// region), but not rule 1: keep everything you assert about one instant
-    /// in a single predicate, or on the screen this returns (see
-    /// `docs/DESIGN.md` §2).
-    ///
-    /// Returns the frame that matched. Assert on *that* `Screen` rather
-    /// than calling [`screen`](Self::screen) afterwards: the live grid can
-    /// already have moved on to a newer state, and the returned frame is
-    /// the instant the predicate actually saw.
-    ///
-    /// # Each call observes a frame no earlier call did
-    ///
-    /// The terminal retains the last **8** completed frames, and each call
-    /// scans — oldest first — only those *newer than the frame it last
-    /// returned to you*. Two properties follow, and they are the ones that
-    /// make this method worth using:
-    ///
-    /// - **A burst is observable step by step.** Several frames can
-    ///   complete inside a single read; a progress counter ticking `1`,
-    ///   `2`, `3` in one write is seen by three successive calls, in the
-    ///   order the application drew them. Asking for `1` after `3` fails,
-    ///   because `1` is behind the cursor — the sequence is enforced, not
-    ///   merely available.
-    /// - **A frame cannot satisfy two waits.** N successive calls observe
-    ///   N distinct frames, so `wait_frame(x)` twice does not pass twice
-    ///   on one repaint.
-    ///
-    /// A frame completed before the call but never yet returned *is* still
-    /// matched, deliberately: a fast application cannot slip a frame past
-    /// you between your last wait and this one. What is gone is the old
-    /// behaviour where any of the last 8 frames matched forever — so
-    /// `send(key)` followed by `wait_frame(|s| s.contains(OLD_STATE))` now
-    /// times out instead of passing on the superseded frame.
-    ///
-    /// A [`resize`](Self::resize) that changes a dimension also advances the
-    /// cursor: a frame drawn at the old size is not the repaint that answers
-    /// the new one, and neither is the frame of an update open when the
-    /// resize landed, begun at the old size and ended after it (#836). A resize to the size the grid already has is a true
-    /// no-op — no `SIGWINCH`, no repaint — so it leaves the cursor where it
-    /// was, and the frame the application last drew is still offered.
-    ///
-    /// A frame is one *completed* synchronized update: an
-    /// `EndSynchronizedUpdate` that closes a Begin this terminal actually
-    /// saw. An unmatched End publishes nothing — the `?2026l` inside the
-    /// mode-reset string applications emit defensively at startup and on
-    /// crash is not a repaint, and treating it as one would both invent a
-    /// frame and hide the "never emitted a synchronized update" diagnosis
-    /// below. A Begin/End pair that changed no cell *does* publish: the
-    /// count is of repaints, not of changes.
-    ///
-    /// One honest limit follows from the retention bound: a burst longer
-    /// than 8 frames drops its oldest, so frames beyond that are gone
-    /// before any predicate can see them.
-    ///
-    /// # What the predicate is asked
-    ///
-    /// Within one call the predicate is asked **once about each frame**, in
-    /// the order they were drawn, whether the frames arrive in one read or
-    /// in several. It should therefore depend on the frame alone: a
-    /// predicate that counts its questions counts frames. The next call asks
-    /// again, and is offered the frames this one refused, as long as no call
-    /// has returned a frame past them.
-    ///
-    /// The deadline is looked at between looks at the frames, not between
-    /// the questions of one look, and a look asks about every frame there is
-    /// that was not asked about yet. So the predicate can be asked about up
-    /// to 8 frames after the deadline has passed, and a slow one makes the
-    /// call overrun it by that many answers: it should be quick.
-    /// [`wait_frame_for`](Self::wait_frame_for) with [`Duration::ZERO`] is
-    /// one look, and finds a match in any of the frames that are there,
-    /// the newest included.
-    ///
-    /// ```
-    /// # fn main() -> termlens::Result<()> {
-    /// # #[cfg(unix)] {
-    /// let mut t = termlens::Terminal::builder()
-    ///     .timeout(std::time::Duration::from_secs(10))
-    ///     .args(["-c", r"printf '\033[?2026hFrame ready\033[?2026l'; read quit"])
-    ///     .spawn("sh")?;
-    /// let frame = t.wait_frame(|screen| screen.contains("Frame ready"))?;
-    /// assert!(frame.contains("Frame ready"));
-    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
-    /// # }
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// A complete frame is not necessarily the frame that answers your
-    /// input. The cursor sits at the last frame *returned*, so after
-    /// `send(key)` a predicate that is also true of the pre-key screen gets
-    /// the pre-key frame, if that one was never returned — the note on
-    /// `wait_frame` under the three rules of `docs/DESIGN.md` §2. Name what
-    /// the key changes:
-    ///
-    /// ```
-    /// # fn main() -> termlens::Result<()> {
-    /// # #[cfg(unix)] {
-    /// let mut t = termlens::Terminal::builder()
-    ///     .timeout(std::time::Duration::from_secs(10))
-    ///     .args(["-c", r"printf '\033[?2026hcount 1\033[?2026l'; read k; printf '\033[?2026h count 2\033[?2026l'; read quit"])
-    ///     .spawn("sh")?;
-    /// t.wait_until(|s| s.contains("count 1"))?;
-    /// t.send(termlens::Key::Enter)?;                         // the app will paint "count 2"
-    /// let frame = t.wait_frame(|s| s.contains("count"))?;     // true of the pre-key frame too…
-    /// assert!(!frame.contains("count 2"));                    // …and that is the one you get
-    /// let frame = t.wait_frame(|s| s.contains("count 2"))?;   // what the key changed
-    /// assert!(frame.contains("count 2"));
-    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?;
-    /// # }
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// On Windows this needs Microsoft's newer console
-    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
-    /// Windows' own ends an update before it sends what was drawn in it.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Timeout`] at the deadline — with a pointed message when the
-    /// application never emitted a single synchronized update, since
-    /// `wait_frame` can then never succeed; use `wait_until` for such apps.
-    /// An application that began an update and has not ended it, stalled on
-    /// a read or on a query's reply, is named as that instead, as
-    /// [`wait_idle`](Self::wait_idle) names it.
-    /// [`Error::Eof`] as soon as the PTY closes with no matching frame.
-    #[track_caller]
-    pub fn wait_frame(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<Screen> {
-        placed(
-            self.wait_frame_deadline(predicate, self.default_timeout),
-            Location::caller(),
-        )
-    }
-
-    /// [`wait_frame`](Self::wait_frame) with a per-call timeout, for the
-    /// one known-slow repaint that shouldn't drag every other wait in the
-    /// suite up to its deadline.
-    ///
-    /// # Errors
-    ///
-    /// Same as [`wait_frame`](Self::wait_frame).
-    #[track_caller]
-    pub fn wait_frame_for(
-        &mut self,
-        predicate: impl FnMut(&Screen) -> bool,
-        timeout: Duration,
-    ) -> Result<Screen> {
-        placed(
-            self.wait_frame_deadline(predicate, timeout),
-            Location::caller(),
-        )
     }
 
     /// The error of a wait for `what` that stopped before its deadline. Made
@@ -6568,7 +6959,7 @@ impl Terminal {
                         "a complete frame — but the application never emitted a \
                          DEC 2026 synchronized update. wait_frame needs repaints \
                          bracketed in BeginSynchronizedUpdate/EndSynchronizedUpdate; \
-                         for other apps use wait_until (docs/DESIGN.md §2){note}"
+                         for any other program use wait_until{note}"
                     )
                 } else if cursor == 0 {
                     format!(
@@ -6603,86 +6994,6 @@ impl Terminal {
                 .recorded())
             }
         }
-    }
-
-    /// Block until the terminal has been quiet — no bytes for `quiet`, the
-    /// stream not ending mid-escape-sequence, and **no synchronized update
-    /// left open** — and return the screen as it then is. EOF counts as idle
-    /// (nothing more can arrive).
-    ///
-    /// That last condition is a guarantee, not an implementation detail: an
-    /// application that has begun a DEC 2026 repaint and not finished it is
-    /// mid-update in exactly the sense a half-received escape sequence is,
-    /// so it is not idle. This is what makes the "settle before
-    /// whole-screen snapshots" rule work: the screen that `wait_idle`
-    /// returns cannot be a torn frame. An
-    /// application that opens an update and never closes it therefore times
-    /// out here, and the error says so. So does one whose output goes silent
-    /// inside an escape sequence or a UTF-8 character it never finishes,
-    /// and the error names that too, with the sequence's first bytes.
-    ///
-    /// # What the quiet time counts from
-    ///
-    /// The last output or the last input, whichever came later. An input is
-    /// a key, a text, a paste, the mouse, the focus, a signal or a resize, so
-    /// the screen from before a key is not taken for the answer to it. Quiet
-    /// from before the call counts: on a terminal left alone for longer than
-    /// `quiet`, the wait returns at once.
-    ///
-    /// And it does not begin before the program has drawn something that can
-    /// be seen: a character, a colour, an image, or the cursor moved from the
-    /// top left. Blanks, a clear and a hidden cursor are nothing.
-    /// So a program that is slow to start is waited for, and not taken for
-    /// one with a blank screen. One that has ended without drawing is not
-    /// waited for.
-    ///
-    /// # A heuristic
-    ///
-    /// "No output for N ms" is evidence, not proof, that the application
-    /// finished rendering. One that needs longer than `quiet` to answer a
-    /// key still gives the screen from before it. Prefer
-    /// [`wait_until`](Self::wait_until) on visible content where possible,
-    /// or [`wait_frame`](Self::wait_frame) where the application emits
-    /// DEC 2026 synchronized updates. `docs/DESIGN.md` §2 discusses the
-    /// trade-off.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Timeout`] when the overall deadline (builder `timeout`)
-    /// expires first — e.g. when `quiet` exceeds the timeout, the child
-    /// keeps chattering, or it has drawn nothing since it was started, which
-    /// the message says.
-    #[track_caller]
-    pub fn wait_idle(&mut self, quiet: Duration) -> Result<Screen> {
-        placed(
-            self.wait_idle_deadline(quiet, self.default_timeout),
-            Location::caller(),
-        )
-    }
-
-    /// [`wait_idle`](Self::wait_idle) with a per-call timeout.
-    ///
-    /// Both arguments are durations and the order matters: `quiet` is the
-    /// silence being waited *for*, `timeout` is how long to wait for it.
-    /// `quiet` must be the smaller of the two, or the wait can only ever
-    /// time out.
-    ///
-    /// ```no_run
-    /// # use std::time::Duration;
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// // 100ms of silence, waited for up to 30s.
-    /// t.wait_idle_for(Duration::from_millis(100), Duration::from_secs(30))?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Same as [`wait_idle`](Self::wait_idle), against `timeout`.
-    #[track_caller]
-    pub fn wait_idle_for(&mut self, quiet: Duration, timeout: Duration) -> Result<Screen> {
-        placed(self.wait_idle_deadline(quiet, timeout), Location::caller())
     }
 
     fn wait_idle_deadline(&mut self, quiet: Duration, timeout: Duration) -> Result<Screen> {
@@ -6778,81 +7089,6 @@ impl Terminal {
     /// across two PTY reads on a loaded machine still reads as one.
     const SETTLE: Duration = Duration::from_millis(100);
 
-    /// Wait for `predicate`, then for the picture to hold still, and return
-    /// that screen — the three rules for race-free waits as one call.
-    ///
-    /// [`wait_until`](Self::wait_until) guarantees only that the bytes
-    /// which made the predicate true have been processed, and nothing
-    /// marks where a repaint ends, so a whole-screen snapshot taken right
-    /// after it can be torn: half a row painted, the rest still crossing
-    /// the PTY (`docs/DESIGN.md` §2). This waits for the predicate, then
-    /// for the grid to stay unchanged for 100ms
-    /// ([`wait_stable`](Self::wait_stable) with a fixed window), and hands
-    /// back the screen that held still:
-    ///
-    /// ```no_run
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// let screen = t.snapshot_after(|s| s.contains("Ready"))?;
-    /// insta::assert_snapshot!(screen);
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// Assert on the returned `Screen` rather than on a later
-    /// [`screen`](Self::screen): the live grid may already have moved on,
-    /// and the returned one is the instant that was seen to hold still.
-    /// The 100ms count from the last change or the last input, whichever
-    /// came later, and not before the program has drawn something
-    /// ([`wait_stable`](Self::wait_stable) says more). So with a predicate
-    /// that the screen from before a key satisfies too, the answer to the
-    /// key is still waited for, if it comes within that time.
-    ///
-    /// The settle is a heuristic — stillness is evidence a render
-    /// finished, not proof — so an application that emits DEC 2026
-    /// synchronized updates should prefer [`wait_frame`](Self::wait_frame),
-    /// whose frames are complete by construction; and an application that
-    /// keeps painting *different* content times out here saying so, even
-    /// when its pictures come round again between two snapshots
-    /// ([`wait_stable`](Self::wait_stable) says what is still not seen).
-    ///
-    /// Both halves run under the deadline (builder `timeout`), each on its
-    /// own, so a predicate that takes most of it does not starve the
-    /// settle.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Timeout`] / [`Error::Eof`] from the predicate wait, each
-    /// carrying the screen. [`Error::Timeout`] from the settle when the
-    /// picture keeps changing, or the application is inside an unfinished
-    /// synchronized update — the message says which. [`Error::Emulator`]
-    /// if the emulation itself failed.
-    #[track_caller]
-    pub fn snapshot_after(&mut self, predicate: impl FnMut(&Screen) -> bool) -> Result<Screen> {
-        placed(
-            self.snapshot_after_deadline(predicate, self.default_timeout),
-            Location::caller(),
-        )
-    }
-
-    /// [`snapshot_after`](Self::snapshot_after) with a per-call deadline,
-    /// applied to each half.
-    ///
-    /// # Errors
-    ///
-    /// Same as [`snapshot_after`](Self::snapshot_after), against `timeout`.
-    #[track_caller]
-    pub fn snapshot_after_for(
-        &mut self,
-        predicate: impl FnMut(&Screen) -> bool,
-        timeout: Duration,
-    ) -> Result<Screen> {
-        placed(
-            self.snapshot_after_deadline(predicate, timeout),
-            Location::caller(),
-        )
-    }
-
     fn snapshot_after_deadline(
         &mut self,
         predicate: impl FnMut(&Screen) -> bool,
@@ -6860,111 +7096,6 @@ impl Terminal {
     ) -> Result<Screen> {
         self.wait_screen_deadline(predicate, timeout, None, "snapshot_after")?;
         self.wait_stable_deadline(Self::SETTLE, timeout)
-    }
-
-    /// Block until the picture on display has held still — no cell, cursor
-    /// or size change for `quiet` — with the stream not ending
-    /// mid-escape-sequence, and return the screen that held still. EOF
-    /// counts as still (nothing more can arrive).
-    ///
-    /// While a DEC 2026 synchronized update is open a terminal goes on
-    /// showing the screen from before it, so that is the picture this
-    /// judges then, and returns (#918): an application that repaints without
-    /// a pause is inside one at almost any moment. It has to be seen to go
-    /// on ending them, though: the wait is over inside one only if another
-    /// has ended after the picture had held still for `quiet`. An update
-    /// begun before that and **never ended** is waited for until the
-    /// deadline.
-    ///
-    /// The difference from [`wait_idle`](Self::wait_idle) is what resets
-    /// the clock: bytes there, *changes* here. An application that rings
-    /// the bell, rewrites a cell with the glyph already in it, or answers
-    /// a query produces output that changes nothing, and `wait_idle` never
-    /// sees silence through it; this does not care, because the grid is
-    /// what a snapshot asserts on. The screen returned is the newest
-    /// observation of that picture, so its counters ([`Screen::bells`],
-    /// [`Screen::repaints`]) are current.
-    ///
-    /// # What the quiet time counts from
-    ///
-    /// The last change or the last input, whichever came later. An input is
-    /// a key, a text, a paste, the mouse, the focus, a signal or a resize, so
-    /// the screen from before a key is not taken for the answer to it. Quiet
-    /// from before the call counts: on a screen that has held still for
-    /// longer than `quiet`, the wait returns at once.
-    ///
-    /// And it does not begin before the program has drawn something that can
-    /// be seen: a character, a colour, an image, or the cursor moved from the
-    /// top left. Blanks, a clear and a hidden cursor are nothing.
-    /// So a program that is slow to start is waited for, and not taken for
-    /// one with a blank screen. One that has ended without drawing is not
-    /// waited for.
-    ///
-    /// # A heuristic
-    ///
-    /// The same honest caveat as `wait_idle`: a picture that stopped
-    /// changing is evidence the application finished rendering, not proof.
-    /// One that needs longer than `quiet` to answer a key still gives the
-    /// screen from before it.
-    /// Prefer [`wait_until`](Self::wait_until) on visible content where
-    /// possible, [`wait_frame`](Self::wait_frame) where the application
-    /// emits DEC 2026 synchronized updates, and
-    /// [`snapshot_after`](Self::snapshot_after) for the common case of a
-    /// predicate followed by a whole-screen snapshot.
-    ///
-    /// A snapshot holds the lock the reader needs for every read, so output
-    /// can wait unread while one is taken: the bytes the reader holds when
-    /// the picture is found still are waited for, and the picture counts as
-    /// still only if they leave it as it was (#893). On a grid
-    /// large enough that one snapshot costs 5 ms or more (the table under
-    /// [`TerminalBuilder::size`]), the next is put off until as long again
-    /// has passed, as [`wait_until`](Self::wait_until) puts off its
-    /// evaluations, so a paint of the whole grid can be waited through
-    /// (#854).
-    ///
-    /// Between two snapshots the reader watches the picture too, comparing
-    /// what is on display with what the last snapshot showed whenever more
-    /// output comes. Another picture is a change if the application left it
-    /// there, pausing for 2 ms, or for 25 with Windows' own console, or for a
-    /// reply, even when the next snapshot finds the first again: two pictures
-    /// in turn, or a spinner whose cycle has come round, are not still
-    /// (#899). Another in the middle of its output may be the first part of a
-    /// repaint of the same one, so an unchanging screen repainted on a timer
-    /// settles however many reads a repaint takes, once pauses with the
-    /// picture there make up seven tenths of the time (#909). What is still
-    /// not seen, such as a change made and undone within one read, is in
-    /// `docs/LIMITATIONS.md`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Timeout`] when the deadline (builder `timeout`) expires
-    /// first — the picture kept changing, `quiet` exceeds the timeout, or,
-    /// as the message then says, the program has drawn nothing since it was
-    /// started, or the application is inside an unfinished synchronized
-    /// update, escape sequence or UTF-8 character.
-    /// [`Error::Emulator`] if the emulation failed.
-    #[track_caller]
-    pub fn wait_stable(&mut self, quiet: Duration) -> Result<Screen> {
-        placed(
-            self.wait_stable_deadline(quiet, self.default_timeout),
-            Location::caller(),
-        )
-    }
-
-    /// [`wait_stable`](Self::wait_stable) with a per-call timeout. As with
-    /// [`wait_idle_for`](Self::wait_idle_for), `quiet` is the stillness
-    /// waited *for* and `timeout` how long to wait for it, so `quiet` must
-    /// be the smaller of the two.
-    ///
-    /// # Errors
-    ///
-    /// Same as [`wait_stable`](Self::wait_stable), against `timeout`.
-    #[track_caller]
-    pub fn wait_stable_for(&mut self, quiet: Duration, timeout: Duration) -> Result<Screen> {
-        placed(
-            self.wait_stable_deadline(quiet, timeout),
-            Location::caller(),
-        )
     }
 
     /// How long before its deadline, at least, a stillness wait takes its
@@ -7217,85 +7348,6 @@ impl Terminal {
         }
     }
 
-    /// The child's OS process id, when the platform reports one.
-    ///
-    /// Useful for out-of-band inspection (`/proc`, `ps`, `lsof`). The pid
-    /// belongs to the child until it has been reaped
-    /// ([`wait_exit`](Self::wait_exit) or `Drop`) — after that the OS may
-    /// reuse it, so don't deliver signals to a stored pid yourself;
-    /// `Terminal::signal` has that guard built in.
-    #[must_use]
-    pub fn pid(&self) -> Option<u32> {
-        self.child.process_id()
-    }
-
-    /// Deliver `signal` to the child process (`kill(2)`) — the tool for
-    /// graceful-shutdown paths: send `SIGTERM`, then assert the app saves
-    /// its state and exits cleanly. Unix only.
-    ///
-    /// ```
-    /// # use termlens::Signal;
-    /// # fn main() -> termlens::Result<()> {
-    /// let mut t = termlens::Terminal::builder()
-    ///     .timeout(std::time::Duration::from_secs(10))
-    ///     .args(["-c", "trap 'echo bye; exit 0' TERM; echo up; while :; do sleep 0.05; done"])
-    ///     .spawn("sh")?;
-    /// t.wait_until(|s| s.contains("up"))?;
-    /// t.signal(Signal::Term)?;
-    /// t.wait_until(|s| s.contains("bye"))?;
-    /// assert!(t.wait_exit()?.success());
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Input`] when the child has already exited, or reports no
-    /// pid; [`Error::Io`] when `kill(2)` itself fails, as it does for a
-    /// program of another user, such as one that `sudo` started. A signal
-    /// does nothing to a child that has exited, and reported as delivered
-    /// it let a test of a clean shutdown pass for a program that had quit
-    /// by itself before (#925). Once the child is reaped, its pid may be
-    /// another process's too.
-    #[cfg(unix)]
-    #[track_caller]
-    pub fn signal(&mut self, signal: Signal) -> Result<()> {
-        // Looked at, and not reaped: its status is `wait_exit`'s to report,
-        // and its zombie holds its group's id for `Drop`.
-        let fate = self.fate_by(Instant::now());
-        let why = match fate {
-            Fate::Running => None,
-            Fate::Ended(_) => Some(""),
-            Fate::Lost => Some(", so its pid may be another process's now"),
-        };
-        if let Some(why) = why {
-            return Err(refused(format!(
-                "cannot deliver {signal:?} to `{}`: {fate}{why}",
-                self.command_desc
-            )));
-        }
-        let Some(pid) = self.pid() else {
-            return Err(refused(format!(
-                "cannot deliver {signal:?} to `{}`: the platform reports no pid",
-                self.command_desc
-            )));
-        };
-        let pid = libc::pid_t::try_from(pid)
-            .map_err(|_| Error::input(format!("pid {pid} exceeds the platform's pid range")))?;
-        // Our own un-reaped child, guarded above.
-        send_signal(pid, signal.raw()).map_err(|error| {
-            Error::Io(io::Error::new(
-                error.kind(),
-                format!(
-                    "cannot deliver {signal:?} to `{}`: {error}",
-                    self.command_desc
-                ),
-            ))
-        })?;
-        self.last_input = Some(Instant::now());
-        Ok(())
-    }
-
     /// Whether the program has ended, whoever else has its terminal open. It
     /// is not reaped here: its status is [`wait_exit`](Self::wait_exit)'s to
     /// report.
@@ -7318,55 +7370,6 @@ impl Terminal {
     fn quiet_since(&self, last_output: Instant) -> Instant {
         self.last_input
             .map_or(last_output, |input| input.max(last_output))
-    }
-
-    /// Block until the child exits, then return its status. Idempotent:
-    /// after the first success the cached status is returned.
-    ///
-    /// On Linux with glibc 2.34 or newer it notices the exit at once.
-    /// Elsewhere it asks for it again and again, at most 20 ms apart.
-    ///
-    /// It returns once the screen shows all that the child wrote. The end of
-    /// the output says so, right after the exit where nothing else has the
-    /// terminal open. A descendant that keeps it open holds that back: then
-    /// the wait goes on for 500 ms, for what the descendant still writes, and
-    /// after that only while output written before is on its way to the
-    /// screen. On a large grid in a debug build that can take seconds (the
-    /// table under [`TerminalBuilder::size`]).
-    ///
-    /// A child that has exited is `Ok` even if the deadline passes in the
-    /// meantime, with the screen as far as it has come, and the next call goes
-    /// on waiting for the rest.
-    ///
-    /// On Windows nothing says when the output has ended. With the console
-    /// that ships with Windows the wait takes the 500 ms, and longer only
-    /// while more output is there each time some is read. With Microsoft's
-    /// newer console it takes about 100 ms: all that the child wrote has been
-    /// passed on before it can exit. What a descendant writes later than that
-    /// is not waited for.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Timeout`] (with screen) if the child is still running at the
-    /// deadline; [`Error::Io`] if the OS wait itself fails.
-    #[track_caller]
-    pub fn wait_exit(&mut self) -> Result<ExitStatus> {
-        placed(
-            self.wait_exit_deadline(self.default_timeout),
-            Location::caller(),
-        )
-    }
-
-    /// [`wait_exit`](Self::wait_exit) with a per-call timeout — for the
-    /// application whose shutdown is slower than everything else the
-    /// suite waits on.
-    ///
-    /// # Errors
-    ///
-    /// Same as [`wait_exit`](Self::wait_exit), against `timeout`.
-    #[track_caller]
-    pub fn wait_exit_for(&mut self, timeout: Duration) -> Result<ExitStatus> {
-        placed(self.wait_exit_deadline(timeout), Location::caller())
     }
 
     fn wait_exit_deadline(&mut self, timeout: Duration) -> Result<ExitStatus> {
@@ -7449,160 +7452,6 @@ impl Terminal {
         if self.drained && EXIT_CLOSES_THE_TERMINAL {
             self.shared.mutate(|state| state.eof = true);
         }
-    }
-
-    /// Resize the PTY (TIOCSWINSZ — the kernel delivers SIGWINCH to the
-    /// child) and the emulated grid, atomically from the observer's side.
-    ///
-    /// # Before the first resize
-    ///
-    /// Show that the program is listening: press a key and wait for its
-    /// effect. With crossterm, a program hears of a new size only once it has
-    /// begun to look for events, a moment after its first screen. A resize
-    /// before that is lost, and the program does not draw at the new size
-    /// until something else makes it draw (#1014).
-    ///
-    /// ```no_run
-    /// # use termlens::Key;
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// t.send(Key::Char('j'))?;
-    /// t.wait_until(|s| s.contains("> Second"))?; // it reads events now
-    /// t.resize(60, 14)?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// The program itself can close this gap, for its users too, by one
-    /// `event::poll(Duration::ZERO)?` before it draws for the first time.
-    ///
-    /// # The stale-frame trap
-    ///
-    /// The grid resizes immediately — `s.cols()` reports the new width on
-    /// the very next snapshot — but its **content** is still the old
-    /// frame, clipped to the new geometry, until the child handles
-    /// SIGWINCH and repaints. This wait can therefore resolve on entirely
-    /// stale content:
-    ///
-    /// ```no_run
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
-    /// t.resize(50, 20)?;
-    /// t.wait_until(|s| s.cols() == 50 && s.contains("tasks (10)"))?; // ← both true BEFORE the repaint
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// Wait for something only the post-SIGWINCH frame can show — content
-    /// that needs the new width, a complete status bar on the new bottom
-    /// row — or use [`wait_frame`](Self::wait_frame) where the app emits
-    /// synchronized updates, which is safe here when the size actually
-    /// changes: the frame cursor advances, so only a frame begun and
-    /// completed *after* it can satisfy the wait — an update open when the
-    /// resize lands was begun at the old size, and its frame is not offered
-    /// however late it ends (#836). An application that repaints for the
-    /// new size inside the update it had already begun therefore needs one
-    /// more frame: its repaint cannot be told from one drawn at the old
-    /// size. For any application,
-    /// [`resize_and_wait`](Self::resize_and_wait) resizes and asks its
-    /// predicate only once the application has drawn something after the
-    /// resize. A resize to the size the grid
-    /// already has is a no-op — `TIOCSWINSZ` raises no `SIGWINCH` for an
-    /// unchanged size, so there is no repaint and the cursor stays put —
-    /// and the frame the application last drew is the current truth.
-    /// `docs/DESIGN.md` §2 shows the trap in full.
-    ///
-    /// # What the application had written before
-    ///
-    /// It is put on the grid first, so that a picture finished before the
-    /// resize does not count as drawn after it, for
-    /// [`wait_frame`](Self::wait_frame) and for
-    /// [`resize_and_wait`](Self::resize_and_wait). Mostly all of it is there
-    /// already, and this takes no time. A picture of the old layout can still
-    /// come after the resize from two kinds of application:
-    ///
-    /// - one that draws on its own, such as an animation or a clock, and draws
-    ///   once more before it learns of the new size;
-    /// - one that writes more than termlens can take in: the resize waits for
-    ///   its output for a second at most, and goes ahead then.
-    ///
-    /// With these, wait for something that only the new layout shows. With
-    /// Windows' own console that is always the way: it draws the old screen
-    /// again after a resize, so there is nothing to wait for before it.
-    ///
-    /// # Wait before typing
-    ///
-    /// Let the application acknowledge the resize before sending it anything.
-    /// A keystroke that reaches the application in the same instant as the
-    /// `SIGWINCH` can be **lost**: crossterm's event reader (0.29) returns
-    /// the `Resize` event as soon as its poll reports the signal, abandoning
-    /// the input readiness it was handed in the same poll — and that poll is
-    /// edge-triggered (mio registers with `EPOLLET` and `EV_CLEAR`), so a
-    /// byte already sitting in the queue is not offered again until *more*
-    /// input arrives. The application then blocks in `read()` with your
-    /// keystroke behind it. termlens found this in its own suite, where a
-    /// resize followed at once by `Esc` hung the fixture about one run in
-    /// forty. Wait for something the application draws in response to the
-    /// resize — [`wait_frame`](Self::wait_frame) where it emits synchronized
-    /// updates — and only then send. A real terminal has the same race; a
-    /// human's hands are simply slower than a test.
-    ///
-    /// # History is not reflowed
-    ///
-    /// Rows already in scrollback keep the width they were captured at, and
-    /// rows that scroll off after the resize are captured at the new width,
-    /// so [`full_text`](Screen::full_text) after a narrowing resize can hold
-    /// both geometries. That is a decision rather than an omission, and the
-    /// reason is cost: the backend does record which rows soft-wrapped
-    /// ([`Screen::row_wrapped`]), so reflowing is possible, but history is
-    /// captured as text without that bit and re-laying a thousand rows out
-    /// on every resize is a price no assertion has asked for. Discarding
-    /// history on resize — the other honest option — would make a suite that
-    /// exercises a responsive layout lose everything it had already asserted
-    /// on. The visible grid is not reflowed either: the backend clips or pads
-    /// each row to the new width, which is the stale-frame trap above. A line
-    /// that goes on in the next row still does, so
-    /// [`logical_text`](Screen::logical_text) shows it whole, but for what a
-    /// narrower screen has clipped.
-    ///
-    /// A change of *height* moves the main screen's rows the way xterm
-    /// does. A shorter screen drops the rows below the cursor first, then
-    /// pushes rows off the top into history; a taller one pulls the newest
-    /// history rows back onto the grid, and they leave the history again, so
-    /// no row is on record twice. The screen moves down only by the rows the
-    /// history holds, and the rest of the new rows go below, so with
-    /// [`scrollback(0)`](crate::TerminalBuilder::scrollback) the text stays
-    /// at the top. The alternate screen has no history: what a shorter one
-    /// drops at the top is gone, and a taller one grows below.
-    ///
-    /// The main screen does the same behind the alternate one, by the cursor
-    /// it was left with. So after a full-screen program has been resized and
-    /// has quit, the rows its smaller window took from the shell are in the
-    /// history. xterm drops them, and goes by the program's cursor: see
-    /// `docs/LIMITATIONS.md`.
-    ///
-    /// # After the child exits
-    ///
-    /// Refused, the same way [`send`](Self::send) is. Once the child has
-    /// released the terminal there is no process left to receive `SIGWINCH`
-    /// and nothing that could repaint, so a size the snapshot then reported
-    /// would be one no application ever rendered at, over the dead child's
-    /// last frame. The final screen stays readable at the size it exited
-    /// with.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Size`] if either dimension is below 2 or past the
-    /// 1000-per-axis limit, before the PTY or the grid is touched;
-    /// [`Error::Emulator`] once the emulator has failed, as every wait
-    /// returns it, with neither the PTY nor the grid touched;
-    /// [`Error::Write`] when the child has
-    /// released the terminal, carrying the final screen; [`Error::Pty`] if
-    /// the ioctl fails.
-    #[track_caller]
-    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        self.resize_counted(cols, rows, false, self.default_timeout)
-            .map(drop)
     }
 
     /// Wait until what the application has written so far is on the grid, for
@@ -7759,129 +7608,6 @@ impl Terminal {
         });
         Ok(Some(resized))
     }
-
-    /// Resize, then wait until `predicate` holds once the application has
-    /// drawn something after the resize, and return the screen it held on:
-    /// [`resize`](Self::resize) and a wait that cannot pass on the screen
-    /// the resize left behind.
-    ///
-    /// `resize` gives the grid the new size at once and keeps the old
-    /// content until the application repaints, the stale-frame trap of
-    /// `docs/DESIGN.md` §2: after `resize(100, 30)`,
-    /// `wait_until(|s| s.contains("ready"))` returns at once on a screen
-    /// still reading `size 80x24 ready`. Here the predicate is not asked
-    /// about that screen at all. It is asked only once the application has
-    /// drawn on the grid since the resize: written a printable character or
-    /// shown an image, a repaint of exactly what was there included, or
-    /// changed a cell's text or style, a clear included. Output that draws
-    /// nothing — a cursor hidden, a mode set, a query, the start of a
-    /// synchronized update — leaves the old frame on the grid, and does not
-    /// count, so it cannot answer the wait with that frame:
-    ///
-    /// ```
-    /// # fn main() -> termlens::Result<()> {
-    /// # #[cfg(unix)] {
-    /// let mut t = termlens::Terminal::builder()
-    ///     .size(80, 24)
-    ///     .timeout(std::time::Duration::from_secs(10))
-    ///     .args(["-c", r#"show() { printf '\033[?25l'; printf '\r\033[Ksize %s ready' "$(stty size)"; }
-    ///                     trap show WINCH; show; while :; do sleep 0.05; done"#])
-    ///     .spawn("sh")?;
-    /// t.wait_until(|s| s.contains("size 24 80 ready"))?;
-    /// // `ready` is on the screen already, and the cursor hide the repaint
-    /// // begins with draws nothing: what is waited for is the repaint.
-    /// let s = t.resize_and_wait(100, 30, |s| s.contains("ready"))?;
-    /// assert!(s.contains("size 30 100 ready"), "{s}");
-    /// # }
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// # What to write
-    ///
-    /// The screen returned is the first one on which the condition is true.
-    /// The rest of the picture may still be on its way, and a program that
-    /// shows its size mostly draws it first, in its title. So:
-    ///
-    /// | You want | Write |
-    /// |---|---|
-    /// | a snapshot of the new layout | `t.resize(60, 14)?;` and then `assert_screen_snapshot!(t, after = \|s\| s.contains("60x14"));`, which waits until the picture holds still |
-    /// | one fact about the new layout | `t.resize_and_wait(60, 14, \|s\| s.contains("60x14") && s.contains("q quits"))?;` with the text that is drawn last |
-    ///
-    /// Before the first resize, show that the program is listening: press a
-    /// key and wait for its effect ([`resize`](Self::resize) says why).
-    ///
-    /// Assert on the returned `Screen`: the live grid may have moved on
-    /// since. A resize to the size the grid already has sends the
-    /// application nothing and nothing repaints, so there the screen as it
-    /// is answers the predicate, as `wait_until` would.
-    ///
-    /// What is drawn after the resize is not always drawn for it: an
-    /// application that paints on its own, a clock or a spinner, can paint
-    /// the old layout before it handles the resize, and the output of one that
-    /// never pauses can be too much to take in first
-    /// ([`resize`](Self::resize) says more). Where that can happen,
-    /// name what only the new layout shows — the size as the application
-    /// reports it, or text that needs the new width; `s.size()` is new at
-    /// once, so it tells nothing apart — as the stale-frame trap advises for
-    /// every resize.
-    ///
-    /// # With Windows' own console
-    ///
-    /// **Name something only the new layout has.** The console that ships
-    /// with Windows repaints the screen itself after a resize, with the text
-    /// from before it, so the old frame arrives after this call as output
-    /// that draws, even when the application draws nothing at all, and a
-    /// predicate it satisfies can pass on that repaint: measured on
-    /// `windows-latest` (run 45393517904), where a program that ignores the
-    /// resize satisfied `contains("READY")` with the text it had drawn
-    /// before it. It also applies the resize on a thread of its own, so what
-    /// the application writes right after this call can still be laid out at
-    /// the old width (#499). Microsoft's newer console
-    /// ([Platform support](https://github.com/vyncint/termlens#platform-support))
-    /// repaints nothing.
-    ///
-    /// # Errors
-    ///
-    /// Whatever [`resize`](Self::resize) returns, before anything is waited
-    /// for. Then [`Error::Timeout`] at the deadline (builder `timeout`) and
-    /// [`Error::Eof`] as soon as the terminal closes with the predicate
-    /// false, each carrying the screen, as from `wait_until`. A timeout says
-    /// when nothing at all was read after the resize, or when what was read
-    /// drew nothing. An application that does not repaint when resized
-    /// produces that, and so does one that was not listening yet; with
-    /// Windows' own console its repaint arrives regardless.
-    #[track_caller]
-    pub fn resize_and_wait(
-        &mut self,
-        cols: u16,
-        rows: u16,
-        predicate: impl FnMut(&Screen) -> bool,
-    ) -> Result<Screen> {
-        self.resize_and_wait_for(cols, rows, predicate, self.default_timeout)
-    }
-
-    /// [`resize_and_wait`](Self::resize_and_wait) with a per-call timeout,
-    /// for the one repaint slower than the rest of the suite's waits.
-    ///
-    /// # Errors
-    ///
-    /// Same as [`resize_and_wait`](Self::resize_and_wait), against
-    /// `timeout`.
-    #[track_caller]
-    pub fn resize_and_wait_for(
-        &mut self,
-        cols: u16,
-        rows: u16,
-        predicate: impl FnMut(&Screen) -> bool,
-        timeout: Duration,
-    ) -> Result<Screen> {
-        let resized = self.resize_counted(cols, rows, true, timeout)?;
-        placed(
-            self.wait_screen_deadline(predicate, timeout, resized, "resize_and_wait"),
-            Location::caller(),
-        )
-    }
 }
 
 impl fmt::Debug for Terminal {
@@ -7891,54 +7617,6 @@ impl fmt::Debug for Terminal {
             .field("default_timeout", &self.default_timeout)
             .field("exit_status", &self.exit_status)
             .finish_non_exhaustive()
-    }
-}
-
-/// Waiting on a pattern (feature `regex`).
-#[cfg(feature = "regex")]
-#[cfg_attr(docsrs, doc(cfg(feature = "regex")))]
-impl Terminal {
-    /// Block until some row of the screen matches `re`, and return the
-    /// screen it matched on — the instant the pattern was seen, like
-    /// [`wait_frame`](Self::wait_frame) and
-    /// [`snapshot_after`](Self::snapshot_after), so the assertion lands on
-    /// that screen rather than on a later one that may have moved on.
-    /// Matching is [`Screen::matches`]: per row, NFC-folded, cell columns.
-    ///
-    /// This is the expect-style wait — "the prompt ends in a digit", "the
-    /// status line shows a version" — pointed at a row of the rendered
-    /// screen instead of at the byte stream. Everything
-    /// [`wait_until`](Self::wait_until)'s rustdoc says about race-free
-    /// waits applies unchanged; a pattern is a predicate.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Timeout`] / [`Error::Eof`], each carrying the screen.
-    #[track_caller]
-    pub fn wait_until_matches(&mut self, re: &regex::Regex) -> Result<Screen> {
-        self.wait_until_matches_for(re, self.default_timeout)
-    }
-
-    /// [`wait_until_matches`](Self::wait_until_matches) with a per-call
-    /// timeout.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Timeout`] / [`Error::Eof`], each carrying the screen.
-    #[track_caller]
-    pub fn wait_until_matches_for(
-        &mut self,
-        re: &regex::Regex,
-        timeout: Duration,
-    ) -> Result<Screen> {
-        // The timeout names the pattern: a closure cannot be described,
-        // but a pattern can, and a CI log of a failed regex wait should
-        // say which one it was (#840).
-        let what = format!("a row matching `{}`", on_one_line(re.as_str()));
-        placed(
-            self.wait_screen_described(|screen| screen.matches(re), timeout, what),
-            Location::caller(),
-        )
     }
 }
 
@@ -8905,54 +8583,24 @@ fn unread_input(_master: &dyn portable_pty::MasterPty) -> Option<usize> {
 }
 
 impl Drop for Terminal {
-    /// Kill and reap the child. No zombies, even when a test panics before
-    /// `wait_exit`. The reader and writer threads end just after, and are
-    /// never joined here.
+    /// Ends the program and closes its terminal. So no test leaves a program behind, and none has to
+    /// call [`wait_exit`](Terminal::wait_exit) for that. It also holds when a test panics.
     ///
-    /// They end, and close the PTY, whoever still has it open (#917). A
-    /// helper that left the program's group and kept its terminal is then
-    /// hung up on, as by a terminal window that closes: its reads end and
-    /// its writes fail with `EIO`.
+    /// On Unix the program is told to go first, as when somebody closes the window of a terminal. It
+    /// gets a `SIGHUP`, and has 200 ms to save its work. What still runs then is killed. The same goes
+    /// for the programs that it has started, and a program that was stopped is continued for it. On
+    /// Windows only the program itself is ended, and at once.
     ///
-    /// On Unix the whole process group the child leads is stopped: it is
-    /// hung up, and whatever in it still runs 200 ms later is killed, a
-    /// helper that ignores `SIGHUP` included (#714). On Linux so are the
-    /// other groups of its session, such as the jobs of a shell (#835). So a
-    /// program's `SIGHUP` handler has that long to save its state, whether
-    /// the program is the child or a shell started it (#920), and so has a
-    /// helper that the handler leaves the saving to (#1009). A stopped
-    /// program is continued for that (#1000). A helper meant to outlive the
-    /// terminal has to leave the session, with `setsid`.
+    /// Three things can outlive the drop:
     ///
-    /// A program that this process may not signal, such as one that `sudo`
-    /// started, is hung up by the end of its terminal instead (#1000). If it
-    /// ignores that, it outlives the drop, which gives up after two seconds.
+    /// - a helper that has left the session with `setsid`. Its terminal is closed, so it can no longer
+    ///   read or write there;
+    /// - a program that the test may not signal, such as one that `sudo` has started, if it ignores
+    ///   that its terminal is closed. The drop gives up after two seconds;
+    /// - what the program has left behind when it ended by itself and `wait_exit` has returned.
     ///
-    /// Stopping the group takes the child unreaped, so after `wait_exit`, or
-    /// where the kernel reaped the child itself (SIGCHLD ignored) before the
-    /// drop, nothing is signalled: the group's id may be another process's by
-    /// then. Where SIGCHLD is ignored and the hang-up itself ends the child,
-    /// the kernel reaps it at once. What was there before the hang-up is
-    /// killed all the same, because it keeps the id from being reused (#774).
-    /// On Linux a helper that the program starts only as it is hung up is
-    /// left alone then.
-    ///
-    /// Closing the master and writer descriptors runs under the
-    /// process-wide PTY lifecycle lock: on macOS, letting a master close
-    /// overlap a concurrent `openpty()` can revoke the *other* terminal's
-    /// freshly recycled PTY device.
-    /// Stopping the child comes first and outside it: this terminal's
-    /// master is still open then, so its device cannot be recycled under
-    /// anyone, and every spawn in the binary used to wait out the child's
-    /// shutdown (#589).
-    ///
-    /// Nothing after the stop may block either: an application that left
-    /// its input queue full would otherwise hold the lock forever (#628).
-    ///
-    /// The reap is bounded, at two seconds. A child that cannot be
-    /// reaped is a bad outcome; a test binary that never exits — which an
-    /// unbounded `wait` here produced whenever the child was wedged — is a
-    /// worse one, and unlike the first it cannot even be diagnosed.
+    /// The [list of limitations](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#the-start-and-the-end-of-a-program)
+    /// says what to do about each.
     fn drop(&mut self) {
         // Not reaped first, even when the child has exited: on Unix its
         // zombie is what keeps its process group's id safe to signal.

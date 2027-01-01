@@ -10,8 +10,9 @@ use std::fmt;
 
 use super::{same_cursor, Cell, Screen, Style};
 
-/// The difference between two screens. Built by [`Screen::diff`]; render it
-/// with `{}`.
+/// What is different between two screens. [`Screen::diff`] returns it, and has
+/// [an example](Screen::diff). Print it with `{}` to see the changed rows side by side.
+#[doc(alias("difference", "compare"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenDiff {
     before_size: (u16, u16),
@@ -32,101 +33,51 @@ pub struct ScreenDiff {
     rows: Vec<(u16, String, String, Vec<u16>)>,
 }
 
-impl Screen {
-    /// What changed from `self` to `other`: every cell whose contents or
-    /// style differ, the cursor and size deltas, and the style runs of the
-    /// rows that changed. Empty when the two screens show the same picture
-    /// — size, cursor and every cell — which is narrower than `==`, since
-    /// the out-of-band state (bells, repaints, title) is not a picture.
-    ///
-    /// The documented way to compare two screens outside insta:
-    ///
-    /// ```
-    /// # fn main() -> termlens::Result<()> {
-    /// # let mut t = termlens::Terminal::builder().args(["-c", "printf 'Counter: 1'; read q"]).spawn("sh")?;
-    /// # t.wait_until(|s| s.contains("Counter: 1"))?;
-    /// let a = t.screen();
-    /// let b = t.screen();
-    /// assert!(a.diff(&b).is_empty(), "{}", a.diff(&b));
-    /// # t.send(termlens::Key::Enter)?; t.wait_exit()?; Ok(())
-    /// # }
-    /// ```
-    ///
-    /// Two cells are the same when they look the same: an erased cell and a
-    /// written space in the same style are one blank on every terminal, so
-    /// they do not differ here even though [`Cell::contents`] distinguishes
-    /// them (`""` against `" "`). That is what lets a screen rendered through
-    /// a PTY be held against one built cell by cell, where every blank was
-    /// written.
-    ///
-    /// A cell holding any other whitespace is that same blank: a no-break
-    /// space (U+00A0) does not differ from a space, nor an ideographic
-    /// space (U+3000) and the second column it takes from two of them. The
-    /// text format trims such a character from the end of a row with the
-    /// padding, so this is also what lets a screen be held against its own
-    /// snapshot read back, or a text save against a JSON one. To tell one
-    /// blank from another, compare [`Cell::contents`]:
-    ///
-    /// ```
-    /// use termlens::Screen;
-    ///
-    /// let nbsp = Screen::parse("size: 4x1  cursor: 0,0\na\u{a0}b")?;
-    /// let space = Screen::parse("size: 4x1  cursor: 0,0\na b")?;
-    /// assert!(nbsp.diff(&space).is_empty());
-    /// assert_ne!(nbsp.cell(0, 1), space.cell(0, 1));
-    /// # Ok::<(), termlens::Error>(())
-    /// ```
-    ///
-    /// Sizes that differ diff what overlaps, and the rendering says what was
-    /// clipped and prints each row clipped to the overlap's columns. The rendering is plain text — no colour, so CI logs stay
-    /// readable — and shows only the rows that changed, with a marker line
-    /// under the changed columns and the style runs before and after.
-    #[must_use]
-    pub fn diff(&self, other: &Screen) -> ScreenDiff {
-        let cols = self.cols().min(other.cols());
-        let rows = self.rows().min(other.rows());
-        let mut cells = Vec::new();
-        let mut rows_out = Vec::new();
-        let mut style_changes = Vec::new();
-        let mut unchanged_rows = 0;
-        for row in 0..rows {
-            let mut changed_cols = Vec::new();
-            for col in 0..cols {
-                let (Some(a), Some(b)) = (self.cell(row, col), other.cell(row, col)) else {
-                    continue;
-                };
-                let both_blank = || draws_nothing(self, row, col) && draws_nothing(other, row, col);
-                if !same_picture(a, b, both_blank) {
-                    changed_cols.push(col);
-                    cells.push((row, col, a.clone(), b.clone()));
-                }
-            }
-            if changed_cols.is_empty() {
-                unchanged_rows += 1;
+/// [`Screen::diff`].
+pub(super) fn between(screen: &Screen, other: &Screen) -> ScreenDiff {
+    let cols = screen.cols().min(other.cols());
+    let rows = screen.rows().min(other.rows());
+    let mut cells = Vec::new();
+    let mut rows_out = Vec::new();
+    let mut style_changes = Vec::new();
+    let mut unchanged_rows = 0;
+    for row in 0..rows {
+        let mut changed_cols = Vec::new();
+        for col in 0..cols {
+            let (Some(a), Some(b)) = (screen.cell(row, col), other.cell(row, col)) else {
                 continue;
-            }
-            rows_out.push((
-                row,
-                overlap_text(self, row, cols),
-                overlap_text(other, row, cols),
-                changed_cols,
-            ));
-            let before = row_styles(self, row, cols);
-            let after = row_styles(other, row, cols);
-            if before != after {
-                style_changes.push((row, before, after));
+            };
+            let both_blank = || draws_nothing(screen, row, col) && draws_nothing(other, row, col);
+            if !same_picture(a, b, both_blank) {
+                changed_cols.push(col);
+                cells.push((row, col, a.clone(), b.clone()));
             }
         }
-        ScreenDiff {
-            before_size: self.size(),
-            after_size: other.size(),
-            before_cursor: self.cursor(),
-            after_cursor: other.cursor(),
-            cells,
-            unchanged_rows,
-            style_changes,
-            rows: rows_out,
+        if changed_cols.is_empty() {
+            unchanged_rows += 1;
+            continue;
         }
+        rows_out.push((
+            row,
+            overlap_text(screen, row, cols),
+            overlap_text(other, row, cols),
+            changed_cols,
+        ));
+        let before = row_styles(screen, row, cols);
+        let after = row_styles(other, row, cols);
+        if before != after {
+            style_changes.push((row, before, after));
+        }
+    }
+    ScreenDiff {
+        before_size: screen.size(),
+        after_size: other.size(),
+        before_cursor: screen.cursor(),
+        after_cursor: other.cursor(),
+        cells,
+        unchanged_rows,
+        style_changes,
+        rows: rows_out,
     }
 }
 
@@ -240,15 +191,10 @@ pub(super) fn row_styles(screen: &Screen, row: u16, cols: u16) -> String {
 }
 
 impl ScreenDiff {
-    /// True when the two screens show the same picture: same size, same
-    /// cursor, every cell drawing the same thing ([`Screen::diff`] says
-    /// what that is for a blank).
+    /// Says whether the two screens show the same: the same size, the same cursor, and the same in
+    /// every cell.
     ///
-    /// A *hidden* cursor's coordinates are not part of the picture — it
-    /// draws nothing, and the snapshot text format does not record where it
-    /// was, so a screen parsed back from its own snapshot used to report a
-    /// difference no one could see (#298). Visibility itself is compared,
-    /// and so is a visible cursor's position.
+    /// Where a hidden cursor is does not count, because nobody sees it.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty()
@@ -256,16 +202,13 @@ impl ScreenDiff {
             && same_cursor(self.before_cursor, self.after_cursor)
     }
 
-    /// Every changed cell as `(row, col, before, after)`, in reading order,
-    /// within the overlap of the two grids.
+    /// Returns every cell that has changed, as `(row, col, before, after)`. When the sizes differ,
+    /// only the part that both have is compared.
     pub fn cells(&self) -> impl Iterator<Item = (u16, u16, &Cell, &Cell)> {
         self.cells.iter().map(|(r, c, a, b)| (*r, *c, a, b))
     }
 
-    /// The rows with at least one changed cell, ascending, each once —
-    /// so "the highlight moved from row 1 to row 2 and nothing else
-    /// changed" is one assertion rather than a dedup over
-    /// [`cells`](Self::cells):
+    /// Returns the rows in which something has changed, from the top.
     ///
     /// ```
     /// # fn main() -> termlens::Result<()> {
@@ -275,26 +218,20 @@ impl ScreenDiff {
     /// let before = Screen::parse(&format!("{menu}1: 0-5 reverse"))?;
     /// let after = Screen::parse(&format!("{menu}2: 0-5 reverse"))?;
     ///
-    /// let diff = before.diff(&after);
-    /// assert_eq!(diff.changed_rows().collect::<Vec<_>>(), [1, 2]);
+    /// // The highlight has moved from row 1 to row 2, and nothing else has changed.
+    /// assert_eq!(before.diff(&after).changed_rows().collect::<Vec<_>>(), [1, 2]);
     /// # Ok(())
     /// # }
     /// ```
     ///
-    /// Within the overlap of the two grids, like `cells`; a size or cursor
-    /// change alone leaves this empty while [`is_empty`](Self::is_empty)
-    /// is false.
+    /// Another size or another place of the cursor is not in this list, but
+    /// [`is_empty`](Self::is_empty) notices it.
     pub fn changed_rows(&self) -> impl Iterator<Item = u16> + '_ {
         self.rows.iter().map(|(row, ..)| *row)
     }
 
-    /// The `styles:` runs of each changed row whose runs differ, as
-    /// `(row, before, after)` in the tokens [`Screen::with_styles`]
-    /// writes (`(none)` for an all-default row), ascending by row. A row
-    /// whose text changed under unchanged styles is not listed; a row
-    /// whose styles changed under unchanged text is, since a changed
-    /// style is a changed cell. The highlight from
-    /// [`changed_rows`](Self::changed_rows) again, row by row:
+    /// Returns the rows whose styles have changed, as `(row, before, after)`, in the words of
+    /// [`Screen::with_styles`]. A row without any style is `(none)`.
     ///
     /// ```
     /// # fn main() -> termlens::Result<()> {
@@ -304,14 +241,15 @@ impl ScreenDiff {
     /// let before = Screen::parse(&format!("{menu}1: 0-5 reverse"))?;
     /// let after = Screen::parse(&format!("{menu}2: 0-5 reverse"))?;
     ///
-    /// let diff = before.diff(&after);
     /// assert_eq!(
-    ///     diff.style_changes().collect::<Vec<_>>(),
+    ///     before.diff(&after).style_changes().collect::<Vec<_>>(),
     ///     [(1, "0-5 reverse", "(none)"), (2, "(none)", "0-5 reverse")]
     /// );
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// A row whose text alone has changed is not in this list.
     pub fn style_changes(&self) -> impl Iterator<Item = (u16, &str, &str)> {
         self.style_changes
             .iter()

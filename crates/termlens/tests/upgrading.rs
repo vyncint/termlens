@@ -271,6 +271,162 @@ fn what_a_run_shows() -> termlens::Result<()> {
     let mut t = emit(&["--raw", r"\e[?3;4l\e[>4;0m\e[<1u\e]104\adone", "--wait"])?;
     let s = t.wait_until(|s| s.contains("done"))?;
     assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+
+    page.row(&[
+        "a test looks for `waiting for the screen predicate to hold` in the text of an error",
+        "Look for the beginning, `timed out after` or `terminal closed (EOF)`, which stays.",
+    ]);
+    let mut t = emit(&["bye"])?;
+    for (error, begins) in [
+        (
+            emit(&["ready", "--wait"])?
+                .wait_until_for(|_| false, short)
+                .unwrap_err(),
+            "timed out after",
+        ),
+        (
+            t.wait_until(|_| false).unwrap_err(),
+            "terminal closed (EOF)",
+        ),
+    ] {
+        let text = error.to_string();
+        assert!(
+            text.starts_with(begins) && !text.contains("the screen predicate"),
+            "{text}"
+        );
+    }
+
+    page.row(&[
+        "a test looks for `already exited` or `the child is gone` there",
+        "Look for `has ended`: `the program has ended: exit code 0`.",
+    ]);
+    let mut t = emit(&["bye"])?;
+    t.wait_exit()?;
+    let says_so = |error: Error| {
+        let text = error.to_string();
+        assert!(
+            text.contains("the program has ended: exit code 0"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("already exited") && !text.contains("is gone"),
+            "{text}"
+        );
+    };
+    says_so(t.send(Key::Enter).unwrap_err());
+    #[cfg(unix)]
+    says_so(t.signal(termlens::Signal::Term).unwrap_err());
+
+    page.row(&[
+        "a screen saved as SVG or HTML",
+        "Its rows are lower, 16 px in an SVG where they were 18, so that the sides of a box have \
+         no gaps. Accept the new one.",
+    ]);
+    let s = t.screen();
+    let height = format!("height=\"{}\"", 16 * s.rows());
+    assert!(s.to_svg().contains(&height), "{}", s.to_svg());
+    assert!(s.to_html().contains("line-height:1.14;"), "{}", s.to_html());
+
+    page.row(&[
+        "a snapshot with styles, of a program that writes bold and dim at once, or a double or \
+         curly underline",
+        "The text is both bold and dim, and it is underlined. Look at the difference, then \
+         accept the new one.",
+    ]);
+    let look = r"\e[1;2mboth\e[m \e[21mtwo\e[m \e[4:3mcurly\e[m done";
+    let mut t = emit(&["--raw", look, "--wait"])?;
+    let s = t.wait_until(|s| s.contains("done"))?;
+    // On Windows the console says what it has made of them.
+    if !cfg!(windows) {
+        let styles = s.with_styles().to_string();
+        let expected = "0: 0-3 bold dim; 5-7 underline; 9-13 underline";
+        assert!(styles.ends_with(expected), "{styles}");
+    }
+
+    page.row(&[
+        "the same, of a program that draws in colour, such as over half of a wide character, \
+         or past the end of the last row",
+        "Blank cells have the colours of xterm in more places. Look at the difference, then \
+         accept the new one.",
+    ]);
+    let look = r"\e[1;7m漢\e[m\e[44m\r\e[Cx\e[m done";
+    let mut t = emit(&["--raw", look, "--wait"])?;
+    let s = t.wait_until(|s| s.contains("done"))?;
+    // The half that is left is no longer bold and reverse. On Windows the
+    // console draws the row again.
+    if !cfg!(windows) {
+        let styles = s.with_styles().to_string();
+        assert!(styles.ends_with("\n0: 0-1 bg=4"), "{styles}");
+    }
+    // The row that scrolls in has the colour to its end.
+    let look = r"\e[6;30H\e[31mred words that go on\e[m";
+    let mut t = emit(&["--raw", look, "--wait"])?;
+    let s = t.wait_until(|s| s.contains("go on"))?;
+    if !cfg!(windows) {
+        let styles = s.with_styles().to_string();
+        assert!(styles.ends_with("\n5: 0-39 fg=1"), "{styles}");
+    }
+
+    page.row(&[
+        "`s.logical_text()` cuts a wrapped line in two after a resize, or before a wide character",
+        "It stays one line. What a narrower window has cut off is missing in it.",
+    ]);
+    let long = "a line that is too long for one row, so it goes on";
+    for (line, width) in [
+        (long.to_owned(), 44),
+        (format!("{:<39}漢 done", "wide"), 40),
+    ] {
+        let mut t = emit(&[&line, "--wait"])?;
+        t.wait_until(|s| s.contains(&line[line.len() - 4..]))?;
+        t.resize(width, 6)?;
+        let s = t.screen();
+        // On Windows the console draws the rows again.
+        if !cfg!(windows) {
+            assert_eq!(s.logical_text().trim_end(), line, "{s}");
+        }
+    }
+    let mut t = emit(&[
+        "a line that is too long for one row, so it goes on",
+        "--wait",
+    ])?;
+    t.wait_until(|s| s.contains("goes on"))?;
+    t.resize(36, 6)?;
+    if !cfg!(windows) {
+        let line = t.screen().logical_text();
+        assert_eq!(
+            line.trim_end(),
+            "a line that is too long for one row,it goes on"
+        );
+    }
+
+    page.row(&[
+        "`s.unsupported()` lists `^[[4:3m`, `^[[21m`, `^[[20h`, `^[[a`, `^[[e` or `^[#8`",
+        "They are not on the list: termlens carries them out.",
+    ]);
+    let all = r"\e#8\e[2J\e[H\e[4:3ma\e[21mb\e[m\e[20h\e[a\e[e\e[20l done";
+    let mut t = emit(&["--raw", all, "--wait"])?;
+    let s = t.wait_until(|s| s.contains("done"))?;
+    assert!(cfg!(windows) || s.unsupported().is_empty(), "{s}");
+
+    page.row(&[
+        "`s.unsupported()` is empty, though the program writes a sequence with a mistake in it, \
+         such as `^[[2:3H` or `^[[48m`",
+        "The sequence is on the list. Repair the program, or pin the entry.",
+    ]);
+    let mut t = emit(&["--raw", r"\e[2:3H\e[48m", "done", "--wait"])?;
+    let s = t.wait_until(|s| s.contains("done"))?;
+    // Windows' own console keeps such a sequence to itself.
+    if !cfg!(windows) {
+        assert_eq!(s.unsupported(), ["^[[2:3H", "^[[48m"]);
+    }
+
+    page.row(&[
+        "a screen saved as JSON",
+        "Most come out the same. `wrapped`, `unsupported`, `visual_bells` and the looks of the \
+         cells can differ, for the reasons above. Look at the difference, then accept the new \
+         one.",
+    ]);
+    // `tests/compat.rs` reads what each version has saved, and writes it again.
     page.end();
     Ok(())
 }

@@ -1776,7 +1776,7 @@ fn a_typed_tab_is_echoed_onto_the_next_tab_stop() -> termlens::Result<()> {
         &["READY", "--sleep", "300ms", "NL", "--echo-line"],
     )?;
     // The last thing painted before typing is the newline, not the marker
-    // (DESIGN §2): the cursor on row 1 is what says the input line is ready.
+    // itself: the cursor on row 1 is what says the input line is ready.
     t.wait_until(|s| s.contains("READY") && s.cursor().0 == 1)?;
 
     t.send_str("a")?;

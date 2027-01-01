@@ -32,56 +32,50 @@ On this page:
 
 ## The stability candidate, and what may break
 
-0.11.0 is the **stability candidate** ([STABILITY.md](STABILITY.md), "What
-the promise covers"). From it, no promised item changes incompatibly
-before 1.0. What that means for a release:
+0.12.0 is the **stability candidate**
+([STABILITY.md](STABILITY.md#what-the-promise-covers)). Nothing that page promises
+changes incompatibly before 1.0. For a release that means:
 
-- **A patch or minor release breaks nothing.** The `semver` job holds it:
-  every pull request is checked against the last published release with
-  the release type forced to `patch`, in the default, explicit-only and
-  all-features views and with each feature alone. A red `semver` on a PR
-  is the answer, not an obstacle.
-- **A necessary break is a new candidate** — `0.12.0`, never a patch — and
-  restarts the observation window of the
-  [1.0 readiness criteria](STABILITY.md#the-10-readiness-criteria). Its
-  pull request carries the **`breaking` label** (a maintainer applies it;
-  the gate then runs with `--release-type major`). Applying or removing
-  the label starts a new CI run, and the gate reads the label when its job
-  runs rather than from the event, so a re-run of an older run sees it as
-  it is now. Its description pastes the diagnostics the *forced* run
-  produced (run
-  `.github/scripts/check-semver.sh <baseline>` without the label, and
-  before the bullet below is written, to get them), and its CHANGELOG
-  entry is a bullet beginning **`- **Breaking:**`** under **Changed** or
-  **Removed** whose text matches those diagnostics and carries a migration
-  table. The marker is what keeps `main` green after the merge, where no
-  label exists, and what lets the release tag pass the same gate — so a
-  break without the marker is a break the gate refuses, on the PR and
-  again on the tag. The marker declares that break and no other: until the
-  release, every pull request and push to `main` that adds no marker of its
-  own is checked a second time, with `patch`, against the commit it lands
-  on (`BASE_REV` in ci.yml), so a second, undeclared break is refused on
-  its PR and again on `main`. A second break that is meant is declared
-  like the first, with the label and a bullet of its own.
-- **Release candidates for 1.0** are tagged `v1.0.0-rc.N` and publish to
-  crates.io as pre-releases; a consumer opts in with an exact requirement
-  (`termlens = "=1.0.0-rc.1"`), and Cargo never resolves a pre-release
-  from `"0.11"` or `"1"`. A candidate's GitHub Release is a pre-release
-  too, so GitHub never shows it as the latest. The `v1.0.0` tag follows the
-  [readiness criteria](STABILITY.md#the-10-readiness-criteria) — an
-  external pilot, eight weeks of stable use from its first green run,
-  every maintained consumer on the candidate, the daily fresh-install
-  evidence — and **a date is never one of them**.
+**A patch or a minor release breaks nothing.** The `semver` job compares every pull
+request with the last release, as if it were a patch, in every configuration. When it is
+red, that is the answer, and no obstacle.
+
+**A break that is needed is a new candidate:** `0.13.0`, and never a patch. It restarts
+the time of observation of the
+[1.0 readiness criteria](STABILITY.md#the-10-readiness-criteria). Its pull request has:
+
+1. **the label `breaking`**, which a maintainer sets. The gate then runs with
+   `--release-type major`. To set or remove the label starts a new CI run, and the gate
+   reads it when its job runs, not when the run was started;
+2. **in its description what the gate says without the label.** Run
+   `.github/scripts/check-semver.sh <baseline>` for that, before you write the bullet;
+3. **in the CHANGELOG a bullet that begins with `- **Breaking:**`**, under **Changed** or
+   **Removed**, with a table of what to write instead. The same table goes into
+   [UPGRADING.md](UPGRADING.md).
+
+The bullet keeps `main` green after the merge, where there is no label, and it lets the
+tag of the release pass. It stands for this break and no other. Until the release every
+later pull request is compared a second time, as a patch, with the commit it lands on
+(`BASE_REV` in ci.yml). So a second break is refused, and one that is meant needs its own
+label and its own bullet.
+
+**Release candidates for 1.0** are tagged `v1.0.0-rc.N` and go to crates.io as
+pre-releases. Only who asks for one by its exact number gets it
+(`termlens = "=1.0.0-rc.1"`), and GitHub never shows it as the latest release. `v1.0.0`
+follows the [readiness criteria](STABILITY.md#the-10-readiness-criteria), and **a date is
+none of them**.
 
 ## Before a 1.0 tag
 
-`v1.0.0` requires all three sections of [STABILITY.md](STABILITY.md) —
-Windows, backend, styled history — to be filled in with their decision
-and the measurement behind it, the "What the promise covers" section to
-match `lib.rs`, and every one of its
-[1.0 readiness criteria](STABILITY.md#the-10-readiness-criteria) to be
-recorded there as met, with its evidence. A 1.0 with an open section is
-a 0.x with a bigger number.
+`v1.0.0` needs, in [STABILITY.md](STABILITY.md):
+
+- each of the three decisions, with the measurement behind it;
+- a list of promises that says the same as `lib.rs`;
+- every one of the
+  [1.0 readiness criteria](STABILITY.md#the-10-readiness-criteria) recorded as met, with
+  what shows it.
+
+A 1.0 with an open point is a 0.x with a bigger number.
 
 ## Cutting vX.Y.Z
 
@@ -163,40 +157,27 @@ git commit -s -am "ci: move the semver baseline to vX.Y.Z"
 gh pr create --fill && gh pr merge --squash --auto
 ```
 
-Between the release merge and step 5, `main` compares `X.Y.Z` against the
-previous release. That is green when the release broke nothing, and green
-for a release whose CHANGELOG section records its break as a `- **Breaking`
-bullet — the gate reads that marker (`.github/scripts/check-semver.sh`), so
-a break that was declared stays declared after the label on its pull
-request is out of sight. The release moved the bullet without adding one,
-so a change in that window is still checked a second time against the
-commit it lands on, as above.
+**Between the merge of the release and step 5** `main` still compares with the release
+before. That is green if the release broke nothing, and also if its section of the
+CHANGELOG has the `- **Breaking` bullet, which the gate reads. Another break in this time
+is still found, by the second comparison with the commit it lands on.
 
-Pushing the tag runs `release.yml`, which:
+Pushing the tag runs `release.yml`. It does this, in this order:
 
-1. fails unless tag == `crates/termlens` version, and unless
-   `CHANGELOG.md` has a non-empty section for it
-   (`.github/scripts/extract-changelog.sh`), so release notes that cannot
-   be built stop the release before anything is published (#857); the
-   release-notes selftest in CI already fails a pull request whose
-   workspace version has no section,
-2. re-runs the full CI gates (`workflow_call` into ci.yml) — the semver
-   gate among them, against the last published release with the release
-   type forced (`.github/scripts/check-semver.sh`); a tag push has no
-   commit it lands on, so a declared break's second check is not repeated
-   there, and the tagged commit passed it on its way to `main`,
-3. `cargo publish -p termlens` then `cargo publish -p termlens-cli`, both
-   via Trusted Publishing (OIDC); each crate needs its own publisher
-   link, and the step says so if one is missing. This job compiles nothing:
-   the `package` job of the CI run before it has built both crates from
-   their packages, without a token, so a build script of a dependency never
-   runs beside one,
-4. creates the GitHub Release with notes extracted from the CHANGELOG
-   section for that version (`.github/scripts/extract-changelog.sh`), as a
-   pre-release when the version is one (`v1.0.0-rc.N`), and
-5. runs the registry-consumer check — the library as `cargo add termlens`
-   and the CLI as `cargo install termlens-cli`, held to its exit-code
-   contract — against that published version on Linux and macOS.
+1. It stops unless the tag is the version in `crates/termlens`, and `CHANGELOG.md` has a
+   section for it (`.github/scripts/extract-changelog.sh`). So release notes that cannot
+   be made stop everything before anything is published (#857).
+2. It runs all of CI again, the semver gate with the last release included. The second
+   comparison is left out: a tag lands on no commit, and the tagged one passed it on its
+   way to `main`.
+3. It publishes `termlens` and then `termlens-cli`, both through Trusted Publishing. If
+   the link of a crate is missing, the step says so. This job compiles nothing, because
+   the `package` job has built both crates from their packages before, without a token. So
+   no build script of a dependency ever runs beside one.
+4. It creates the GitHub Release. The notes are the section of the CHANGELOG. A version
+   such as `v1.0.0-rc.1` becomes a pre-release.
+5. It installs both crates from crates.io on Linux and macOS, as a user would:
+   `cargo add termlens`, and `cargo install termlens-cli`, whose exit codes are checked.
 
 ## Bootstrapping a brand-new crate
 

@@ -58,6 +58,20 @@ shows, then those that only a run shows.
 | `s.unsupported()` lists `^[[s` and `^[[u`, `^[[?1048h` and `^[[?1048l`, or `^[[?1047h` and `^[[?1047l` | They are not on the list. The cursor goes back to where the program saved it, and the last two go to the alternate screen and back. |
 | `assert_eq!(s.unsupported(), ["^[[59m"]);` after a program made with `ratatui` | `assert!(s.unsupported().is_empty());` |
 | `s.unsupported()` lists `^[[?3;4l`, `^[[>4;0m`, `^[[<1u`, `^[]104` or another sequence that only switches off what was never on | They are not on the list. |
+| a test looks for `waiting for the screen predicate to hold` in the text of an error | Look for the beginning, `timed out after` or `terminal closed (EOF)`, which stays. |
+| a test looks for `already exited` or `the child is gone` there | Look for `has ended`: `the program has ended: exit code 0`. |
+| a screen saved as SVG or HTML | Its rows are lower, 16 px in an SVG where they were 18, so that the sides of a box have no gaps. Accept the new one. |
+| a snapshot with styles, of a program that writes bold and dim at once, or a double or curly underline | The text is both bold and dim, and it is underlined. Look at the difference, then accept the new one. |
+| the same, of a program that draws in colour, such as over half of a wide character, or past the end of the last row | Blank cells have the colours of xterm in more places. Look at the difference, then accept the new one. |
+| `s.logical_text()` cuts a wrapped line in two after a resize, or before a wide character | It stays one line. What a narrower window has cut off is missing in it. |
+| `s.unsupported()` lists `^[[4:3m`, `^[[21m`, `^[[20h`, `^[[a`, `^[[e` or `^[#8` | They are not on the list: termlens carries them out. |
+| `s.unsupported()` is empty, though the program writes a sequence with a mistake in it, such as `^[[2:3H` or `^[[48m` | The sequence is on the list. Repair the program, or pin the entry. |
+| a screen saved as JSON | Most come out the same. `wrapped`, `unsupported`, `visual_bells` and the looks of the cells can differ, for the reasons above. Look at the difference, then accept the new one. |
+
+Rarer ones are in the [changelog](../CHANGELOG.md) under "Fixed", for example
+where the next character goes after a full row, which side of an image `cells()`
+has, or which files `spawn` refuses. And a screen saved in a format without
+names, such as `postcard`, has to be saved anew.
 
 ### Better, and not needed
 

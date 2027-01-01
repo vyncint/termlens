@@ -18,7 +18,7 @@ mod common;
 
 /// ~1000 cursor-position queries generate ~6 KB of replies from a child
 /// that never reads its input: past macOS's tty input queue, though within
-/// the 11 KB or more Linux takes in raw mode (see `docs/DESIGN.md` §1).
+/// the 11 KB or more Linux takes in raw mode (see "Input" in `docs/LIMITATIONS.md`).
 fn flood() -> termlens::Result<Terminal> {
     let queries = r"\e[6n".repeat(1000);
     common::spawn_emit(

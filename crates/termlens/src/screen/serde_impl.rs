@@ -522,11 +522,7 @@ impl Serialize for TermState {
     }
 }
 
-/// Only the four tracking modes, whatever the file says (#582). The derive
-/// took any byte, and a stray bit made `len()` count a mode `iter()` never
-/// yields: 8 against 4 for `255`. No termlens wrote one — the tracker sets
-/// exactly those four bits — so masking drops nothing a writer recorded,
-/// and unlike a refusal it still reads a file whose writer knew a fifth.
+/// Takes the four modes that there are, and leaves out what it does not know.
 impl<'de> Deserialize<'de> for MouseModes {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         // The derive's own shape, a newtype named `MouseModes` over the

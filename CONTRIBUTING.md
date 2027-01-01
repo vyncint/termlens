@@ -74,6 +74,7 @@ cargo build -p termlens-cli                              # then the CLI's docume
 .github/scripts/check-prose.sh                           # the documents for users have no sentence above 45 words and no paragraph above 120 (§9)
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
+.github/scripts/check-reference.sh                       # the pages that this wrote have an example for every method, and no issue number that nobody can look up there (§9)
 .github/scripts/check-candidate-statement.sh              # README, CHANGELOG and STABILITY state the candidate in the same words
 tools/version.sh --check                                  # the version is the same wherever a reader copies it, and the published texts link the documents of their own release; without --check it puts them right
 .github/scripts/check-contents.sh                         # every page is in docs/README.md, a long one begins with its contents, and a link to a heading leads to one
@@ -112,6 +113,7 @@ tools/packages-build-selftest/run.sh                    # …and the check that 
 tools/grep-pipes-gate-selftest/run.sh                   # …and the grep-pipes gate finds such a pipe, broken over two lines too
 tools/xterm-compare-selftest/run.sh                     # …and the comparison with xterm fails a difference, an entry that is not true, and a missing xterm
 tools/xterm-compare/run.sh                              # a real xterm shows what termlens shows, but for the differences that are known (apt-get install xterm xvfb xauth)
+tools/reference-gate-selftest/run.sh                    # …and the reference gate fails a method without an example, and an issue number
 tools/prose-gate-selftest/run.sh                        # …and the prose gate counts as a reader does, and fails one word past each limit
 tools/skill-selftest/run.sh                             # …and the check of the agent skill fails an old copy, a long SKILL.md and a method left out
 .github/scripts/check-semver.sh 0.11.16                 # …and the public API is compatible with the last published release
@@ -168,9 +170,8 @@ cargo insta review            # inspect and accept/reject each diff
   `output.rs`, `console.rs`, `terminal.rs`, or the emulator.**
 - `docs/SNAPSHOT-FORMAT.md` — what is in a saved screen. Users' files depend on
   it, so `tests/snapshot_format.rs` holds each of its rows to the code.
-- `docs/STABILITY.md` — what 1.0 means: three decisions (Windows, backend,
-  styled history) with their measurements, and what the promise covers.
-  `docs/BACKENDS.md` is the emulator comparison behind the second.
+- `docs/STABILITY.md` — what is promised, what checks each promise, and when 1.0
+  comes. `docs/BACKENDS.md` compares the emulators.
 - `skills/termlens/` — the skill for AI coding agents that write tests
   *with* termlens (`AGENTS.md` briefs agents working *on* it).
   - An agent reads `SKILL.md` for every task, so it stays short. What only
@@ -411,7 +412,7 @@ allowlist is a list on purpose, so that widening it is a visible decision.
   reviewed faster. Update `CHANGELOG.md` under `[Unreleased]` for any
   user-facing change. A change that can turn a user's test or snapshot red also
   gets a line under "In short" there ([§9](#9-documents-that-everybody-can-read)).
-- **The public API is frozen.** 0.11.0 is the stability candidate
+- **The public API is frozen.** 0.12.0 is the stability candidate
   ([docs/STABILITY.md](docs/STABILITY.md)): the `semver` job checks every
   PR against the last published release with the release type forced to
   `patch`, so removing, renaming or feature-gating a promised item fails
@@ -447,10 +448,14 @@ pseudo-terminal. Seven rules for everything that users read:
    the changelog.
 7. **An example that can be copied for each thing one can do,** and CI runs it.
 
-`.github/scripts/check-prose.sh` counts the words of the documents in its list
-and fails above 45 in a sentence or 120 in a paragraph. It is there for the
-monsters, not for style. A new document for users joins the list, and the table
-in [docs/README.md](docs/README.md).
+`.github/scripts/check-prose.sh` counts the words of every page in `docs/`, of the
+READMEs and of the skill. It fails above 45 in a sentence or 120 in a paragraph. It
+is there for the monsters, not for style. A new page joins the table in
+[docs/README.md](docs/README.md).
+
+The pages on docs.rs are documents too, and somebody reads them while writing a
+test. So each method has an example there, or a link to one, and
+`.github/scripts/check-reference.sh` fails without it.
 
 A document of more than 150 lines begins with links to its sections. A link to
 a heading breaks without a word when somebody rewrites the heading.
