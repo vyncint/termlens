@@ -35,12 +35,17 @@
 #     is a definition (#717). Such a line vanished from its notes and stood
 #     in for the real definition in every other section's
 #
+# From 0.12.0 on a release's section begins with `### In short`, which has 1 to
+# 150 words (#1030). Older sections and [Unreleased] pass without it.
+#
 # The workspace version's section must exist and not be empty (#857):
 # release.yml extracts it for the GitHub Release only after publishing both
 # crates, so a release PR that bumped the version without moving
 # [Unreleased] published and then failed. Checking it here turns that PR
 # red; a fixture Cargo.toml at a version without a section, or with an
-# empty one, must fail.
+# empty one, must fail. A section with a `- **Breaking:**` bullet also needs
+# its table in docs/UPGRADING.md, under a heading that ends in the new version
+# ("## From 0.11 to 0.12"), or the release goes out without it (#1030).
 #
 # and then every section of the real CHANGELOG.md, both ways: the
 # definitions in its notes are exactly the ones its text names outside code,
@@ -191,7 +196,7 @@ mkdir -p "$scratch/nested"
 cat > "$scratch/nested/CHANGELOG.md" <<'EOF'
 # Changelog
 
-## [1.0.0] - 2027-01-01
+## [0.9.1] - 2026-09-06
 
 - An example of markdown, which shows a shorter fence:
 
@@ -203,14 +208,14 @@ cat > "$scratch/nested/CHANGELOG.md" <<'EOF'
 
 - After the example, a real [plain] link.
 
-## [0.9.0] - 2026-12-01
+## [0.9.0] - 2026-09-05
 
 - Older.
 
 [guide]: https://example.com/guide
 [plain]: https://example.com/plain
 EOF
-cat > "$scratch/1.0.0.md" <<'EOF'
+cat > "$scratch/0.9.1.md" <<'EOF'
 - An example of markdown, which shows a shorter fence:
 
   ````markdown
@@ -224,7 +229,7 @@ cat > "$scratch/1.0.0.md" <<'EOF'
 [plain]: https://example.com/plain
 EOF
 fixture="$scratch/nested/CHANGELOG.md"
-expect "a shorter fence inside a fence closes nothing" 1.0.0 zero "$scratch/1.0.0.md"
+expect "a shorter fence inside a fence closes nothing" 0.9.1 zero "$scratch/0.9.1.md"
 
 # A line that starts with `[label]:` is a definition only where a paragraph
 # could start. Its own file: a reader that takes a wrapped line for one
@@ -233,7 +238,7 @@ mkdir -p "$scratch/wrapped"
 cat > "$scratch/wrapped/CHANGELOG.md" <<'EOF'
 # Changelog
 
-## [2.2.0] - 2027-04-01
+## [0.8.2] - 2026-08-31
 
 A paragraph can wrap the same way, for instance onto
 [guide]: read it first. The line is still text.
@@ -250,7 +255,7 @@ A paragraph can wrap the same way, for instance onto
 
 - And the [fenced] one, defined right under the fence.
 
-## [2.1.0] - 2027-03-01
+## [0.8.1] - 2026-08-30
 
 - The type every test reads is now
   [`Thing`]: a view of what the emulator dropped, and it
@@ -259,7 +264,7 @@ A paragraph can wrap the same way, for instance onto
   [guide]: the first, and
   [plain]: the second.
 
-## [2.0.0] - 2027-02-01
+## [0.8.0] - 2026-08-29
 
 - First, adds [`Thing`] and the [guide].
 
@@ -267,7 +272,7 @@ A paragraph can wrap the same way, for instance onto
 [guide]: https://example.com/guide
 [plain]: https://example.com/plain
 EOF
-cat > "$scratch/2.1.0.md" <<'EOF'
+cat > "$scratch/0.8.1.md" <<'EOF'
 - The type every test reads is now
   [`Thing`]: a view of what the emulator dropped, and it
   replaces the old list.
@@ -279,13 +284,13 @@ cat > "$scratch/2.1.0.md" <<'EOF'
 [guide]: https://example.com/guide
 [plain]: https://example.com/plain
 EOF
-cat > "$scratch/2.0.0.md" <<'EOF'
+cat > "$scratch/0.8.0.md" <<'EOF'
 - First, adds [`Thing`] and the [guide].
 
 [`Thing`]: https://docs.rs/thing
 [guide]: https://example.com/guide
 EOF
-cat > "$scratch/2.2.0.md" <<'EOF'
+cat > "$scratch/0.8.2.md" <<'EOF'
 A paragraph can wrap the same way, for instance onto
 [guide]: read it first. The line is still text.
 
@@ -304,9 +309,9 @@ A paragraph can wrap the same way, for instance onto
 [guide]: https://example.com/guide
 EOF
 fixture="$scratch/wrapped/CHANGELOG.md"
-expect "a wrapped line that starts [label]: stays in its notes" 2.1.0 zero "$scratch/2.1.0.md"
-expect "and does not stand in for the real definition (#717)" 2.0.0 zero "$scratch/2.0.0.md"
-expect "under a heading or a fence, the same line is a definition" 2.2.0 zero "$scratch/2.2.0.md"
+expect "a wrapped line that starts [label]: stays in its notes" 0.8.1 zero "$scratch/0.8.1.md"
+expect "and does not stand in for the real definition (#717)" 0.8.0 zero "$scratch/0.8.0.md"
+expect "under a heading or a fence, the same line is a definition" 0.8.2 zero "$scratch/0.8.2.md"
 fixture="$scratch/CHANGELOG.md"
 cat > "$scratch/0.4.0.md" <<'EOF'
 - Real links whose text holds code: [`Thing`], [`the guide`][guide],
@@ -327,12 +332,44 @@ expect "an empty [Unreleased] prints nothing" Unreleased zero "$scratch/empty.md
 expect "an empty numbered section fails" 0.0.1 nonzero
 expect "a missing section fails" 9.9.9 nonzero
 
-# `workspace_section <Cargo.toml> <CHANGELOG.md>`: extract the section for
-# the version in [workspace.package], as release.yml will for its tag.
+# `short <version> <words>`: a section whose short part has that many words.
+short() {
+  printf '## [%s] - 2027-01-01\n\n### In short\n\n' "$1"
+  printf 'word%.0s ' $(seq "$2")
+  printf '\n\n### Changed\n\n- %s\n\n' "$(printf 'more%.0s ' $(seq 200))"
+}
+mkdir -p "$scratch/short"
+{
+  printf '# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- Not released yet.\n\n'
+  short 1.0.0 150
+  short 0.14.0 151
+  printf '## [0.13.1] - 2027-01-01\n\n### In short\n\n### Fixed\n\n- A bullet.\n\n'
+  printf '## [0.13.0] - 2027-01-01\n\n### Fixed\n\n- A bullet.\n\n### In short\n\nToo late.\n\n'
+  printf '## [0.12.0] - 2027-01-01\n\n- A bullet.\n\n'
+  printf '## [0.11.16] - 2026-12-23\n\n- A bullet.\n'
+} > "$scratch/short/CHANGELOG.md"
+fixture="$scratch/short/CHANGELOG.md"
+expect "a release that begins with a short part passes (#1030)" 1.0.0 zero
+expect "...of 151 words fails" 0.14.0 nonzero
+expect "...of no words fails" 0.13.1 nonzero
+expect "...that comes second fails" 0.13.0 nonzero
+expect "a release without one fails" 0.12.0 nonzero
+expect "one from before 0.12.0 passes" 0.11.16 zero
+expect "[Unreleased] passes" Unreleased zero
+fixture="$scratch/CHANGELOG.md"
+
+# `workspace_section <Cargo.toml> <CHANGELOG.md> [UPGRADING.md]`: extract the
+# section for the version in [workspace.package], as release.yml will for its
+# tag, and find the table for its breaking changes.
 workspace_section() {
   ver="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$1" | head -1)"
   [ -n "$ver" ] || { echo "no version in $1"; return 1; }
-  "$extract" "$ver" "$2" > /dev/null
+  "$extract" "$ver" "$2" > "$scratch/section.md" || return 1
+  if grep -q '^- \*\*Breaking:\*\*' "$scratch/section.md" \
+    && ! grep -q "^## From [0-9.]* to ${ver%.*}\$" "${3:-$root/docs/UPGRADING.md}"; then
+    echo "$ver has a breaking change, and docs/UPGRADING.md has no table for it"
+    return 1
+  fi
 }
 # `section_case <label> <zero|nonzero> <version> <CHANGELOG.md>`
 section_case() {
@@ -353,6 +390,12 @@ section_case() {
 section_case "a workspace version with no section fails (#857)" nonzero 9.9.9 "$root/CHANGELOG.md"
 section_case "a workspace version with an empty section fails" nonzero 0.0.1 "$fixture"
 section_case "a workspace version with a section passes" zero 0.6.0 "$fixture"
+printf '# Changelog\n\n' > "$scratch/breaking.md"
+for version in 7.0.0 0.11.0; do
+  printf '## [%s] - 2027-01-01\n\n### In short\n\nWords.\n\n### Changed\n\n- **Breaking:** a thing.\n\n' "$version"
+done >> "$scratch/breaking.md"
+section_case "a breaking change without its table fails (#1030)" nonzero 7.0.0 "$scratch/breaking.md"
+section_case "...and with its table in docs/UPGRADING.md passes" zero 0.11.0 "$scratch/breaking.md"
 got=0
 workspace_section "$root/Cargo.toml" "$root/CHANGELOG.md" > "$scratch/out.log" 2>&1 || got=$?
 if [ "$got" -eq 0 ]; then

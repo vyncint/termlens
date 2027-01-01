@@ -142,11 +142,11 @@ a screen: it waits for a key, and `inspect` ends it once it has the picture.
 `--- still running at the deadline (killed on exit) ---` means that the output
 never went quiet, or that nothing appeared, until `--timeout`.
 
-Exit codes: `0` done, also when the program ended with an error; `1` when
-`diff` found a difference, or when a text that `inspect` waited for never came
-or a key could not be sent; `2` when termlens could not do it, for example
-because of bad arguments, an unreadable file or a program that could not be
-started.
+| Exit code | Meaning |
+|---|---|
+| `0` | done, also when the program ended with an error |
+| `1` | `diff` found a difference; or a text that `inspect` waited for never came, or a key could not be sent |
+| `2` | termlens could not do it: bad arguments, an unreadable file, or a program that could not be started |
 
 ## In CI
 
@@ -226,15 +226,15 @@ termlens diff expected.snap -   < actual.snap
 `--` ends the options, so a file whose name begins with `-` can be named
 (`termlens render --text -- -x.snap`); a `-` after it is still standard input.
 
-**Large files.** `diff` and `render` refuse an input in the text format larger
-than 1 GiB with exit code `2`: the format holds the grid alone, and the
-largest, 1000x1000 cells each styled differently, is about 110 MB, so nothing
-real is near it, and `render --text /dev/zero` stops there rather than filling
-memory. JSON has no size limit. It carries the history and the captured
-images, which grow with `scrollback(n)` and `capture_graphics(n)` — 50,000
-rows of styled history on 120x40 are 1.25 GiB — so it is read as it arrives,
-holding memory for the screen and history it declares rather than for its
-length.
+**Large files.** `diff` and `render` refuse an input in the text format that is
+larger than 1 GiB, with exit code `2`. The format holds one screen, and the
+largest possible one takes about 110 MB, so no real file comes near. The limit is
+there so that `render --text /dev/zero` stops instead of filling the memory.
+
+JSON has no such limit, because it also holds the history and the images.
+50,000 rows of history with their styles, 120 columns wide, are 1.25 GiB. So
+JSON is read as it arrives. The memory it takes depends on the screen and the
+history, not on the length of the file.
 
 **Writing with `--out`.** `render --out PATH` writes there instead of to
 stdout, and creates nothing when the render fails. `--out -` is standard
