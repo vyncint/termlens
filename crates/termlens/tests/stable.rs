@@ -604,6 +604,14 @@ fn a_screen_that_already_holds_still_settles_at_once() -> termlens::Result<()> {
         start.elapsed()
     );
     assert!(screen.contains("settled"), "{screen}");
+    // So does silence, for `wait_idle`.
+    let start = Instant::now();
+    t.wait_idle(Duration::from_secs(1))?;
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "a 1s silence already elapsed was waited out again: {:?}",
+        start.elapsed()
+    );
 
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());

@@ -1788,25 +1788,6 @@ fn inspect_render(screen: &Screen, ansi: bool) -> String {
     }
 }
 
-/// Whether the program has put anything on the grid yet: a visible
-/// character, or a cursor that has moved. A blank screen with the cursor at
-/// the origin is what a PTY looks like before its program writes a byte —
-/// and it is also what a program that clears and homes without painting
-/// looks like, which is why that case waits for the exit or the deadline,
-/// exactly as every release up to 0.11.2 did.
-fn shows_something(screen: &termlens::Screen) -> bool {
-    let (row, col, _) = screen.cursor();
-    (row, col) != (0, 0) || !screen.text().trim().is_empty()
-}
-
-/// Waits until the program has drawn its screen: something is on it, and the
-/// output has been quiet for `idle`, or has ended. Both within `timeout`.
-fn wait_drawn(t: &mut Terminal, idle: Duration, timeout: Duration) -> termlens::Result<Screen> {
-    let deadline = Instant::now() + timeout;
-    t.wait_until_for(shows_something, timeout)?;
-    t.wait_idle_for(idle, deadline.saturating_duration_since(Instant::now()))
-}
-
 /// Leaves the program `time`, or less if it ends: a wait for nothing.
 fn leave(t: &mut Terminal, time: Duration) {
     let _ = t.wait_until_for(|_| false, time);
@@ -1935,7 +1916,7 @@ fn take_steps(
     // or lost, so the first one waits for a drawn screen, as the end does.
     // What a `--wait` has found is drawn already.
     if !matches!(steps.first(), None | Some(Step::Wait(_))) {
-        let _ = wait_drawn(t, idle, timeout);
+        let _ = t.wait_idle_for(idle, timeout);
     }
     for step in steps {
         let (option, sent) = match step {
@@ -1953,7 +1934,7 @@ fn take_steps(
                          appeared\n--- final screen ---\n{screen}"
                     ))
                 }
-                Err(e) => return Err(format!("--wait {text:?}: {e}")),
+                Err(e) => return Err(format!("--wait {text:?}: {}", said(&e))),
             },
             Step::Press(press, spec) => {
                 let sent = match *press {
@@ -1968,14 +1949,19 @@ fn take_steps(
             }
             Step::Type(text) => (format!("--type {text:?}"), t.send_str(text)),
         };
-        sent.map_err(|e| format!("{option}: {e}"))?;
-    }
-    // Silence counts from the last output, and after a key that can be long
-    // ago: without this, the screen from before the key would count as drawn.
-    if !matches!(steps.last(), None | Some(Step::Wait(_))) {
-        leave(t, idle);
+        sent.map_err(|e| format!("{option}: {}", said(&e)))?;
     }
     Ok(())
+}
+
+/// What an error of the library says, without the file and line it ends the
+/// first line with. They are for a test, and here they name this file.
+fn said(error: &termlens::Error) -> String {
+    let text = error.to_string();
+    let end = text.find('\n').unwrap_or(text.len());
+    let (first, rest) = text.split_at(end);
+    let place = first.rfind(concat!(" (", file!(), ":")).unwrap_or(end);
+    format!("{}{rest}", &first[..place])
 }
 
 fn inspect(args: Vec<OsString>) -> ExitCode {
@@ -2159,10 +2145,12 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
     // for the exit first charged the full `--timeout` to every TUI that
     // never exits, however complete the screen already was. `wait_idle_for`
     // is that race, not half of it: it also resolves on the EOF that says
-    // the child is gone, and its deadline is applied once. The reaping
-    // probe then says which arm fired; it only reaps (and drains the final
-    // bytes) when the child is already gone, so an exit lands on its own
-    // trailer with the finished screen.
+    // the child is gone, and its deadline is applied once. Its silence
+    // begins with the first thing the program draws, so one that is slow to
+    // start is not shown blank (#988). The reaping probe then says which
+    // arm fired; it only reaps (and drains the final bytes) when the child
+    // is already gone, so an exit lands on its own trailer with the
+    // finished screen.
     // Two trailers for a child that outlived the wait, because the wait can
     // now end two ways and "at the deadline" is only true of one of them.
     // `wait_idle_for` returning `Ok` means the output went quiet *or* the
@@ -2173,7 +2161,7 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
     let reap = |t: &mut termlens::Terminal| match t.wait_exit_for(REAP_GRACE) {
         Ok(status) => format!("--- exited: {status} ---"),
         Err(termlens::Error::Timeout { .. }) => still_running.to_owned(),
-        Err(e) => format!("--- waiting for the program failed: {e} ---"),
+        Err(e) => format!("--- waiting for the program failed: {} ---", said(&e)),
     };
     // Nothing goes to stdout when a step fails: a screen other than the one
     // that was asked for would be saved as if it were that one (#1034).
@@ -2182,24 +2170,14 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
         let _ = report(&reap(&mut t));
         return ExitCode::from(1);
     }
-    // The silence window starts at the program's first output, not at its
-    // spawn. `wait_idle_for` measures silence from the last byte, and before
-    // the first byte that is the spawn — so a program slower than `idle` to
-    // print anything (a cold `sh` under ConPTY, a JVM, anything that works
-    // before it paints) came back as a blank screen at exit 0, killed. That
-    // is the one outcome that reads as "this program shows nothing", and
-    // 0.11.2, which waited for the exit, never produced it. So wait first
-    // for something to be silent *after* — or for the program to go, which
-    // is `Eof` and keeps `inspect true` instant — and only then race the
-    // exit against the silence, in whatever is left of the one deadline.
-    let trailer = match wait_drawn(&mut t, idle, timeout) {
+    let trailer = match t.wait_idle_for(idle, timeout) {
+        // Also where the program went without painting anything, as `true`
+        // does.
         Ok(_) => reap(&mut t),
-        // The program went without painting anything, as `true` does.
-        Err(termlens::Error::Eof { .. }) => reap(&mut t),
         // Nothing appeared before the deadline, or the output never went
         // silent for `idle`.
         Err(termlens::Error::Timeout { .. }) => at_the_deadline.to_owned(),
-        Err(e) => format!("--- waiting for the program failed: {e} ---"),
+        Err(e) => format!("--- waiting for the program failed: {} ---", said(&e)),
     };
     let code = emit(|out| writeln!(out, "{}", inspect_render(&t.screen(), ansi)));
     // The trailer is what inspect reports about the program; if stderr

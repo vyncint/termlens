@@ -37,6 +37,27 @@ fn a_terminal_is_settled_and_snapshotted_with_styles() -> termlens::Result<()> {
     Ok(())
 }
 
+/// A snapshot, a key, a snapshot: the second shows what the key did, where it
+/// showed the first picture again (#988). What the key does here is the echo
+/// of the terminal itself, which no busy machine holds up.
+#[test]
+fn a_snapshot_after_a_key_is_not_the_one_from_before_it() -> termlens::Result<()> {
+    let mut t = emit(&["> ", "--wait"])?;
+    t.wait_until(|s| s.contains(">"))?;
+    termlens::assert_screen_snapshot!(t, styles = false, @"
+    size: 30x3  cursor: 0,2
+    >
+    ");
+    t.send(Key::Char('x'))?;
+    termlens::assert_screen_snapshot!(t, styles = false, @"
+    size: 30x3  cursor: 0,3
+    > x
+    ");
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 #[test]
 fn inline_snapshots_wait_and_honor_the_style_choice() -> termlens::Result<()> {
     let mut t = emit(&["--raw", r"\e[1mReady\e[0m", "--wait"])?;

@@ -6,7 +6,7 @@
 //! check follows it. The names in ratatui and crossterm are checked in
 //! `fixtures/ratatui-app/tests/colour_names.rs`, which has those crates.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::panic::{catch_unwind, UnwindSafe};
 use std::time::{Duration, Instant};
 
@@ -16,71 +16,13 @@ use termlens::{Color, Error, Key, Terminal, TerminalBuilder};
 
 mod common;
 use common as util;
+use common::page::{read, section, Table};
 
-/// A file of the repository, by its path from the root.
-fn read(path: &str) -> String {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    std::fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
-}
+const PAGE: &str = "docs/CHEATSHEET.md";
 
-/// The lines of the page between `heading` and the heading after it.
-fn section(heading: &str) -> Vec<String> {
-    let lines: Vec<String> = read("docs/CHEATSHEET.md")
-        .lines()
-        .skip_while(|line| *line != heading)
-        .skip(1)
-        .take_while(|line| !line.starts_with("## "))
-        .map(str::to_owned)
-        .collect();
-    assert!(!lines.is_empty(), "docs/CHEATSHEET.md is missing {heading}");
-    lines
-}
-
-/// The rows of one table of the page that no check has named yet.
-struct Table(VecDeque<Vec<String>>);
-
-impl Table {
-    fn under(heading: &str) -> Self {
-        Self(
-            section(heading)
-                .iter()
-                .filter(|line| line.starts_with('|'))
-                .skip(2) // the header and the line below it
-                .map(|line| {
-                    let cells = line.trim_matches('|').split('|');
-                    cells.map(|cell| cell.trim().to_owned()).collect()
-                })
-                .collect(),
-        )
-    }
-
-    /// The next row, whatever it says.
-    #[track_caller]
-    fn next(&mut self) -> Vec<String> {
-        self.0
-            .pop_front()
-            .expect("docs/CHEATSHEET.md has fewer rows than are checked here")
-    }
-
-    /// The next row, which says `cells`.
-    #[track_caller]
-    fn row(&mut self, cells: &[&str]) {
-        assert_eq!(
-            self.next(),
-            cells,
-            "docs/CHEATSHEET.md (left) and the check at this line (right) differ"
-        );
-    }
-
-    /// There is no row left that nothing checks.
-    #[track_caller]
-    fn end(self) {
-        assert!(
-            self.0.is_empty(),
-            "docs/CHEATSHEET.md has rows that nothing here checks: {:?}",
-            self.0
-        );
-    }
+/// The table under `heading`.
+fn table(heading: &str) -> Table {
+    Table::under(PAGE, heading)
 }
 
 /// Building or encoding a key panics rather than sending something else.
@@ -114,7 +56,7 @@ fn cheatsheet_doc_and_links_exist() {
 
 #[test]
 fn cheatsheet_keys_table() -> termlens::Result<()> {
-    let mut page = Table::under("## Keys");
+    let mut page = table("## Keys");
 
     // A letter and a text, each in its own call. The terminal echoes what is
     // typed, and the program gives the line back once Enter has ended it.
@@ -292,7 +234,7 @@ fn cheatsheet_coordinates_table() -> termlens::Result<()> {
     let screen = t.screen();
 
     // The columns' names, their marks, then the four rows of the screen.
-    let picture: Vec<Vec<char>> = section("## Row or column first?")
+    let picture: Vec<Vec<char>> = section(PAGE, "## Row or column first?")
         .iter()
         .skip_while(|line| *line != "```text")
         .skip(1)
@@ -315,7 +257,7 @@ fn cheatsheet_coordinates_table() -> termlens::Result<()> {
         );
     }
 
-    let mut page = Table::under("## Row or column first?");
+    let mut page = table("## Row or column first?");
     page.row(&[
         "row first",
         "a cell you look up: `find(\"X\") == Some((2, 10))`, `cell(2, 10)`, `cursor()`",
@@ -420,7 +362,7 @@ fn cheatsheet_colours_table() -> termlens::Result<()> {
         "bright cyan",
         "white",
     ];
-    let mut page = Table::under("## Colours in a saved screen");
+    let mut page = table("## Colours in a saved screen");
     for number in 0..8 {
         let row = page.next();
         for (cells, number) in [(&row[..2], number), (&row[5..7], number + 8)] {
@@ -523,7 +465,7 @@ fn cheatsheet_environment_table() -> termlens::Result<()> {
         assert!(printed.lines().any(|l| l == line), "{line}:\n{printed}");
     };
 
-    let mut page = Table::under("## What the program sees of your environment");
+    let mut page = table("## What the program sees of your environment");
     page.row(&["`TERM`", "`xterm-256color`", "`xterm-256color`"]);
     has(&inherited, "TERM=xterm-256color");
     has(&cleared, "TERM=xterm-256color");
@@ -572,7 +514,7 @@ fn cheatsheet_environment_table() -> termlens::Result<()> {
 
 #[test]
 fn cheatsheet_limits_and_defaults_table() -> termlens::Result<()> {
-    let mut page = Table::under("## Limits, and how to change them");
+    let mut page = table("## Limits, and how to change them");
     // A builder's own account of itself, for what takes long to show.
     let holds = |builder: TerminalBuilder, field: &str| {
         let builder = format!("{builder:?}");
@@ -616,11 +558,15 @@ fn cheatsheet_limits_and_defaults_table() -> termlens::Result<()> {
     // `snapshot_after` and `wait_stable` return a settled `Screen`.
     page.row(&[
         "rest that `snapshot_after` and `assert_screen_snapshot!` ask for",
-        "100 ms",
+        "100 ms after the last change or the last input",
         "fixed; `wait_stable(time)` lets you choose",
     ]);
     let settled = t.snapshot_after(|s| s.contains("ready"))?;
     assert!(settled.contains("ready"));
+    let input = Instant::now();
+    t.send(Key::Char('x'))?;
+    t.snapshot_after(|s| s.contains("ready"))?;
+    assert!(input.elapsed() >= Duration::from_millis(100));
     let stable = t.wait_stable(Duration::from_millis(30))?;
     assert!(stable.contains("ready"));
     t.send(Key::Enter)?;

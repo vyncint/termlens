@@ -69,6 +69,11 @@ pub(super) struct Unhandled {
     /// Hashes of the shapes [`overflow`](Self::overflow) has counted, at
     /// most [`MAX_OVERFLOW_TRACKED`] of them.
     overflow_seen: HashSet<u64>,
+    /// How many sequences were put on record, listed already or not, and
+    /// the entry of the newest: for a wait that ran out of time to name the
+    /// one the output ends in — see [`reports`](Self::reports).
+    reports: u64,
+    newest: String,
     visual_bells: u64,
     /// Rows dropped off the front of the main screen's history since the
     /// emulator last took the count — see [`take_evicted`](Self::take_evicted).
@@ -107,6 +112,8 @@ impl Default for Unhandled {
             shared: Arc::from([] as [Arc<str>; 0]),
             overflow: 0,
             overflow_seen: HashSet::new(),
+            reports: 0,
+            newest: String::new(),
             visual_bells: 0,
             evicted: 0,
             icon_name: false,
@@ -131,6 +138,17 @@ impl Unhandled {
     /// to [`MAX_OVERFLOW_TRACKED`] of them.
     pub(super) fn overflow(&self) -> u64 {
         self.overflow
+    }
+
+    /// How many sequences were put on record, each time anew, where
+    /// [`shapes`](Self::shapes) lists a shape once.
+    pub(super) fn reports(&self) -> u64 {
+        self.reports
+    }
+
+    /// The entry of the newest of them.
+    pub(super) fn newest(&self) -> &str {
+        &self.newest
     }
 
     /// `ESC g` seen.
@@ -256,6 +274,8 @@ impl Unhandled {
     }
 
     fn record(&mut self, shape: String) {
+        self.reports += 1;
+        self.newest.clone_from(&shape);
         if self.seen.iter().any(|s| **s == *shape) {
             return;
         }

@@ -75,7 +75,7 @@ on the terminal's theme, so termlens keeps the number.
 | --- | --- | --- |
 | size of the screen | `80x24` | `size(cols, rows)`, 2 to 1,000 each |
 | time a wait may take | 5 s | `timeout(…)` for all, `wait_until_for(…, time)` for one |
-| rest that `snapshot_after` and `assert_screen_snapshot!` ask for | 100 ms | fixed; `wait_stable(time)` lets you choose |
+| rest that `snapshot_after` and `assert_screen_snapshot!` ask for | 100 ms after the last change or the last input | fixed; `wait_stable(time)` lets you choose |
 | lines kept after they have left the window | 1,000, text only | `scrollback(n)`, colours too with `scrollback_styles(true)` |
 | data of pictures (sixel, kitty) | 4 MiB | `capture_graphics(bytes)` |
 | complete frames for `wait_frame` | the last 8 | fixed |

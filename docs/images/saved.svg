@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="478" height="156" viewBox="-14 -14 478 156" font-family="'JetBrains Mono', 'Fira Code', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="14" role="img">
+<title>termlens screen, 50x8</title>
+<rect x="-14" y="-14" width="478" height="156" rx="8" fill="#1e1e1e"/>
+<text x="0" y="13" textLength="450" lengthAdjust="spacingAndGlyphs" fill="#11a8cd" xml:space="preserve" font-weight="bold">Tasks                                       2 open</text>
+<text x="0" y="29" textLength="450" lengthAdjust="spacingAndGlyphs" fill="#d4d4d4" xml:space="preserve">┌────────────────────────────────────────────────┐</text>
+<text x="0" y="45" textLength="450" lengthAdjust="spacingAndGlyphs" fill="#d4d4d4" xml:space="preserve">│  Buy milk                                      │</text>
+<text x="0" y="61" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#d4d4d4" xml:space="preserve">│</text>
+<rect x="9" y="48" width="432" height="16" fill="#0dbc79"/>
+<text x="9" y="61" textLength="153" lengthAdjust="spacingAndGlyphs" fill="#1e1e1e" xml:space="preserve">&gt; Call Ada (done)</text>
+<text x="441" y="61" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#d4d4d4" xml:space="preserve">│</text>
+<text x="0" y="77" textLength="450" lengthAdjust="spacingAndGlyphs" fill="#d4d4d4" xml:space="preserve">│  Water the plants                              │</text>
+<text x="0" y="93" textLength="450" lengthAdjust="spacingAndGlyphs" fill="#d4d4d4" xml:space="preserve">│                                                │</text>
+<text x="0" y="109" textLength="450" lengthAdjust="spacingAndGlyphs" fill="#d4d4d4" xml:space="preserve">└────────────────────────────────────────────────┘</text>
+<text x="0" y="125" textLength="342" lengthAdjust="spacingAndGlyphs" fill="#d4d4d4" xml:space="preserve">Up/Down move   a add   d done   q quit</text>
+</svg>

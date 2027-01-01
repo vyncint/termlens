@@ -958,6 +958,19 @@ impl Screen {
             && (Arc::ptr_eq(&self.cells, &other.cells) || self.cells == other.cells)
     }
 
+    /// Whether nothing is to be seen on it but what a new terminal shows: no
+    /// text, no colour or attribute, and the cursor at the top left or
+    /// hidden, wherever it is then.
+    pub(crate) fn is_untouched(&self) -> bool {
+        let blank = Style::default();
+        (!self.cursor_visible || (self.cursor_row, self.cursor_col) == (0, 0))
+            && self
+                .cells
+                .iter()
+                .flat_map(|row| row.iter())
+                .all(|cell| cell.contents.trim().is_empty() && cell.style == blank)
+    }
+
     /// Stamp the repaint count onto a freshly built snapshot.
     ///
     /// The count lives on the terminal, not the emulator: it is the same
@@ -1347,6 +1360,9 @@ impl Screen {
     /// # t.send(termlens::Key::Enter)?; t.wait_exit()?; Ok(())
     /// # }
     /// ```
+    ///
+    /// A wait that runs out of time names the sequence the output ends in, if
+    /// it is one of these: the application may be waiting for an answer.
     ///
     /// On Windows the record is the console's: ConPTY drops such a sequence
     /// before termlens sees it.
@@ -3025,6 +3041,29 @@ mod tests {
             cells.extend(row_cells);
         }
         Screen::from_parts(cols, rows, 1, 2, true, cells, TermState::default())
+    }
+
+    /// A new terminal's screen, and one thing at a time on it: text, a colour,
+    /// an attribute, a cursor elsewhere. A hidden cursor is nothing to see,
+    /// wherever it is (#988).
+    #[test]
+    fn only_a_screen_with_nothing_on_it_is_untouched() {
+        let untouched = |text: &str| Screen::parse(text).unwrap().is_untouched();
+        assert!(untouched("size: 4x2  cursor: 0,0\n\n"));
+        assert!(untouched("size: 4x2  cursor: hidden\n\n"));
+        let mut hidden = Screen::parse("size: 4x2  cursor: 1,2\n\n").unwrap();
+        assert!(!hidden.is_untouched());
+        hidden.cursor_visible = false;
+        assert!(hidden.is_untouched());
+        for touched in [
+            "size: 4x2  cursor: 0,0\n\n   E",
+            "size: 4x2  cursor: 0,1\n\n",
+            "size: 4x2  cursor: 1,0\n\n",
+            "size: 4x2  cursor: 0,0\n\n\nstyles:\n1: 3 bg=1",
+            "size: 4x2  cursor: 0,0\n\n\nstyles:\n0: 0 underline",
+        ] {
+            assert!(!untouched(touched), "{touched}");
+        }
     }
 
     #[test]

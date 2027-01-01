@@ -6,6 +6,8 @@ use std::sync::Mutex;
 
 use termlens::{Terminal, TerminalBuilder};
 
+pub(crate) mod page;
+
 /// Spawn the `emit` fixture with `steps` from a builder the caller has
 /// already sized and timed: what `sh -c 'printf …; read _'` used to be,
 /// with no shell deciding how `printf` reads an escape (#249). The steps

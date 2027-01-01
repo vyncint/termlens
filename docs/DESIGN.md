@@ -348,6 +348,18 @@ arrived in a later read than that query. `answer_queries(false)` mutes the
 responder for tests that need a silent terminal; the diagnosis still
 works.
 
+A question that is in none of those tables stood in `Screen::unsupported()`
+and not in the timeout, so the application looked as if it hung by itself
+(#993). A longer table would only move the edge, and nothing in a sequence
+tells whether it is a question. But an application that waits for an answer
+writes nothing after it. So where the output *ends* in a sequence that
+nobody carried out, a timeout names it: "the last thing the application
+wrote was `^[[?4m`, which termlens does not carry out; if it waits for an
+answer to that, none will come". It stays an "if", and a mode or a
+notification that comes last is named too: of 19 installed programs,
+`vim -u NONE` ends its first picture with that question and goes on without
+the answer.
+
 ### On Unix termlens starts the child itself
 
 portable-pty opens the PTY, but on Unix it no longer starts the child. Its
@@ -587,9 +599,10 @@ is.
 - `wait_idle(quiet)` — resolves when **no bytes for `quiet`** AND the
   stream does not end mid-escape-sequence (or mid-UTF-8-character) AND no
   synchronized update is open (a begun-but-unfinished DEC 2026 repaint is
-  by definition mid-update), and returns the screen as it then is. The sequence conditions come from a minimal
-  tracker (`emu/seq.rs`) — not a VT parser, just enough state to answer
-  "did the stream stop inside an update?". EOF counts as idle. An
+  by definition mid-update), and returns the screen as it then is. What the
+  quiet time counts from is below. The sequence conditions come from a
+  minimal tracker (`emu/seq.rs`) — not a VT parser, just enough state to
+  answer "did the stream stop inside an update?". EOF counts as idle. An
   application that opens an update and never closes it therefore times out
   here, and the message says exactly that instead of "waiting for 100ms of
   output silence", which reads as nonsense against a quiet terminal. A
@@ -604,9 +617,9 @@ is.
   held still. What resets the clock is the difference:
   bytes for `wait_idle`, changes here. A bell, a cell rewritten with the
   glyph already in it, a query answered — output that changes nothing —
-  keeps `wait_idle` from ever seeing silence and is invisible here.
-  Stillness before the call counts (bytes are the only thing that can
-  change the grid, so the last byte bounds the last change), EOF counts as
+  keeps `wait_idle` from ever seeing silence and is invisible here. (Bytes
+  are the only thing that can change the grid, so the last byte before a
+  look bounds the last change.) EOF counts as
   still, the screen returned is the newest observation of the picture so
   its counters are current, and the heuristic caveat is the same. A
   snapshot holds the lock the reader needs, so output can wait unread
@@ -695,6 +708,26 @@ is.
   fixed 100ms window, returning the settled screen: the three rules below as
   one call, for the common case of "wait for the app to show X, then snapshot
   the whole screen". Both halves run under the deadline, each on its own.
+- **What the quiet time of these three counts from**: the last change (for
+  `wait_idle` the last byte) or the last input, whichever came later. Quiet
+  from before the call counts, so a screen that has held still for long is
+  taken at once. Quiet from before an input does not (#988): the three
+  returned at once after a key on a screen at rest, with the picture from
+  before it, and a snapshot of that was accepted once and then passed for
+  good. An input is whatever a test sends: a key, text, a paste, the mouse,
+  the focus, a signal. A resize starts the clock again too.
+- **And it does not begin before the program has drawn something** (#988).
+  The screen of a new terminal holds still as well, so a program that took
+  longer than `quiet` to its first text was recorded blank. Drawn means what
+  can be seen: a character other than a space printed or an image shown at
+  any time, a coloured cell, or the cursor away from the top left and not
+  hidden. A title, a mode, a clear or blanks are nothing drawn: the console
+  that is part of Windows carries a clear out by painting every row, and
+  leaves a hidden cursor on the last one. Once the program has ended the wait
+  does not ask, and EOF ends it as before. A timeout says "the program has
+  drawn nothing since it was started". Of the 38 places in 21 public projects
+  that settle (2026-12-22), none depended on ending before the first drawing,
+  and two asserted on a screen from before an input.
 - `wait_exit()` — polls `try_wait` on a capped backoff ladder (1→20ms),
   then waits until the screen shows all that the child wrote. EOF says so,
   right after the exit where nothing else has the PTY open. A descendant
@@ -737,6 +770,18 @@ SIGCHLD is ignored and the hang-up ends the child, is the exception: the
 group is killed all the same, since POSIX reuses no process group id while
 a member of the group exists, and a member that ignored the hang-up is
 what the kill is for (#774). `signal` still reaches the child alone.
+
+An error that says how the program ended looks at its status the same way,
+and leaves it where it is (#996). The first try took it with `try_wait`, and
+so the drop after a failed wait signalled nothing any more: a helper that
+ignores the hang-up, started by a program that then failed, stayed behind in
+5 of 5 runs, and no test noticed. A program that exits closes its terminal a
+moment before it is a zombie, so the first error gives it up to 100 ms; the
+ones after it look once. What can still be said of a program is one of four
+things, in the same words in every error: it has ended with an exit code, or
+by a signal, or something else took its status, or it closed its terminal and
+is still running. A wait that runs out of time says it only of a program that
+has ended. Its terminal is open then, so a helper must have it.
 
 The grace is for a program's SIGHUP handler, which may save its state, so
 it lasts until nothing in the group is left running, not until the child
@@ -903,9 +948,9 @@ is still the current truth.
 
 `resize_and_wait(cols, rows, pred)` is the resize and the wait in one call,
 for any application: its predicate is asked only once the application has
-drawn on the grid after the resize — written a printable character, a
-repaint of exactly what was there included, or changed a cell's text or
-style, a clear included — so on Linux and macOS the stale frame cannot
+drawn on the grid after the resize — written a printable character or shown
+an image, a repaint of exactly what was there included, or changed a cell's
+text or style, a clear included — so on Linux and macOS the stale frame cannot
 satisfy it. A read is not enough. Output that draws nothing, a cursor hidden,
 a mode set, a query, the start of a synchronized update, leaves the stale
 frame on the grid: asked after any read, the predicate passed on that frame
@@ -921,6 +966,27 @@ times in 100, and with the text of the last row in the predicate too, or with
 `resize` and `snapshot_after`, 100 times (#1013). And what is drawn after the
 resize is not always drawn for it: an application that paints on its own can
 paint the old layout before it handles `SIGWINCH`.
+
+**What was written before the resize is applied before it (#989).** When the
+resize comes, the end of the application's output can still be in the PTY, or
+with the reader. It was applied afterwards, and so a frame that was complete
+before the resize passed for the answer to it, for `wait_frame` and for
+`resize_and_wait`: at 80x24 in 12 to 20 of 20 runs, and on larger screens in
+nearly all. A resize now waits until that output is on the grid. It knows by
+the rule that `wait_exit` has for the output of a program that has ended:
+nothing is left in the PTY and the reader holds nothing, or as many bytes are
+applied as can have been written by then. Where nothing is outstanding that is
+one look, and no wait.
+
+It waits for a second at most. A debug build took up to 46 ms for two frames
+at 300x100, and up to 360 ms on a busy machine. Beside an application that
+draws frame after frame without a pause it would take 1.7 seconds there, and a
+fifth of one at 80x24. Then the resize goes ahead, and an old frame can follow
+it.
+On Windows a resize does not wait at all: nothing says there whether output is
+left, and ConPTY draws the old screen again in any case. (To ask the PTY how
+many bytes it holds, with `FIONREAD`, is no help: Linux leaves out those that
+are still in its own buffers.)
 
 On Windows the stale frame comes back as output that draws. ConPTY repaints
 the screen itself after a resize, with the text from before it, so output

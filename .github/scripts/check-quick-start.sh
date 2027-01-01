@@ -59,7 +59,8 @@ block() {
 block '' sh > "$tmp/commands"
 block '`src/main.rs`' rust > "$tmp/main.rs"
 block '`tests/screen.rs`' rust > "$tmp/screen.rs"
-block 'The first `cargo test` is red' text > "$tmp/screen.txt"
+# The notes beside the screen are the page's.
+block 'The first `cargo test` is red' text | sed -E 's/ +← .*$//' > "$tmp/screen.txt"
 # `| <what for> | <code> |`: a function around the code of each row. A row is
 # lines that end in `;`, or one expression.
 awk '
