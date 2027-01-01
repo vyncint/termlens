@@ -3941,6 +3941,12 @@ mod tests {
         // A placement in the middle of an upload is answered for itself.
         let (_, queries, _) = kitty_events(&[first, b"\x1b_Ga=p,i=9\x1b\\"].concat());
         assert_eq!(queries, [Query::Unanswerable("^[_Ga=p,i=9^[\\".into())]);
+        // kitty refuses one of the image that is still on its way, and `q=1`
+        // does not silence an error.
+        let (_, queries, _) = kitty_events(&[first, b"\x1b_Ga=p,i=5,q=1\x1b\\"].concat());
+        assert_eq!(queries, [Query::Unanswerable("^[_Ga=p,i=5,q=1^[\\".into())]);
+        let (_, queries, _) = kitty_events(&[first, b"\x1b_Ga=p,i=5,q=2\x1b\\"].concat());
+        assert_eq!(queries, []);
         // And one dropped by a delete owes nothing.
         unnamed(&[first, b"\x1b_Ga=d,d=i,i=5\x1b\\", last].concat());
     }

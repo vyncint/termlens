@@ -5996,6 +5996,31 @@ mod tests {
         }
     }
 
+    /// One encoding of mouse reports is in force at a time, and the answers say
+    /// which.
+    #[test]
+    fn each_mouse_encoding_is_answered_as_it_is_in_force() {
+        for (stream, in_force) in [
+            (&b""[..], None),
+            (b"\x1b[?1005h", Some(1005)),
+            (b"\x1b[?1006h", Some(1006)),
+            (b"\x1b[?1015h", Some(1015)),
+            (b"\x1b[?1005h\x1b[?1006h", Some(1006)),
+            (b"\x1b[?1005h\x1b[?1005l", None),
+        ] {
+            let emu = emu_with(stream);
+            for mode in [1005, 1006, 1015] {
+                let expected = if in_force == Some(mode) {
+                    ModeState::Set
+                } else {
+                    ModeState::Reset
+                };
+                let text = stream.escape_ascii();
+                assert_eq!(emu.mode_state(mode), expected, "{mode} after {text}");
+            }
+        }
+    }
+
     #[test]
     fn each_tracking_mode_is_answered_on_its_own_evidence() {
         // crossterm's EnableMouseCapture: three modes in one breath. vt100
@@ -6376,10 +6401,20 @@ mod tests {
             listed(&[b"\x1b[;1t"])
         );
 
-        // These do nothing, and the text behind them is drawn as it was.
-        let drawn = |part: &[u8]| after(1000, &[part]).snapshot().text();
-        assert_eq!(drawn(b"\x1b[0TX"), "X\n\n\n");
-        assert_eq!(drawn(b"\x1b(0\x1b[!xq"), "─\n\n\n", "no soft reset");
+        // Text around a sequence is drawn, in the characters that are in force:
+        // behind one that does nothing, before one that a character breaks off,
+        // and with a control inside one.
+        for (stream, row) in [
+            ("\x1b[0TX", "X"),
+            ("\x1b(0\x1b[!xq", "─"),
+            ("abc\x1b[1漢def", "abcdef"),
+            ("\x1b(%5\x1b(0q", "─"),
+            ("\x1b)0\x0e\x1b[\x0f1mq", "q"),
+            ("\x1b*0\x1bN q", " q"),
+        ] {
+            let s = after(1000, &[stream.as_bytes()]).snapshot();
+            assert_eq!(s.text(), format!("{row}\n\n\n"), "{stream:?}");
+        }
         let emu = after(1000, &[b"\x1b[??2026hX"]);
         assert!(!emu.in_sync_update(), "a second `?` makes it another one");
     }
