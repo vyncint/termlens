@@ -5956,10 +5956,6 @@ mod tests {
         assert!(t.origin_mode());
     }
 
-    /// The hard reset is the one sequence that empties the backend's
-    /// history, so the emulator must hear about it to save what scrolled
-    /// before it (#391). `CSI c` is a device-attributes query, not the
-    /// reset, and the same final byte must not fire the event.
     /// The newer Windows console asks for focus reports at its start and
     /// right behind whatever ends them, and a program behind it asks for its
     /// own (#978). What the console adds is in brackets here.
@@ -5987,6 +5983,10 @@ mod tests {
         assert!(!after(twice), "ended twice");
     }
 
+    /// The hard reset is the one sequence that empties the backend's
+    /// history, so the emulator must hear about it to save what scrolled
+    /// before it (#391). `CSI c` is a device-attributes query, not the
+    /// reset, and the same final byte must not fire the event.
     #[test]
     fn hard_reset_fires_an_event_and_csi_c_does_not() {
         let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);
