@@ -19,20 +19,20 @@ reads that marker.
 
 ### In short
 
-**New:** on Windows, tests have complete frames, pictures and answers to a
-program's questions, with Microsoft's newer console and one line in GitHub
-Actions. A wait returns the screen it accepted. A failed one names its line in
-your test, shows the colours too, and says how the program ended. CI holds the
-screen against a real xterm.
+**New:** on Windows, tests have complete frames and pictures, with Microsoft's
+newer console and one line in GitHub Actions. A wait returns the screen it
+accepted. A failed one names its line in your test, shows the colours too, and
+says how the program ended.
 
 **Faster:** one step of a test takes 0.1 ms where it took 3, in a debug build.
 
-**Look at your snapshots if you** save screens as SVG or HTML, whose rows are
-lower now, as JSON, or with their colours and styles.
+**Look at your snapshots if you** save screens as SVG, HTML or JSON, or with
+styles. Plain text changes if it was saved too early after a key, and for
+programs that switch line wrap off or save the cursor.
 
 **Look at your tests if they** match on `Error`, end a helper function with a
-wait, look for a letter without the mark on it, or pin what `unsupported()`
-lists.
+wait, use `wait_idle` before the program draws, look for a letter without the
+mark on it, or pin what `unsupported()` lists.
 [docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md)
 shows what to write instead.
 
@@ -593,16 +593,10 @@ It works beside `ratatui` 0.29 again.
 - The `report` action reads regular files only. A link named like a new
   snapshot, `*.snap.new`, put the first line of the file it points at into the
   log of the job. (#1010)
-- Corrected fourteen documentation inaccuracies and omissions across
-  `README.md`, `skills/termlens/SKILL.md`, `docs/LIMITATIONS.md`,
-  `docs/STABILITY.md`, and the rustdoc of `Screen` and `Terminal`
-  (raw-mode observation, `wait_frame` and rule 1, `bin!` vs.
-  `Terminal::builder()` environment inheritance, `wait_stable` mid-repaint
-  queries, `FrameTiming` measurement factors, `Screen::links()` and
-  `Screen::size()` rustdoc, `insta` `redactions` feature, `unicode-width`
-  and builder defaults in `STABILITY.md`, `unsupported()` with `ratatui`
-  0.30, trailing spaces in `contains`, `HPR`/`VPR`/`DECALN` in
-  `LIMITATIONS.md`, and the `ratatui` 0.29 workaround). (#998)
+- Fourteen statements in the documentation that were wrong or missing are
+  corrected. They are about trailing blanks in `contains`, about what a program
+  inherits from `bin!` and from `Terminal::builder()`, and about what
+  `FrameTiming` measures, for example. (#998)
 
 ## [0.11.16] - 2026-12-23
 

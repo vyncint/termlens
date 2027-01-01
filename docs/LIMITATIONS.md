@@ -49,12 +49,13 @@ shows how to get it.
 | Function | Windows' own console | The newer console |
 |---|---|---|
 | all that are not in this table | yes | yes |
-| `wait_frame`, `frame_timings`, `record`, `graphics`, `background_rgb`, `foreground_rgb` | no | yes |
+| `wait_frame`, `wait_frame_for`, `frame_timings`, `record`, `record_budget`, `graphics`, `capture_graphics`, `background_rgb`, `foreground_rgb` | no | yes |
 | `unsupported`, `line_wrap`, `insert_mode`, `focus_events` | no | yes |
 | `alternate_screen`, `click`, `click_with`, `drag`, `mouse_move`, `mouse_down`, `mouse_up`, `scroll`, `scroll_with`, `mouse_mode`, `mouse_modes`, `focus_in`, `focus_out` | yes, but [not on Windows Server 2022](#with-windows-own-console) | yes |
 | `resize`, `resize_and_wait`, `wait_stable`, `snapshot_after`, `assert_screen_snapshot!` | yes, [with a difference](#with-windows-own-console) | yes |
-| `links`, `title`, `cursor`, `cell`, `application_cursor`, `row_wrapped`, `logical_text`, `full_text`, `locate`, `scrollback_rows`, `scrollback_text`, `scrollback_cell` | yes, [with a difference](#with-windows-own-console) | yes |
+| `links`, `title`, `cursor`, `cursor_blink`, `cell`, `application_cursor`, `row_wrapped`, `logical_text`, `full_text`, `locate`, `scrollback_rows`, `scrollback_text`, `scrollback_cell` | yes, [with a difference](#with-windows-own-console) | yes |
 | `send`, `send_str` | yes, but for [a few characters](#with-either-console) | yes, but for [a few characters](#with-the-newer-console) |
+| `paste` | yes, but [as single keys](#with-either-console) for a program with crossterm | the same |
 | `answer_queries` | no effect on most questions, which the console answers itself | yes |
 | `signal` | no | no |
 
@@ -82,8 +83,9 @@ shows how to get it.
 - **Three answers never change:** `line_wrap()` and `focus_events()` are always
   true, and `insert_mode()` is always false. The console keeps these requests to
   itself and draws what they ask for, so the screen is right. But a test cannot
-  see whether a program gives these modes back. On Windows Server 2022 that is so
-  for `line_wrap()` alone.
+  see whether a program gives these modes back. New line mode (`CSI 20 h`) stays
+  there as well, so Enter sends no line feed then. On Windows Server 2022 all
+  that is so for `line_wrap()` alone.
 - **`unsupported()` has only a part.** The console carries out some sequences
   itself and drops others, without a word. So an empty list proves nothing.
 - **A link gets its text late,** once the program has written something behind it.
@@ -91,7 +93,8 @@ shows how to get it.
 - **The history lacks rows that leave the window without new text below them,** as
   after `CSI S` (`ScrollUp` in crossterm) or when a program deletes the first row.
 - **Two rows can stay joined** in `logical_text()` after the program has erased the
-  end of a long line, or after the window got wider.
+  end of a long line, or after the window got wider. And where a wide character did
+  not fit at the end of a row, there is a blank in the line.
 - **An underline in a colour of its own looks wrong.** The console takes the
   numbers of that colour for styles, so `CSI 4;58;5;3 m` makes the text blink and
   italic too. `ratatui` writes such a colour for `underline_color`.
@@ -119,7 +122,11 @@ shows how to get it.
     `4:3`) are lost. Server 2025 loses one form too: `38:2:10:20:30`, without the
     empty place.
   - *Ctrl+Space* does not arrive at a program that reads escape sequences.
-  - *A link* has no text: `label()` is empty.
+  - *A link* has the `id` that the program gave it, and no text: `label()` is empty.
+  - *A cursor that blinks* because of `CSI ? 12 h` is not noticed: `cursor_blink()`
+    is `None`.
+  - *A long line* is cut in `logical_text()` where a wide character did not fit at
+    the end of a row.
 - **Output right after a resize can have the old layout,** with the old tab stops
   too, because the console carries out a resize in its own time.
 

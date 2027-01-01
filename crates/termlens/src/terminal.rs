@@ -3504,6 +3504,8 @@ impl TerminalBuilder {
     ///
     /// The limit is also that for the pictures in all frames of a
     /// [`record`](Terminal::record)ing together.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
     #[doc(alias("image", "picture"))]
     #[must_use]
     pub fn capture_graphics(mut self, bytes: usize) -> Self {
@@ -3557,6 +3559,8 @@ impl TerminalBuilder {
     /// [`Recording::dropped`](crate::Recording::dropped) says how many. The history that
     /// only old frames still hold counts as well. Pictures have a limit of their own,
     /// [`capture_graphics`](Self::capture_graphics).
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
     #[doc(alias("recording", "memory"))]
     #[must_use]
     pub fn record_budget(mut self, cells: usize) -> Self {
@@ -5221,6 +5225,8 @@ impl Terminal {
     /// [`wait_until_for`](Self::wait_until_for) has [an example](Self::wait_until_for).
     ///
     /// With [`Duration::ZERO`] it looks once at the pictures that are there already.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
     ///
     /// # Errors
     ///
