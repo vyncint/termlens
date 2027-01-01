@@ -1155,10 +1155,10 @@ fn crossterm_reads_a_hover_and_a_drag_driven_by_hand() -> termlens::Result<()> {
 }
 
 /// Whether this is a Windows console that does not say that a program with
-/// crossterm asks for the mouse. The one of Windows Server 2022, build 20348,
-/// does not, and the one of Windows Server 2025, build 26100, does. Those in
-/// between were not tried.
-fn may_keep_crossterms_mouse_to_itself() -> bool {
+/// crossterm asks for the mouse, and does not tell it of the focus. The one of
+/// Windows Server 2022, build 20348, does neither, and the one of Windows
+/// Server 2025, build 26100, does both. Those in between were not tried.
+fn may_keep_mouse_and_focus_from_crossterm() -> bool {
     if !cfg!(all(windows, not(newer_conpty))) {
         return false;
     }
@@ -1203,7 +1203,7 @@ fn a_program_with_crossterm_hears_the_mouse() -> termlens::Result<()> {
     let mut t = spawn_mouse_log()?;
     let s = t.wait_until(|s| heard(s).is_some())?;
     let click = "down:left:10,5 up:left:10,5";
-    if s.mouse_mode() == MouseMode::None && may_keep_crossterms_mouse_to_itself() {
+    if s.mouse_mode() == MouseMode::None && may_keep_mouse_and_focus_from_crossterm() {
         let err = t.click(10, 5).expect_err("the console said nothing of it");
         assert!(matches!(err, Error::Input { .. }), "got: {err}");
         t.send_str("\x1b[<0;11;6M\x1b[<0;11;6m")?;
@@ -1471,28 +1471,25 @@ fn mouse_events_outside_the_grid_are_refused() -> termlens::Result<()> {
 /// Both focus states, through crossterm's own event stream. Before this the
 /// unfocused branch of a UI was not merely unasserted, it was **unreachable**
 /// — no input existed that could enter it, so the code never ran.
+///
+/// It waits for the screen and not for a frame, so that it says what Windows'
+/// own console does as well.
 #[test]
-#[cfg_attr(
-    all(windows, not(newer_conpty)),
-    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
-)]
 fn focus_events_reach_the_application_in_both_directions() -> termlens::Result<()> {
     let mut t = spawn_form_echo()?;
-    // Assert on the frame the wait returned rather than waiting again: the
-    // application has not repainted since, and a frame satisfies exactly one
-    // wait.
-    let ready = t.wait_frame(|s| s.contains("form-echo ready"))?;
+    let ready = t.wait_until(|s| s.contains("form-echo ready") && s.contains("window: focused"))?;
     // The application asked for focus reporting, and a test can see that it
-    // did before trying to deliver one.
+    // did before trying to deliver one. A window starts focused, which is why
+    // the other branch needed an event.
     assert!(ready.focus_events(), "form-echo enables mode 1004");
-    // A window starts focused, which is why the other branch needed an event.
-    assert!(ready.contains("window: focused"), "{ready}");
 
-    t.focus_out()?;
-    t.wait_frame(|s| s.contains("window: unfocused") && s.contains("last: focus:lost"))?;
+    if !may_keep_mouse_and_focus_from_crossterm() {
+        t.focus_out()?;
+        t.wait_until(|s| s.contains("window: unfocused") && s.contains("last: focus:lost"))?;
 
-    t.focus_in()?;
-    t.wait_frame(|s| s.contains("window: focused") && s.contains("last: focus:gained"))?;
+        t.focus_in()?;
+        t.wait_until(|s| s.contains("window: focused") && s.contains("last: focus:gained"))?;
+    }
 
     t.send(Key::Esc)?;
     assert!(t.wait_exit()?.success());

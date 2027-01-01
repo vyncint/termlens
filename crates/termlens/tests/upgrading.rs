@@ -265,10 +265,12 @@ fn what_a_run_shows() -> termlens::Result<()> {
     assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
     page.row(&[
         "`s.unsupported()` lists `^[[?3;4l`, `^[[>4;0m`, `^[[<1u`, `^[]104` or another sequence \
-         that only switches off what was never on",
+         that only switches off what was never on, or a control character that does nothing, \
+         such as `^@`",
         "They are not on the list.",
     ]);
-    let mut t = emit(&["--raw", r"\e[?3;4l\e[>4;0m\e[<1u\e]104\adone", "--wait"])?;
+    let quiet = r"\e[?3;4l\e[>4;0m\e[<1u\e]104\a\x00done";
+    let mut t = emit(&["--raw", quiet, "--wait"])?;
     let s = t.wait_until(|s| s.contains("done"))?;
     assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
 

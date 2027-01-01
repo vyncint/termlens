@@ -19,7 +19,7 @@ wrote it. This action puts it on PATH, and termlens uses it from then on.
 | finished frames: `wait_frame`, `frame_timings`, `record` | — | ✔ |
 | pictures: sixel and kitty graphics | — | ✔ |
 | the mouse | ✔, but not on Windows Server 2022 | ✔ |
-| whether the program asked for focus events | — | ✔ |
+| whether the program asked for the focus, or switched line wrap off | — | ✔ |
 | what the program asks the terminal, and the answers it gets | — | ✔ |
 | sequences termlens does not know: `unsupported()` | — | ✔ |
 

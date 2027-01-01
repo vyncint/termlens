@@ -192,6 +192,9 @@ password. Then it passes, whatever the program does.
 program asks before it hides. What is typed in between can be read, by people
 too. Switch off the display of what is typed first, and ask then.
 
+**When it fails every time,** though nobody sees a password in the terminal, the
+program writes it in hidden cells. It is there then, and can be copied.
+
 ## 5. The selected row, by its colour
 
 Many programs mark the selected row with a colour alone. This is the same
@@ -278,6 +281,10 @@ fn a_narrow_window_still_shows_everything() -> termlens::Result<()> {
 **What goes wrong most often:** a resize right after the start. Many programs
 hear of a new size only once they look for events, a moment after their first
 screen. A resize before that is lost, so this test presses a key first.
+
+**With a clock or a spinner on the screen,** wait with `t.resize_and_wait(…)`.
+It returns the screen, and [recipe 8](#8-a-screen-with-a-clock-or-a-spinner)
+shows how to cover the clock in it.
 
 ## 7. A click on an entry
 

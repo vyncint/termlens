@@ -90,6 +90,83 @@ fn the_budget_drops_the_oldest_frames_and_says_so() -> termlens::Result<()> {
     Ok(())
 }
 
+/// The steps of a test, recorded as the documentation of `record` has it: the
+/// file is there however they end, and they end for the caller as they would
+/// have without it.
+fn recorded(
+    t: &mut Terminal,
+    file: &std::path::Path,
+    steps: impl Fn(&mut Terminal) -> termlens::Result<()>,
+) -> termlens::Result<()> {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+    let recorder = t.record();
+    let outcome = catch_unwind(AssertUnwindSafe(|| steps(t)));
+    if let Ok(frames) = recorder.stop() {
+        frames.write_asciicast(file)?;
+    }
+    outcome.unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+#[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+)]
+fn a_test_that_fails_leaves_its_recording() -> termlens::Result<()> {
+    let file = |name: &str| {
+        let file = std::env::temp_dir().join(format!("termlens-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        file
+    };
+    let steps = ["READY", "--wait", "--raw", BURST, " DONE", "--wait"];
+    let burst = |t: &mut Terminal| {
+        t.wait_until(|s| s.contains("READY"))?;
+        t.send(Key::Enter)?;
+        t.wait_until(|s| s.contains("DONE"))
+    };
+
+    // A wait that runs out.
+    let cast = file("waited.cast");
+    let mut t = emit(Terminal::builder(), &steps)?;
+    let failed = recorded(&mut t, &cast, |t| {
+        burst(t)?;
+        t.wait_frame_for(|s| s.contains("STEP 4"), Duration::from_millis(50))?;
+        Ok(())
+    });
+    let failed = failed.unwrap_err().to_string();
+    assert!(failed.starts_with("timed out after"), "{failed}");
+    assert!(std::fs::read_to_string(&cast)?.contains("STEP 3"));
+    std::fs::remove_file(&cast)?;
+
+    // An assertion that fails.
+    let cast = file("asserted.cast");
+    let mut t = emit(Terminal::builder(), &steps)?;
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        recorded(&mut t, &cast, |t| {
+            assert!(burst(t)?.contains("STEP 4"), "the test's own words");
+            Ok(())
+        })
+    }));
+    let failed = failed.expect_err("the assertion is not lost");
+    assert_eq!(failed.downcast_ref(), Some(&"the test's own words"));
+    assert!(std::fs::read_to_string(&cast)?.contains("STEP 3"));
+    std::fs::remove_file(&cast)?;
+
+    // A program that ended before its first frame: there is nothing to record,
+    // and the error is still the one that says why.
+    let cast = file("ended.cast");
+    let mut t = emit(Terminal::builder(), &["no config.toml", "--exit", "3"])?;
+    let failed = recorded(&mut t, &cast, |t| t.wait_frame(|_| true).map(drop));
+    let failed = failed.unwrap_err().to_string();
+    assert!(
+        failed.contains("exit code 3") && failed.contains("no config.toml"),
+        "{failed}"
+    );
+    assert!(!cast.exists());
+    Ok(())
+}
+
 #[test]
 fn an_application_without_synchronized_updates_is_refused() -> termlens::Result<()> {
     let mut t = emit(Terminal::builder(), &["plain text\nDONE", "--wait"])?;

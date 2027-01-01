@@ -63,8 +63,15 @@
 # crates.io has at this version is left out, so a run that stopped between the
 # two can be run again.
 #
+# And the first one of all, in a scratch repository: a tag on a commit that is
+# not on main stops the release.
+#
 # Usage: tools/release-notes-selftest/run.sh
 set -euo pipefail
+
+# Git gives a hook the folder of its repository, and the commits below would
+# land there.
+unset $(git rev-parse --local-env-vars)
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 root="$(cd ../.. && pwd)"
@@ -600,7 +607,36 @@ publishes "a library that is refused, and no command without it" 1 "termlens" \
 publishes "a command that is refused" 1 "termlens termlens-cli" \
   termlens "1.2.2" termlens-cli "1.2.2" refused termlens-cli
 
+on_main="$(step_of "Check that the tagged commit is on main")"
+git init -q -b main "$scratch/origin"
+git -C "$scratch/origin" config user.name "Author"
+git -C "$scratch/origin" config user.email "author@example.com"
+git -C "$scratch/origin" config commit.gpgsign false
+git -C "$scratch/origin" commit -q --allow-empty -m "release"
+git -C "$scratch/origin" tag merged
+git -C "$scratch/origin" commit -q --allow-empty -m "what came after it"
+git -C "$scratch/origin" checkout -q -b branch merged
+git -C "$scratch/origin" commit -q --allow-empty -m "not merged"
+git -C "$scratch/origin" tag unmerged
+git clone -q "$scratch/origin" "$scratch/clone"
+# `tagged <label> <exit> <tag>`, in a clone as the checkout action makes it.
+tagged() {
+  code=0
+  (cd "$scratch/clone" \
+    && GITHUB_REF_NAME="$3" GITHUB_SHA="$(git rev-parse "$3")" bash -e -c "$on_main") \
+    > "$scratch/out.log" 2>&1 || code=$?
+  if [ -n "$on_main" ] && [ "$code" -eq "$2" ]; then
+    printf '  ok    %-58s exit %s\n' "$1" "$code"
+  else
+    printf '  FAIL  %-58s exit %s, expected %s\n' "$1" "$code" "$2" >&2
+    sed 's/^/        /' "$scratch/out.log" >&2
+    status=1
+  fi
+}
+tagged "a tag on a commit of main, which has gone on" 0 merged
+tagged "a tag on a commit that was not merged" 1 unmerged
+
 if [ "$status" -eq 0 ]; then
-  echo "release notes selftest: every section carries the links it uses, a candidate is a pre-release, and a publish that stopped goes on"
+  echo "release notes selftest: every section carries the links it uses, a candidate is a pre-release, a publish that stopped goes on, and only main is published"
 fi
 exit "$status"

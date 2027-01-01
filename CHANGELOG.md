@@ -19,20 +19,20 @@ reads that marker.
 
 ### In short
 
-**New:** on Windows, tests have complete frames, pictures and answers to a
-program's questions, with Microsoft's newer console and one line in GitHub
-Actions. A wait returns the screen it accepted. A failed one names its line in
-your test, and says how the program ended. CI holds the screen against a real
-xterm.
+**New:** on Windows, tests have complete frames and pictures, with Microsoft's
+newer console and one line in GitHub Actions. A wait returns the screen it
+accepted. A failed one names its line in your test, shows the colours too, and
+says how the program ended.
 
 **Faster:** one step of a test takes 0.1 ms where it took 3, in a debug build.
 
-**Look at your snapshots if you** save screens as SVG or HTML, whose rows are
-lower now, as JSON, or with their colours and styles.
+**Look at your snapshots if you** save screens as SVG, HTML or JSON, or with
+styles. Plain text changes if it was saved too early after a key, and for
+programs that switch line wrap off or save the cursor.
 
 **Look at your tests if they** match on `Error`, end a helper function with a
-wait, look for a letter without the mark on it, or pin what `unsupported()`
-lists.
+wait, use `wait_idle` before the program draws, look for a letter without the
+mark on it, or pin what `unsupported()` lists.
 [docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md)
 shows what to write instead.
 
@@ -103,12 +103,13 @@ It works beside `ratatui` 0.29 again.
   colour of underlines back in every frame (`CSI 59 m`), and `tput reset` asks
   for 80 columns instead of 132 (`CSI ? 3 l`). termlens has neither, so its
   screen is right, and a test had to name such a sequence for nothing. What
-  switches the thing on is listed as before.
+  switches the thing on is listed as before. A control character for which no
+  terminal does anything is not listed any more either, such as NUL.
 
   | 0.11 | 0.12 |
   | --- | --- |
   | `assert_eq!(s.unsupported(), ["^[[59m"]);` after a program made with `ratatui` | `assert!(s.unsupported().is_empty());` |
-  | `^[[?3;4l`, `^[[>4;0m`, `^[[<1u` or `^[]104` in such a list | leave it out |
+  | `^[[?3;4l`, `^[[>4;0m`, `^[[<1u`, `^[]104` or `^@` in such a list | leave it out |
   | a screen saved as JSON has one of them under `unsupported` | the new one has not: accept it |
 
 - **Breaking:** `Screen::title()` is the title from before a program again,
@@ -184,6 +185,14 @@ It works beside `ratatui` 0.29 again.
   stops helpers that were left behind, as before. An exit code of Windows with
   the first bit set, its way to report a crash, is written as `0xc0000005`.
   (#996)
+- An error shows the colours and styles of its screen too, listed below the text
+  as in a saved screen. In many programs the selected row differs by its colour
+  alone, and the message did not say which one it was. `Debug` of a `Screen` has
+  them as well: two screens that differ in a colour looked the same in a failed
+  `assert_eq!`. A picture with more than 500 stretches of colour is shown without
+  the list, and the line above it says so. And `wait_until` says when the program
+  has drawn nothing since it was started, as the waits for a quiet time do.
+  (#1083)
 - All errors of a `Terminal` but `Error::Io` name the file and line of the
   call, as the failed waits do: a key, a paste, the mouse, the focus, a signal
   and a resize, and so does `Recorder::stop`. In the message of a failed send
@@ -479,6 +488,11 @@ It works beside `ratatui` 0.29 again.
   list could end with its text, and not at the edge of the list. That console
   erases where the program wrote spaces, and means something else by it than
   xterm. termlens now takes its erases as it means them. (#978)
+- On Windows, Ctrl+C reaches a program in every workflow step. Git's bash makes
+  all that it starts without a terminal ignore Ctrl+C, and so in a step with
+  `shell: bash` a program went on after `send(Key::Ctrl('c'))`. The same test
+  passed at a desk. A program that reads single keys got the key in any case, and
+  on Linux and macOS a program always hears it. (#1083)
 - On Windows, a program started with `answer_queries(false)` never showed
   anything: the console asks the terminal a question of its own before it
   starts the program, and that went unanswered too. termlens now answers the
@@ -490,10 +504,10 @@ It works beside `ratatui` 0.29 again.
   on Windows, which asks such a question after a resize, the key was lost. The
   answer now waits until the Esc has been read, 50 ms at the most. (#978)
 - The documentation said that with Windows' own console no test learns that a
-  program has the mouse on. Since Windows Server 2025 a test does, and `click`,
-  `drag` and `scroll` reach the program. `docs/LIMITATIONS.md` says what
-  remains on Windows: Server 2022, the cells that a `drag` crosses, and the
-  set that `mouse_modes` returns. (#978)
+  program has the mouse on, and that the focus does not reach one. Since Windows
+  Server 2025 both work. `docs/LIMITATIONS.md` says now what each method gives
+  with each console, as measured on three versions of Windows. `line_wrap` and
+  `insert_mode` need the newer console, for example. (#978)
 - `wait_frame` after a `resize`, and `resize_and_wait`, no longer return a
   picture that the application had finished before the resize. What it had
   written, and termlens had not read yet, counted as drawn after it: at 80x24
@@ -579,16 +593,10 @@ It works beside `ratatui` 0.29 again.
 - The `report` action reads regular files only. A link named like a new
   snapshot, `*.snap.new`, put the first line of the file it points at into the
   log of the job. (#1010)
-- Corrected fourteen documentation inaccuracies and omissions across
-  `README.md`, `skills/termlens/SKILL.md`, `docs/LIMITATIONS.md`,
-  `docs/STABILITY.md`, and the rustdoc of `Screen` and `Terminal`
-  (raw-mode observation, `wait_frame` and rule 1, `bin!` vs.
-  `Terminal::builder()` environment inheritance, `wait_stable` mid-repaint
-  queries, `FrameTiming` measurement factors, `Screen::links()` and
-  `Screen::size()` rustdoc, `insta` `redactions` feature, `unicode-width`
-  and builder defaults in `STABILITY.md`, `unsupported()` with `ratatui`
-  0.30, trailing spaces in `contains`, `HPR`/`VPR`/`DECALN` in
-  `LIMITATIONS.md`, and the `ratatui` 0.29 workaround). (#998)
+- Fourteen statements in the documentation that were wrong or missing are
+  corrected. They are about trailing blanks in `contains`, about what a program
+  inherits from `bin!` and from `Terminal::builder()`, and about what
+  `FrameTiming` measures, for example. (#998)
 
 ## [0.11.16] - 2026-12-23
 

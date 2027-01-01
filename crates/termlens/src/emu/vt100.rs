@@ -2827,13 +2827,34 @@ mod tests {
         }
     }
 
+    /// A control character for which a terminal does nothing is not listed: a
+    /// program that pads with NUL looks the same everywhere. ENQ asks for an
+    /// answer, and for SUB xterm draws a character.
+    #[test]
+    fn a_control_character_that_does_nothing_is_not_listed() {
+        for b in (0..=0x1f).chain([0x7f]).filter(|b| *b != 0x1b) {
+            let mut emu = emu_with(b"");
+            feed_all(&mut emu, &[b'a', b, b'b']);
+            let expected: &[&str] = match b {
+                0x05 => &["^E"],
+                0x1a => &["^Z"],
+                _ => &[],
+            };
+            let s = emu.snapshot();
+            assert_eq!(
+                s.unsupported().iter().collect::<Vec<_>>(),
+                expected,
+                "{b:#04x}"
+            );
+        }
+    }
+
     /// A `DCS`, `APC`, `PM` or `SOS` string nothing carried out was
     /// swallowed without a trace: vt100 has no callback for one (#934). It
     /// is listed as an `OSC` is, by its introducer and the first 64 bytes
     /// of its content, however it ended: by its terminator, by an ESC that
-    /// starts another sequence, or by CAN or SUB, which are listed
-    /// themselves. Between the sequences around it, whole and split at
-    /// every byte.
+    /// starts another sequence, or by CAN or SUB, of which SUB is listed
+    /// itself. Between the sequences around it, whole and split at every byte.
     #[test]
     fn a_string_nothing_carried_out_is_listed() {
         let long = "a".repeat(200);
@@ -2874,11 +2895,11 @@ mod tests {
             for (end, more) in [
                 ("\x1b\\", None),
                 ("\x1b\x1b\\", None),
-                ("\x18", Some("^X")),
+                ("\x18", None),
                 ("\x1a", Some("^Z")),
                 ("\x1b[23h", Some("^[[23h")),
                 ("\x1b\x1b[23h", Some("^[[23h")),
-                ("\x1b\x18", Some("^X")),
+                ("\x1b\x18", None),
             ] {
                 let stream = format!("\x1b[21h\x1b{introducer}{content}{end}\x1b[22hX");
                 let entry = format!("^[{introducer}{shape}");
@@ -5996,6 +6017,31 @@ mod tests {
         }
     }
 
+    /// One encoding of mouse reports is in force at a time, and the answers say
+    /// which.
+    #[test]
+    fn each_mouse_encoding_is_answered_as_it_is_in_force() {
+        for (stream, in_force) in [
+            (&b""[..], None),
+            (b"\x1b[?1005h", Some(1005)),
+            (b"\x1b[?1006h", Some(1006)),
+            (b"\x1b[?1015h", Some(1015)),
+            (b"\x1b[?1005h\x1b[?1006h", Some(1006)),
+            (b"\x1b[?1005h\x1b[?1005l", None),
+        ] {
+            let emu = emu_with(stream);
+            for mode in [1005, 1006, 1015] {
+                let expected = if in_force == Some(mode) {
+                    ModeState::Set
+                } else {
+                    ModeState::Reset
+                };
+                let text = stream.escape_ascii();
+                assert_eq!(emu.mode_state(mode), expected, "{mode} after {text}");
+            }
+        }
+    }
+
     #[test]
     fn each_tracking_mode_is_answered_on_its_own_evidence() {
         // crossterm's EnableMouseCapture: three modes in one breath. vt100
@@ -6311,6 +6357,87 @@ mod tests {
         let s = wide_emu(b"\x1b[5m\x1b[4G\x1bH\x1b[1Ga\tb\x1b[0m").snapshot();
         assert_eq!(s.find("b"), Some((0, 3)));
         assert!(s.cell(0, 3).unwrap().style().blink, "{s}");
+    }
+
+    /// Nothing of one sequence reaches the next one. Most tests here begin
+    /// with a fresh emulator, which cannot tell. Each pair below is a sequence
+    /// that leaves something behind, and one that would take it up.
+    #[test]
+    fn nothing_of_one_sequence_reaches_the_next() {
+        let after = |capture: usize, parts: &[&[u8]]| {
+            let mut emu = Vt100Emulator::new(4, 20, 0, capture, false);
+            for part in parts {
+                feed_all(&mut emu, part);
+            }
+            emu
+        };
+        let sixel = |width: usize| {
+            let image = [b"\x1bPq".to_vec(), b"~".repeat(width), b"\x1b\\".to_vec()];
+            image.concat()
+        };
+
+        // A picture after another DCS, here a question about a capability.
+        let emu = after(1000, &[b"\x1bP+q544e\x1b\\", &sixel(1)]);
+        assert_eq!(emu.snapshot().graphics().sixel(), 1);
+
+        // The size of a picture is its own.
+        let emu = after(
+            1000,
+            &[b"\x1bPq\"1;1;30;60~\x1b\\", b"\x1bPq\"1;1;10;6~\x1b\\"],
+        );
+        let seen = emu.snapshot().graphics();
+        let sizes: Vec<_> = seen.payloads().iter().map(|p| p.size()).collect();
+        assert_eq!(sizes, [Some((30, 60)), Some((10, 6))]);
+
+        // One that is too large to be kept does not take the data of the next.
+        let seen = after(16, &[&sixel(40), &sixel(1)]).snapshot().graphics();
+        let kept: Vec<_> = seen.payloads().iter().map(|p| p.data()).collect();
+        assert_eq!(kept, [None, Some(&b"~"[..])]);
+
+        // Nor does one that was kept count once it is gone: these three fit.
+        let small = sixel(2);
+        let s = after(64, &[&sixel(49), &sixel(49), &small, &small, &small]).snapshot();
+        assert_eq!(s.graphics().payloads().len(), 4);
+
+        // Keys that end in a comma have no data, whatever came before.
+        let ends: &[u8] = b"\x1b_Ga=T,i=2,f=32,s=1,v=1,\x1b\\";
+        let uploaded: &[u8] = b"\x1b_Ga=t,i=1,f=32,s=1,v=1;AAAAAA==\x1b\\";
+        let total = |parts: &[&[u8]]| after(1000, parts).snapshot().graphics().total();
+        assert_eq!(total(&[uploaded, ends]), total(&[ends]) + 1);
+
+        // `?1001` and `?1006` are of the mouse, `?25` is not.
+        let emu = after(1000, &[b"\x1b[?1000h\x1b[?1001l\x1b[?1000h\x1b[?25l"]);
+        assert_eq!(emu.input_modes().mouse, crate::MouseMode::PressRelease);
+        let emu = after(1000, &[b"\x1b[?1006h\x1b[?1006l\x1b[?25h"]);
+        assert_eq!(emu.input_modes().mouse_encoding, MouseEncoding::Legacy);
+
+        // A number that was broken off is not the first one of the next.
+        let listed = |parts: &[&[u8]]| {
+            let s = after(1000, parts).snapshot();
+            let listed: Vec<_> = s.unsupported().iter().map(ToString::to_string).collect();
+            listed.last().cloned()
+        };
+        assert_eq!(
+            listed(&[b"\x1b[9\x18", b"\x1b[;1t"]),
+            listed(&[b"\x1b[;1t"])
+        );
+
+        // Text around a sequence is drawn, in the characters that are in force:
+        // behind one that does nothing, before one that a character breaks off,
+        // and with a control inside one.
+        for (stream, row) in [
+            ("\x1b[0TX", "X"),
+            ("\x1b(0\x1b[!xq", "─"),
+            ("abc\x1b[1漢def", "abcdef"),
+            ("\x1b(%5\x1b(0q", "─"),
+            ("\x1b)0\x0e\x1b[\x0f1mq", "q"),
+            ("\x1b*0\x1bN q", " q"),
+        ] {
+            let s = after(1000, &[stream.as_bytes()]).snapshot();
+            assert_eq!(s.text(), format!("{row}\n\n\n"), "{stream:?}");
+        }
+        let emu = after(1000, &[b"\x1b[??2026hX"]);
+        assert!(!emu.in_sync_update(), "a second `?` makes it another one");
     }
 
     /// The text, the cells, the cursor, the wrap flags and the history.

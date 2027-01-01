@@ -33,6 +33,7 @@ On this page:
 | a stop by a signal | yes, not on Windows | `signal(Signal::Term)` |
 | pictures (sixel, kitty) | [partly](#pictures) | what the program sent, and its pixels with the feature `decode`. They are not drawn into the screen |
 | single frames of an animation | if the program [marks them](#waiting) | `wait_frame`, `record`. The marks are called synchronized updates, or DEC 2026 |
+| a recording of a whole run, to play it | only if the program marks its frames | `record`. Of any other program, a wait that fails leaves the last screen |
 | an overline, the kind and the colour of an underline | [no](#colours-and-styles) | a cell does not know them |
 | how it looks on your screen: font, theme, the exact shade | no | termlens is a terminal of its own. It knows the number of a colour, and no pixels |
 
@@ -48,15 +49,13 @@ shows how to get it.
 | Function | Windows' own console | The newer console |
 |---|---|---|
 | all that are not in this table | yes | yes |
-| `resize`, `resize_and_wait` | yes, [with a difference](#with-windows-own-console) | yes |
-| `wait_stable`, `snapshot_after`, `assert_screen_snapshot!` | yes, [with a difference](#with-windows-own-console) | yes |
-| `links` | yes, but the console gives each link an `id` of its own | yes |
-| `wait_frame`, `frame_timings`, `record` | no | yes |
-| `graphics`, `cell_size`, `background_rgb`, `foreground_rgb` | no | yes |
-| `click`, `click_with`, `drag`, `mouse_move`, `mouse_down`, `mouse_up`, `scroll`, `scroll_with`, `mouse_mode`, `mouse_modes` | yes, but [not on Windows Server 2022](#with-windows-own-console) | yes |
-| `focus_in`, `focus_out`, `focus_events` | no | yes |
-| `insert_mode` | no, and [Windows Server 2022](#with-windows-own-console) has it the other way round | yes |
-| `unsupported` | no | yes |
+| `wait_frame`, `wait_frame_for`, `frame_timings`, `record`, `record_budget`, `graphics`, `capture_graphics`, `background_rgb`, `foreground_rgb` | no | yes |
+| `unsupported`, `line_wrap`, `insert_mode`, `focus_events` | no | yes |
+| `alternate_screen`, `click`, `click_with`, `drag`, `mouse_move`, `mouse_down`, `mouse_up`, `scroll`, `scroll_with`, `mouse_mode`, `mouse_modes`, `focus_in`, `focus_out` | yes, but [not on Windows Server 2022](#with-windows-own-console) | yes |
+| `resize`, `resize_and_wait`, `wait_stable`, `snapshot_after`, `assert_screen_snapshot!` | yes, [with a difference](#with-windows-own-console) | yes |
+| `links`, `title`, `cursor`, `cursor_blink`, `cell`, `application_cursor`, `row_wrapped`, `logical_text`, `full_text`, `locate`, `scrollback_rows`, `scrollback_text`, `scrollback_cell` | yes, [with a difference](#with-windows-own-console) | yes |
+| `send`, `send_str` | yes, but for [a few characters](#with-either-console) | yes, but for [a few characters](#with-the-newer-console) |
+| `paste` | yes, but [as single keys](#with-either-console) for a program with crossterm | the same |
 | `answer_queries` | no effect on most questions, which the console answers itself | yes |
 | `signal` | no | no |
 
@@ -81,26 +80,61 @@ shows how to get it.
   nothing in 488,167 rounds. A program that uses crossterm is not affected.
 - **A timeout cannot say in which sequence a program stopped.** The console keeps
   an unfinished sequence to itself, and termlens sees only silence.
-- **`insert_mode()` stays false.** The console moves the text itself, so the
-  screen is right.
-- **The console of Windows Server 2022 has four more differences.** That of
-  Server 2025 has none of them.
-  - *The mouse*, if the program uses crossterm. It asks Windows for the mouse
-    then, and this console does not tell termlens. So `mouse_mode()` stays
-    `None`, and `click`, `drag` and `scroll` refuse to send. What a test sends
-    itself arrives: `send_str("\x1b[<0;11;6M\x1b[<0;11;6m")` is a click at
-    column 10, row 5.
-  - *The alternate screen*: `alternate_screen()` is always false.
+- **Three answers never change:** `line_wrap()` and `focus_events()` are always
+  true, and `insert_mode()` is always false. The console keeps these requests to
+  itself and draws what they ask for, so the screen is right. But a test cannot
+  see whether a program gives these modes back. New line mode (`CSI 20 h`) stays
+  there as well, so Enter sends no line feed then. On Windows Server 2022 all
+  that is so for `line_wrap()` alone.
+- **`unsupported()` has only a part.** The console carries out some sequences
+  itself and drops others, without a word. So an empty list proves nothing.
+- **A link gets its text late,** once the program has written something behind it.
+  Until then `label()` is `None`. And its `id` is one that the console made up.
+- **The history lacks rows that leave the window without new text below them,** as
+  after `CSI S` (`ScrollUp` in crossterm) or when a program deletes the first row.
+- **Two rows can stay joined** in `logical_text()` after the program has erased the
+  end of a long line, or after the window got wider. And where a wide character did
+  not fit at the end of a row, there is a blank in the line.
+- **An underline in a colour of its own looks wrong.** The console takes the
+  numbers of that colour for styles, so `CSI 4;58;5;3 m` makes the text blink and
+  italic too. `ratatui` writes such a colour for `underline_color`.
+- **`cursor()` of a hidden cursor** is the place where it was last seen. And
+  `application_cursor()` is true only for a program that reads its keys as escape
+  sequences, as vim does.
+- **`title()` also takes the name that a program gives its icon,** and misses a
+  title that the program replaces at once.
+- **A program that asks for a window of another size** (`CSI 8 ; 10 ; 60 t`) gets
+  it from the console, and not from termlens. Then the two draw two screens.
+- **The console of Windows Server 2022 has more differences.** That of Server 2025
+  has none of these, but for one form of a colour.
+  - *The mouse and the focus*, if the program uses crossterm. It asks Windows for
+    them then, and this console does not tell termlens. So `mouse_mode()` stays
+    `None`, `click`, `drag` and `scroll` refuse to send, and the program does not
+    hear of the focus. A click that a test writes itself arrives:
+    `send_str("\x1b[<0;11;6M\x1b[<0;11;6m")` is one at column 10, row 5.
+  - *The alternate screen*: `alternate_screen()` stays false for the sequence that
+    nearly all programs use (`CSI ? 1049 h`), and the rows of that screen are in
+    the history.
   - *Insert mode* (`CSI 4 h`): `insert_mode()` is right there, and the screen is
     not, since the text behind the cursor does not move.
-  - *Colours that are written with colons* (`38:2::10:20:30`) are lost.
+  - *The history* lacks rows that leave a scroll region too.
+  - *Colours and underlines that are written with colons* (`38:2::10:20:30`,
+    `4:3`) are lost. Server 2025 loses one form too: `38:2:10:20:30`, without the
+    empty place.
+  - *Ctrl+Space* does not arrive at a program that reads escape sequences.
+  - *A link* has the `id` that the program gave it, and no text: `label()` is empty.
+  - *A cursor that blinks* because of `CSI ? 12 h` is not noticed: `cursor_blink()`
+    is `None`.
+  - *A long line* is cut in `logical_text()` where a wide character did not fit at
+    the end of a row.
 - **Output right after a resize can have the old layout,** with the old tab stops
   too, because the console carries out a resize in its own time.
 
 ### With either console
 
 - **There are no signals.** `signal` exists on Linux and macOS only, so a test
-  that uses it needs `#[cfg(unix)]` to compile on Windows.
+  that uses it needs `#[cfg(unix)]` to compile on Windows. To interrupt a program,
+  press Ctrl+C: `send(Key::Ctrl('c'))` works everywhere.
 - **Nobody can say how much typed input a program left unread,** or whether it
   reads slowly or has stopped. The console takes input whether it is read or not.
 - **A program that closes its terminal and goes on is not noticed.** The console
@@ -108,7 +142,7 @@ shows how to get it.
 - **Output that is not UTF-8 is changed by Rust** before it reaches the console.
   Since Rust 1.101 each such byte becomes `�`. Before, the write failed.
 - **A typed tab is echoed as spaces,** and a program that uses crossterm sees a
-  paste as single keys.
+  paste as single keys, and Ctrl+Space as Ctrl+2.
 - **Of a `drag`, a program that uses crossterm may hear only the last cell.**
   Windows puts moves together that the program has not read yet. If the cells on
   the way matter, use `mouse_down`, `mouse_move` and `mouse_up`, and wait for the
@@ -132,6 +166,8 @@ shows how to get it.
 - **Text that a helper writes after the program has ended** is missed after a
   tenth of a second. Everywhere else it has half a second. If a test needs that
   text, have the program stay until `wait_until` has seen it.
+- **A typed emoji does not arrive at a program that uses crossterm.** A program
+  that reads escape sequences gets it, and with Windows' own console both do.
 - **With `answer_queries(false)` a program can wait half a second after a
   resize,** because the console asks where the cursor is and gets no answer.
 
@@ -304,8 +340,9 @@ timeout names the last thing the program wrote.
 termlens keeps what a program sends as a sixel or kitty picture. It draws
 nothing of it into the screen.
 
-- **You have to ask for it.** Without `graphics()` and `cell_size()` termlens
-  says, truthfully, that it shows no pictures.
+- **Say first that pictures are possible.** Most programs ask the terminal, and
+  send none if it says no. termlens says yes once the test has set `graphics()`
+  and `cell_size()`. What a program sends without asking is kept in any case.
 - **How a picture looks over the text cannot be tested.** What can be tested is
   the picture itself, with the feature `decode`, and where the cursor is after
   it.

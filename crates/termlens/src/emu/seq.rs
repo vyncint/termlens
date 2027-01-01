@@ -3941,6 +3941,12 @@ mod tests {
         // A placement in the middle of an upload is answered for itself.
         let (_, queries, _) = kitty_events(&[first, b"\x1b_Ga=p,i=9\x1b\\"].concat());
         assert_eq!(queries, [Query::Unanswerable("^[_Ga=p,i=9^[\\".into())]);
+        // kitty refuses one of the image that is still on its way, and `q=1`
+        // does not silence an error.
+        let (_, queries, _) = kitty_events(&[first, b"\x1b_Ga=p,i=5,q=1\x1b\\"].concat());
+        assert_eq!(queries, [Query::Unanswerable("^[_Ga=p,i=5,q=1^[\\".into())]);
+        let (_, queries, _) = kitty_events(&[first, b"\x1b_Ga=p,i=5,q=2\x1b\\"].concat());
+        assert_eq!(queries, []);
         // And one dropped by a delete owes nothing.
         unnamed(&[first, b"\x1b_Ga=d,d=i,i=5\x1b\\", last].concat());
     }
@@ -5006,7 +5012,8 @@ mod tests {
     /// Deterministic: the seed is the whole corpus, so a failure reproduces.
     #[test]
     fn hostile_input_cannot_panic_or_grow_a_buffer_past_its_bound() {
-        let capture = crate::graphics::DEFAULT_CAPTURE;
+        // Small, so that a picture below can be larger.
+        let capture = 4096;
         let mut tracker = SeqTracker::new(capture, TEST_COLS);
         // (links, label, osc, dcs_body, kitty_control, termcap_names)
         // high-water marks.
@@ -5093,12 +5100,17 @@ mod tests {
             &mut peak,
         );
         feed(b"\x1b\\", &mut tracker, &mut peak);
+        // (f) one sixel picture twice as large as what is kept of it.
+        feed(b"\x1bPq", &mut tracker, &mut peak);
+        feed(&vec![b'~'; capture * 2], &mut tracker, &mut peak);
+        feed(b"\x1b\\", &mut tracker, &mut peak);
 
         // The corpus must actually have reached each bound, or every check
         // above was inert.
         assert_eq!(peak.0, LINK_HISTORY, "the link log was never filled");
         assert_eq!(peak.1, LINK_LABEL_MAX, "the label bound was never reached");
         assert_eq!(peak.2, OSC_CAPTURE_MAX, "the osc bound was never reached");
+        assert_eq!(peak.3, capture, "no picture was larger than what is kept");
         assert_eq!(
             peak.4, KITTY_CONTROL_MAX,
             "the kitty control bound was never reached"
@@ -5339,6 +5351,24 @@ mod tests {
         // a letter too.
         assert_eq!(drawn(b"\x1b*0\x1bc\x1bNl"), "l");
         assert_eq!(drawn(b"\x1b+0\x1bO\x1bc\x1b+0l"), "l");
+        // And so are G3, and G1, which SO switches to. SO itself ends too.
+        assert_eq!(drawn(b"\x1b+0\x1bc\x1bOl"), "l");
+        assert_eq!(drawn(b"\x1b)0\x1bc\x0eq"), "q");
+        assert_eq!(drawn(b"\x1b)0\x0e\x1bc\x1b)0q"), "q");
+    }
+
+    /// `ESC 8` brings back each of the four sets, and which one is in use.
+    #[test]
+    fn a_restore_brings_all_four_sets_back() {
+        for stream in [
+            "\x1b(0\x1b7\x1b(B\x1b8q",
+            "\x1b)0\x1b7\x1b)B\x1b8\x0eq",
+            "\x1b*0\x1b7\x1b*B\x1b8\x1bNq",
+            "\x1b+0\x1b7\x1b+B\x1b8\x1bOq",
+            "\x1b)0\x0e\x1b7\x0f\x1b8q",
+        ] {
+            assert_eq!(drawn(stream.as_bytes()), "\u{2500}", "{stream:?}");
+        }
     }
 
     /// Only a byte in ground state is a character: the same bytes inside an

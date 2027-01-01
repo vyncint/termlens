@@ -74,7 +74,7 @@ const DRAWN: Duration = Duration::from_millis(50);
 /// terminal closing.
 const EXIT_CLOSES_THE_TERMINAL: bool = cfg!(windows);
 
-/// Why a wait for quiet timed out on the screen of a new terminal (#988).
+/// Why a wait timed out on the screen of a new terminal (#988).
 const NOTHING_DRAWN: &str = "the program has drawn nothing since it was started";
 
 /// How long a wait for quiet sleeps at most while nothing changes. An EOF
@@ -3479,8 +3479,6 @@ impl TerminalBuilder {
     /// `CSI 16 t` get no answer, and the system reports zero pixels. That is also what
     /// many real terminals do. A [`resize`](Terminal::resize) changes the size of the
     /// window in pixels, and not that of a cell.
-    ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
     #[doc(alias = "pixels")]
     #[must_use]
     pub fn cell_size(mut self, width: u16, height: u16) -> Self {
@@ -3506,6 +3504,8 @@ impl TerminalBuilder {
     ///
     /// The limit is also that for the pictures in all frames of a
     /// [`record`](Terminal::record)ing together.
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
     #[doc(alias("image", "picture"))]
     #[must_use]
     pub fn capture_graphics(mut self, bytes: usize) -> Self {
@@ -3559,6 +3559,8 @@ impl TerminalBuilder {
     /// [`Recording::dropped`](crate::Recording::dropped) says how many. The history that
     /// only old frames still hold counts as well. Pictures have a limit of their own,
     /// [`capture_graphics`](Self::capture_graphics).
+    ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
     #[doc(alias("recording", "memory"))]
     #[must_use]
     pub fn record_budget(mut self, cells: usize) -> Self {
@@ -5224,6 +5226,8 @@ impl Terminal {
     ///
     /// With [`Duration::ZERO`] it looks once at the pictures that are there already.
     ///
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    ///
     /// # Errors
     ///
     /// Those of [`wait_frame`](Self::wait_frame).
@@ -5492,7 +5496,7 @@ impl Terminal {
     ///
     /// Some programs then stop an animation or draw in grey.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
@@ -5508,7 +5512,7 @@ impl Terminal {
     /// Tells the program that its window is active again. [`focus_out`](Self::focus_out)
     /// has [an example](Self::focus_out) with both.
     ///
-    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows).
+    /// **Windows:** needs [Microsoft's newer console](https://github.com/vyncint/termlens/blob/v0.11.16/docs/LIMITATIONS.md#windows) on Windows Server 2022.
     ///
     /// # Errors
     ///
@@ -6151,7 +6155,24 @@ impl Terminal {
     /// ```
     ///
     /// Use it to look at each step of an animation, or to have a recording for a README or a
-    /// bug report.
+    /// bug report. To have one of a test that fails, put the steps into a function, and write
+    /// the file before you look at how they ended. A failed `assert!` is a panic, so this
+    /// catches one and lets it go on afterwards:
+    ///
+    /// ```no_run
+    /// # fn steps(t: &mut termlens::Terminal) -> termlens::Result<()> { Ok(()) }
+    /// # fn main() -> termlens::Result<()> {
+    /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    ///
+    /// let recorder = t.record();
+    /// let outcome = catch_unwind(AssertUnwindSafe(|| steps(&mut t)));
+    /// if let Ok(frames) = recorder.stop() {
+    ///     frames.write_asciicast("failed.cast")?;
+    /// }
+    /// outcome.unwrap_or_else(|panic| resume_unwind(panic))
+    /// # }
+    /// ```
     ///
     /// Only programs that mark their complete pictures can be recorded, as for
     /// [`wait_frame`](Self::wait_frame). Two limits say how much is kept,
@@ -6689,8 +6710,8 @@ impl Terminal {
             Ok(Err(stopped)) => Err(self.stopped(stopped, &what)),
             Err(Expired) => {
                 let screen = self.screen();
-                let (note, undrawn, unheard) = {
-                    let state = self.shared.lock();
+                let (note, undrawn, unheard, never_drawn) = {
+                    let mut state = self.shared.lock();
                     // Asked again here: a read can have come in after the
                     // wait last looked.
                     let undrawn = resized.as_ref().filter(|_| !drawn).and_then(|resized| {
@@ -6707,7 +6728,7 @@ impl Terminal {
                     let unheard = self
                         .last_resize
                         .filter(|last| resized.is_none() && state.reads == last.reads);
-                    (state.asked_note(), undrawn, unheard)
+                    (state.asked_note(), undrawn, unheard, !state.has_drawn())
                 };
                 // Nothing at all since the resize, or nothing that drew, is a
                 // different failure from a predicate that held on none of it,
@@ -6731,6 +6752,7 @@ impl Terminal {
                          application has not repainted; if it does when resized, \
                          {RESIZED_TOO_EARLY}"
                     ),
+                    (None, None) if never_drawn => format!(" — {NOTHING_DRAWN}"),
                     (None, None) => String::new(),
                 };
                 Err(Error::Timeout {

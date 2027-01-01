@@ -346,9 +346,10 @@ your branch is only ever going to be squashed away.
 projects was built with it. There is an [AGENTS.md](AGENTS.md) briefing coding
 agents on the layout, the commands, and the house style.
 
-**AI attribution is not welcome.** No `Co-Authored-By` trailer naming an
-assistant, model or vendor; no "Generated with …" footer; no robot emoji; no
-bot identity as author or committer, save the one carve-out below. Whoever
+**AI attribution is not welcome.** No `Co-Authored-By` trailer with the name or
+the address of an assistant or a model; no "Generated with …" footer; no robot
+emoji; no bot identity as author or committer, save the one carve-out below. If
+your own name is one of theirs, sign with your family name as well. Whoever
 opens the pull request is the author of record, takes responsibility under the
 DCO, and the history should say so — a tool cannot certify the DCO, which is
 the whole point of it.

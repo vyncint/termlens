@@ -17,11 +17,11 @@
 //! in them, are read as a Begin and an End. Any other control sequence
 //! ending in `h` or `l` whose digits could spell 2026 (a mode list naming
 //! it, a leading zero, a control between its digits) may begin or end an
-//! update, and so may a soft reset; after one the update is not known to be
-//! open, and only a plain Begin makes it so again. An End is counted only
-//! while an update is known to be open, so a frame counted here is a frame
-//! the tracker completes; a frame the tracker completes may go uncounted,
-//! which costs a snapshot and nothing else.
+//! update; after one the update is not known to be open, and only a plain
+//! Begin makes it so again. An End is counted only while an update is known
+//! to be open, so a frame counted here is a frame the tracker completes; a
+//! frame the tracker completes may go uncounted, which costs a snapshot and
+//! nothing else.
 
 use super::seq::PassingChar;
 
@@ -87,8 +87,6 @@ struct Scan {
     /// How much of [`DIGITS_2026`] its digits have spelled so far, in
     /// order: all of it unless no parameter of it can be 2026.
     digits: usize,
-    /// It has a `!`, so it may be a soft reset (`DECSTR`).
-    bang: bool,
     /// The character arriving inside the escape that is open.
     passing: PassingChar,
     /// How many updates a plain End has ended.
@@ -105,7 +103,6 @@ impl Scan {
             open,
             plain: None,
             digits: 0,
-            bang: false,
             passing: PassingChar::default(),
             ends: 0,
             ended: false,
@@ -152,7 +149,6 @@ impl Scan {
                     if DIGITS_2026.get(self.digits) == Some(&b) {
                         self.digits += 1;
                     }
-                    self.bang |= b == b'!';
                     State::Csi
                 }
             },
@@ -183,7 +179,6 @@ impl Scan {
             b'[' => {
                 self.plain = Some(0);
                 self.digits = 0;
-                self.bang = false;
                 State::Csi
             }
             b']' => State::Osc,
@@ -214,10 +209,9 @@ impl Scan {
                 }
                 self.open = false;
             }
-            // Another set or reset that may name 2026, or a soft reset, may
-            // begin or end one: what is open is no longer known.
+            // Another set or reset that may name 2026 may begin or end one:
+            // what is open is no longer known.
             b'h' | b'l' if self.digits == DIGITS_2026.len() => self.open = false,
-            b'p' if self.bang => self.open = false,
             _ => {}
         }
     }
@@ -297,7 +291,8 @@ mod tests {
 
     #[test]
     fn the_plain_forms_are_counted_exactly() {
-        let frame = "\x1b[?2026h\x1b[H\x1b[2J\x1b[1;31mframe\x1b[0m\x1b[?25l\x1b[2;1Hx\x1b[?2026l";
+        // A soft reset leaves the update open.
+        let frame = "\x1b[?2026h\x1b[H\x1b[2J\x1b[1;31mframe\x1b[0m\x1b[?25l\x1b[!px\x1b[?2026l";
         let stream = frame.repeat(40);
         assert_eq!(frame_ends_ahead(stream.as_bytes()), 40);
         assert_eq!(frame_ends(stream.as_bytes()).len(), 40);

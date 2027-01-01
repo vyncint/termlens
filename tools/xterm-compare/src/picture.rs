@@ -246,11 +246,14 @@ impl Picture {
                 } else {
                     ("termlens", "xterm")
                 };
+                // `CSI 2 K` erases the cursor's own row and no other.
+                let row = row + 1;
+                let here = [self.cursor.0, other.cursor.0].map(usize::from) == [row; 2];
+                let whose = if here { ", the cursor's," } else { "" };
                 note(
                     Part::Wrap,
                     format!(
-                        "row {} goes on in the next row in {yes}, and ends there in {no}",
-                        row + 1
+                        "row {row}{whose} goes on in the next row in {yes}, and ends there in {no}"
                     ),
                 );
             }
@@ -617,6 +620,39 @@ mod tests {
                 "{}: {found:?}",
                 part.name()
             );
+        }
+    }
+
+    /// The list of known differences goes by it: `CSI 2 K` ends the line of the
+    /// row that it erases, and one that ends another line is a fault.
+    #[test]
+    fn a_row_that_goes_on_is_the_cursors_or_another() {
+        let mut a = plain(4, &["ab", "", "cd"]);
+        for (row, says) in [
+            (
+                1,
+                "row 1, the cursor's, goes on in the next row in xterm, and ends there in termlens",
+            ),
+            (
+                2,
+                "row 1 goes on in the next row in xterm, and ends there in termlens",
+            ),
+        ] {
+            a.cursor = (row, 1);
+            a.reported = a.cursor;
+            let mut b = a.clone();
+            a.wrapped[0] = true;
+            let found: Vec<String> = a.differences(&b).into_iter().map(|d| d.says).collect();
+            assert_eq!(found, [says]);
+            b.cursor.0 += 1;
+            b.reported = b.cursor;
+            assert!(
+                a.differences(&b)
+                    .iter()
+                    .all(|d| !d.says.contains("the cursor's")),
+                "where they differ it is nobody's"
+            );
+            a.wrapped[0] = false;
         }
     }
 

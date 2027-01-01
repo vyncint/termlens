@@ -269,6 +269,30 @@ fn a_failed_wait_names_the_line_that_called_it() -> termlens::Result<()> {
     Ok(())
 }
 
+/// An empty screen says nothing about why it is empty. So each wait says that
+/// the program has drawn nothing, and not only those for a quiet time.
+#[test]
+fn a_wait_says_when_the_program_has_drawn_nothing() -> termlens::Result<()> {
+    const NOTHING: &str = "never became true — the program has drawn nothing since it was started";
+    // A wait that the test expects to fail, while the program waits for Enter.
+    let soon = Duration::from_millis(100);
+    let mut t = slow_app(&["--wait", "up", "--wait"]);
+    for failed in [
+        t.wait_until_for(|s| s.contains("up"), soon),
+        t.snapshot_after_for(|s| s.contains("up"), soon),
+    ] {
+        let message = failed.unwrap_err().to_string();
+        assert!(message.contains(NOTHING), "{message}");
+    }
+
+    t.send(Key::Enter)?;
+    t.wait_until_for(|s| s.contains("up"), Duration::from_secs(10))?;
+    let drawn = t.wait_until_for(|s| s.contains("down"), soon);
+    let message = drawn.unwrap_err().to_string();
+    assert!(!message.contains("has drawn nothing"), "{message}");
+    Ok(())
+}
+
 #[cfg(feature = "regex")]
 #[test]
 fn a_failed_pattern_wait_names_the_line_that_called_it() {
