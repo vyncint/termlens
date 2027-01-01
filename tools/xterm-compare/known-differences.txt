@@ -203,7 +203,7 @@ why: An erase of the whole row, or of its beginning, does not end the line, so a
 
 [a-blank-row-that-a-wrap-leaves]
 size: 20x6
-stream: \033[1;20Ha\033[Sb\033[S
+stream: \033[1;20Ha\0337\033[2J\0338b\033[S
 parts: history
 needs: \033[*S|\033[*T|\0338|\033[u|<switch> <letter>|<wide> <letter>|<wide>
 with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
