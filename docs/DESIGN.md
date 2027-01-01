@@ -470,7 +470,7 @@ newer one all twenty-one on both. What Windows' own does with the others:
   so the answers it is configured to give — `Graphics`, `background_rgb`,
   `cell_size` — cannot reach the child. Server 2022 passes the OSC 11 query
   and the focus mode sets on, the two it has more. On either, mouse mode sets
-  other than `?1005` pass while the child reads its input as escape sequences
+  pass while the child reads its input as escape sequences
   (`ENABLE_VIRTUAL_TERMINAL_INPUT`), which crossterm does not do.
 - **Reordered:** a DEC 2026 update arrives as `?2026h ?2026l` *then* the
   content. A frame is the bracket, so `wait_frame` sees frames that never
@@ -517,6 +517,14 @@ the console is closed, whoever has exited. Every liveness decision reads EOF
 off the master on Unix, so on Windows the reaped child plus a grace is the
 signal instead, once the reader has caught up with the output
 (`EXIT_CLOSES_THE_TERMINAL`, `ExitWatch`).
+
+**Typed input goes through the console too.** Windows' own can hold the end of
+it back until more is typed. On Server 2025 it did so in 45 of 31,119 rounds
+of five inputs, a call for each, and on 2022 in none of 43,319. In one write
+it never did, nor where the child reads events (`ReadConsoleInput`, as
+crossterm does) and not text. termlens cannot see it, so the tests that send
+several inputs in a row and need the last one are skipped there. The newer
+one held back nothing in 341,249 rounds.
 
 **Each console gets the time it needs, and no more.** Windows' own draws when
 it gets to it, so a pause is longer there, its last drawing comes after the

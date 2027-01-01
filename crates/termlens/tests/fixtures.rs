@@ -364,8 +364,8 @@ fn resize_and_wait_is_answered_by_an_identical_repaint() -> termlens::Result<()>
 /// one that only uploads it does not (#988): neither changes a cell.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward kitty or sixel payloads (#149)"
 )]
 fn resize_and_wait_is_answered_by_an_image_that_is_shown() -> termlens::Result<()> {
     let mut t = spawn_resize_echo("image-only")?;

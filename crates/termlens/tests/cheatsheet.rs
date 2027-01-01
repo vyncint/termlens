@@ -192,6 +192,10 @@ fn cheatsheet_keys_table() -> termlens::Result<()> {
 
 /// What the program reads for Alt+Enter, for `\n` in a text and for Enter.
 #[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console can keep the last of several inputs back until more is typed (#978)"
+)]
 fn cheatsheet_enter_raw_bytes() -> termlens::Result<()> {
     let mut t = util::emit(&[
         "--raw-mode",

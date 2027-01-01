@@ -566,8 +566,8 @@ get it. This is decision 1 of [STABILITY.md](STABILITY.md), and
     `foreground_rgb` and `cell_size`. The console answers DA1, OSC 10/11,
     XTGETTCAP and DECRQM itself.
   - `mouse_mode` and `mouse_modes`. The console passes the modes on only
-    while the application reads its input as escape sequences, which one
-    that uses crossterm does not, and never the UTF-8 encoding, mode 1005.
+    while the application reads its input as escape sequences, and one that
+    uses crossterm does not.
   - `focus_events`. On Server 2025 the console keeps the application's
     request back and makes one of its own, so this is true from the start.
   - `unsupported`, and the ids of links. The console drops what it does not
@@ -595,6 +595,20 @@ get it. This is decision 1 of [STABILITY.md](STABILITY.md), and
     until the rest of it is written.
   - A typed tab that is echoed as a tab: the console echoes spaces. And
     crossterm has no paste event there, so a paste arrives as keys.
+  - Typed control characters from U+0080 to U+009F. Windows' own console
+    drops them all on Server 2025. On Server 2022 it takes five of them,
+    U+0090, U+0098 and U+009D to U+009F, for the start of a control string,
+    as the newer console does, and the application does not get what is typed
+    behind one. A mouse report in the UTF-8 encoding, mode 1005, has such a
+    character for each column and row from 96 to 127, counted from 1.
+- **With Windows' own console, the last of several inputs can wait for the
+  next one.** A test sends several keys close together, a call for each, and
+  an application that reads its input as text gets the last one only once more
+  is typed. On Server 2025 that happened in 45 of 31,119 rounds of five keys
+  or mouse events. It never did where all five went in one write, nor with an
+  application that uses crossterm, which reads events and not text (20,944
+  and 23,756 rounds). So send a text with one `send_str`, and wait for the
+  effect of a key before the next. The newer console holds nothing back.
 - **With Windows' own console, a wait after a resize must name something only
   the new layout has.** It repaints the screen itself after a resize, with the
   text from before it, so output that draws arrives even when the application

@@ -12,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use termlens::{Error, Terminal};
+use termlens::{Error, Key, Terminal};
 
 mod common;
 
@@ -560,6 +560,9 @@ fn a_zero_timeout_send_to_a_reading_application_succeeds() -> termlens::Result<(
     for n in 1..=10 {
         t.send_str(&format!("line-{n}\r"))?;
     }
+    // Windows' own console can keep the last of several inputs back until
+    // more is typed (#978), and this is not it.
+    t.send(Key::Enter)?;
     t.wait_until_for(|s| s.contains("line-10"), Duration::from_secs(10))?;
     Ok(())
 }

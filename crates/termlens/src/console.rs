@@ -95,9 +95,9 @@ impl Kind {
     /// Windows' own console draws the old screen again after a resize, so
     /// that comes behind it in any case. With the newer one all of it is in
     /// the pipe once the program's own write has returned, and the reader
-    /// only needs its turn: where a program made a file behind its output, all
-    /// of that had been read when the file was seen, in 840 of 840 cases, 240
-    /// of them on a busy machine (run 53095842781).
+    /// only needs its turn. The last byte of a screen had been read 0.01 ms
+    /// after that at the latest, in 1,800 writes on Windows Server 2022, 2025
+    /// and Windows 11, 1,200 of them on a busy machine (run 53097535637).
     pub(crate) fn silence_before_a_resize(self) -> Option<Duration> {
         match self {
             Kind::Nothing | Kind::Draws => None,

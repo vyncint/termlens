@@ -180,7 +180,7 @@ fn a_pasted_line_break_arrives_as_carriage_return() -> termlens::Result<()> {
 #[test]
 #[cfg_attr(
     all(windows, not(newer_conpty)),
-    ignore = "Windows' own console does not pass on the request for the UTF-8 mouse encoding, mode 1005 (#978)"
+    ignore = "Windows' own console drops typed control characters from U+0080 to U+009F on Server 2025, and the UTF-8 encoding writes column 100 as one (#978)"
 )]
 fn mouse_reports_follow_the_utf8_encoding() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
@@ -293,6 +293,10 @@ fn utf8_mouse_reaches_past_the_legacy_limit() -> termlens::Result<()> {
 /// Everything the mouse API can express, captured off the wire under
 /// SGR encoding with full (any-event) tracking.
 #[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console can keep the last of several inputs back until more is typed (#978)"
+)]
 fn buttons_modifiers_drag_and_horizontal_wheel_reach_the_wire() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
         // Wide enough that the captured wire stays on one row.
@@ -487,6 +491,10 @@ fn press_release_tracking_still_gets_no_motion_at_all() -> termlens::Result<()> 
 /// refused with an error blaming a legacy encoding the application had not
 /// chosen (#640).
 #[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console can keep the last of several inputs back until more is typed (#978)"
+)]
 fn mouse_reports_follow_the_urxvt_encoding() -> termlens::Result<()> {
     let press_release_near = b"\x1b[32;5;3M\x1b[35;5;3M";
     let press_release_far = b"\x1b[32;230;3M\x1b[35;230;3M";
@@ -547,7 +555,7 @@ fn mouse_reports_follow_the_urxvt_encoding() -> termlens::Result<()> {
 #[test]
 #[cfg_attr(
     all(windows, not(newer_conpty)),
-    ignore = "Windows' own console does not pass on the request for the UTF-8 mouse encoding, mode 1005 (#978)"
+    ignore = "Windows' own console drops typed control characters from U+0080 to U+009F on Server 2025, and the UTF-8 encoding writes column 100 as one (#978)"
 )]
 fn a_release_keeps_the_modifier_keys_in_every_encoding() -> termlens::Result<()> {
     use termlens::MouseButton;
@@ -722,7 +730,7 @@ fn drag_is_refused_when_the_mode_cannot_express_it() -> termlens::Result<()> {
 #[test]
 #[cfg_attr(
     all(windows, not(newer_conpty)),
-    ignore = "Windows' own console does not pass on the request for the UTF-8 mouse encoding, mode 1005 (#978)"
+    ignore = "Windows' own console drops typed control characters from U+0080 to U+009F on Server 2025, and the UTF-8 encoding writes column 100 as one (#978)"
 )]
 fn mouse_moves_presses_and_releases_in_every_encoding() -> termlens::Result<()> {
     use termlens::{MouseButton, MouseChord};
@@ -809,6 +817,10 @@ fn mouse_moves_presses_and_releases_in_every_encoding() -> termlens::Result<()> 
 /// program's read: past it, the program moves on to the next mode, and a
 /// refusal made then would meet that mode instead.
 #[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console can keep the last of several inputs back until more is typed (#978)"
+)]
 fn each_tracking_mode_carries_only_the_mouse_events_it_reports() -> termlens::Result<()> {
     use termlens::MouseButton;
 
@@ -906,6 +918,10 @@ fn each_tracking_mode_carries_only_the_mouse_events_it_reports() -> termlens::Re
 /// while the left was held went out as `34`, a right-button drag. Once the
 /// left is released, the right is the one held, and the motion says so.
 #[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console can keep the last of several inputs back until more is typed (#978)"
+)]
 fn a_motion_with_two_buttons_held_reports_the_lower_one() -> termlens::Result<()> {
     use termlens::MouseButton::{Left, Right};
 
@@ -963,6 +979,10 @@ fn a_motion_with_two_buttons_held_reports_the_lower_one() -> termlens::Result<()
 /// reported `34`, a right-button motion, where xterm and the separate calls
 /// report the lower-numbered button that is down (#963).
 #[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console can keep the last of several inputs back until more is typed (#978)"
+)]
 fn a_drag_sends_what_its_separate_calls_send() -> termlens::Result<()> {
     use termlens::MouseButton::{Left, Middle, Right};
     use termlens::MouseChord;
