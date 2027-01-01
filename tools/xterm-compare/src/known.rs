@@ -98,8 +98,7 @@ impl Pattern {
             Self::OneOf(all) => all.iter().any(|one| one.matches(piece)),
             Self::Letter => matches!(piece, [b' '..=b'~']),
             Self::Wide => crate::stream::is_wide(piece),
-            Self::Mark => std::str::from_utf8(piece)
-                .is_ok_and(|text| text.chars().all(crate::stream::joins) && !text.is_empty()),
+            Self::Mark => crate::stream::is_mark(piece),
             Self::Move => moves(piece),
             Self::Edit => edits(piece),
             Self::Switch => switches(piece),

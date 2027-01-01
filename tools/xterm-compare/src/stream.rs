@@ -145,6 +145,11 @@ pub(crate) fn is_wide(piece: &[u8]) -> bool {
     )
 }
 
+/// Whether a piece is a character without a column of its own.
+pub(crate) fn is_mark(piece: &[u8]) -> bool {
+    std::str::from_utf8(piece).is_ok_and(|text| !text.is_empty() && text.chars().all(joins))
+}
+
 /// Whether a piece is drawn, and no control or sequence.
 pub(crate) fn is_text(piece: &[u8]) -> bool {
     !matches!(piece.first(), None | Some(0..=0x1f | 0x7f))
@@ -200,10 +205,11 @@ fn escape(bytes: &[u8]) -> usize {
                 if (0x40..=0x7e).contains(&b) {
                     return i + 1;
                 }
-                // So does a character past U+00FF, which is lost with it.
-                let character = first_piece(&bytes[i..]);
-                if b > 0xc3 && character > 1 {
-                    return i + character;
+                // So does a character past U+00FF, which is lost with it. A
+                // mark goes to the character before the sequence instead.
+                let character = &bytes[i..i + first_piece(&bytes[i..])];
+                if b > 0xc3 && character.len() > 1 && !is_mark(character) {
+                    return i + character.len();
                 }
             }
             bytes.len()
@@ -287,6 +293,8 @@ mod tests {
         // The first of the two is lost, and the second is drawn.
         assert_eq!(pieces("\x1b[2東東".as_bytes()), ["\\033[2東", "東"]);
         assert_eq!(pieces("\x1b[é1m東".as_bytes()), ["\\033[é1m", "東"]);
+        let mark = "\x1b[1\u{301}mx".as_bytes();
+        assert_eq!(pieces(mark), ["\\033[1\\314\\201m", "x"]);
     }
 
     /// A terminal carries such a control out and goes on with the sequence, so
