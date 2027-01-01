@@ -231,42 +231,38 @@ mod unix {
             .open(&tty)
             .ok()?;
         let env = variables(cmd, env_clear, env);
-        let start = |file: &Path, argv: &[&OsStr]| match Start::new(file, argv, &env, dir) {
-            Ok(start) => run(start, file, &tty, &slave, fork),
-            Err(nul) => Some(Err(io::Error::new(io::ErrorKind::InvalidInput, nul))),
-        };
-        let error = match start(&file, &argv)? {
-            Ok(child) => return Some(Ok(child)),
-            Err(error) => error,
-        };
+        let start = |file: &Path, argv: &[&OsStr]| Start::new(file, argv, &env, dir);
         // A script without a `#!` line is nothing the kernel can execute.
         // `execvp` hands such a file to the shell, as every shell does, and
         // neither `posix_spawn` nor `execve` does that by itself. `execvp`
         // does it with a binary too, one built for another processor for
         // example, and with an empty file, which then ran and exited with 0
         // (#1002).
-        if error.raw_os_error() == Some(libc::ENOEXEC) && is_for_the_shell(&file) {
-            let through_the_shell: Vec<&OsStr> = [OsStr::new(SHELL), file.as_os_str()]
+        let shell = || {
+            let argv: Vec<&OsStr> = [OsStr::new(SHELL), file.as_os_str()]
                 .into_iter()
                 .chain(argv[1..].iter().copied())
                 .collect();
-            return Some(
-                start(Path::new(SHELL), &through_the_shell)?.map_err(|shell| {
-                    format!(
-                        "cannot execute {}: {error}; it has no #! line, and {SHELL}, which \
-                         reads such a file, cannot be started: {shell}",
-                        file.display()
-                    )
-                }),
-            );
-        }
-        Some(Err(explain(&error, &file, dir)))
+            is_for_the_shell(&file)
+                .then(|| start(Path::new(SHELL), &argv))
+                .transpose()
+        };
+        let started = match start(&file, &argv).and_then(|program| Ok((program, shell()?))) {
+            Ok((program, shell)) => run(program, shell, &file, &tty, &slave, fork)?,
+            Err(nul) => Err(io::Error::new(io::ErrorKind::InvalidInput, nul)),
+        };
+        Some(started.map_err(|error| explain(&error, &file, dir)))
     }
 
-    /// Start one file on the slave, which is called `tty`, whichever way this
-    /// system has, or `None` where that is left to the PTY layer.
+    /// Start `program` on the slave, which is called `tty`, whichever way this
+    /// system has, or `None` where that is left to the PTY layer. `shell` is
+    /// what to start instead once the kernel says that it does not execute
+    /// such a file. The kernel is always asked first: Linux can be told of
+    /// other kinds of programs. Where the shell cannot be started either, the
+    /// error is the one of the file.
     fn run(
-        start: Start,
+        program: Start,
+        shell: Option<Start>,
         file: &Path,
         tty: &Path,
         slave: &File,
@@ -275,7 +271,13 @@ mod unix {
         let reaped_by_the_kernel = children_reaped_by_the_kernel();
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         if !fork {
-            match super::without_fork::spawn(&start, tty) {
+            let started = match (super::without_fork::spawn(&program, tty), &shell) {
+                (Some(Err(error)), Some(shell)) if error.raw_os_error() == Some(libc::ENOEXEC) => {
+                    Some(super::without_fork::spawn(shell, tty)?.map_err(|_| error))
+                }
+                (started, _) => started,
+            };
+            match started {
                 Some(Ok(child)) => return Some(Ok(Box::new(child))),
                 // What the system says is the answer, but for a file that is
                 // there and was not found. It may be named by a descriptor
@@ -300,7 +302,7 @@ mod unix {
         if reaped_by_the_kernel {
             return None;
         }
-        Some(with_fork(start, slave).map(|child| Box::new(child) as PtyChild))
+        Some(with_fork(program, shell, slave).map(|child| Box::new(child) as PtyChild))
     }
 
     /// The variables of the child: the inherited ones less those never
@@ -328,18 +330,26 @@ mod unix {
 
     /// Start the child with `fork` and `execve`, where the C library cannot
     /// do all of it in one call.
-    fn with_fork(start: Start, slave: &File) -> io::Result<std::process::Child> {
+    ///
+    /// The same child tries the shell after the program. A second one would
+    /// find a dead terminal: it was the first one's, and macOS and the BSDs
+    /// close it, for everybody who has it open, as soon as that one exits.
+    fn with_fork(
+        program: Start,
+        shell: Option<Start>,
+        slave: &File,
+    ) -> io::Result<std::process::Child> {
         let path = |s: &CStr| OsStr::from_bytes(s.to_bytes()).to_owned();
-        let mut command = Command::new(path(&start.file));
+        let mut command = Command::new(path(&program.file));
         command
-            .current_dir(path(&start.dir))
+            .current_dir(path(&program.dir))
             .stdin(slave.try_clone()?)
             .stdout(slave.try_clone()?)
             .stderr(slave.try_clone()?);
         // SAFETY: the closure runs in the forked child, where a lock that
         // another thread held at the `fork` stays held for ever. So it takes
         // no memory, whose allocator may have such a lock: the strings and
-        // lists were made before, and `start` keeps them alive in here. It
+        // lists were made before, and the `Start`s keep them alive in here. It
         // calls signal, sigemptyset, sigprocmask, setsid, ioctl and execve,
         // which are async-signal-safe and act on the child alone, and
         // `mark_close_on_exec`, which answers for itself. An error is a
@@ -364,13 +374,20 @@ mod unix {
                 }
                 mark_close_on_exec();
                 // Not left to std, whose `execvp` hands whatever the kernel
-                // does not know to the shell.
-                libc::execve(
-                    start.file.as_ptr(),
-                    start.argv.as_ptr().cast(),
-                    start.envp.as_ptr().cast(),
-                );
-                Err(io::Error::last_os_error())
+                // does not know to the shell. Each returns only if it failed.
+                let exec = |start: &Start| {
+                    libc::execve(
+                        start.file.as_ptr(),
+                        start.argv.as_ptr().cast(),
+                        start.envp.as_ptr().cast(),
+                    );
+                    io::Error::last_os_error()
+                };
+                let error = exec(&program);
+                if let (Some(libc::ENOEXEC), Some(shell)) = (error.raw_os_error(), &shell) {
+                    exec(shell);
+                }
+                Err(error)
             });
         }
         command.spawn()
@@ -512,7 +529,7 @@ mod unix {
     /// at a file that plainly is there, the file it went looking for is
     /// named: the `#!` interpreter of a script, or the loader of a binary.
     /// Anything else reads as std gave it, as the PTY layer's spawn did.
-    fn explain(error: &io::Error, program: &Path, dir: &Path) -> String {
+    pub(super) fn explain(error: &io::Error, program: &Path, dir: &Path) -> String {
         let shown = program.display();
         match error.raw_os_error() {
             // Entering the directory fails with these too, and fails first.
@@ -555,6 +572,11 @@ mod unix {
                 Ok(head) if head.is_empty() => {
                     format!("cannot execute {shown}: {error}; the file is empty")
                 }
+                // The shell was tried.
+                Ok(_) if is_for_the_shell(program) => format!(
+                    "cannot execute {shown}: {error}; it has no #! line, and {SHELL}, which \
+                     reads such a file, cannot be started"
+                ),
                 Ok(head) => match named_interpreter(&head) {
                     Some(interpreter) => format!(
                         "cannot execute {shown}: {error}; its #! interpreter {interpreter:?} \
@@ -1178,5 +1200,43 @@ read _"#;
             "{said}{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// A script without a `#!` line is read by the shell, whichever way starts
+    /// it, and has its terminal there. macOS closes the terminal as the first
+    /// child that had it exits, so the shell has to be tried by the same one.
+    #[test]
+    fn the_shell_reads_a_script_without_an_interpreter_line_either_way() {
+        let script = std::env::temp_dir().join(format!("termlens-script-{}", std::process::id()));
+        // Written by a shell of its own. A process that another thread starts
+        // while this one has the file open for writing would hold it open,
+        // and nobody can execute it then.
+        let written = std::process::Command::new("sh")
+            .args(["-c", r#"printf '%s\n' "$2" > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(&script)
+            .arg(r#"[ "$1" = one ] && [ -t 0 ] && exec 3<>/dev/tty && exit 7"#)
+            .status()
+            .expect("sh runs");
+        assert!(written.success());
+        for fork in [false, true] {
+            let (pair, _lifecycle) =
+                crate::terminal::open_pty(PtySize::default()).expect("a PTY opens");
+            let mut cmd = CommandBuilder::new(&script);
+            cmd.arg("one");
+            cmd.cwd(std::env::temp_dir());
+            let mut child = super::unix::spawn(pair.master.as_ref(), &cmd, false, &[], fork)
+                .expect("termlens's own spawn takes this command")
+                .unwrap_or_else(|reason| panic!("fork: {fork}: {reason}"));
+            let status = child.wait().expect("sh exits");
+            assert_eq!(status.exit_code(), 7, "fork: {fork}");
+        }
+        // And where there is no shell, that is what is missing.
+        let refused = std::io::Error::from_raw_os_error(libc::ENOEXEC);
+        let reason = super::unix::explain(&refused, &script, &std::env::temp_dir());
+        assert!(
+            reason.ends_with("/bin/sh, which reads such a file, cannot be started"),
+            "{reason}"
+        );
+        let _ = std::fs::remove_file(&script);
     }
 }

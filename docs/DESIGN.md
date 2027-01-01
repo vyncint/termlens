@@ -422,7 +422,9 @@ Both give the child the same:
   error, and an empty file with exit code 0. So termlens looks at the
   beginning of the file (#1002). The shell gets it only when it is not empty,
   has no NUL byte in its first line, as every binary has, and names no other
-  interpreter.
+  interpreter. After a `fork` the same child tries the file and then the
+  shell. macOS closes the terminal as the first child that had it exits, so a
+  second one would find it dead.
 
 A unit test in `spawn.rs` starts one probe each way, and once through
 portable-pty, and requires the same answers about argv[0], signals,
