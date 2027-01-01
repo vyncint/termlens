@@ -93,6 +93,12 @@ pub(crate) struct Heard(());
 
 impl Heard {
     pub(crate) fn by_what_starts_now() -> Self {
+        Self::told_by(ignored)
+    }
+
+    /// `ignored` is the function above, and in a test one that looks in the
+    /// wrong place.
+    fn told_by(ignored: fn() -> bool) -> Self {
         let mut starts = starts();
         let before = ignored();
         ignore(false);
@@ -149,5 +155,18 @@ mod tests {
             drop(second);
             assert_eq!(ignored(), ignores, "both have started");
         }
+
+        ignore(true);
+        let panicked = std::panic::catch_unwind(|| {
+            let _heard = Heard::by_what_starts_now();
+            panic!("a start that panics");
+        });
+        assert!(panicked.is_err() && ignored(), "a panic changes nothing");
+
+        // A Windows that keeps the setting elsewhere: what is read there says
+        // `true` before the call and after it, and is not believed.
+        ignore(false);
+        drop(Heard::told_by(|| true));
+        assert!(!ignored(), "the process hears Ctrl+C as before");
     }
 }

@@ -225,10 +225,6 @@ fn a_key_or_a_click_did_not_arrive() -> termlens::Result<()> {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "Windows says in other words why a program does not start"
-)]
 fn the_program_did_not_start() -> termlens::Result<()> {
     let mut table = Table::under(PAGE, "### The program did not start");
     row(
@@ -504,8 +500,23 @@ fn rarer_messages_about_input() -> termlens::Result<()> {
     Ok(())
 }
 
+/// What Windows says of a script, which the other systems start.
+const A_SCRIPT: &str =
+    "`failed to spawn …: cannot execute …: Windows cannot start this kind of file`";
+
 #[test]
-#[cfg(unix)] // Windows has no `#!`, and says in other words why nothing starts.
+#[cfg(windows)]
+fn windows_does_not_start_a_script() -> termlens::Result<()> {
+    let script = std::env::temp_dir().join(format!("termlens-script-{}.py", std::process::id()));
+    std::fs::write(&script, "#!/usr/bin/env python3\n")?;
+    let error = builder().spawn(&script).expect_err("it is no program");
+    std::fs::remove_file(&script)?;
+    assert_reads(A_SCRIPT, &error.to_string());
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)] // Windows has no `#!`, and no mark that says what may be run.
 fn rarer_messages_about_the_start() -> termlens::Result<()> {
     let mut table = Table::under(PAGE, "### Rarer messages about the start");
     let dir = std::env::temp_dir().join(format!("termlens-rarer-{}", std::process::id()));
@@ -538,6 +549,7 @@ fn rarer_messages_about_the_start() -> termlens::Result<()> {
         "`failed to spawn …: … is not executable …`",
         builder().spawn(name(&plain)),
     );
+    assert_eq!(table.next()[0], A_SCRIPT);
     row(
         &mut table,
         "`failed to spawn …: current_dir(…) is not an existing directory`",

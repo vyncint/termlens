@@ -97,6 +97,8 @@ mod error;
 mod graphics;
 mod intake;
 mod keys;
+#[cfg(windows)]
+mod no_box;
 mod output;
 mod screen;
 mod spawn;

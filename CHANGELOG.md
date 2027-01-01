@@ -21,22 +21,21 @@ reads that marker.
 
 **New:** on Windows, tests have complete frames and pictures, with Microsoft's
 newer console and one line in GitHub Actions. A wait returns the screen it
-accepted. A failed one names its line in your test, shows the colours too, and
-says how the program ended.
+accepted. A failed one names its line in your test, shows colours too, and says
+how the program ended.
 
-**Faster:** one step of a test takes 0.1 ms where it took 3, in a debug build.
+**Faster:** one step of a test takes 0.1 ms where it took 3, in debug builds.
 
 **Look at your snapshots if you** save screens as SVG, HTML or JSON, or with
-styles. Plain text changes if it was saved too early after a key, and for
-programs that switch line wrap off or save the cursor.
+styles. Plain text changes if saved too early after a key, and for programs that
+switch line wrap off or save the cursor.
 
 **Look at your tests if they** match on `Error`, end a helper function with a
 wait, use `wait_idle` before the program draws, look for a letter without the
-mark on it, or pin what `unsupported()` lists.
+mark on it, pin what `unsupported()` lists, or on Windows name a program that is
+not on `PATH`.
 [docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md)
 shows what to write instead.
-
-It works beside `ratatui` 0.29 again.
 
 ### Changed
 
@@ -493,6 +492,34 @@ It works beside `ratatui` 0.29 again.
   `shell: bash` a program went on after `send(Key::Ctrl('c'))`. The same test
   passed at a desk. A program that reads single keys got the key in any case, and
   on Linux and macOS a program always hears it. (#1083)
+- On Windows, a program has the variables of the test process, as the
+  documentation says. It had the value of the registry wherever there is one,
+  above all for `PATH`. So a program that a step of a workflow or an activated
+  Python environment had put on `PATH` was not found, or another one was
+  started.
+- On Windows, a program is found as on the other systems, and one that does not
+  start is an error in the same few words. A path may leave `.exe` out:
+  `target/debug/myapp`. A name is taken as it is written, where `git.exe status`
+  ran `git.exe`, and `python3.11` could run `python3.exe`. For `npm` the file
+  `npm.cmd` is started, and not the one for other systems beside it, which
+  Windows cannot start. And a name alone is looked for on `PATH`, and no longer
+  in the current folder: write `./myapp.exe` for that.
+- On Windows, a batch file in a folder with a blank in its name was not found
+  when one of its arguments had a blank too: `npm` in `C:\Program Files\nodejs`
+  ended with "'C:\Program' is not recognized". Windows takes the quotes around
+  the name away there. termlens hands such a file to Windows' shell itself now.
+- On Windows, a test process could end without a word (0xc0000409) when two
+  tests at once started a file that is called `.exe` and is no program, as a
+  failed download leaves one. That is a fault of Windows, in what it does for
+  programs of 16 bits. termlens looks at the file first now, and says that
+  Windows cannot start it.
+- On Windows, `spawn` could wait for a click. Of a program that was built for
+  another processor Windows shows a box that says so, unless such boxes are
+  switched off, as they are in the steps of a workflow on GitHub. Now `spawn`
+  returns the error.
+- A test built for 32-bit Windows ended in its first `spawn`, with an access
+  violation and without a word. `spawn` now returns `Error::Pty`, which says to
+  build for 64 bits.
 - On Windows, a program started with `answer_queries(false)` never showed
   anything: the console asks the terminal a question of its own before it
   starts the program, and that went unanswered too. termlens now answers the

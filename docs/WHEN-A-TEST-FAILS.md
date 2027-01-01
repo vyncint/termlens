@@ -144,6 +144,7 @@ that end in `.snap.new`, and `cargo insta accept` takes all of them.
 | `failed to spawn …: cannot execute …: its #! interpreter "/bin/zsh" does not exist` | The first line of the script names a program that is not there. | Install it, or correct the line. A name that ends in `\r` means Windows line ends: save the script with those of Linux. |
 | `failed to spawn …: cannot execute …: Exec format error …` | The file is no program for this machine. It is empty, or it was built for another processor. | Build it again, for this machine. |
 | `failed to spawn …: … is not executable …` | The file may not be run. | `chmod +x` on the file. |
+| `failed to spawn …: cannot execute …: Windows cannot start this kind of file` | It is a script, and Windows does not read its `#!` line. Or it is no program at all. | Start the program that reads the script: `.arg("tool.py").spawn("python")` |
 | `failed to spawn …: current_dir(…) is not an existing directory` | There is no such folder. | A path without `/` in front starts in the folder of the package. |
 | `failed to spawn …: no program name given …` | The name is empty, often because a variable in your test is. | Look at what the test gives to `spawn`. |
 | ``failed to spawn …: there is no PATH to look for `myapp` in …`` | The test itself was started without the variable `PATH`. | Give the full path of the program, or set a `PATH` with `.env("PATH", …)`. |

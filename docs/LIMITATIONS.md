@@ -132,6 +132,10 @@ shows how to get it.
 
 ### With either console
 
+- **The tests have to be built for 64 bits.** A 32-bit program cannot open a
+  terminal there, and `spawn` says so.
+- **A batch file reads some characters of its arguments for itself:** `&`, `|`,
+  `<`, `>`, `^` and `%`. Many tools are batch files there, such as `npm`.
 - **There are no signals.** `signal` exists on Linux and macOS only, so a test
   that uses it needs `#[cfg(unix)]` to compile on Windows. To interrupt a program,
   press Ctrl+C: `send(Key::Ctrl('c'))` works everywhere.

@@ -341,6 +341,31 @@ reads its input as escape sequences, has the mouse with every console.
 So termlens takes the erases of a console that draws as that console means them, and those of
 a program as xterm does.
 
+**termlens finds the program itself, and gives it the variables of the test process**
+(`spawn.rs`). portable-pty would do both, but in a way of its own:
+
+| | portable-pty | termlens, as on Unix |
+|---|---|---|
+| The variables | those that Windows keeps for the user, and with them another `PATH` | those of the test process |
+| `target/debug/myapp` | no such file | `target/debug/myapp.exe` |
+| `npm` | the shell script `npm` | `npm.cmd`, which stands beside it |
+| `npm` with an argument that has a blank | `C:\Program`, which is not there | `C:\Program Files\nodejs\npm.cmd`, run by `cmd.exe` |
+| `python3.11`, if there is none | `python3.exe` | an error |
+| A file that is no program | asks Windows to start it | an error |
+
+**Windows is not asked about a file that is no program.** It takes one that is called `.exe`
+for a program of 16 bits, and makes a note of that for its statistics. When two threads of a
+process are there at once, that can end the process without a word (0xc0000409, in
+`Upload16BitUTCData` of `kernel32.dll`). With eight threads that started such a file, it
+happened in 17 of 24 runs on Windows Server 2025, and in 3 of 24 on Server 2022. So termlens
+reads the beginning of the file first.
+
+**`spawn` does not wait for a click** (`no_box.rs`). Of a program for another processor
+Windows can show a box that says so, and its call returns once somebody has clicked. In the
+steps of a workflow on GitHub such boxes are switched off, and at a desk they often are not.
+So termlens switches them off for the thread that starts the program, and returns the
+error. The program itself has the setting of the test process.
+
 **A program hears Ctrl+C, whatever the test process does** (`ctrl_c.rs`, #1083). Windows lets
 a process ignore Ctrl+C, and every process that it starts takes that over. Git's bash makes
 all that it starts without a terminal ignore it, as in a workflow step with `shell: bash`. So

@@ -28,10 +28,13 @@
 //! always reported), a slave device that cannot be named or opened, and,
 //! where only the `fork` is left, a process whose children the kernel reaps
 //! (std would panic reporting a failure). Windows always goes there, because
-//! ConPTY reports a failed `CreateProcess` directly. What a program inherits
-//! there besides, whether it hears Ctrl+C, is set in `ctrl_c.rs`.
+//! ConPTY reports a failed `CreateProcess` directly. But termlens finds the
+//! program there too, before it opens a console ([`windows`]), and gives it the
+//! variables ([`prepare`]). What a program inherits there besides, whether it
+//! hears Ctrl+C, is set in `ctrl_c.rs`, and `no_box.rs` sees to it that Windows
+//! returns an error instead of showing it.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 use portable_pty::{Child, CommandBuilder, PtyPair};
@@ -46,22 +49,29 @@ pub(crate) type PtyChild = Box<dyn Child + Send + Sync>;
 /// there across a resize (#709). Without them the child asks the PTY.
 pub(crate) const NOT_INHERITED: [&str; 2] = ["COLUMNS", "LINES"];
 
-/// Start `cmd` on the slave side of `pair`, with `env` set on top of the
-/// inherited environment less [`NOT_INHERITED`], or on top of nothing when
-/// `env_clear` is set. Later entries in `env` win.
+/// Give `cmd` its variables, and on Windows find its program, or say why there
+/// is none. That is done before a terminal is opened for it.
 ///
-/// `cmd` names the directory to run in. One that is not there is an error,
-/// though the builder has looked: it can go away in between, and the PTY
-/// layer runs the child in its home directory then, without a word (#935).
-pub(crate) fn spawn_child(
-    pair: &PtyPair,
-    mut cmd: CommandBuilder,
+/// `env` is set on top of the inherited environment less [`NOT_INHERITED`], or
+/// on top of nothing when `env_clear` is set. Later entries in `env` win.
+///
+/// The inherited environment is that of this process. On Windows the PTY layer
+/// has put the values of the registry in its place wherever there is one. So a
+/// program did not see the `PATH` of the shell, or of the workflow step, that
+/// ran the test, and was not looked for there either.
+pub(crate) fn prepare(
+    cmd: &mut CommandBuilder,
     env_clear: bool,
     env: &[(OsString, OsString)],
-) -> Result<PtyChild, String> {
-    if env_clear {
+) -> Result<(), String> {
+    if env_clear || cfg!(windows) {
         cmd.env_clear();
-    } else {
+    }
+    if !env_clear {
+        #[cfg(windows)]
+        for (key, value) in std::env::vars_os() {
+            cmd.env(key, value);
+        }
         for key in NOT_INHERITED {
             cmd.env_remove(key);
         }
@@ -69,6 +79,30 @@ pub(crate) fn spawn_child(
     for (key, value) in env {
         cmd.env(key, value);
     }
+    #[cfg(windows)]
+    {
+        let here = std::env::current_dir().unwrap_or_default();
+        let program = windows::find(&cmd.get_argv()[0], &here, cmd.get_env("PATH"))?;
+        let words = windows::words(program, std::env::var_os("SystemRoot").as_deref());
+        cmd.get_argv_mut().splice(0..1, words);
+    }
+    Ok(())
+}
+
+/// Start `cmd`, which [`prepare`] has prepared with the same `env_clear` and
+/// `env`, on the slave side of `pair`.
+///
+/// `cmd` names the directory to run in. One that is not there is an error,
+/// though the builder has looked: it can go away in between, and the PTY
+/// layer runs the child in its home directory then, without a word (#935).
+pub(crate) fn spawn_child(
+    pair: &PtyPair,
+    cmd: CommandBuilder,
+    env_clear: bool,
+    env: &[(OsString, OsString)],
+) -> Result<PtyChild, String> {
+    #[cfg(windows)]
+    let _ = (env_clear, env);
     if let Some(dir) = cmd.get_cwd().map(Path::new) {
         let problem = match std::fs::metadata(dir) {
             Ok(found) if found.is_dir() => None,
@@ -84,10 +118,18 @@ pub(crate) fn spawn_child(
         return spawned;
     }
     #[cfg(windows)]
-    let _heard = crate::ctrl_c::Heard::by_what_starts_now();
-    pair.slave
-        .spawn_command(cmd)
-        .map_err(|error| error.to_string())
+    let program = std::path::PathBuf::from(&cmd.get_argv()[0]);
+    #[cfg(windows)]
+    let (_heard, _no_box) = (
+        crate::ctrl_c::Heard::by_what_starts_now(),
+        crate::no_box::NoBox::for_a_start(),
+    );
+    pair.slave.spawn_command(cmd).map_err(|error| {
+        let said = error.to_string();
+        #[cfg(windows)]
+        let said = windows::explain(&said, &program);
+        said
+    })
 }
 
 /// Whether a start leaves this process alone, and copies nothing of it with a
@@ -105,6 +147,452 @@ pub(crate) fn starts_without_fork() -> bool {
 #[cfg(unix)]
 pub(crate) fn children_reaped_by_the_kernel() -> bool {
     unix::children_reaped_by_the_kernel()
+}
+
+/// Why a bare name cannot be started: no folder of `path` has such a
+/// program, and `there` is the first file of that name which is none.
+/// The PTY layer says so on several lines, and its first one, the only
+/// one that many logs show of a failed test, gives no reason.
+fn not_on_path(program: &Path, path: Option<&OsStr>, there: Option<&Path>) -> String {
+    let name = program.display();
+    let Some(path) = path else {
+        return format!(
+            "there is no PATH to look for `{name}` in — give an absolute path, or set a \
+             PATH with .env(\"PATH\", …)"
+        );
+    };
+    let there = there.map_or_else(String::new, |file| {
+        let is = if file.is_dir() {
+            "a directory"
+        } else {
+            "not executable"
+        };
+        format!("; {} is {is}", file.display())
+    });
+    // Not `{path:?}`, which doubles every `\` of a PATH on Windows.
+    let path = path.to_string_lossy();
+    format!("there is no program `{name}` on PATH{there} (PATH is \"{path}\")")
+}
+
+/// How a program is found on Windows, and told about if it is not.
+///
+/// The PTY layer looks for it too, and termlens left it to that. It put the
+/// endings of `PATHEXT` in the place of whatever follows the last dot of a name,
+/// so `git.exe status` ran `git.exe`, and `python3.11` could run `python3.exe`. It
+/// took the first file of a name, and so the shell script `npm` that stands
+/// beside `npm.cmd`. And Windows was asked to start whatever it had found.
+///
+/// Nothing here is a call of Windows, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod windows {
+    use std::ffi::{OsStr, OsString};
+    use std::fs::File;
+    use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+    use std::path::{Component, Path, PathBuf};
+
+    /// What a name can leave out: nothing, or the ending of a file that
+    /// `CreateProcess` starts. In the order of Windows' own shell.
+    const ENDINGS: [&str; 5] = ["", ".com", ".exe", ".bat", ".cmd"];
+
+    /// The file to start for `program`, or why there is none.
+    ///
+    /// A name alone is looked for along `path` and nowhere else, as on Unix. A
+    /// name with a folder in it is a path from `here` first, the folder of this
+    /// process, and `sub/x` is looked for along `path` after that.
+    pub(super) fn find(
+        program: &OsStr,
+        here: &Path,
+        path: Option<&OsStr>,
+    ) -> Result<PathBuf, String> {
+        let program = Path::new(program);
+        let mut parts = program.components();
+        // `x` and `sub/x`, and not `./x` or a whole path.
+        let can_be_on_path = matches!(parts.next(), Some(Component::Normal(_)));
+        let bare = can_be_on_path && parts.next().is_none();
+        let starts = |file: &PathBuf| why_not(file).is_none();
+        let along_path = |fits: &dyn Fn(&PathBuf) -> bool| {
+            std::env::split_paths(path.filter(|_| can_be_on_path)?)
+                // Here an empty entry does not mean the folder of this process.
+                .filter(|folder| !folder.as_os_str().is_empty())
+                .flat_map(|folder| spelled_out(&folder.join(program)))
+                .find(|file| fits(file))
+        };
+        let file = here.join(program);
+        let mut found = None;
+        if !bare {
+            found = spelled_out(&file).into_iter().find(starts);
+        }
+        if let Some(file) = found.or_else(|| along_path(&starts)) {
+            // The PTY layer looks for what it is given, and takes a whole path.
+            return Ok(std::path::absolute(&file).unwrap_or(file));
+        }
+        if bare {
+            let there = along_path(&|file| file.exists());
+            return Err(super::not_on_path(program, path, there.as_deref()));
+        }
+        // The one that is there has the reason.
+        let there = spelled_out(&file).into_iter().find(|file| file.exists());
+        let file = there.unwrap_or(file);
+        let reason = why_not(&file).unwrap_or_else(|| "it was not there a moment ago".to_owned());
+        Err(format!("cannot execute {}: {reason}", file.display()))
+    }
+
+    /// The files that `file` can mean.
+    fn spelled_out(file: &Path) -> [PathBuf; 5] {
+        ENDINGS.map(|ending| {
+            let mut name = file.as_os_str().to_owned();
+            name.push(ending);
+            name.into()
+        })
+    }
+
+    /// Why Windows would not start `file`, as far as that can be seen.
+    ///
+    /// Windows is not asked about a file that is no program. It takes one that is
+    /// called `.exe` or `.com` for a program of 16 bits, and makes a note of that
+    /// for its statistics. When two threads of a process are there at once, that
+    /// can end the process without a word (0xc0000409, in `Upload16BitUTCData` of
+    /// kernel32).
+    ///
+    /// What cannot be read is left to Windows. That is so for the files which its
+    /// Store puts on `PATH`, for Python and others: only `CreateProcess` can open
+    /// those.
+    fn why_not(file: &Path) -> Option<String> {
+        // In the same words on every system.
+        let said = |error: io::Error| match error.kind() {
+            ErrorKind::NotFound => "No such file or directory".to_owned(),
+            _ => error.to_string(),
+        };
+        let found = match file.symlink_metadata() {
+            Ok(found) => found,
+            Err(error) => return Some(said(error)),
+        };
+        if file.is_dir() {
+            return Some("it is a directory".to_owned());
+        }
+        if is_batch(file) {
+            return None;
+        }
+        match processor(file) {
+            Ok(Some(_)) => None,
+            Ok(None) if found.len() == 0 => Some("the file is empty".to_owned()),
+            Ok(None) => Some("Windows cannot start this kind of file".to_owned()),
+            // A link that leads nowhere.
+            Err(error) if error.kind() == ErrorKind::NotFound => Some(said(error)),
+            Err(_) => None,
+        }
+    }
+
+    fn is_batch(file: &Path) -> bool {
+        file.extension().is_some_and(|ending| {
+            ending.eq_ignore_ascii_case("bat") || ending.eq_ignore_ascii_case("cmd")
+        })
+    }
+
+    /// The words of a command line that start `file`, before its arguments.
+    ///
+    /// Windows' shell runs a batch file. `CreateProcess` calls it for one that it
+    /// is given, and its shell takes the first and the last quote of the line
+    /// away. So `npm` in `C:\Program Files\nodejs` was not found once an argument
+    /// had a blank too. It does not do that behind an `@`, which changes nothing
+    /// else. The options are those of `std::process::Command`.
+    ///
+    /// `windows` is the folder of the system.
+    pub(super) fn words(file: PathBuf, windows: Option<&OsStr>) -> Vec<OsString> {
+        let Some(windows) = windows.filter(|_| is_batch(&file)) else {
+            return vec![file.into()];
+        };
+        let shell = Path::new(windows).join("System32").join("cmd.exe");
+        let mut words = vec![shell.into_os_string()];
+        words.extend(["/e:ON", "/v:OFF", "/d", "/c", "@"].map(OsString::from));
+        words.push(match file.to_str() {
+            // The PTY layer puts quotes around a name with a blank in it. In any
+            // other the shell would read these characters for itself.
+            Some(name) if !name.contains(' ') => {
+                let mut plain = String::new();
+                for c in name.chars() {
+                    if "&|<>^(),;=%".contains(c) {
+                        plain.push('^');
+                    }
+                    plain.push(c);
+                }
+                plain.into()
+            }
+            _ => file.into(),
+        });
+        words
+    }
+
+    /// The processor that a program is built for, as its header has it, and `None`
+    /// for a file that is no program. A program begins with `MZ`, and has `PE` at
+    /// the place that the header names. One for DOS has only the first.
+    fn processor(file: &Path) -> io::Result<Option<u16>> {
+        let mut file = File::open(file)?;
+        let (mut head, mut mark) = ([0; 64], [0; 6]);
+        let read = file.read_exact(&mut head).and_then(|()| {
+            let at = u32::from_le_bytes([head[60], head[61], head[62], head[63]]);
+            file.seek(SeekFrom::Start(at.into()))?;
+            file.read_exact(&mut mark)
+        });
+        match read {
+            Ok(()) if head.starts_with(b"MZ") && mark.starts_with(b"PE\0\0") => {
+                Ok(Some(u16::from_le_bytes([mark[4], mark[5]])))
+            }
+            Err(error) if error.kind() != ErrorKind::UnexpectedEof => Err(error),
+            _ => Ok(None),
+        }
+    }
+
+    /// The processor of this process, in the numbers of that header.
+    const HERE: u16 = if cfg!(target_arch = "aarch64") {
+        0xAA64
+    } else {
+        0x8664
+    };
+
+    /// What Windows says of a program that it has refused, in the form of every
+    /// other reason. The PTY layer says before it which call failed, with the
+    /// command and the folder as a programmer would write them.
+    pub(super) fn explain(said: &str, program: &Path) -> String {
+        let Some((_, reason)) = said.rsplit_once(" failed: ") else {
+            return said.to_owned();
+        };
+        // Windows says "This version of %1 is not compatible with the version of
+        // Windows you're running", and nobody fills the `%1`. Only Windows knows
+        // whether it can run a program for another processor, so it was asked.
+        let hint = match processor(program) {
+            Ok(Some(processor)) if processor != HERE => "; it was built for another processor",
+            _ => "",
+        };
+        format!("cannot execute {}: {reason}{hint}", program.display())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::ffi::OsString;
+        use std::path::{Path, PathBuf};
+
+        use super::{explain, find, words, HERE};
+
+        /// A folder with these files in it, until it is dropped.
+        struct Folder(PathBuf);
+
+        /// What [`Folder::with`] writes as a program: no more than its marks.
+        const PROGRAM: &str = "a program";
+
+        /// The beginning of a program, with this mark where its header says.
+        fn marked(mark: &[u8]) -> Vec<u8> {
+            let mut file = b"MZ".to_vec();
+            file.resize(60, 0);
+            file.extend(80_u32.to_le_bytes());
+            file.resize(80, 0);
+            file.extend(mark);
+            file
+        }
+
+        /// A program for this processor.
+        fn program(processor: u16) -> Vec<u8> {
+            marked(&[&b"PE\0\0"[..], &processor.to_le_bytes()].concat())
+        }
+
+        impl Folder {
+            fn with(name: &str, files: &[(&str, &str)]) -> Self {
+                let name = format!("termlens-find-{name}-{}", std::process::id());
+                let folder = std::env::temp_dir().join(name);
+                let _ = std::fs::remove_dir_all(&folder);
+                for (file, text) in files {
+                    let file = folder.join(file);
+                    std::fs::create_dir_all(file.parent().expect("it is in the folder"))
+                        .expect("a folder");
+                    let bytes = match *text {
+                        PROGRAM => program(HERE),
+                        text => text.as_bytes().to_vec(),
+                    };
+                    std::fs::write(file, bytes).expect("a file");
+                }
+                Self(folder)
+            }
+        }
+
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn path(folders: &[&Path]) -> OsString {
+            std::env::join_paths(folders).expect("a PATH")
+        }
+
+        /// The first folder has a file of that name that is no program, as Node
+        /// has one for other systems beside `npm.cmd`.
+        #[test]
+        fn a_name_alone_is_looked_for_on_path() {
+            let first = Folder::with(
+                "first",
+                &[
+                    ("npm", "#!/bin/sh\n"),
+                    ("npm.cmd", "@echo off\n"),
+                    ("git.exe", PROGRAM),
+                    ("python3.exe", PROGRAM),
+                    ("notes", "no program"),
+                ],
+            );
+            let second = Folder::with(
+                "second",
+                &[
+                    ("npm.exe", PROGRAM),
+                    ("tool.com", PROGRAM),
+                    ("tool.exe", PROGRAM),
+                    ("make.exe", PROGRAM),
+                    ("make.bat", ""),
+                ],
+            );
+            let here = Folder::with("here", &[("only-here.exe", PROGRAM)]);
+            let along = path(&[Path::new(""), &first.0, &second.0]);
+            let find = |name: &str| find(name.as_ref(), &here.0, Some(&along));
+
+            assert_eq!(find("npm"), Ok(first.0.join("npm.cmd")));
+            assert_eq!(find("git"), Ok(first.0.join("git.exe")));
+            assert_eq!(find("git.exe"), Ok(first.0.join("git.exe")));
+            assert_eq!(find("tool"), Ok(second.0.join("tool.com")));
+            assert_eq!(find("make"), Ok(second.0.join("make.exe")));
+
+            // The PTY layer ran `git.exe` and `python3.exe` for two of these, and
+            // Windows the one in the current folder.
+            for name in ["git.exe status", "python3.11", "only-here.exe"] {
+                let none = find(name).unwrap_err();
+                let says = format!("there is no program `{name}` on PATH (PATH is ");
+                assert!(none.starts_with(&says), "{none}");
+            }
+            let notes = find("notes").unwrap_err();
+            let says = format!("; {} is not executable", first.0.join("notes").display());
+            assert!(notes.contains(&says), "{notes}");
+            // An empty entry does not mean the folder of this process, which has
+            // such a file.
+            let here = find("Cargo.toml").unwrap_err();
+            assert!(!here.contains("executable"), "{here}");
+        }
+
+        #[test]
+        fn a_path_names_the_file_and_may_leave_its_ending_out() {
+            let files = [
+                ("sub/app.exe", PROGRAM),
+                ("run.BAT", ""),
+                ("app.v2.exe", PROGRAM),
+            ];
+            let here = Folder::with("a-path-here", &files);
+            let there = Folder::with("a-path-there", &files);
+            let (nowhere, other) = (Path::new("nowhere"), path(&[&there.0]));
+            let (app, other_app) = (here.0.join("sub/app.exe"), there.0.join("sub/app.exe"));
+            // The same file wherever the process is.
+            for file in ["sub/app", "sub/app.exe"] {
+                assert_eq!(
+                    find(here.0.join(file).as_ref(), nowhere, None),
+                    Ok(app.clone())
+                );
+            }
+            for (file, is) in [("app.v2", "app.v2.exe"), ("run.BAT", "run.BAT")] {
+                let found = find(here.0.join(file).as_ref(), nowhere, None);
+                assert_eq!(found, Ok(here.0.join(is)));
+            }
+
+            // From the folder of the process, then along PATH, and not with a dot.
+            for file in ["sub/app", "./sub/app"] {
+                assert_eq!(find(file.as_ref(), &here.0, Some(&other)), Ok(app.clone()));
+            }
+            assert_eq!(
+                find("sub/app".as_ref(), nowhere, Some(&other)),
+                Ok(other_app)
+            );
+            let none = find("./sub/app".as_ref(), nowhere, Some(&other)).unwrap_err();
+            assert!(none.starts_with("cannot execute nowhere"), "{none}");
+            assert!(none.ends_with("app: No such file or directory"), "{none}");
+        }
+
+        /// What can be seen before a console is opened for it.
+        #[test]
+        fn a_file_that_is_no_program_is_told() {
+            let folder = Folder::with(
+                "none",
+                &[
+                    ("tool.py", "#!/usr/bin/env python3\n"),
+                    ("empty.exe", ""),
+                    ("short.exe", "MZ"),
+                ],
+            );
+            // For DOS, for the Windows before 95, and a header that leads
+            // past the end.
+            for (file, mark) in [("dos.exe", &b""[..]), ("old.exe", b"NE\0\0\x64\x86")] {
+                std::fs::write(folder.0.join(file), marked(mark)).expect("a file");
+            }
+            let mut bytes = program(HERE);
+            bytes[0] = b'Z';
+            std::fs::write(folder.0.join("other.exe"), bytes).expect("a file");
+            let other = "Windows cannot start this kind of file";
+            for (file, says) in [
+                ("", "it is a directory"),
+                ("tool.py", other),
+                ("short.exe", other),
+                ("dos.exe", other),
+                ("old.exe", other),
+                ("other.exe", other),
+                ("empty.exe", "the file is empty"),
+                // The file that is there is the one told about.
+                ("empty", "the file is empty"),
+                ("gone", "No such file or directory"),
+            ] {
+                let file = folder.0.join(file);
+                let none = find(file.as_os_str(), Path::new("nowhere"), None).unwrap_err();
+                assert!(none.starts_with("cannot execute "), "{none}");
+                assert!(none.ends_with(says), "{none}");
+            }
+        }
+
+        /// A batch file behind the words of the shell, and a program alone.
+        #[test]
+        fn the_shell_runs_a_batch_file() {
+            let start = |file: &str| -> Vec<String> {
+                words(file.into(), Some("system".as_ref()))
+                    .into_iter()
+                    .map(|word| word.into_string().expect("a name"))
+                    .collect()
+            };
+            assert_eq!(start("r&d/tool.exe"), ["r&d/tool.exe"]);
+            for (file, given) in [
+                ("Program Files (x86)/npm.cmd", "Program Files (x86)/npm.cmd"),
+                ("nodejs/NPM.CMD", "nodejs/NPM.CMD"),
+                ("r&d,(1=100%)/go.bat", "r^&d^,^(1^=100^%^)/go.bat"),
+            ] {
+                let [shell, options @ .., last] = &start(file)[..] else {
+                    panic!("{file} alone");
+                };
+                assert!(Path::new(shell).ends_with("System32/cmd.exe"), "{shell}");
+                assert_eq!(options, ["/e:ON", "/v:OFF", "/d", "/c", "@"]);
+                assert_eq!(last, given);
+            }
+            // Where Windows is, nobody has said. So it has to do that itself.
+            assert_eq!(words("go.bat".into(), None), ["go.bat"]);
+        }
+
+        /// The words of the PTY layer, as it writes them.
+        #[test]
+        fn what_windows_says_of_a_program_comes_in_the_form_of_the_others() {
+            let said = r#"CreateProcessW `"\"C:\\x\\app.exe\" --out failed: 1\0"` in cwd `Some("C:\\x\0")` failed: Access is denied. (os error 5)"#;
+            assert_eq!(
+                explain(said, Path::new("app.exe")),
+                "cannot execute app.exe: Access is denied. (os error 5)"
+            );
+            let other = "invalid encoding for command line argument";
+            assert_eq!(explain(other, Path::new("app.exe")), other);
+
+            let folder = Folder::with("explain", &[("here.exe", PROGRAM)]);
+            let (here, there) = (folder.0.join("here.exe"), folder.0.join("there.exe"));
+            std::fs::write(&there, program(0x5064)).expect("a file");
+            assert!(!explain(said, &here).contains("processor"));
+            assert!(explain(said, &there).ends_with("; it was built for another processor"));
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -499,7 +987,7 @@ mod unix {
         if program.components().count() == 1 {
             return along_path(&runnable).ok_or_else(|| {
                 let there = along_path(&|file| file.exists());
-                not_on_path(program, path, there.as_deref())
+                super::not_on_path(program, path, there.as_deref())
             });
         }
         // `sub/x` in `dir`, then along PATH. Found in neither, it is still
@@ -513,29 +1001,6 @@ mod unix {
             return Ok(file);
         }
         Ok(along_path(&runnable).unwrap_or(file))
-    }
-
-    /// Why a bare name cannot be started: no folder of `path` has such a
-    /// program, and `there` is the first file of that name which is none.
-    /// The PTY layer says so on several lines, and its first one, the only
-    /// one that many logs show of a failed test, gives no reason.
-    fn not_on_path(program: &Path, path: Option<&OsStr>, there: Option<&Path>) -> String {
-        let name = program.display();
-        let Some(path) = path else {
-            return format!(
-                "there is no PATH to look for `{name}` in — give an absolute path, or set a \
-                 PATH with .env(\"PATH\", …)"
-            );
-        };
-        let there = there.map_or_else(String::new, |file| {
-            let is = if file.is_dir() {
-                "a directory"
-            } else {
-                "not executable"
-            };
-            format!("; {} is {is}", file.display())
-        });
-        format!("there is no program `{name}` on PATH{there} (PATH is {path:?})")
     }
 
     /// access(2) with `X_OK`, as the PTY layer's resolution asks it: the
