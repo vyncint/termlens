@@ -7,7 +7,8 @@ name: windows
 # suite on windows-latest with each of them, required since #280 and #978.
 # This workflow is for reading rather than gating:
 #
-# - the suite with nothing stopping early;
+# - the suite with nothing stopping early, and the README's Quick start: the
+#   two things that the gate runs, so that a branch can have both seen first;
 # - the tests that are skipped there, each of which names what this console
 #   or Windows cannot do. One that passes needs its skip no longer;
 # - the probe (`tests/conpty_probe.rs`): per escape sequence whether the
@@ -82,6 +83,11 @@ jobs:
         continue-on-error: true
         timeout-minutes: 25
         run: cargo test --workspace --all-features --no-fail-fast 2>&1 | tee suite.log
+      - name: Follow the Quick start
+        if: inputs.probe == ''
+        continue-on-error: true
+        timeout-minutes: 15
+        run: .github/scripts/check-quick-start.sh 2>&1 | tee quick-start.log
       - name: Ask the console what it forwards, says for itself, and how long it takes
         continue-on-error: true
         timeout-minutes: 25
@@ -106,7 +112,7 @@ jobs:
       - name: Summarize
         if: always()
         run: |
-          touch suite.log skipped.log probe.log
+          touch suite.log quick-start.log skipped.log probe.log
           lines() { tr -d '\r' < "$2" | grep -E "$1" | sort -u || echo "(none)"; }
           {
             echo "## Suite"
@@ -120,6 +126,12 @@ jobs:
             echo
             echo '```'
             lines '^test .* \.\.\. FAILED$' suite.log
+            echo '```'
+            echo
+            echo "### Quick start"
+            echo
+            echo '```'
+            tr -d '\r' < quick-start.log | tail -n 3
             echo '```'
             echo
             echo "### Skipped tests that pass here"
