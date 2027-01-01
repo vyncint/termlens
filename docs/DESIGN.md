@@ -1835,6 +1835,13 @@ reason invisible at the call site. It is a heuristic either way — it works
 by making the application's read boundary fall between two writes, and a
 slow enough poll loop can still merge them.
 
+What termlens types by itself is another matter, as no test can see it
+coming. An answer to a query begins with an ESC too, and one right behind an
+`Esc` spoils the key: crossterm reads `ESC ESC [1;1R` as the Escape key and
+the text `[1;1R`, and Microsoft's newer Windows console drops the first ESC.
+So an answer waits until the `Esc` before it has been read. Linux tells when
+that is, and elsewhere the answer waits 50 ms (#978).
+
 A program that reads whole lines, a `[y/N]` prompt or a wizard, leaves
 their editing to the terminal driver, which takes a byte for a character
 unless the PTY has `IUTF8` set. Backspace after `é` then left the first of

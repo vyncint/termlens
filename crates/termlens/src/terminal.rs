@@ -4107,6 +4107,32 @@ fn write_burst(
     Ok(())
 }
 
+/// How long an answer to a query waits behind an Esc the test has typed, at
+/// most.
+///
+/// An answer begins with an ESC of its own, and whoever reads the two in one
+/// go does not see the Escape key. Microsoft's newer Windows console drops
+/// the first ESC: of 2,186 Esc typed right behind a resize, which makes that
+/// console ask a question, 103 never reached the program (#978). crossterm
+/// takes the two for one Esc on Unix, and the rest of the answer for text.
+///
+/// Typed keys are not held: a test that wants them read apart says so with
+/// [`Terminal::send_after`].
+const ESC_ALONE: Duration = Duration::from_millis(50);
+
+/// Wait until an Esc that went out at `since` has been read, which only
+/// Linux tells, or until [`ESC_ALONE`] has passed. Most are read at once:
+/// on Linux half of the answers wait less than 20 µs.
+fn leave_the_esc_alone(pty: &mut dyn PtyInput, since: Instant, closing: &AtomicBool) {
+    while !closing.load(Ordering::Relaxed) {
+        let left = ESC_ALONE.saturating_sub(since.elapsed());
+        if left.is_zero() || (cfg!(target_os = "linux") && pty.unread() == 0) {
+            break;
+        }
+        thread::sleep(left.min(FIRST_LOOK));
+    }
+}
+
 /// Write what the test types and the reader answers into the PTY, until
 /// the queue closes, the terminal is dropped or a write fails. Runs on a
 /// dedicated thread.
@@ -4131,24 +4157,38 @@ fn writer_loop(
             let _ = ack.send(outcome);
         }
     };
-    while let Ok(request) = requests.recv() {
+    // When an Esc was the last to go out, and an answer held back for it.
+    let mut esc: Option<Instant> = None;
+    let mut held: Option<WriteRequest> = None;
+    while let Some(request) = held.take().or_else(|| requests.recv().ok()) {
+        if let Some(since) = esc.filter(|_| request.replies > 0) {
+            leave_the_esc_alone(pty, since, closing);
+        }
         // Take everything already queued behind this one and write it as
         // one burst. A write per burst instead of one per entry is what
         // keeps the writer from becoming the bottleneck the reader outruns;
         // a long one goes in pieces.
         let mut burst = Burst::default();
         burst.push(request);
+        let mut ends_in_esc = burst.bytes.ends_with(b"\x1b");
         while let Ok(next) = requests.try_recv() {
+            if ends_in_esc && next.replies > 0 {
+                held = Some(next);
+                break;
+            }
             burst.push(next);
+            ends_in_esc = burst.bytes.ends_with(b"\x1b");
         }
         flow.busy.store(true, Ordering::Relaxed);
         let result = write_burst(pty, &mut burst, flow, closing, |request| {
             settle(request, Ok(()));
         });
         flow.busy.store(false, Ordering::Relaxed);
+        esc = ends_in_esc.then(Instant::now);
         if let Err(e) = result {
             // Every sender left learns why, and nothing more can be written.
-            for (_, request) in burst.requests {
+            let left = burst.requests.into_iter().map(|(_, request)| request);
+            for request in left.chain(held) {
                 settle(request, Err(io::Error::new(e.kind(), e.to_string())));
             }
             break;
@@ -8012,6 +8052,21 @@ fn unread_on(slave: &Path) -> Option<usize> {
         .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
         .open(slave)
         .ok()?;
+    // On Linux a kernel thread moves what was written to where a read finds
+    // it, and until then the count is 0, as if all of it had been read. A
+    // look with `poll` waits for that thread.
+    #[cfg(target_os = "linux")]
+    {
+        use filedescriptor::{poll, pollfd, POLLIN};
+
+        let fd = slave.as_raw_fd();
+        let mut look = [pollfd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        }];
+        let _ = poll(&mut look, Some(Duration::ZERO));
+    }
     let mut queued: libc::c_int = 0;
     // SAFETY: `slave` is an open descriptor for the whole call, and
     // FIONREAD writes one `int` through the pointer, which points at one.
@@ -10167,6 +10222,179 @@ mod tests {
         writer
             .join()
             .expect("the writer ends when its queue closes");
+    }
+
+    /// An answer does not go out with an Esc typed just before it: read in
+    /// one go, `ESC ESC [1;1R` is no Escape key to anybody (#978). It waits
+    /// until the Esc has been read, and not for ever. Keys typed behind an
+    /// Esc still go out with it, as the test wrote them.
+    #[test]
+    fn an_answer_leaves_an_esc_typed_before_it_alone() {
+        use std::io;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        use super::{writer_loop, InputFlow, PtyInput, WriteRequest, ESC_ALONE};
+
+        /// Whoever reads the input finds an Esc after so many looks, or
+        /// has closed the terminal.
+        struct Reader {
+            looks: Option<usize>,
+            asked: usize,
+            writes: Vec<(Instant, Vec<u8>)>,
+        }
+
+        impl io::Write for Reader {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.looks.ok_or(io::ErrorKind::BrokenPipe)?;
+                self.writes.push((Instant::now(), bytes.to_vec()));
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl PtyInput for Reader {
+            fn unread(&mut self) -> usize {
+                self.asked += 1;
+                usize::from(self.looks.is_some_and(|looks| self.asked < looks))
+            }
+        }
+
+        let typed = |bytes: &[u8]| WriteRequest {
+            bytes: bytes.to_vec(),
+            ack: None,
+            replies: 0,
+            reply_bytes: 0,
+            written: None,
+        };
+        let answer = || WriteRequest {
+            replies: 1,
+            reply_bytes: 6,
+            ..typed(b"\x1b[1;1R")
+        };
+        // Write what is queued, and see what went out, and how far apart.
+        let write = |looks, queued: Vec<WriteRequest>| {
+            let (tx, rx) = mpsc::channel();
+            let pending = AtomicUsize::new(queued.iter().map(|request| request.replies).sum());
+            let bytes = AtomicUsize::new(queued.iter().map(|request| request.reply_bytes).sum());
+            for request in queued {
+                tx.send(request).unwrap();
+            }
+            drop(tx);
+            let mut reader = Reader {
+                looks,
+                asked: 0,
+                writes: Vec::new(),
+            };
+            let (flow, closing) = (InputFlow::default(), AtomicBool::new(false));
+            writer_loop(&mut reader, &rx, &pending, &bytes, &flow, &closing);
+            assert_eq!(pending.into_inner() + bytes.into_inner(), 0, "all settled");
+            let gaps = reader.writes.windows(2).map(|pair| pair[1].0 - pair[0].0);
+            let gaps: Vec<Duration> = gaps.collect();
+            let writes = reader.writes.into_iter().map(|(_, bytes)| bytes);
+            (writes.collect::<Vec<_>>(), gaps, reader.asked)
+        };
+        const NEVER: Option<usize> = Some(usize::MAX);
+
+        // Nobody reads the Esc, or nobody knows.
+        let queued = vec![typed(b"a"), typed(b"\x1b"), answer(), typed(b"b")];
+        let (writes, gaps, _) = write(NEVER, queued);
+        assert_eq!(writes, [&b"a\x1b"[..], b"\x1b[1;1Rb"]);
+        assert!(gaps[0] >= ESC_ALONE, "{gaps:?}");
+
+        // It is read at the third look.
+        if cfg!(target_os = "linux") {
+            let (writes, _, asked) = write(Some(3), vec![typed(b"\x1b"), answer(), answer()]);
+            assert_eq!(writes, [&b"\x1b"[..], b"\x1b[1;1R\x1b[1;1R"]);
+            assert_eq!(asked, 3);
+        }
+
+        // Neither of these is an answer behind an Esc.
+        for queued in [
+            vec![typed(b"\x1b"), typed(b"j"), answer()],
+            vec![answer(), typed(b"\x1b")],
+        ] {
+            let one = queued.iter().flat_map(|request| request.bytes.clone());
+            let one: Vec<u8> = one.collect();
+            let (writes, _, asked) = write(NEVER, queued);
+            assert_eq!((writes, asked), (vec![one], 0));
+        }
+
+        // The answer that was held back is given up with the Esc.
+        let (writes, ..) = write(None, vec![typed(b"\x1b"), answer()]);
+        assert!(writes.is_empty());
+    }
+
+    /// The same on a real terminal: the program's read returns the Esc alone.
+    /// A kernel thread takes what is written to where a read finds it, and a
+    /// count taken before that said that the Esc had been read. Then 4 to 12
+    /// answers in 100 were read together with it (#978).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_reads_an_esc_without_the_answer_behind_it() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        use super::{writer_loop, InputFlow, MasterDup, PtyWriter, WriteRequest};
+
+        let pair = {
+            let _lifecycle = super::pty_lifecycle_guard();
+            portable_pty::native_pty_system()
+                .openpty(portable_pty::PtySize::default())
+                .expect("a PTY opens")
+        };
+        let name = pair.master.tty_name().expect("its slave has a name");
+        let mut program = std::fs::File::open(&name).expect("the slave opens");
+        let raw = std::process::Command::new("stty")
+            .args(["raw", "-echo"])
+            .stdin(program.try_clone().unwrap())
+            .status();
+        assert!(raw.expect("stty runs").success());
+        let (read_tx, reads) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0; 64];
+            while let Ok(len @ 1..) = program.read(&mut buf) {
+                if read_tx.send(buf[..len].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let master = pair.master.as_raw_fd().expect("the master is open");
+        let out = filedescriptor::FileDescriptor::dup(&master).unwrap();
+        let mut pty = PtyWriter {
+            ask: Some((out.as_raw_fd(), Some(name))),
+            out: MasterDup(Some(Box::new(out))),
+        };
+        for round in 0..500 {
+            let (tx, rx) = mpsc::channel();
+            for (bytes, replies) in [(&b"\x1b"[..], 0), (b"\x1b[1;1R", 1)] {
+                let request = WriteRequest {
+                    bytes: bytes.to_vec(),
+                    ack: None,
+                    replies,
+                    reply_bytes: replies * bytes.len(),
+                    written: None,
+                };
+                tx.send(request).unwrap();
+            }
+            drop(tx);
+            let (pending, queued) = (AtomicUsize::new(1), AtomicUsize::new(6));
+            let (flow, closing) = (InputFlow::default(), AtomicBool::new(false));
+            writer_loop(&mut pty, &rx, &pending, &queued, &flow, &closing);
+            let read = || reads.recv_timeout(Duration::from_secs(30)).expect("a read");
+            assert_eq!(read(), b"\x1b", "round {round}");
+            let mut answer = read();
+            while answer.len() < 6 {
+                answer.append(&mut read());
+            }
+            assert_eq!(answer, b"\x1b[1;1R", "round {round}");
+        }
     }
 
     /// Where the master cannot be duplicated, as on Windows, a send keeps

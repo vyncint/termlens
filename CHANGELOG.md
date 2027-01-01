@@ -104,6 +104,12 @@ reads that marker.
   anything: the console asks the terminal a question of its own before it
   starts the program, and that went unanswered too. termlens now answers the
   console's own questions always, and no timeout names them. (#978)
+- An Esc sent while termlens answers a question of the program arrives as the
+  Escape key and nothing else. The answer begins with the same byte and went
+  out right behind it, so a program could read both at once. One with crossterm
+  then got the rest of the answer as typed text. With Microsoft's newer console
+  on Windows, which asks such a question after a resize, the key was lost. The
+  answer now waits until the Esc has been read, 50 ms at the most. (#978)
 - The `report` action reads regular files only. A link named like a new
   snapshot, `*.snap.new`, put the first line of the file it points at into the
   log of the job. (#1010)
