@@ -15,7 +15,6 @@ pub struct Grid {
 struct ScrollbackState {
     rows: std::collections::VecDeque<super::row::Row>,
     capacity: usize,
-    offset: usize,
     /// The number of rows of scrollback there *would* be if the scrollback
     /// capacity were unlimited.
     unbounded_len: usize,
@@ -34,7 +33,6 @@ impl Grid {
             Scrollback::Enabled { capacity } => Some(ScrollbackState {
                 rows: std::collections::VecDeque::new(),
                 capacity,
-                offset: 0,
                 unbounded_len: 0,
             }),
         };
@@ -83,13 +81,9 @@ impl Grid {
             return;
         }
 
-        // xterm always resets the scroll region and scrollback offset when the
-        // screen is resized.
+        // xterm always resets the scroll region when the screen is resized.
         self.scroll_top = 0;
         self.scroll_bottom = self.size.rows() - 1;
-        if let Some(scrollback) = &mut self.scrollback {
-            scrollback.offset = 0;
-        }
 
         let new_row = || super::row::Row::new(size.cols());
         let diff = self.size.rows().abs_diff(size.rows());
@@ -190,26 +184,12 @@ impl Grid {
         self.origin_mode = self.saved_origin_mode;
     }
 
-    pub fn visible_rows(&self) -> impl Iterator<Item = &super::row::Row> {
-        self.scrollback
-            .as_ref()
-            .map(|s| s.rows.iter().skip(s.rows.len() - s.offset))
-            .into_iter()
-            .flatten()
-            .chain(&self.rows)
-            .take(self.rows.len())
-    }
-
     pub fn drawing_rows(&self) -> impl Iterator<Item = &super::row::Row> {
         self.rows.iter()
     }
 
     pub fn drawing_rows_mut(&mut self) -> impl Iterator<Item = &mut super::row::Row> {
         self.rows.iter_mut()
-    }
-
-    pub fn visible_row(&self, row: u16) -> Option<&super::row::Row> {
-        self.visible_rows().nth(usize::from(row))
     }
 
     pub fn drawing_row(&self, row: u16) -> Option<&super::row::Row> {
@@ -224,10 +204,6 @@ impl Grid {
         self.drawing_row_mut(self.pos.row)
             // we assume self.pos.row is always valid
             .unwrap()
-    }
-
-    pub fn visible_cell(&self, pos: Pos) -> Option<&super::Cell> {
-        self.visible_row(pos.row).and_then(|r| r.get(pos.col))
     }
 
     pub fn drawing_cell(&self, pos: Pos) -> Option<&super::Cell> {
@@ -247,26 +223,10 @@ impl Grid {
         self.scrollback.as_ref().map_or(0, |s| s.rows.len())
     }
 
-    /// Ensures every visible row of scrollback is at least the width of the
-    /// screen.
-    fn grow_visible_scrollback(scrollback: &mut ScrollbackState, size: Size) {
-        let scrollback_len = scrollback.rows.len();
-        scrollback
-            .rows
-            .iter_mut()
-            .skip(scrollback_len - scrollback.offset)
-            .take(size.rows().into())
-            .for_each(|row| {
-                row.grow(size.cols(), super::cell::Cell::new());
-            });
-    }
-
-    pub fn set_scrollback(&mut self, rows: usize) {
-        let Some(scrollback) = &mut self.scrollback else {
-            return;
-        };
-        scrollback.offset = rows.min(scrollback.rows.len());
-        Self::grow_visible_scrollback(scrollback, self.size);
+    /// The rows of the scrollback from the `from`th on, oldest first.
+    pub fn scrollback_from(&self, from: usize) -> impl Iterator<Item = &super::row::Row> {
+        let rows = self.scrollback.iter().flat_map(|s| &s.rows);
+        rows.skip(from)
     }
 
     pub fn erase_all(&mut self, attrs: super::attrs::Attrs) {
@@ -302,7 +262,6 @@ impl Grid {
                 on_row(&row);
             }
             scrollback.unbounded_len = 0;
-            scrollback.offset = 0;
         }
     }
 
@@ -426,14 +385,6 @@ impl Grid {
                     row.trim();
                     core::mem::replace(row, new_row())
                 }));
-
-            if scrollback.offset > 0 {
-                scrollback.offset = scrollback
-                    .offset
-                    .saturating_add(count)
-                    .min(scrollback.rows.len());
-            }
-            Self::grow_visible_scrollback(scrollback, self.size);
         } else {
             for row in &mut between[..num_removed] {
                 if scrollback_enabled {

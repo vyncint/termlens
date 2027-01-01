@@ -25,7 +25,10 @@ section 4 says why termlens carries a copy.
 - A colour that is cut short or malformed (`CSI 48 m`) is handed to
   `unhandled_csi`, where the crate drops it without a word.
 - `attrs` and `set_attrs` read and set the colours and attributes of the text
-  drawn next, and `visible_cells` gives the cells of whole rows.
+  drawn next.
+- `rows` gives the rows on the screen, and `scrollback_from` those of the
+  history. The crate shows its history only through a view that has to be moved,
+  and moving it widens the rows in it.
 - `on_scroll` says that a row was dropped and from which screen, no longer what
   was in it.
 - `upstream.rs` is new. It is a test that feeds this copy and the published

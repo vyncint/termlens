@@ -1,6 +1,8 @@
 #[derive(Clone, Debug)]
 pub struct Row {
     cells: Vec<super::Cell>,
+    /// How many blank cells [`trim`](Self::trim) has cut off the end.
+    trimmed: usize,
     wrapped: bool,
 }
 
@@ -8,6 +10,7 @@ impl Row {
     pub fn new(cols: u16) -> Self {
         Self {
             cells: vec![super::Cell::new(); usize::from(cols)],
+            trimmed: 0,
             wrapped: false,
         }
     }
@@ -32,11 +35,7 @@ impl Row {
         self.wrapped = false;
     }
 
-    fn cells(&self) -> impl Iterator<Item = &super::Cell> {
-        self.cells.iter()
-    }
-
-    pub fn as_cells(&self) -> &[super::Cell] {
+    pub fn cells(&self) -> &[super::Cell] {
         &self.cells
     }
 
@@ -133,14 +132,8 @@ impl Row {
         self.wrapped = false;
     }
 
-    /// Like [`Self::resize`], but never decreases the size of the row.
-    pub fn grow(&mut self, len: u16, cell: super::Cell) {
-        if self.cells.len() < usize::from(len) {
-            self.grow_unchecked(len, cell);
-        }
-    }
-
     pub fn resize(&mut self, len: u16, cell: super::Cell) {
+        self.trimmed = 0;
         match usize::from(len).cmp(&self.cells.len()) {
             core::cmp::Ordering::Equal => {}
             core::cmp::Ordering::Less => {
@@ -162,6 +155,12 @@ impl Row {
             .count();
         self.cells.truncate(self.cells.len() - excess);
         self.cells.shrink_to_fit();
+        self.trimmed = excess;
+    }
+
+    /// How many cells the row had before it was trimmed.
+    pub fn width(&self) -> usize {
+        self.cells.len() + self.trimmed
     }
 
     pub fn wrap(&mut self, wrap: bool) {
@@ -195,36 +194,21 @@ impl Row {
         other.clear(*other.attrs());
     }
 
-    pub fn write_contents(&self, contents: &mut String, start: u16, width: u16, wrapping: bool) {
-        let mut prev_was_wide = false;
-
-        let mut prev_col = start;
-        for (col, cell) in self
-            .cells()
-            .enumerate()
-            .skip(usize::from(start))
-            .take(usize::from(width))
-        {
-            if prev_was_wide {
-                prev_was_wide = false;
-                continue;
-            }
-            prev_was_wide = cell.is_wide();
-
-            // we limit the number of cols to a u16 (see Size)
-            let col: u16 = col.try_into().unwrap();
+    /// Appends the text of the row, up to its last drawn cell.
+    pub fn write_contents(&self, contents: &mut String) {
+        let mut blanks = 0;
+        let mut cells = self.cells.iter();
+        while let Some(cell) = cells.next() {
             if cell.has_contents() {
-                for _ in 0..(col - prev_col) {
-                    contents.push(' ');
-                }
-                prev_col += col - prev_col;
-
+                contents.extend(std::iter::repeat_n(' ', blanks));
                 contents.push_str(cell.contents());
-                prev_col += if cell.is_wide() { 2 } else { 1 };
+                blanks = 0;
+            } else {
+                blanks += 1;
             }
-        }
-        if prev_col == start && wrapping {
-            contents.push('\n');
+            if cell.is_wide() {
+                cells.next();
+            }
         }
     }
 }

@@ -75,7 +75,7 @@ impl Picture {
         Self {
             size,
             cursor,
-            rows: screen.visible_cells().map(<[Cell]>::to_vec).collect(),
+            rows: screen.rows().map(|row| row.cells().to_vec()).collect(),
             watched: rows_watched,
         }
     }
@@ -95,8 +95,8 @@ impl Picture {
         }
         let differs = |row: u16| {
             let row = usize::from(row);
-            match (screen.visible_cells().nth(row), self.rows.get(row)) {
-                (Some(live), Some(kept)) => row_differs(live, kept),
+            match (screen.rows().nth(row), self.rows.get(row)) {
+                (Some(live), Some(kept)) => row_differs(live.cells(), kept),
                 _ => true,
             }
         };
@@ -107,9 +107,9 @@ impl Picture {
             return None;
         }
         let row = screen
-            .visible_cells()
+            .rows()
             .zip(&self.rows)
-            .position(|(live, kept)| row_differs(live, kept))?;
+            .position(|(live, kept)| row_differs(live.cells(), kept))?;
         Some(Change::Row(u16::try_from(row).unwrap_or(u16::MAX)))
     }
 }

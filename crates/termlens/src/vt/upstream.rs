@@ -120,9 +120,11 @@ struct State<'a> {
     /// The attributes and colours that text drawn now would have.
     pen: ([bool; 5], super::Color, super::Color),
     history: usize,
-    /// Each row: whether it wraps into the next, and its cells.
-    rows: Vec<(bool, Vec<Shown<'a>>)>,
+    rows: Vec<Line<'a>>,
 }
+
+/// A row: whether it wraps into the next, and its cells.
+type Line<'a> = (bool, Vec<Shown<'a>>);
 
 macro_rules! pen {
     ($pen:expr, $fg:expr, $bg:expr) => {
@@ -141,9 +143,8 @@ macro_rules! pen {
 }
 
 macro_rules! state {
-    ($screen:expr, $pen:expr, $shown:expr) => {{
+    ($screen:expr, $pen:expr, $line:expr) => {{
         let screen = $screen;
-        let (rows, cols) = screen.size();
         State {
             cursor: screen.cursor_position(),
             modes: [
@@ -154,43 +155,55 @@ macro_rules! state {
             ],
             pen: $pen,
             history: screen.scrollback_len(),
-            rows: (0..rows.get())
-                .map(|row| {
-                    let cells = (0..cols.get()).filter_map(|col| screen.cell(row, col));
-                    (screen.row_wrapped(row), cells.map($shown).collect())
-                })
-                .collect(),
+            rows: (0..screen.size().0.get()).map($line).collect(),
         }
     }};
 }
 
-/// Every row of the history, oldest first: whether it wraps into the next, and
-/// its cells up to the last that shows something. The blank ones after it are
-/// not compared: both cut them off a row that goes into the history, but one
-/// erased while blink was on is kept here, and the crate has no blink. Both
-/// move their view over the history, which can widen a row, so it is read from
-/// a copy.
-macro_rules! history {
-    ($screen:expr, $shown:expr) => {{
-        let mut screen = $screen.clone();
-        let (rows, _) = screen.size();
-        let mut read: Vec<String> = Vec::new();
-        while read.len() < screen.scrollback_len() {
-            let left = screen.scrollback_len() - read.len();
-            screen.set_scrollback(left);
-            let take = left.min(usize::from(rows.get()));
-            for row in 0..u16::try_from(take).unwrap() {
-                let cells = (0..).map_while(|col| screen.cell(row, col)).map($shown);
-                let mut cells: Vec<_> = cells.collect();
-                while cells.last().is_some_and(|cell| *cell == BLANK) {
-                    cells.pop();
-                }
-                let wrapped = screen.row_wrapped(row);
-                read.push(format!("{wrapped} {cells:?}"));
-            }
-        }
-        read
-    }};
+fn our_line(row: &super::Row) -> Line<'_> {
+    (row.wrapped(), row.cells().iter().map(ours).collect())
+}
+
+/// A row of the view on display, as wide as it is.
+fn their_line(screen: &::vt100::Screen, row: u16) -> Line<'_> {
+    let cells = (0..).map_while(|col| screen.cell(row, col));
+    (screen.row_wrapped(row), cells.map(theirs).collect())
+}
+
+/// Every row of the history, oldest first.
+fn our_history(screen: &super::Screen) -> Vec<String> {
+    let cols = usize::from(screen.size().1.get());
+    let rows = screen.scrollback_from(0);
+    rows.map(|row| history_row(our_line(row), cols)).collect()
+}
+
+/// The same, from a copy of the screen, since the crate's history is read
+/// through a view that has to be moved, which changes the rows in it.
+fn their_history(screen: &::vt100::Screen) -> Vec<String> {
+    let mut screen = screen.clone();
+    let (rows, cols) = screen.size();
+    let mut read = Vec::new();
+    while read.len() < screen.scrollback_len() {
+        let left = screen.scrollback_len() - read.len();
+        screen.set_scrollback(left);
+        let view = 0..u16::try_from(left.min(rows.get().into())).unwrap();
+        read.extend(view.map(|row| history_row(their_line(&screen, row), cols.get().into())));
+    }
+    read
+}
+
+/// A row of the history up to the last cell that shows something, and whether
+/// it wraps into the next.
+///
+/// The blank cells after it are not compared: both cut them off a row that goes
+/// into the history, but one erased while blink was on is kept here, and the
+/// crate has no blink. And where the crate has to widen a row to show it, the
+/// row no longer wraps.
+fn history_row((wrapped, mut cells): Line<'_>, cols: usize) -> String {
+    while cells.last() == Some(&BLANK) {
+        cells.pop();
+    }
+    format!("{:?}", (wrapped && cells.len() >= cols, cells))
 }
 
 /// Both, fed alike.
@@ -229,8 +242,10 @@ impl Pair {
         let (a, b) = (self.ours.screen(), self.theirs.screen());
         let (pen, fg, bg) = (a.attrs(), same_color(b.fgcolor()), same_color(b.bgcolor()));
         assert_eq!(
-            state!(a, pen!(pen, pen.fgcolor, pen.bgcolor), ours),
-            state!(b, pen!(b, fg, bg), theirs),
+            state!(a, pen!(pen, pen.fgcolor, pen.bgcolor), |row| {
+                our_line(a.rows().nth(row.into()).unwrap())
+            }),
+            state!(b, pen!(b, fg, bg), |row| their_line(b, row)),
             "{}",
             whence()
         );
@@ -240,12 +255,12 @@ impl Pair {
     }
 
     fn assert_same_history(&self, whence: &dyn Fn() -> String) {
-        assert_eq!(
-            history!(self.ours.screen(), ours),
-            history!(self.theirs.screen(), theirs),
-            "{}",
-            whence()
-        );
+        let ours = our_history(self.ours.screen());
+        let theirs = their_history(self.theirs.screen());
+        assert_eq!(ours.len(), theirs.len(), "{}", whence());
+        for (row, (ours, theirs)) in ours.iter().zip(&theirs).enumerate() {
+            assert_eq!(ours, theirs, "history row {row}, {}", whence());
+        }
     }
 }
 

@@ -971,14 +971,11 @@ only what `SU` and a line feed move, so the emulator hands vt100 the `SU`
 that leaves the same screen (#952).
 
 Two design constraints shaped this. First, **a snapshot is a fixed
-observation**, and vt100 models scrollback as a *stateful view* —
-`set_scrollback(n)` moves an offset so the same accessors read history. So
-the view is moved only inside `process`, under `&mut`, while bytes are
-being consumed, and always restored before anyone can observe the grid; no
-`Screen` ever depends on parser state read later. Second, **snapshots are
-taken on every wait evaluation**, so history is materialized once per
-chunk that scrolled rather than per snapshot, and is kept as shared text
-rather than cells — a thousand rows of styled cells per snapshot would
+observation**: history is copied inside `process`, while bytes are being
+consumed, and no `Screen` ever depends on parser state read later. Second,
+**snapshots are taken on every wait evaluation**, so history is materialized
+once per chunk that scrolled rather than per snapshot, and is kept as shared
+text rather than cells — a thousand rows of styled cells per snapshot would
 dominate the cost of every wait, and history is asserted on for its
 content.
 
@@ -1011,9 +1008,10 @@ emulator counts them (`emu/unhandled.rs`) and copies only the rows past
 the ones it already holds, at the bound as below it. It used to read the
 whole window again at the bound, on every chunk. That read was at the
 screen's width of the moment, so after a narrower resize it cut every
-retained row to the new width, and reading a row through vt100's view
-widens it to the screen, which cleared the wrap flag of a row a wider
-resize had left narrow (#671). Now each row is read once, whole. Measured
+retained row to the new width (#671). Now each row is read once, whole.
+Reading changes no row, either. The crate vt100 shows its history through a
+view that has to be moved there, which widens the rows in it and clears
+their wrap flags (#620); the copy gives the rows themselves. Measured
 on 50,000 lines through an 80x24 screen, release build, end to end: 40 ms
 with retention off and 84 ms with the default 1,000-row history, which
 re-reading the window had taken to 90 ms.

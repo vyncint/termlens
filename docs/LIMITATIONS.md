@@ -73,8 +73,7 @@ fresh random token for each run.
 - A `resize` that arrives while the alternate screen is up **and** a read
   has left an escape sequence open is applied to the main screen behind it
   as vt100 applies it, and settled when the main screen is back: a taller
-  screen there gains blank rows above the text, a row the resize pushed is
-  read at the width the screen has by then, and a row it pulled back and
+  screen there gains blank rows above the text, and a row it pulled back and
   pushed again keeps the text it was first copied with (#678, #684). A
   `RIS` before then leaves a row it pulled back in the history. A cursor
   the main screen saved at a pending wrap keeps its row through such a

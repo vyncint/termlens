@@ -25,8 +25,6 @@ pub(crate) struct Vt100Emulator {
     parser: crate::vt::Parser<Unhandled>,
     tracker: SeqTracker,
     colors: ColorNormalizer,
-    /// How many rows of history to retain (0 disables it entirely).
-    scrollback_len: usize,
     /// When the current synchronized update began, stamped at the byte that
     /// opened it. `None` outside a frame.
     frame_started: Option<Instant>,
@@ -39,18 +37,8 @@ pub(crate) struct Vt100Emulator {
     /// The rows a difference from it was last found in, newest first, at
     /// most [`HOT_ROWS`]: kept cell by cell with each copy.
     hot_rows: Vec<u16>,
-    /// Rows that have scrolled off the top, oldest first, as text.
-    ///
-    /// Materialized here — once per read that scrolled — rather than in
-    /// `snapshot`, which runs far more often (every wait evaluation on a
-    /// chatty stream). Kept in sealed chunks, so a snapshot shares it
-    /// rather than copying an index of it: one refcount until the history
-    /// next changes, one per chunk once it has (#856).
-    history: RowLog<Arc<str>>,
-    /// The same rows as cells, when the terminal was built to retain
-    /// styles in history (#146); `None` otherwise, so a suite that never
-    /// asks pays nothing. Kept in lockstep with `history`, one entry each.
-    history_cells: Option<RowLog<Arc<[Cell]>>>,
+    /// Rows that have scrolled off the top, as a snapshot hands them out.
+    history: History,
     /// Rows of vt100's own scrollback already copied into `history`, so a
     /// read that scrolled nothing costs one length check.
     captured: usize,
@@ -212,14 +200,12 @@ impl Vt100Emulator {
                 Unhandled::default(),
             ),
             tracker: SeqTracker::new(capture, rows, cols),
-            history_cells: styled_history.then(RowLog::default),
             colors: ColorNormalizer::new(),
-            scrollback_len,
             frame_started: None,
             updates_begun: 0,
             kept: None,
             hot_rows: Vec::new(),
-            history: RowLog::default(),
+            history: History::new(scrollback_len, styled_history),
             captured: 0,
             history_reset: false,
             graphics: Arc::new(Vec::new()),
@@ -693,13 +679,8 @@ impl Vt100Emulator {
 
     /// Copy any rows that have scrolled off since the last call.
     ///
-    /// vt100 models scrollback as a *stateful view*: `set_scrollback(n)`
-    /// moves the offset so the same accessors read history rows. A
-    /// `Screen` is an immutable snapshot and the whole crate's honesty
-    /// rests on that, so the view is moved here — under `&mut self`, while
-    /// bytes are being consumed — and always restored to 0 before anyone
-    /// can observe the grid. No snapshot ever depends on parser state read
-    /// later.
+    /// Here, once per read that scrolled, rather than in `snapshot`, which
+    /// runs far more often: on every wait evaluation of a chatty stream.
     fn capture_scrolled_rows(&mut self) {
         // The alternate screen's grid keeps no history, and every accessor
         // reads the grid on display: its length of zero is not the main
@@ -718,6 +699,7 @@ impl Vt100Emulator {
         // has room for, so the copy only counts them: with `scrollback(0)`,
         // every row (#955).
         self.history
+            .text
             .pass_over(evicted.saturating_sub(self.captured));
 
         // The copy's newest `captured` rows are the history vt100 held at
@@ -727,9 +709,7 @@ impl Vt100Emulator {
         // `take_evicted`) — so the rows the copy and vt100 still share are
         // the `captured` less the dropped, and anything past them is new.
         // The length alone cannot say that: at the bound it stops changing
-        // when rows scroll in, and reading the whole history again there,
-        // as the copy used to, widened every row narrower than the screen
-        // and cleared its wrap flag (#671).
+        // when rows scroll in (#671).
         //
         // Two things shorten the history instead. RIS and ED 3 empty it,
         // while the rows already copied here survive: the mark starts over,
@@ -750,83 +730,10 @@ impl Vt100Emulator {
         let kept = self.captured.saturating_sub(evicted);
         for _ in len..kept {
             self.history.pop_back();
-            if let Some(cells) = &mut self.history_cells {
-                cells.pop_back();
-            }
         }
-        self.copy_history(kept.min(len), len);
+        let new = self.parser.screen().scrollback_from(kept.min(len));
+        self.history.extend(new);
         self.captured = len;
-    }
-
-    /// Append vt100's history rows `from..len` to the copy, oldest first,
-    /// and keep the copy within its bound.
-    fn copy_history(&mut self, from: usize, len: usize) {
-        if from >= len {
-            return;
-        }
-        let (rows, _) = size(self.parser.screen());
-        // At offset `k` the visible window starts at history row `len - k`,
-        // so `set_scrollback(len - i)` puts history row `i` at the top and
-        // the next `rows` rows follow. `Screen::rows` walks the window once,
-        // which matters: `Screen::cell` is O(row) per lookup.
-        let mut i = from;
-        while i < len {
-            // Moving the view is not only a read in vt100: it widens the
-            // history rows it shows to the screen's width, clearing their
-            // wrap flags (#620). Only the rows being copied are ever in
-            // view, so a row is widened at most once, as it is copied — and
-            // a row a resize pushed, which is copied off the grid, never.
-            self.parser.screen_mut().set_scrollback(len - i);
-            let take = (len - i).min(usize::from(rows));
-            self.copy_top_rows(take);
-            i += take;
-        }
-        self.parser.screen_mut().set_scrollback(0);
-    }
-
-    /// Append the top `take` rows of the view on display to the copy, then
-    /// trim the copy to its bound from the front.
-    ///
-    /// Each row is read whole, at the width it has — the width it was
-    /// pushed at, or the screen's if that is wider — and never again: a
-    /// history row a narrower screen later shows is not cut to fit it.
-    fn copy_top_rows(&mut self, take: usize) {
-        let screen = self.parser.screen();
-        let (_, cols) = size(screen);
-        for line in screen.rows(0, u16::MAX).take(take) {
-            self.history
-                .push_back(Arc::from(restore_replacement(line.trim_end()).as_ref()));
-        }
-        // Styled history: the same rows as cells. Cell reads are O(row)
-        // each in vt100, so this is the cost the builder's knob documents.
-        if let Some(cells) = &mut self.history_cells {
-            for row in 0..u16::try_from(take).unwrap_or(u16::MAX) {
-                let mut converted: Vec<Cell> = Vec::with_capacity(usize::from(cols));
-                // A row in view is at least as wide as the screen, and a
-                // row pushed wider is as wide as it was.
-                for col in
-                    (0..=u16::MAX).take_while(|&col| col < cols || screen.cell(row, col).is_some())
-                {
-                    let mut cell = screen.cell(row, col).map_or_else(
-                        || Cell::new(String::new(), Style::default(), false, false),
-                        convert_cell,
-                    );
-                    if col > 0 && cell.is_wide_continuation() {
-                        if let Some(lead) = converted.last() {
-                            cell = Cell::new(String::new(), *lead.style(), false, true);
-                        }
-                    }
-                    converted.push(cell);
-                }
-                cells.push_back(converted.into());
-            }
-            while cells.len() > self.scrollback_len {
-                cells.pop_front();
-            }
-        }
-        while self.history.len() > self.scrollback_len {
-            self.history.pop_front();
-        }
     }
 
     /// Carry out the grid's half of `DECSTR`: [`SOFT_RESET_REPLAY`], then
@@ -943,37 +850,6 @@ impl Vt100Emulator {
         let screen = self.parser.screen();
         let (row, col) = screen.cursor_position();
         (row, col.min(size(screen).1.saturating_sub(1)))
-    }
-
-    /// Copy the rows a resize to `rows` is about to push into history, off
-    /// the grid, before they get there.
-    ///
-    /// vt100 pushes the top rows of a shorter screen into history at the
-    /// width they have, and a wider screen leaves them that width; reading
-    /// them out of history afterwards would widen them and clear their wrap
-    /// flags (#620). On the grid they can be read as they are. How many
-    /// rows go is vt100's own rule — the rows below the cursor are dropped
-    /// first, and only the rest of the shortfall is pushed — and the mark
-    /// is moved past them, so the capture after the resize finds them
-    /// already copied. While the alternate screen is up, the main grid is
-    /// put on display for the resize when it can be (see `set_size`);
-    /// otherwise it is hidden, and the resize is left to the capture that
-    /// runs once it is down.
-    fn copy_rows_a_resize_pushes(&mut self, rows: u16) {
-        let (old_rows, _) = size(self.parser.screen());
-        if self.scrollback_len == 0 || self.parser.screen().alternate_screen() || rows >= old_rows {
-            return;
-        }
-        // Every feed ends in a capture, so this finds nothing to do; it is
-        // what lets the mark below count on the copy being current.
-        self.capture_scrolled_rows();
-        let screen = self.parser.screen();
-        let below = old_rows - screen.cursor_position().0 - 1;
-        let pushed = (old_rows - rows).saturating_sub(below);
-        if pushed > 0 {
-            self.copy_top_rows(usize::from(pushed));
-            self.captured += usize::from(pushed);
-        }
     }
 
     /// Feed an emoji-presentation selector (U+FE0F) at the live cursor.
@@ -2615,26 +2491,8 @@ impl Emulator for Vt100Emulator {
         let screen = self.parser.screen();
         let (rows, cols) = size(screen);
         let mut cells: Vec<Cell> = Vec::with_capacity(usize::from(rows) * usize::from(cols));
-        for row in 0..rows {
-            for col in 0..cols {
-                // In-range lookups on vt100 are always Some; blank fallback
-                // keeps this total rather than panicking inside a snapshot.
-                let mut converted = screen.cell(row, col).map_or_else(
-                    || Cell::new(String::new(), Style::default(), false, false),
-                    convert_cell,
-                );
-                // A wide character's second column is painted in the leading
-                // cell's colours, so it carries the leading cell's style.
-                // vt100 leaves the placeholder unstyled, which split every
-                // highlight over CJK or emoji into two spans with a hole
-                // (#218).
-                if col > 0 && converted.is_wide_continuation() {
-                    if let Some(lead) = cells.last() {
-                        converted = Cell::new(String::new(), *lead.style(), false, true);
-                    }
-                }
-                cells.push(converted);
-            }
+        for row in screen.rows() {
+            convert_row(row, &mut cells);
         }
         let (cursor_row, cursor_col) = self.cursor_position();
         let state = TermState {
@@ -2652,10 +2510,10 @@ impl Emulator for Vt100Emulator {
             graphics: GraphicsSeen::new(self.tracker.graphics(), Arc::clone(&self.graphics)),
             // Filled in by the terminal, which owns the frame count.
             repaints: 0,
-            scrollback: self.history.shared(),
-            scrollback_cells: self.history_cells.as_ref().map(RowLog::shared),
+            scrollback: self.history.text.shared(),
+            scrollback_cells: self.history.cells.as_ref().map(RowLog::shared),
             // The backend's own record of a soft wrap, per row (#265).
-            wrapped: (0..rows).map(|row| screen.row_wrapped(row)).collect(),
+            wrapped: screen.rows().map(crate::vt::Row::wrapped).collect(),
             insert_mode: self.tracker.insert_mode(),
             unsupported,
             unsupported_overflow,
@@ -2906,7 +2764,11 @@ impl Emulator for Vt100Emulator {
             self.parser.process(SHOW_MAIN_GRID);
         }
         let main_from = behind.then(|| self.parser.screen().cursor_position().0);
-        self.copy_rows_a_resize_pushes(rows);
+        // What a resize inside a sequence did behind the alternate screen is
+        // settled before this one adds to it: a row pulled back by the first
+        // and pushed by the second is another row, and the length would not
+        // tell.
+        self.capture_scrolled_rows();
         // The parser's own resize, not the screen's: it reports each row it
         // drops off the front of a full history, which the capture below
         // counts on (#671).
@@ -2960,6 +2822,84 @@ impl Emulator for Vt100Emulator {
 /// `Screen` reads it and a replay nothing can check is a claim nothing can
 /// catch.
 const SOFT_RESET_REPLAY: &[u8] = b"\x1b[?1l\x1b[?25h\x1b[0m\x1b[r\x1b[?6l\x1b7";
+
+/// The rows that have scrolled off the top, oldest first, as snapshots share
+/// them: in sealed chunks, so that one costs a refcount until the history next
+/// changes, and a refcount per chunk once it has (#856).
+struct History {
+    /// How many rows to keep; 0 keeps none.
+    bound: usize,
+    text: RowLog<Arc<str>>,
+    /// The same rows as cells, one entry for each of `text`, when the terminal
+    /// was built to keep styles in history (#146). `None` otherwise, so a
+    /// suite that never asks pays nothing.
+    cells: Option<RowLog<Arc<[Cell]>>>,
+}
+
+impl History {
+    fn new(bound: usize, styled: bool) -> Self {
+        Self {
+            bound,
+            text: RowLog::default(),
+            cells: styled.then(RowLog::default),
+        }
+    }
+
+    /// Append `rows`, and drop the oldest past the bound.
+    ///
+    /// Each row is read whole, as wide as it was on the screen, and never
+    /// again: a row a narrower screen later shows is not cut to fit it.
+    fn extend<'a>(&mut self, rows: impl Iterator<Item = &'a crate::vt::Row>) {
+        let mut text = String::new();
+        for row in rows {
+            text.clear();
+            row.write_contents(&mut text);
+            self.text
+                .push_back(restore_replacement(text.trim_end()).into());
+            if let Some(cells) = &mut self.cells {
+                let mut converted = Vec::with_capacity(row.width());
+                convert_row(row, &mut converted);
+                // The parser keeps a row without the blanks at its end.
+                converted.resize_with(row.width(), || {
+                    Cell::new(String::new(), Style::default(), false, false)
+                });
+                cells.push_back(converted.into());
+            }
+        }
+        while self.text.len() > self.bound {
+            self.text.pop_front();
+            if let Some(cells) = &mut self.cells {
+                cells.pop_front();
+            }
+        }
+    }
+
+    /// Take the newest row out, which a taller screen shows again.
+    fn pop_back(&mut self) {
+        self.text.pop_back();
+        if let Some(cells) = &mut self.cells {
+            cells.pop_back();
+        }
+    }
+}
+
+/// Append a row's cells to `into`, which holds whole rows.
+///
+/// A wide character's second column is painted in the leading cell's colours,
+/// so it carries the leading cell's style. vt100 leaves the placeholder
+/// unstyled, which split every highlight over CJK or emoji into two spans with
+/// a hole (#218).
+fn convert_row(row: &crate::vt::Row, into: &mut Vec<Cell>) {
+    for (col, cell) in row.cells().iter().enumerate() {
+        let converted = match into.last() {
+            Some(lead) if col > 0 && cell.is_wide_continuation() => {
+                Cell::new(String::new(), *lead.style(), false, true)
+            }
+            _ => convert_cell(cell),
+        };
+        into.push(converted);
+    }
+}
 
 /// Build a [`Cell`] from one of the emulator's.
 fn convert_cell(cell: &crate::vt::Cell) -> Cell {
@@ -5338,14 +5278,12 @@ mod tests {
     #[test]
     fn a_resize_round_trip_keeps_a_soft_wrap() {
         // Wider and shorter, then back: the rows the first resize pushes
-        // into history are narrower than the screen, and reading them made
-        // vt100 widen them and clear their wrap flags, so the soft wrap was
-        // gone when the second resize pulled them back (#620).
-        //
-        // A history at its retention bound used to be read again whole by
-        // every capture, the one the next output runs included, and that
-        // read widened the narrow row too (#671): the last cases redraw a
-        // row between the two resizes, which scrolls nothing.
+        // into history are narrower than the screen. The crate vt100 widens
+        // such a row when it is read and clears its wrap flag, so the soft
+        // wrap was gone when the second resize pulled it back (#620); at its
+        // bound the history was even read again with every output (#671),
+        // for which the last cases redraw a row between the two resizes. Now
+        // reading changes nothing.
         let at_bound = "x1\r\nx2\r\nx3\r\nx4\r\n";
         for (styled, scrollback, before, between) in [
             (false, 100, "", ""),
@@ -5554,7 +5492,8 @@ mod tests {
         // resize was settled when the main screen came back: a row pushed
         // meanwhile was read at the width the screen had then, and a row
         // pulled back and pushed again cut to a narrower screen kept the
-        // text it was first copied with.
+        // text it was first copied with. The same goes for a first resize
+        // that comes inside a sequence, which the second one settles.
         let width = |s: &Screen, row: usize| {
             (0..)
                 .take_while(|&c| s.scrollback_cell(row, c).is_some())
@@ -5565,24 +5504,36 @@ mod tests {
             (&[(3, 4), (2, 4), (2, 8)][..], "12345678\nb", &[8, 4][..]),
             // Pulled back at 8, cut to 4 and pushed again.
             (&[(4, 8), (4, 4), (3, 4)][..], "1234", &[4][..]),
+            (&[(4, 4), (3, 4)][..], "1234", &[4][..]),
+            (&[(2, 6), (2, 8)][..], "12345678\nb", &[8, 8][..]),
+            (&[(2, 6), (1, 7)][..], "12345678\nb\nc", &[8, 8, 6][..]),
         ] {
-            let stream = b"12345678\r\nb\r\nc\r\nd";
-            let mut emu = Vt100Emulator::new(3, 8, 5, crate::graphics::DEFAULT_CAPTURE, true);
-            let mut shown = Vt100Emulator::new(3, 8, 5, crate::graphics::DEFAULT_CAPTURE, true);
-            feed_all(&mut emu, stream);
-            feed_all(&mut shown, stream);
-            feed_all(&mut emu, b"\x1b[?1049hTUI");
-            for &(rows, cols) in resizes {
-                emu.set_size(rows, cols);
-                shown.set_size(rows, cols);
+            for open in [false, true] {
+                let stream = b"12345678\r\nb\r\nc\r\nd";
+                let mut emu = Vt100Emulator::new(3, 8, 5, crate::graphics::DEFAULT_CAPTURE, true);
+                let mut shown = Vt100Emulator::new(3, 8, 5, crate::graphics::DEFAULT_CAPTURE, true);
+                feed_all(&mut emu, stream);
+                feed_all(&mut shown, stream);
+                feed_all(&mut emu, b"\x1b[?1049hTUI");
+                if open {
+                    feed_all(&mut emu, b"\x1b[");
+                }
+                for (i, &(rows, cols)) in resizes.iter().enumerate() {
+                    emu.set_size(rows, cols);
+                    shown.set_size(rows, cols);
+                    if open && i == 0 {
+                        feed_all(&mut emu, b"m");
+                    }
+                }
+                feed_all(&mut emu, b"\x1b[?1049l");
+                let (s, t) = (emu.snapshot(), shown.snapshot());
+                let at = format!("{resizes:?}, the first inside a sequence: {open}");
+                assert_eq!(s.scrollback_text(), history, "{at}");
+                assert_eq!(t.scrollback_text(), history, "{at}");
+                let got: Vec<usize> = (0..s.scrollback_rows()).map(|row| width(&s, row)).collect();
+                assert_eq!(got, widths, "{at}");
+                assert_eq!(observed(&emu), observed(&shown), "{at}");
             }
-            feed_all(&mut emu, b"\x1b[?1049l");
-            let (s, t) = (emu.snapshot(), shown.snapshot());
-            assert_eq!(s.scrollback_text(), history, "{resizes:?}");
-            assert_eq!(t.scrollback_text(), history, "{resizes:?}");
-            let got: Vec<usize> = (0..s.scrollback_rows()).map(|row| width(&s, row)).collect();
-            assert_eq!(got, widths, "{resizes:?}");
-            assert_eq!(observed(&emu), observed(&shown), "{resizes:?}");
         }
     }
 
@@ -8070,12 +8021,8 @@ mod tests {
                 raw.screen().cursor_position(),
                 "{stream:?}"
             );
-            for row in 0..4 {
-                assert_eq!(
-                    ours.row_wrapped(row),
-                    raw.screen().row_wrapped(row),
-                    "{stream:?}"
-                );
+            for (row, line) in (0..4).zip(ours.rows()) {
+                assert_eq!(line.wrapped(), raw.screen().row_wrapped(row), "{stream:?}");
                 for col in 0..20 {
                     assert_eq!(
                         ours.cell(row, col).map(upstream::ours),

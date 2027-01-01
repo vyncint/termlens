@@ -56,22 +56,13 @@ impl Screen {
         self.grid().scrollback_len()
     }
 
-    /// Scrolls to the given position in the scrollback.
-    ///
-    /// This position indicates the offset from the top of the screen, and
-    /// should be `0` to put the normal screen in view.
-    ///
-    /// This affects the return values of methods called on the screen: for
-    /// instance, `screen.cell(0, 0)` will return the top left corner of the
-    /// screen after taking the scrollback offset into account.
-    ///
-    /// The value given will be clamped to the actual size of the scrollback.
-    pub fn set_scrollback(&mut self, rows: usize) {
-        self.grid_mut().set_scrollback(rows);
+    /// Returns the rows of the scrollback from the `from`th on, oldest first,
+    /// each without the blank cells at its end.
+    pub fn scrollback_from(&self, from: usize) -> impl Iterator<Item = &super::Row> {
+        self.grid().scrollback_from(from)
     }
 
-    /// Clears the scrollback history for the active screen and returns the
-    /// scrollback position to the live viewport.
+    /// Clears the scrollback history for the active screen.
     ///
     /// This does not erase the visible screen contents, reset terminal
     /// modes, or call the `on_row` callback. To model a terminal action that
@@ -81,24 +72,9 @@ impl Screen {
         self.grid_mut().erase_all_scrollback(|_| {});
     }
 
-    /// Returns the text contents of the terminal by row, restricted to the
-    /// given subset of columns.
-    ///
-    /// This will not include any formatting information, and will be in plain
-    /// text format.
-    ///
-    /// Newlines will not be included.
-    pub fn rows(&self, start: u16, width: u16) -> impl Iterator<Item = String> + '_ {
-        self.grid().visible_rows().map(move |row| {
-            let mut contents = String::new();
-            row.write_contents(&mut contents, start, width, false);
-            contents
-        })
-    }
-
-    /// Returns the cells of the terminal by row.
-    pub fn visible_cells(&self) -> impl Iterator<Item = &[super::Cell]> {
-        self.grid().visible_rows().map(super::row::Row::as_cells)
+    /// Returns the rows of the terminal from the top.
+    pub fn rows(&self) -> impl Iterator<Item = &super::Row> {
+        self.grid().drawing_rows()
     }
 
     /// Returns the colors and text attributes that newly drawn text has.
@@ -126,15 +102,7 @@ impl Screen {
     /// terminal, if it exists.
     #[must_use]
     pub fn cell(&self, row: u16, col: u16) -> Option<&super::Cell> {
-        self.grid().visible_cell(super::grid::Pos { row, col })
-    }
-
-    /// Returns whether the text in row `row` should wrap to the next line.
-    #[must_use]
-    pub fn row_wrapped(&self, row: u16) -> bool {
-        self.grid()
-            .visible_row(row)
-            .is_some_and(super::row::Row::wrapped)
+        self.grid().drawing_cell(super::grid::Pos { row, col })
     }
 
     /// Returns whether the alternate screen is currently in use.
@@ -178,7 +146,6 @@ impl Screen {
     }
 
     fn enter_alternate_grid(&mut self) {
-        self.grid_mut().set_scrollback(0);
         self.set_mode(MODE_ALTERNATE_SCREEN);
         self.alternate_grid.allocate_rows();
     }
