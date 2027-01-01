@@ -54,7 +54,7 @@ reads that marker.
   to `fork`, which copies the memory tables of the test process. It now lets
   the C library do the whole start, with `posix_spawn`. macOS, musl and older
   systems still `fork`. (#1003)
-- A terminal ends faster too. `wait_exit` returns 0.1 to 0.2 ms after the
+- A terminal ends faster too. `wait_exit` returns 0.1 to 0.3 ms after the
   program's end, where that could take 20 ms, because the thread that reads
   the output notices the end first and now wakes the wait. Windows, macOS,
   musl and a glibc before 2.34 keep the old intervals. On Linux, dropping a

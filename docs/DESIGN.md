@@ -765,7 +765,7 @@ is.
   The reader thread knows sooner: a program that ends closes its terminal. So
   it wakes the wait as it meets the end of the output, and the questions then
   come after 20 µs, 40 µs and so on (`ExitPoll`). The wait returns 0.1 to
-  0.2 ms after the program's end, where it took from 0.7 to 20 ms (#1008).
+  0.3 ms after the program's end, where it took from 0.7 to 20 ms (#1008).
   Two kinds of systems keep the old steps. On Windows the output does not end
   with the program. And where a start is a `fork` (macOS, musl, glibc before
   2.34), terminals that end sooner make more starts meet, which slows each of

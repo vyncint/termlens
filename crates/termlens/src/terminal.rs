@@ -7566,8 +7566,6 @@ const HANGUP_GRACE: Duration = Duration::from_millis(200);
 /// exit looked for as soon as the output ends ([`OutputEnd`]), where
 /// portable-pty slept in fixed 50 ms steps (#589, #1008).
 struct Ending {
-    /// When to give up waiting, as `Drop` must end.
-    deadline: Instant,
     /// Whom to signal. `None` if the kernel has reaped the child, and where
     /// the platform reports no pid, as off Unix: there the PTY layer's own
     /// `kill` stops the child alone.
@@ -7582,7 +7580,7 @@ struct Ending {
 impl Ending {
     /// Hang everything up that belongs to `child`, which `Drop` has not
     /// reaped. Only this thread reaps it.
-    fn begin(child: &mut PtyChild, deadline: Instant) -> Self {
+    fn begin(child: &mut PtyChild) -> Self {
         #[cfg(unix)]
         if let Some(mut session) = child.process_id().and_then(Session::of) {
             session.look();
@@ -7591,7 +7589,6 @@ impl Ending {
             let gone = child_state(session.id) == ChildState::Gone;
             let refused = !gone && session.hang_up();
             return Self {
-                deadline,
                 session: (!gone).then_some(session),
                 refused,
             };
@@ -7600,7 +7597,6 @@ impl Ending {
             let _ = child.kill();
         }
         Self {
-            deadline,
             #[cfg(unix)]
             session: None,
             refused: false,
@@ -7608,7 +7604,8 @@ impl Ending {
     }
 
     /// Give everything in the session its time to go, kill what is left, and
-    /// reap the child.
+    /// reap the child. Gives up after [`DROP_REAP_GRACE`], as `Drop` must
+    /// terminate.
     ///
     /// The grace runs until nothing is left running, not until the child is
     /// gone (#920). When a shell started the program, the shell is the child,
@@ -7619,9 +7616,10 @@ impl Ending {
     /// to a helper it starts, and exit: so the session is always looked at
     /// again once the child has gone (#1009).
     fn finish(self, child: &mut PtyChild, ended: &OutputEnd) {
+        let began = Instant::now();
         #[cfg(unix)]
         if let Some(mut session) = self.session {
-            let grace = (Instant::now() + HANGUP_GRACE).min(self.deadline);
+            let grace = began + HANGUP_GRACE;
             let empty = settled_by(session.id, grace, ended) != ChildState::Running
                 && rest_gone_by(child, &mut session, grace, ended);
             // Whatever is left ignored the hang-up, the drop's or the
@@ -7638,7 +7636,7 @@ impl Ending {
                 }
             }
         }
-        reaped_by(child, self.deadline, ended);
+        reaped_by(child, began + DROP_REAP_GRACE, ended);
     }
 }
 
@@ -7781,14 +7779,15 @@ impl Session {
                 let _ = send_signal(-group, libc::SIGCONT);
             }
         }
-        // Any reason but that there is nobody: EPERM, or EACCES by SELinux. On
-        // macOS a group of zombies says EPERM too, and then nobody is left to
-        // be told.
+        // Any reason but that there is nobody: EPERM, or EACCES by SELinux.
         let refused = |told: io::Result<()>| {
             told.is_err_and(|error| error.raw_os_error() != Some(libc::ESRCH))
         };
         // The group answers for anyone in it, so the child is asked as well.
-        refused(told) || refused(send_signal(self.leader, 0))
+        // One that has ended need not be told: on macOS a group with nothing
+        // but zombies in it says EPERM too.
+        (refused(told) || refused(send_signal(self.leader, 0)))
+            && child_state(self.id) == ChildState::Running
     }
 
     /// The process groups in it other than the one its leader leads.
@@ -8319,7 +8318,7 @@ impl Drop for Terminal {
         // Not reaped first, even when the child has exited: on Unix its
         // zombie is what keeps its process group's id safe to signal.
         let mut ending = (self.exit_status.is_none() && !self.reaped_elsewhere)
-            .then(|| Ending::begin(&mut self.child, Instant::now() + DROP_REAP_GRACE));
+            .then(|| Ending::begin(&mut self.child));
         if let Some(ending) = ending.take_if(|ending| !ending.refused) {
             ending.finish(&mut self.child, &self.output_end);
         }
@@ -10429,6 +10428,30 @@ mod tests {
         ] {
             assert_eq!(read_stat(cut), None, "{}", cut.escape_ascii());
         }
+    }
+
+    /// A program that has ended is not one that may not be signalled (#1000).
+    /// On macOS its group says so: there is nothing but a zombie in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_has_ended_may_be_signalled() {
+        use super::{child_state, ChildState, Session};
+
+        let t = TerminalBuilder::default()
+            .args(["-c", "exit 0"])
+            .spawn("sh")
+            .expect("sh starts");
+        let id = t.pid().expect("a pid");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child_state(id) != ChildState::Exited {
+            assert!(Instant::now() < deadline, "sh did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let session = Session::of(id).expect("a pid");
+        assert!(
+            !session.hang_up(),
+            "the drop would close the terminal first"
+        );
     }
 
     /// A program with a job in a process group of its own, and the job's pid.
