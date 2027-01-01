@@ -6149,17 +6149,22 @@ impl Terminal {
     /// ```
     ///
     /// Use it to look at each step of an animation, or to have a recording for a README or a
-    /// bug report. To have one of a test that fails, put the steps into a function. Then stop,
-    /// write the file, and only then look at what the function returned:
+    /// bug report. To have one of a test that fails, put the steps into a function, and write
+    /// the file before you look at how they ended. A failed `assert!` is a panic, so this
+    /// catches one and lets it go on afterwards:
     ///
     /// ```no_run
     /// # fn steps(t: &mut termlens::Terminal) -> termlens::Result<()> { Ok(()) }
     /// # fn main() -> termlens::Result<()> {
     /// # let mut t = termlens::Terminal::builder().spawn("true")?;
+    /// use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    ///
     /// let recorder = t.record();
-    /// let result = steps(&mut t); // no `?` here
-    /// recorder.stop()?.write_asciicast("failed.cast")?;
-    /// result
+    /// let outcome = catch_unwind(AssertUnwindSafe(|| steps(&mut t)));
+    /// if let Ok(frames) = recorder.stop() {
+    ///     frames.write_asciicast("failed.cast")?;
+    /// }
+    /// outcome.unwrap_or_else(|panic| resume_unwind(panic))
     /// # }
     /// ```
     ///
