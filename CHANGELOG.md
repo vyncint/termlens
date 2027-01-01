@@ -279,6 +279,13 @@ error of `spawn`. Before, a test could pass with it.
 
 ### Fixed
 
+- **Running this repository's tests leaves your shell history alone.** Since
+  0.11.12 each run of `cargo test` in a checkout had added a line to
+  `~/.bash_history`, and had cut the file to its last 500 lines: one test starts
+  an interactive `bash`, and did not give it a history of its own. Only people
+  who work on termlens itself were affected.
+  [#1078](https://github.com/vyncint/termlens/issues/1078) says how to see it,
+  and what may still bring the old lines back. (#1078)
 - On Windows, a program started with `answer_queries(false)` never showed
   anything: the console asks the terminal a question of its own before it
   starts the program, and that went unanswered too. termlens now answers the

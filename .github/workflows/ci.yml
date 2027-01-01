@@ -78,12 +78,22 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: touch "$RUNNER_TEMP/before-the-tests"
       - run: cargo test --workspace --all-features
         env:
           TERMLENS_ARTIFACT_DIR: ${{ runner.temp }}/termlens
           # insta's default, `auto`, writes no .snap.new once CI is set, so
           # the report step below never had a snapshot to show (#597).
           INSTA_UPDATE: new
+      # A shell keeps its history in the home folder of whoever runs it, and so
+      # does one that a test starts, unless it gets a file of its own. One did
+      # not get any for a month.
+      - name: The tests have left the home folder alone
+        run: |
+          if find ~ -maxdepth 1 -type f -newer "$RUNNER_TEMP/before-the-tests" | grep .; then
+            echo "::error::A test wrote this into the home folder. Give its program a HOME of its own."
+            exit 1
+          fi
       # The CLI's documented exit codes, against this tree. `install.yml`
       # runs the same script against the *published* binary, which is the
       # net; this is the fast feedback. #310 was a `--version` that exited 2

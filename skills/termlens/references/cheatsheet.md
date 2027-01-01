@@ -71,6 +71,10 @@ on the terminal's theme, so termlens keeps the number.
 | `PATH`, `HOME`, `LANG`, `NO_COLOR`, `COLORTERM`, all others | yours | not set |
 | to set one | `.env("NO_COLOR", "1")` | `bin!("app", env("NO_COLOR", "1"))` |
 
+With your `HOME` a program writes where it always does: a shell or a Python
+prompt into its history, an editor into its settings. `.env("HOME", dir)` gives
+it a folder of its own.
+
 ## Limits, and how to change them
 
 | Limit | Default | Change |
