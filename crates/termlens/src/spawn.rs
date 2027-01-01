@@ -217,7 +217,10 @@ mod unix {
         let argv: Vec<&OsStr> = cmd.get_argv().iter().map(OsString::as_os_str).collect();
         let program = argv.first()?;
         let dir = Path::new(cmd.get_cwd()?);
-        let file = resolve(program, dir, cmd.get_env("PATH"))?;
+        let file = match resolve(program, dir, cmd.get_env("PATH")) {
+            Ok(file) => file,
+            Err(reason) => return Some(Err(reason)),
+        };
         // A handle on the slave, by name, because the PTY layer does not
         // expose its own. It is opened here first also where the child opens
         // its own, so that one that cannot be opened is still the PTY
@@ -459,8 +462,8 @@ mod unix {
         })
     }
 
-    /// The file to execute for `program` run in `dir`, or `None` for a bare
-    /// name that is not on PATH, for the PTY layer to say so.
+    /// The file to execute for `program` run in `dir`, or for a bare name that
+    /// is not on PATH, why there is none.
     ///
     /// The PTY layer's rules, with two changes. A name with a directory part
     /// is a path from `dir` first, as `execvp` and `std::process::Command`
@@ -470,28 +473,31 @@ mod unix {
     /// one, is that file also when it cannot run, so that its exec says why.
     /// The PTY layer said "it does not exist" of a file in a directory that
     /// may not be entered (#1002).
-    fn resolve(program: &OsStr, dir: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
+    fn resolve(program: &OsStr, dir: &Path, path: Option<&OsStr>) -> Result<PathBuf, String> {
         let program = Path::new(program);
         let runnable = |file: &Path| !file.is_dir() && executable(file);
         if program.is_absolute() {
-            return Some(program.to_owned());
+            return Ok(program.to_owned());
         }
         // `./x` and `../x` are looked up in `dir` alone.
         if matches!(
             program.components().next(),
             Some(Component::CurDir | Component::ParentDir)
         ) {
-            return Some(dir.join(program));
+            return Ok(dir.join(program));
         }
         // Each PATH entry taken relative to `dir`.
-        let along_path = || {
+        let along_path = |fits: &dyn Fn(&Path) -> bool| {
             std::env::split_paths(path?)
                 .map(|entry| dir.join(entry).join(program))
-                .find(|file| runnable(file))
+                .find(|file| fits(file))
         };
         // A bare name along PATH only.
         if program.components().count() == 1 {
-            return along_path();
+            return along_path(&runnable).ok_or_else(|| {
+                let there = along_path(&|file| file.exists());
+                not_on_path(program, path, there.as_deref())
+            });
         }
         // `sub/x` in `dir`, then along PATH. Found in neither, it is still
         // `dir`'s file that is meant, so the exec of that file says why it
@@ -501,9 +507,32 @@ mod unix {
         // reported a PATH search instead, the one place not to look (#631).
         let file = dir.join(program);
         if runnable(&file) {
-            return Some(file);
+            return Ok(file);
         }
-        Some(along_path().unwrap_or(file))
+        Ok(along_path(&runnable).unwrap_or(file))
+    }
+
+    /// Why a bare name cannot be started: no folder of `path` has such a
+    /// program, and `there` is the first file of that name which is none.
+    /// The PTY layer says so on several lines, and its first one, the only
+    /// one that many logs show of a failed test, gives no reason.
+    fn not_on_path(program: &Path, path: Option<&OsStr>, there: Option<&Path>) -> String {
+        let name = program.display();
+        let Some(path) = path else {
+            return format!(
+                "there is no PATH to look for `{name}` in — give an absolute path, or set a \
+                 PATH with .env(\"PATH\", …)"
+            );
+        };
+        let there = there.map_or_else(String::new, |file| {
+            let is = if file.is_dir() {
+                "a directory"
+            } else {
+                "not executable"
+            };
+            format!("; {} is {is}", file.display())
+        });
+        format!("there is no program `{name}` on PATH{there} (PATH is {path:?})")
     }
 
     /// access(2) with `X_OK`, as the PTY layer's resolution asks it: the
@@ -1162,6 +1191,29 @@ read _"#;
                     let _ = child.wait();
                     panic!("the child ran somewhere else than in {}", dir.display());
                 }
+            }
+        }
+    }
+
+    /// Without a PATH, which a test process can be started without, there is
+    /// nowhere to look for a bare name, and the error says what to do.
+    #[test]
+    fn a_bare_name_without_a_path_says_what_to_do() {
+        let (pair, _lifecycle) =
+            crate::terminal::open_pty(PtySize::default()).expect("a PTY opens");
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", "exit 0"]);
+        cmd.cwd("/");
+        cmd.env_remove("PATH");
+        match super::spawn_child(&pair, cmd, false, &[]) {
+            Err(reason) => assert_eq!(
+                reason,
+                "there is no PATH to look for `sh` in — give an absolute path, or set a PATH \
+                 with .env(\"PATH\", …)"
+            ),
+            Ok(mut child) => {
+                let _ = child.wait();
+                panic!("it was found without a PATH");
             }
         }
     }

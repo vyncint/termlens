@@ -423,6 +423,10 @@ error of `spawn`. Before, a test could pass with it.
   `./x` or an absolute path it did so when a directory on the way may not be
   entered, and when the path is a link to itself. The error now has the
   system's own reason, as with `sub/x` since 0.11.8. (#1002)
+- On Linux and macOS, a program that is not installed is an error of one line:
+  ``failed to spawn `myapp`: there is no program `myapp` on PATH (PATH is …)``.
+  That line ended in `because:`, and the reason stood on the next one, which a
+  short log leaves out. A file of that name that cannot be run is named too.
 - In a test process that ignores `SIGCHLD`, a program that cannot be executed
   is an error of `spawn` on Linux with glibc 2.34 or newer. It looked like a
   program that had started and died. (#1003)

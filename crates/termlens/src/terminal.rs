@@ -3271,7 +3271,7 @@ impl TerminalBuilder {
         let spawn_err = |reason: String| {
             Err(Error::Spawn {
                 command: command_desc.to_owned(),
-                reason,
+                reason: on_one_line(&reason),
             })
         };
         if program.is_empty() {
@@ -3563,7 +3563,8 @@ impl TerminalBuilder {
         let child = spawn_child(opening.pair(), cmd, self.env_clear, &env).map_err(|reason| {
             Error::Spawn {
                 command: command_desc.clone(),
-                reason,
+                // A path can hold anything, and the PTY layer writes lines.
+                reason: on_one_line(&reason),
             }
         })?;
 
