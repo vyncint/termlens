@@ -69,10 +69,24 @@ fn first(differences: &[Difference]) -> Option<Part> {
     differences.iter().map(|d| d.part).min()
 }
 
+/// What became of an entry of the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Entry {
+    /// Its stream shows the difference.
+    True,
+    /// It does not.
+    Gone,
+    /// termlens does not claim to carry its stream out, so nothing is compared.
+    LeftOut,
+}
+
 /// Whether `entry` of the list is still true.
-pub(crate) fn still_there(terminals: &mut impl Terminals, entry: &Known) -> io::Result<bool> {
-    Ok(differences(terminals, &entry.stream, entry.size)?
-        .is_some_and(|differences| entry.is_shown_by(&differences)))
+pub(crate) fn still_there(terminals: &mut impl Terminals, entry: &Known) -> io::Result<Entry> {
+    Ok(match differences(terminals, &entry.stream, entry.size)? {
+        None => Entry::LeftOut,
+        Some(differences) if entry.is_shown_by(&differences) => Entry::True,
+        Some(_) => Entry::Gone,
+    })
 }
 
 /// Compares `stream`. If it differs, pieces are left out until only what
@@ -380,13 +394,21 @@ mod tests {
     #[test]
     fn an_entry_that_is_no_longer_true_is_seen() {
         let entry = &known()[0];
-        assert!(still_there(&mut pair(), entry).unwrap());
+        let now = |pair: &mut Pair, entry| still_there(pair, entry).unwrap();
+        assert_eq!(now(&mut pair(), entry), Entry::True);
         let mut fixed = pair();
         fixed.faults = |_, _| {};
-        assert!(!still_there(&mut fixed, entry).unwrap());
+        assert_eq!(now(&mut fixed, entry), Entry::Gone);
         // Another difference in the same stream is not this one.
         fixed.faults = |_, picture| picture.title = "x".to_owned();
-        assert!(!still_there(&mut fixed, entry).unwrap());
+        assert_eq!(now(&mut fixed, entry), Entry::Gone);
+        // Nothing was compared for this one, so nobody may take it out for that.
+        let not_carried_out = crate::known::read(
+            "[no-wrap]\nsize: 4x2\nstream: a\\033[?7l\nparts: look\nneeds: \\033[?7l <letter>\n\
+             why: termlens does not know it here.\n",
+        )
+        .unwrap();
+        assert_eq!(now(&mut pair(), &not_carried_out[0]), Entry::LeftOut);
     }
 
     #[test]

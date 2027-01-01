@@ -34,7 +34,7 @@ program uses, or in which version.
 | You want to | Read |
 | --- | --- |
 | write your first test | the [Quick start](#quick-start): from an empty folder to a green test |
-| copy a test that is close to yours | the [cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md): ten everyday jobs, each with a complete test |
+| copy a test that is close to yours | the [cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md): eleven everyday jobs, each with a complete test |
 | test a program that is not written in Rust | [Test a program in any language](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md) |
 | understand why a test failed | [When a test fails](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md): every message, what it means and what to do |
 | look up a key, a colour, a default | the [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) |
@@ -179,8 +179,8 @@ flowchart LR
 ```
 
 **[The cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md)
-has ten more tests to copy:** keys, a form, a password, colours, another size,
-the mouse, a clock, a crash, and a program in another language.
+has eleven more tests to copy:** keys, a form, a password, colours, another size,
+the mouse, a clock, a crash, kept settings, a program in another language.
 
 What you will need next:
 
@@ -200,6 +200,9 @@ What you will need next:
 - **`bin!` keeps your own variables away from the program.** It sees `TERM`,
   `SHELL` and what you set with `env`, so no `PATH` and no `HOME`.
   `Terminal::builder()` passes your variables on unless you call `env_clear()`.
+- **A program finds your home folder without `HOME` too,** because the system
+  knows it. If yours keeps settings or a history, give it a folder of its own:
+  `env("HOME", dir)`. Recipe 10 of the cookbook shows how.
 - **Tests can run at the same time,** as `cargo test` runs them. Each
   `Terminal` is a terminal of its own, with its own program. Only what the
   program itself shares is shared, such as a file that it writes.
@@ -655,7 +658,7 @@ An agent without help writes terminal tests with the same mistakes each time:
 it sleeps instead of waiting, it saves a screen that is half drawn, and it
 gives the row where the column belongs. The folder
 [`skills/termlens`](https://github.com/vyncint/termlens/tree/v0.11.16/skills/termlens)
-teaches it better. It has the rules with their reasons, ten complete tests,
+teaches it better. It has the rules with their reasons, eleven complete tests,
 every message with its remedy, and all methods. CI compiles each example.
 
 This installs it for Claude Code, in the version of this release:

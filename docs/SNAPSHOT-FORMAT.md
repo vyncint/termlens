@@ -249,8 +249,10 @@ key only where the attribute is set. So an older version, from 0.12 on, reads
 every file that does not need it. It refuses the others instead of showing half
 the picture. Any other change of the shape gets a new number in `format`.
 
-A format without names, such as `postcard`, works as well. There, every field is
-written, also those that the JSON leaves out.
+A format without names, such as `postcard`, works as well, but only within one
+version of termlens: it goes by the place of each field, and a new version may
+add one in between. There, every field is written, also those that the JSON
+leaves out.
 
 ## Files of older versions
 

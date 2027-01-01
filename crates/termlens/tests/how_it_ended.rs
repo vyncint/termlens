@@ -202,6 +202,30 @@ fn has_ended(pid: u32) -> bool {
         .starts_with('Z')
 }
 
+/// A program that has just ended, and a helper it started that goes on.
+#[cfg(unix)]
+fn ended_with_a_helper() -> termlens::Result<Terminal> {
+    // The helper ignores the hang-up that the end of the program brings. It
+    // counts on, so that no wait for quiet is over either, and ends when it
+    // cannot write any more, after the drop.
+    const SCRIPT: &str = "sh -c 'trap \"\" HUP; n=0; \
+         while n=$((n + 1)) && echo \"helper $n\"; do sleep 0.01; done' 2>/dev/null & \
+         read _; exit 3";
+    let mut t = Terminal::builder()
+        .timeout(PATIENCE)
+        .args(["-c", SCRIPT])
+        .spawn("sh")?;
+    t.wait_until(|s| s.contains("helper "))?;
+    t.send(Key::Enter)?;
+    let pid = t.pid().expect("a pid");
+    let start = Instant::now();
+    while !has_ended(pid) {
+        assert!(start.elapsed() < PATIENCE, "the program does not end");
+        std::thread::yield_now();
+    }
+    Ok(t)
+}
+
 /// A program that has ended, and a helper it started that has the terminal
 /// open, so that no wait sees it close. Each runs out of time, and says that
 /// the program is gone. It said nothing of that, and the screen looked as if
@@ -212,12 +236,6 @@ fn has_ended(pid: u32) -> bool {
 #[cfg(unix)]
 #[test]
 fn a_wait_says_that_the_program_has_ended_though_a_helper_goes_on() -> termlens::Result<()> {
-    // The helper ignores the hang-up that the end of the program brings. It
-    // counts on, so that no wait for quiet is over either, and ends when it
-    // cannot write any more, after the drop.
-    const SCRIPT: &str = "sh -c 'trap \"\" HUP; n=0; \
-         while n=$((n + 1)) && echo \"helper $n\"; do sleep 0.01; done' 2>/dev/null & \
-         read _; exit 3";
     const CLOSES: bool = cfg!(target_os = "macos");
     const TIME: Duration = if CLOSES { PATIENCE } else { SHORT };
     let calls: [(&str, Call); 5] = [
@@ -236,18 +254,7 @@ fn a_wait_says_that_the_program_has_ended_though_a_helper_goes_on() -> termlens:
         }),
     ];
     for (name, call) in calls {
-        let mut t = Terminal::builder()
-            .timeout(PATIENCE)
-            .args(["-c", SCRIPT])
-            .spawn("sh")?;
-        t.wait_until(|s| s.contains("helper "))?;
-        t.send(Key::Enter)?;
-        let pid = t.pid().expect("a pid");
-        let start = Instant::now();
-        while !has_ended(pid) {
-            assert!(start.elapsed() < PATIENCE, "the program does not end");
-            std::thread::yield_now();
-        }
+        let mut t = ended_with_a_helper()?;
         match call(&mut t) {
             // A closed terminal is quiet.
             Ok(()) => assert!(CLOSES && matches!(name, "wait_idle" | "wait_stable")),
@@ -269,6 +276,58 @@ fn a_wait_says_that_the_program_has_ended_though_a_helper_goes_on() -> termlens:
         // It took nothing: the exit is still there to be waited for.
         assert_eq!(t.wait_exit()?.code(), Some(3), "{name}");
     }
+    Ok(())
+}
+
+/// That terminal gets a tenth of a second to close, for the message to say that
+/// it has not. Once, and not in each wait that runs out: a test that looks
+/// again and again took that much longer every time.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn a_terminal_that_stays_open_is_waited_for_once() -> termlens::Result<()> {
+    let mut t = ended_with_a_helper()?;
+    let start = Instant::now();
+    for _ in 0..20 {
+        let error = t
+            .wait_until_for(|_| false, Duration::ZERO)
+            .expect_err("it cannot pass");
+        let line = first_line(&error);
+        assert!(line.contains("still has the terminal open"), "{line}");
+    }
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    Ok(())
+}
+
+/// A program without a helper that leaves much work behind: each of these bytes
+/// clears or scrolls a large screen. A wait that runs out while termlens is
+/// still at it named a helper that did not exist.
+#[cfg(unix)]
+#[test]
+fn a_wait_names_no_helper_where_there_is_none() -> termlens::Result<()> {
+    const SCRIPT: &str = "n=0; while [ $n -lt 3000 ]; do n=$((n + 1)); \
+         printf '\\033[2J\\033[50Sx'; done; exit 3";
+    let mut t = Terminal::builder()
+        .size(300, 100)
+        .timeout(PATIENCE)
+        .args(["-c", SCRIPT])
+        .spawn("sh")?;
+    let pid = t.pid().expect("a pid");
+    let start = Instant::now();
+    while !has_ended(pid) {
+        assert!(start.elapsed() < PATIENCE, "the program does not end");
+        std::thread::yield_now();
+    }
+    let error = t
+        .wait_until_for(|_| false, Duration::ZERO)
+        .expect_err("it cannot pass");
+    let line = first_line(&error);
+    assert!(
+        line.contains(" — the program has ended: exit code 3"),
+        "{line}"
+    );
+    assert!(!line.contains("something it started"), "{line}");
+    assert_eq!(t.wait_exit()?.code(), Some(3));
     Ok(())
 }
 
@@ -300,6 +359,34 @@ macro_rules! fails_here {
         assert_eq!(line.matches(file!()).count(), 1, "{line}");
         line
     }};
+}
+
+/// A command and a pattern with a line break are named on the first line like any
+/// other, with the place behind them. They broke that line, and what had
+/// happened to them stood somewhere below.
+#[test]
+fn what_has_several_lines_is_named_on_one() -> termlens::Result<()> {
+    let soon = Duration::from_millis(10);
+    let mut t = emit(&["one\ntwo\x1b[m", "--wait"])?;
+    t.wait_until(|s| s.contains("two"))?;
+    let line = fails_here!(t.wait_exit_for(soon));
+    let command = r" one\ntwo\u{1b}[m --wait`";
+    assert!(line.contains(&format!("{command} to exit")), "{line}");
+    #[cfg(feature = "regex")]
+    {
+        let pattern = regex::Regex::new("(?x) a # first\n b # second").expect("a pattern");
+        let line = fails_here!(t.wait_until_matches_for(&pattern, soon));
+        let named = r"a row matching `(?x) a # first\n b # second`";
+        assert!(line.contains(named), "{line}");
+    }
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    let line = fails_here!(t.send(Key::Enter));
+    assert!(
+        line.contains(&format!("{command}: the program has ended")),
+        "{line}"
+    );
+    Ok(())
 }
 
 /// Each call names the line it stands on, whatever it fails with.

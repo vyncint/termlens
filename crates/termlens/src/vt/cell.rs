@@ -115,8 +115,10 @@ impl Cell {
         self.len += u8::try_from(c.len_utf8()).unwrap();
         // if we're appending characters, we have to account for emoji
         // presentation being requested, which can turn a base character that
-        // is otherwise considered to be narrow into a wide character
-        if c == '\u{FE0F}' {
+        // is otherwise considered to be narrow into a wide character. A wide one
+        // stays wide, also behind U+FE0E, which asks for the plain text of an
+        // emoji: the cell after it is its second half.
+        if c == '\u{FE0F}' && !self.is_wide() {
             self.set_wide(self.contents().width() > 1);
         }
     }

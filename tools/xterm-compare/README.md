@@ -73,12 +73,15 @@ One of the two is wrong, and it is not always termlens. These say who:
 If termlens is wrong, repair it, and write a test for it in `crates/termlens`.
 If xterm is wrong, or if the difference is meant, add it to the list.
 
-There are three other messages:
+There are four other messages:
 
 - **An entry "is no longer true".** Your change made both terminals show the
   same where they did not before. Take the entry out of the list, and put its
   stream into `REPAIRED` in [`table.rs`](src/table.rs), so that every run goes
   on comparing it. If LIMITATIONS has a sentence about it, take that out.
+- **An entry "is not compared any more".** termlens now lists something in its
+  stream in `Screen::unsupported`. Nothing with that in it is compared. If your
+  change was not about that, it is the fault to repair.
 - **"no comparison".** xterm did not start or did not answer. That says nothing
   about termlens. Run the job again.
 - **`UNSTEADY`.** The two differed, and with a new xterm they did not. So what
@@ -128,7 +131,8 @@ A green run says nothing about these:
 - synchronized updates and the keyboard protocol of kitty, which xterm does not
   have;
 - a stream with a sequence that termlens says it does not carry out
-  (`Screen::unsupported`): the whole stream is left out;
+  (`Screen::unsupported`): the whole stream is left out. A test in
+  [`generate.rs`](src/generate.rs) has the words that this concerns;
 - whether a wrap is pending. Only the next character shows that;
 - the kind and the colour of an underline, and a line above the text;
 - the history while the alternate screen is up;

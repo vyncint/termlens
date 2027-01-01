@@ -40,7 +40,7 @@ fn an_insert_pushes_the_rest_of_the_row_right() -> termlens::Result<()> {
 #[test]
 #[cfg_attr(
     all(windows, not(newer_conpty)),
-    ignore = "Windows' own console does not forward the mode sets an application sends, so insert mode is never observed — it performs the insert itself (#149)"
+    ignore = "Windows' own console moves the text itself and keeps the mode back; that of Windows Server 2022 passes the mode on and does not move the text (#149)"
 )]
 fn the_mode_is_reported_on_the_screen() -> termlens::Result<()> {
     let mut t = emit(&["--csi", "4h", "DONE", "--wait"])?;
@@ -141,7 +141,7 @@ fn a_wide_character_reserves_two_columns() -> termlens::Result<()> {
 #[test]
 #[cfg_attr(
     all(windows, not(newer_conpty)),
-    ignore = "Windows' own console does not forward the mode sets an application sends, so insert mode is never observed — it performs the insert itself (#149)"
+    ignore = "Windows' own console moves the text itself and keeps the mode back; that of Windows Server 2022 passes the mode on and does not move the text (#149)"
 )]
 fn the_screen_does_not_depend_on_where_the_input_was_split() -> termlens::Result<()> {
     let cases: [(&str, &[&str], (&str, &str)); 2] = [

@@ -838,8 +838,9 @@ fn a_character_that_does_not_fit_marks_the_row_it_leaves() {
 /// The mark goes with an erase from the cursor to the right, which `ECH` is as
 /// well, with a deletion, and with the clearing of whole rows (`ClearRight`,
 /// util.c, `ScrnDeleteChar` and `ClearBufRows`, screen.c). Nothing else takes it
-/// away, so a row keeps it that is cleared from the left, or as a whole by
-/// `EL 2`.
+/// away, so a row keeps it that is cleared from the left. `EL 2` takes it away
+/// here alone: xterm keeps it (`ClearLine`, util.c), and then a program that
+/// draws a shorter line over a long one seems to have written one long line.
 #[test]
 fn a_row_is_marked_until_it_is_cleared_to_the_right() {
     const LONG: &str = "abcdefghijklmnopq";
@@ -861,7 +862,9 @@ fn a_row_is_marked_until_it_is_cleared_to_the_right() {
         ("\x1b[?K", "abcde|fg|klmno|pq", "+-+-"),
         ("\x1b[1K", "abcde|   ij|klmno|pq", "+++-"),
         ("\x1b[2;5H\x1b[1K", "abcde||klmno|pq", "+++-"),
-        ("\x1b[2K", "abcde||klmno|pq", "+++-"),
+        ("\x1b[2K", "abcde||klmno|pq", "+-+-"),
+        ("\x1b[?2K", "abcde||klmno|pq", "+-+-"),
+        ("\x1b[2;5H\x1b[2K", "abcde||klmno|pq", "+-+-"),
         ("\x1b[J", "abcde|fg||", "+---"),
         ("\x1b[1J", "|   ij|klmno|pq", "-++-"),
         ("\x1b[2J", "|||", "----"),
@@ -954,6 +957,213 @@ fn a_resize_keeps_the_marks() {
         let screen = parser.screen();
         let now = (text(screen), marks(screen.rows()));
         assert_eq!(now, (rows.to_owned(), marked.to_owned()), "{steps:?}");
+    }
+}
+
+/// A resize in each direction, on either screen and behind the other one. The
+/// cursor and the saved one go with the text and keep a wrap to come, and the
+/// margins and origin mode end (`ScreenResize`, screen.c). Origin mode comes
+/// back with the saved cursor, which has its own.
+#[test]
+fn a_resize_treats_the_cursor_alike_on_either_screen() {
+    const MAIN: Step = Feed("\x1b[?47l");
+    const ALTERNATE: Step = Feed("\x1b[?47h");
+    // Two full rows, the cursor saved on the upper one. On the lowest row, a
+    // saved cursor that did not move would end up right all the same.
+    const FULL: Step = Feed("\x1b[2;4r\x1b[?6habcde\x1b7\x1b[3Hfghij");
+    let check = |steps: &[Step], cursor: (u16, u16), saved: (u16, u16), then: [&str; 2]| {
+        for (more, at, origin, then) in [
+            ("", cursor, false, then[0]),
+            ("\x1b[H\x1b8", saved, true, then[1]),
+        ] {
+            let steps = [steps, &[Feed(more)]].concat();
+            let parser = after(5, 5, &steps);
+            let screen = parser.screen();
+            assert_eq!(screen.cursor_position(), at, "{steps:?}");
+            assert!(screen.wrap_next(), "{steps:?}");
+            let last = screen.size().0.get() - 1;
+            assert_eq!(screen.scroll_region(), (0, last), "{steps:?}");
+            assert_eq!(screen.origin_mode(), origin, "{steps:?}");
+            let steps = [&steps[..], &[Feed("X")]].concat();
+            assert_eq!(text(after(5, 5, &steps).screen()), then, "{steps:?}");
+        }
+    };
+    for (size, cursor, saved, then) in [
+        ((5, 3), (3, 2), (1, 2), ["|abc||fgh|X", "|abc|X|fgh|"]),
+        (
+            (5, 7),
+            (3, 4),
+            (1, 4),
+            ["|abcde||fghij|X", "|abcde|X|fghij|"],
+        ),
+        ((3, 5), (2, 4), (0, 4), ["|fghij|X", "abcde|X|fghij"]),
+        (
+            (7, 5),
+            (3, 4),
+            (1, 4),
+            ["|abcde||fghij|X||", "|abcde|X|fghij|||"],
+        ),
+        ((3, 7), (2, 4), (0, 4), ["|fghij|X", "abcde|X|fghij"]),
+        ((7, 3), (3, 2), (1, 2), ["|abc||fgh|X||", "|abc|X|fgh|||"]),
+    ] {
+        for screen in [MAIN, ALTERNATE] {
+            for shown in [MAIN, ALTERNATE] {
+                let steps = [screen, FULL, shown, Resize(size.0, size.1), screen];
+                check(&steps, cursor, saved, then);
+            }
+        }
+    }
+    // The rows that come back from the history take both along.
+    let history = Feed("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7");
+    check(
+        &[history, FULL, Resize(7, 5)],
+        (5, 4),
+        (3, 4),
+        ["1|2|3|abcde|5|fghij|X", "1|2|3|abcde|X|fghij|7"],
+    );
+}
+
+/// The margins end before a shorter window lets rows go, so those go from the
+/// top of the screen and into the history, and not from the top of the region.
+#[test]
+fn a_shorter_window_lets_rows_go_from_the_top_whatever_the_margins() {
+    for margins in [
+        "\x1b[1;2r",
+        "\x1b[2;3r",
+        "\x1b[3;4r",
+        "\x1b[4;5r",
+        "\x1b[2;4r",
+    ] {
+        let steps = [
+            Feed("1\r\n2\r\n3\r\n4\r\n5"),
+            Feed(margins),
+            Feed("\x1b[5H"),
+            Resize(3, 5),
+        ];
+        let parser = after(5, 5, &steps);
+        let screen = parser.screen();
+        let now = (history(screen), text(screen));
+        assert_eq!(now, ("1|2".to_owned(), "3|4|5".to_owned()), "{margins:?}");
+    }
+}
+
+/// A Windows console sends an erase where a program wrote spaces. What that
+/// leaves has every attribute in force then, and not the colors alone. Behind a
+/// full row there is nothing left to erase, so the next character still starts
+/// the row below. A full reset does not change who draws.
+///
+/// `tests/styles.rs` holds the same against a real console.
+#[test]
+fn a_console_erases_where_a_program_wrote_spaces() {
+    let show = |console: bool, bytes: &str| {
+        let nz = |n| NonZeroU16::new(n).expect("a size above 0");
+        let mut parser = Parser::new_with_callbacks(nz(2), nz(5), 0, Silent);
+        parser.screen_mut().set_drawn_by_a_console(console);
+        parser.process(bytes.as_bytes());
+        let screen = parser.screen();
+        let first = screen.rows().next().expect("a row");
+        let reversed = first.cells().iter().map(|cell| cell.inverse());
+        let reversed: String = reversed.map(|is| if is { 'r' } else { '.' }).collect();
+        (text(screen), reversed)
+    };
+    for (bytes, from_a_program, from_a_console) in [
+        ("\x1b[7mab\x1b[K", ("ab|", "rr..."), ("ab|", "rrrrr")),
+        ("\x1b[7mab\x1b[2X", ("ab|", "rr..."), ("ab|", "rrrr.")),
+        (
+            "\x1b[7mabcde\x1b[K\x1b[mf",
+            ("abcdf|", "rrrr."),
+            ("abcde|f", "rrrrr"),
+        ),
+        (
+            "\x1b[7mabcde\x1b[X\x1b[mf",
+            ("abcdf|", "rrrr."),
+            ("abcde|f", "rrrrr"),
+        ),
+        (
+            "\x1bc\x1b[7mabcde\x1b[K\x1b[mf",
+            ("abcdf|", "rrrr."),
+            ("abcde|f", "rrrrr"),
+        ),
+    ] {
+        for (console, (text, reversed)) in [(false, from_a_program), (true, from_a_console)] {
+            let expected = (text.to_owned(), reversed.to_owned());
+            assert_eq!(show(console, bytes), expected, "{console}: {bytes:?}");
+        }
+    }
+}
+
+/// A window that is shorter for a while leaves the saved cursor at its text,
+/// also where that was in the history meanwhile. Until it is back, the top row
+/// is the nearest one. A program that has saved nothing goes to the corner,
+/// whatever the history has brought back above it.
+///
+/// xterm moves the one of the main screen only while the alternate screen is up
+/// (`AdjustSavedCursor`, cursor.c), and otherwise goes back to the same row of
+/// the window.
+#[test]
+fn a_saved_cursor_finds_its_text_after_a_shorter_window() {
+    const SIX: Step = Feed("one\r\ntwo\x1b7\r\nthree\r\nfour\r\nfive\r\nsix");
+    const BACK: Step = Feed("\x1b8X");
+    for (steps, then) in [
+        (&[SIX, Resize(3, 9), BACK][..], "fouX|five|six"),
+        (
+            &[SIX, Resize(3, 9), Resize(6, 9), BACK],
+            "one|twoX|three|four|five|six",
+        ),
+        (
+            &[SIX, Resize(4, 9), Resize(2, 9), Resize(3, 9), BACK],
+            "fouX|five|six",
+        ),
+        (
+            &[
+                SIX,
+                Resize(4, 9),
+                Resize(2, 9),
+                Resize(3, 9),
+                Resize(6, 9),
+                BACK,
+            ],
+            "one|twoX|three|four|five|six",
+        ),
+        // The history holds four rows, so the first of the five is gone.
+        (
+            &[SIX, Resize(1, 9), Resize(6, 9), BACK],
+            "twoX|three|four|five|six|",
+        ),
+        // The one of the main screen, behind the alternate screen.
+        (
+            &[
+                SIX,
+                Feed("\x1b[?47h"),
+                Resize(3, 9),
+                Resize(6, 9),
+                Feed("\x1b[?47l"),
+                BACK,
+            ],
+            "one|twoX|three|four|five|six",
+        ),
+        // The alternate screen has no history, and its text is gone.
+        (
+            &[Feed("\x1b[?47h"), SIX, Resize(3, 9), Resize(6, 9), BACK],
+            "fouX|five|six|||",
+        ),
+        // Nothing was saved, and rows have come back above the corner.
+        (
+            &[
+                Feed("one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix"),
+                Resize(3, 9),
+                Resize(6, 9),
+                BACK,
+            ],
+            "Xne|two|three|four|five|six",
+        ),
+        (
+            &[SIX, Resize(3, 9), Feed("\x1b[!p"), Resize(6, 9), BACK],
+            "Xne|two|three|four|five|six",
+        ),
+    ] {
+        let parser = after(6, 9, steps);
+        assert_eq!(text(parser.screen()), then, "{steps:?}");
     }
 }
 

@@ -102,6 +102,8 @@ struct ExitWatch {
     /// Whether nothing had come for [`DRAWN`] when last asked, once the grace
     /// was over.
     idle: bool,
+    /// See [`output_was_in`](Self::output_was_in).
+    was_in: bool,
 }
 
 /// When the child was first seen reaped, and by which byte of the output all
@@ -119,6 +121,7 @@ impl ExitWatch {
             shared,
             reaped: None,
             idle: false,
+            was_in: false,
         }
     }
 
@@ -202,6 +205,13 @@ impl ExitWatch {
             }
         };
         caught_up || state.bytes_read >= reaped.output_ends_by
+    }
+
+    /// Whether [`output_is_in`](Self::output_is_in) now, or was at an earlier
+    /// call. The child writes no more, so what has come since is a helper's.
+    fn output_was_in(&mut self, state: &EmuState, left: Option<bool>) -> bool {
+        self.was_in = self.was_in || self.output_is_in(state, left);
+        self.was_in
     }
 }
 
@@ -2860,10 +2870,8 @@ impl TerminalBuilder {
     /// Both dimensions must be at least **2** and at most **1000**;
     /// [`spawn`](Self::spawn) rejects anything else with [`Error::Size`]
     /// rather than letting the emulator meet a size no terminal can have,
-    /// or one it can only serve slowly enough to look broken. The floor is
-    /// 2 rather than 1 on *both* axes because the emulator panics at one
-    /// column on a double-width character and at one row on a line that
-    /// wraps — `check_size` says why.
+    /// or one it can only serve slowly enough to look broken. In a single
+    /// column there is no room for a double-width character.
     ///
     /// # What a large grid costs
     ///
@@ -2987,9 +2995,12 @@ impl TerminalBuilder {
     /// `TERM=xterm-256color` and `SHELL=/bin/sh` (see [`spawn`](Self::spawn)).
     /// Nothing else, on any machine: a developer's exotic `LS_COLORS` should
     /// never change a snapshot, and neither should their login shell. A
-    /// hermetic environment is not a hermetic working directory, though: the
-    /// child still starts in the test process's directory unless
-    /// [`current_dir`](Self::current_dir) says otherwise.
+    /// hermetic environment is not a hermetic machine, though. The child
+    /// still starts in the test process's directory unless
+    /// [`current_dir`](Self::current_dir) says otherwise. And it finds the
+    /// home folder without `HOME` too, because the system knows it: a shell
+    /// writes its history there, and an application its settings. Set a
+    /// `HOME` for one that does.
     ///
     /// Clearing the environment removes `PATH` with everything else, so a
     /// bare program name has nothing to resolve against. [`spawn`](Self::spawn)
@@ -3260,7 +3271,7 @@ impl TerminalBuilder {
         let spawn_err = |reason: String| {
             Err(Error::Spawn {
                 command: command_desc.to_owned(),
-                reason,
+                reason: on_one_line(&reason),
             })
         };
         if program.is_empty() {
@@ -3335,7 +3346,7 @@ impl TerminalBuilder {
         let program = program.as_ref();
         let command_desc = std::iter::once(program)
             .chain(self.args.iter().map(OsString::as_os_str))
-            .map(|s| s.to_string_lossy().into_owned())
+            .map(|s| on_one_line(&s.to_string_lossy()))
             .collect::<Vec<_>>()
             .join(" ");
 
@@ -3552,7 +3563,8 @@ impl TerminalBuilder {
         let child = spawn_child(opening.pair(), cmd, self.env_clear, &env).map_err(|reason| {
             Error::Spawn {
                 command: command_desc.clone(),
-                reason,
+                // A path can hold anything, and the PTY layer writes lines.
+                reason: on_one_line(&reason),
             }
         })?;
 
@@ -3781,33 +3793,15 @@ fn pixel_span(cells: u16, per_cell: Option<u16>) -> u16 {
 
 /// Reject a terminal size that cannot work, or cannot work usefully.
 ///
-/// Letting a zero reach the emulator is not a graceful degradation: in
-/// debug builds vt100 panics on an overflowing subtraction, and in release
-/// builds (the stress workflow runs `--release`) the arithmetic wraps,
-/// `spawn` and `resize` return `Ok`, and vt100 panics on the first
-/// printable byte — on the reader thread, where nothing propagates it. The
-/// drain dies silently, every later snapshot is blank, and a careless test
-/// goes green. Zeroes arrive from ordinary arithmetic (`resize(cols - 1, …)`
-/// in a loop), so this must be a typed error, not a panic in a dependency.
+/// A zero comes from ordinary arithmetic (`resize(cols - 1, …)` in a loop),
+/// and no terminal has such a size. So it is an error with a name here, and
+/// does not reach the grid, which has a row and a column at all times.
 ///
-/// The floor is **2 per axis**, not 1, and each axis has its own reason —
-/// the guard against zero was one value too low on both (#211):
-///
-/// - `cols == 1` and a double-width character: vt100 computes
-///   `size.cols - width` with `cols = 1` and `width = 2`. Rows are
-///   irrelevant; `1x8` printing `汉` is enough.
-/// - `rows == 1` and a line that *wraps* past the last column. Columns are
-///   irrelevant: an entirely ordinary `80x1` printing a 100-character line
-///   panics, and so do `20x1` and `2x1`. A one-row terminal that scrolls by
-///   newline rather than by wrapping is fine, which is what made this look
-///   like an exotic case rather than an everyday one.
-///
-/// Both panic on the reader thread, in both profiles, so the symptom is the
-/// one described above: a frozen screen and a wait that runs to its
-/// deadline. Measured at the floor: `2x8` and `2x2` with a wide character
-/// render correctly, and `1x2` with a wrap does too — so 2 per axis is the
-/// smallest guard that closes both, and the narrowest useful terminal is
-/// still allowed.
+/// The floor is **2 per axis**, not 1 (#211). In a single column a double-width
+/// character has no room: `汉` is not drawn at all, and `⚠`, which a U+FE0F
+/// behind it makes wide, would panic in the grid. A single row was refused for
+/// a panic of vt100 0.16 on a line that wraps. The grid has that no more, and
+/// draws one row as it should. But nobody has asked for it since.
 ///
 /// The upper bound exists for the mirror-image reason. Nothing rejected an
 /// implausible size, and a snapshot costs O(cells), so a transposed or
@@ -3817,11 +3811,14 @@ fn pixel_span(cells: u16, per_cell: Option<u16>) -> u16 {
 /// the problem. A named error at the call site is the whole fix.
 fn check_size(cols: u16, rows: u16) -> Result<()> {
     if cols < MIN_DIMENSION || rows < MIN_DIMENSION {
+        let why = if cols == 1 {
+            "; in a single column there is no room for a double-width character"
+        } else {
+            ""
+        };
         return Err(Error::size(format!(
             "a terminal needs at least {MIN_DIMENSION} columns and {MIN_DIMENSION} \
-             rows, got {cols}x{rows} (columns x rows); at one column the emulator \
-             panics on a double-width character, and at one row it panics on a line \
-             that wraps"
+             rows, got {cols}x{rows} (columns x rows){why}"
         )));
     }
     if cols > MAX_DIMENSION || rows > MAX_DIMENSION {
@@ -3878,6 +3875,22 @@ fn paced_until(
     let (ended, cost) = last?;
     let by = ended + cost;
     (cost >= PACE_FROM && now < by && now + cost < deadline).then_some(by)
+}
+
+/// `text` without a line break, for the first line of a message: that line has
+/// the place of the call at its end, and a CI log may show no other. A control
+/// character is written as an escape, which also keeps the message from
+/// steering the terminal that shows it.
+fn on_one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// One-line note for a content wait that failed while history exists.
@@ -4725,9 +4738,10 @@ pub struct Terminal {
     /// The child was reaped, and what it wrote is on the screen
     /// ([`drain`](Self::drain)).
     drained: bool,
-    /// Until when the program has to end after its terminal closed:
-    /// [`EXIT_GRACE`] from the first error that was about to say how it did.
-    /// The ones after it look once.
+    /// Until when the program has to end after its terminal closed, or the
+    /// terminal to close after the program ended: [`EXIT_GRACE`] from the
+    /// first error that was about to say how it is. The ones after it look
+    /// once.
     ends_by: Option<Instant>,
     command_desc: String,
     /// Index of the newest frame [`wait_frame`](Terminal::wait_frame) has
@@ -5589,7 +5603,7 @@ impl Terminal {
         // an application that enabled 1015 was told that before #640.
         if modes.mouse_encoding == MouseEncoding::Legacy && (col > 222 || row > 222) {
             return Err(refused(format!(
-                "({col}, {row}) is unrepresentable in the legacy mouse \
+                "mouse at ({col}, {row}) is unrepresentable in the legacy mouse \
                  encoding (max 222), which is in force because the \
                  application enabled no extended one (SGR ?1006, urxvt \
                  ?1015 or UTF-8 ?1005)"
@@ -5677,10 +5691,15 @@ impl Terminal {
 
     /// What became of the program, now that its terminal has closed (#996).
     fn fate(&mut self) -> Fate {
-        let by = *self
-            .ends_by
-            .get_or_insert_with(|| Instant::now() + EXIT_GRACE);
+        let by = self.ends_by();
         self.fate_by(by)
+    }
+
+    /// See the field of this name.
+    fn ends_by(&mut self) -> Instant {
+        *self
+            .ends_by
+            .get_or_insert_with(|| Instant::now() + EXIT_GRACE)
     }
 
     /// What has become of the program by `by`, or as soon as it has ended.
@@ -5738,10 +5757,12 @@ impl Terminal {
 
     /// The timeout note's clause on a program that has ended, or nothing.
     ///
-    /// A wait is over as soon as the terminal closes. So where it ran out of
-    /// time all the same, something else has the terminal open: a helper the
-    /// program started, which can write to it for as long as it likes. Said
-    /// only once the end of the output had its time to come in.
+    /// A wait is over as soon as the terminal closes. Where it ran out of time
+    /// all the same, something else can have the terminal open: a helper that
+    /// the program started, which writes to it for as long as it likes. Or
+    /// termlens is still at work on what the program wrote last, and the end
+    /// of the terminal comes after that. So the helper is named only once all
+    /// of it is on the screen, which has a moment to come in.
     fn ended_note(&mut self) -> String {
         if EXIT_CLOSES_THE_TERMINAL {
             return String::new();
@@ -5750,12 +5771,18 @@ impl Terminal {
             Fate::Running => return String::new(),
             fate => fate,
         };
-        let closed = self
-            .shared
-            .wait_until(Instant::now() + EXIT_GRACE, |state| state.eof.then_some(()));
+        let by = self.ends_by();
+        let mut is_in = false;
+        let closed = self.shared.wait_until(by, |state| {
+            self.exit_watch.reaped(state, Instant::now());
+            let left = || left_to_read(self.master.as_deref()?);
+            is_in = self.exit_watch.output_was_in(state, left());
+            state.eof.then_some(())
+        });
         let open = match closed {
             Ok(()) => "",
-            Err(Expired) => ", and something it started still has the terminal open",
+            Err(Expired) if is_in => ", and something it started still has the terminal open",
+            Err(Expired) => ", and not all of its output is on the screen yet",
         };
         format!(" — {fate}{open}")
     }
@@ -7907,7 +7934,7 @@ impl Terminal {
         // The timeout names the pattern: a closure cannot be described,
         // but a pattern can, and a CI log of a failed regex wait should
         // say which one it was (#840).
-        let what = format!("a row matching `{}`", re.as_str());
+        let what = format!("a row matching `{}`", on_one_line(re.as_str()));
         placed(
             self.wait_screen_described(|screen| screen.matches(re), timeout, what),
             Location::caller(),
@@ -9502,6 +9529,44 @@ mod tests {
             other => panic!("expected Error::Emulator, got {other:?}"),
         }
         assert_eq!(late_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A program that has ended, and a helper of it that has the terminal
+    /// open: the message names the helper, but not as long as termlens holds
+    /// output that it has not drawn. That may be the program's last.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_helper_is_named_once_all_the_output_is_on_the_screen() {
+        use std::time::Duration;
+
+        let mut t = crate::Terminal::builder()
+            .args([
+                "-c",
+                "sh -c 'trap \"\" HUP; echo up; sleep 30' & read line; exit 3",
+            ])
+            .spawn("sh")
+            .expect("spawns");
+        t.wait_until_for(|s| s.contains("up"), Duration::from_secs(10))
+            .expect("the helper is up");
+        t.send_str("\r").expect("the program is reading");
+        while t.ended_note().is_empty() {
+            std::thread::yield_now();
+        }
+        let shared = Arc::clone(&t.shared);
+        let held = shared.take();
+        // As if nothing had looked before.
+        t.exit_watch = super::ExitWatch::new(Arc::clone(&t.shared));
+        let ended = " — the program has ended: exit code 3";
+        assert_eq!(
+            t.ended_note(),
+            format!("{ended}, and not all of its output is on the screen yet")
+        );
+        drop(held);
+        let helper = format!("{ended}, and something it started still has the terminal open");
+        assert_eq!(t.ended_note(), helper);
+        // What the program wrote stays on the screen, whatever comes now.
+        let _held = shared.take();
+        assert_eq!(t.ended_note(), helper);
     }
 
     /// `Recorder::stop` after an emulator panic returns the panic, as
@@ -12809,8 +12874,7 @@ mod tests {
         assert_eq!(variable(&envs, "TERM"), None);
     }
 
-    /// One column panics on a wide character and one row panics on a wrap,
-    /// in both profiles, so the floor is two per axis (#211).
+    /// And one column has its reason beside it (#211).
     #[test]
     fn the_size_floor_is_two_on_both_axes() {
         for (cols, rows) in [
@@ -12825,6 +12889,10 @@ mod tests {
         ] {
             let err = check_size(cols, rows).expect_err(&format!("{cols}x{rows} must be refused"));
             assert!(matches!(err, Error::Size { .. }), "{cols}x{rows}: {err}");
+            let why = err
+                .to_string()
+                .contains("no room for a double-width character");
+            assert_eq!(why, cols == 1, "{cols}x{rows}: {err}");
         }
         for (cols, rows) in [(2, 2), (2, 8), (80, 24), (1000, 1000)] {
             assert!(

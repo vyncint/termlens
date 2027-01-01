@@ -9,11 +9,11 @@ cargo install termlens-cli --locked
 ```
 
 On this page:
-[Three examples](#three-examples) · [All options](#all-options) ·
+[Four examples](#four-examples) · [All options](#all-options) ·
 [How to read the output](#how-to-read-the-output) · [In CI](#in-ci) ·
 [Details](#details)
 
-## Three examples
+## Four examples
 
 `todo.sh` is a small full-screen program. It shows a list with one selected
 entry and waits for a key.
@@ -209,6 +209,10 @@ cleared except for `PATH`, and it gets `TERM=xterm-256color` and
 `TERM`, `COLUMNS` and `LINES`, and `--env` sets single values, those three
 included. Options end at the first argument that does not begin with `-`, so
 `--` matters only for a program whose name does.
+
+A program finds your home folder without `HOME` too, because the system knows
+it. So a shell that you look at adds to your history, and an editor to its
+settings. `--env HOME=DIR` gives it another folder.
 
 `inspect --cwd DIR` runs the program in `DIR`, which must already exist. A
 relative `DIR` is taken from where termlens runs, and a relative program

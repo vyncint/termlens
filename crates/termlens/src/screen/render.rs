@@ -125,7 +125,9 @@ fn glyph(cell: &Cell) -> &str {
 /// written at all, escaped or not: one of them makes the whole SVG
 /// ill-formed, and no parser opens it (#586). They reach here from a cell
 /// or a window title, so each becomes U+FFFD, one character for one, which
-/// keeps a cell one column wide.
+/// keeps a cell one column wide. So do DEL and the C1 controls, which a title
+/// can hold too: XML allows them and advises against them, and a terminal that
+/// prints the file can act on them.
 fn escape_xml(text: &str, out: &mut String) {
     for c in text.chars() {
         match c {
@@ -134,7 +136,9 @@ fn escape_xml(text: &str, out: &mut String) {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\t' | '\n' | '\r' => out.push(c),
-            '\u{0}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => out.push(char::REPLACEMENT_CHARACTER),
+            '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{fffe}' | '\u{ffff}' => {
+                out.push(char::REPLACEMENT_CHARACTER);
+            }
             other => out.push(other),
         }
     }

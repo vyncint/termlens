@@ -646,6 +646,46 @@ mod tests {
         assert!(without > 10, "{without}");
     }
 
+    /// What termlens names in `Screen::unsupported` is not compared. A sequence
+    /// that it named by mistake would drop out of every stream, and the run
+    /// would stay green. So these are named here. Take one out when termlens
+    /// has learned it.
+    #[test]
+    fn only_these_words_are_left_out() {
+        let generator = Generator::new(|word| {
+            termlens::Terminal::builder()
+                .size(20, 6)
+                .args(["-c", r#"printf "$1""#, "sh", &word.quoted()])
+                .spawn("sh")
+                .and_then(|mut t| {
+                    t.wait_exit()?;
+                    Ok(t.screen().unsupported().is_empty())
+                })
+        })
+        .unwrap();
+        assert_eq!(
+            generator.left_out(),
+            [
+                r"\000",
+                r"\033[?69h",
+                r"\033[?69h\033[2;5s",
+                r"\033[2^",
+                r"\0336",
+                r"\0339",
+                r"\033[2 @",
+                r"\033[2 A",
+                r#"\033[1"q"#,
+                r"\033[2;3;2;3$z",
+                r"\033[37;2;3;2;3$x",
+                r"\033[2\047}",
+                r"\033[2\047~",
+                r"\033[?5W",
+                r"\033n",
+                r"\033[2\030",
+            ]
+        );
+    }
+
     #[test]
     fn every_word_and_every_size_comes_up() {
         let generator = all();

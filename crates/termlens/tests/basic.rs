@@ -274,6 +274,9 @@ fn send_str_and_enter_round_trip_through_the_line_discipline() -> termlens::Resu
     // cannot have produced — so the wait proves the round trip, not the echo.
     let mut t = emit(&["--echo-line", " back", "--wait"])?;
     t.send_str("hello")?;
+    // Windows' own console can keep the last of several inputs in a row back
+    // until more is typed (#978), so Enter waits for the echo.
+    t.wait_until(|s| s.contains("hello"))?;
     t.send(Key::Enter)?;
     t.wait_until(|s| s.contains("hello back"))?;
     t.send(Key::Enter)?;

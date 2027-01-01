@@ -62,7 +62,10 @@ fn cheatsheet_keys_table() -> termlens::Result<()> {
     let mut page = table("## Keys");
 
     // A letter and a text, each in its own call. The terminal echoes what is
-    // typed, and the program gives the line back once Enter has ended it.
+    // typed, and the program gives the line back once Enter has ended it. Each
+    // input waits for what the one before it did, here and below: Windows' own
+    // console can keep the last of several in a row back until more is typed
+    // (#978).
     page.row(&["a letter", "`t.send(Key::Char('j'))?`"]);
     page.row(&[
         "a text",
@@ -72,7 +75,9 @@ fn cheatsheet_keys_table() -> termlens::Result<()> {
     let mut t = util::emit(&["ready", "NL", "--echo-line", "NL", "--wait"])?;
     t.wait_until(|s| s.contains("ready"))?;
     t.send(Key::Char('j'))?;
+    t.wait_until(|s| s.contains("j"))?;
     t.send_str("Ada")?;
+    t.wait_until(|s| s.contains("jAda"))?;
     t.send(Key::Enter)?;
     t.wait_until(|s| s.find_all("jAda").len() == 2)?;
     t.send(Key::Enter)?;
@@ -169,8 +174,9 @@ fn cheatsheet_keys_table() -> termlens::Result<()> {
     let asked = Instant::now();
     t.send_after(Duration::from_millis(50), Key::Char('j'))?;
     assert!(asked.elapsed() >= Duration::from_millis(50));
+    t.wait_until(|s| s.contains("j"))?;
     t.send(Key::Enter)?;
-    t.wait_until(|s| s.row_text(1).contains('j'))?;
+    t.wait_until(|s| s.find_all("j").len() == 2)?;
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
 
@@ -178,8 +184,9 @@ fn cheatsheet_keys_table() -> termlens::Result<()> {
     let mut t = util::emit(&["ready", "NL", "--echo-line", "NL", "--wait"])?;
     t.wait_until(|s| s.contains("ready"))?;
     t.paste("pasted")?;
-    t.send(Key::Enter)?;
     t.wait_until(|s| s.contains("pasted"))?;
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.find_all("pasted").len() == 2)?;
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
 

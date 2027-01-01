@@ -23,7 +23,10 @@ case "$#:${1:-}" in
 esac
 
 cargo build --quiet --locked --manifest-path "$root/Cargo.toml" -p termlens-cli -p cookbook
-bin="${CARGO_TARGET_DIR:-$root/target}/debug"
+# Where that is: a variable or a configuration of Cargo can name another folder.
+target="$(cargo metadata --no-deps --format-version 1 --manifest-path "$root/Cargo.toml" |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+bin="$target/debug"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp" || true' EXIT
 mkdir "$tmp/images"

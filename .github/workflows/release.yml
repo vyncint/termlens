@@ -94,24 +94,32 @@ jobs:
       # token. No stored secrets remain on the repository.
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
-      - run: cargo publish -p termlens --locked --no-verify
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-      # termlens-cli (#255), on crates.io since 0.10.0. Trusted Publishing
-      # is configured *per crate*, so the OIDC token minted above carries
-      # only the crates that have a publisher pointing at this workflow —
-      # a failure here is almost always that link missing for termlens-cli
-      # rather than anything wrong with the crate. Said out loud, because
-      # the raw error is a bare 403 and `termlens` is already published by
-      # the time this step runs.
-      - name: Publish termlens-cli
+      # The library first: termlens-cli needs it at this version. A crate that
+      # crates.io has at this version is left out, so a run that stopped
+      # between the two is run again and goes on from there. If the index
+      # cannot be read, cargo publishes, or says itself that it is there.
+      #
+      # Trusted Publishing is configured *per crate*, so the OIDC token minted
+      # above carries only the crates that have a publisher pointing at this
+      # workflow. The raw error is a bare 403, so the message names that link.
+      # tools/release-notes-selftest/run.sh runs this step.
+      - name: Publish both crates
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          cargo publish -p termlens-cli --locked --no-verify || {
-            echo "::error::termlens-cli did not publish. If this is an authentication failure, termlens-cli has no Trusted Publishing link yet: crates.io -> termlens-cli -> Settings -> Trusted Publishing -> GitHub, repository vyncint/termlens, workflow release.yml, environment release. See docs/RELEASING.md. NOTE: termlens is already on crates.io for this tag, so re-running this job will fail on that crate instead — publish termlens-cli on its own once the link exists."
-            exit 1
-          }
+          version="${GITHUB_REF_NAME#v}"
+          for crate in termlens termlens-cli; do
+            index="$(curl -sSf --retry 3 -H "User-Agent: termlens-release (github actions)" \
+              "https://index.crates.io/te/rm/$crate")" || index=""
+            if jq -e --arg version "$version" 'select(.vers == $version)' <<< "$index" > /dev/null; then
+              echo "$crate $version is on crates.io already"
+              continue
+            fi
+            cargo publish -p "$crate" --locked --no-verify || {
+              echo "::error::$crate $version did not publish. After an authentication failure, look at its Trusted Publishing link: crates.io -> $crate -> Settings -> Trusted Publishing -> GitHub, repository vyncint/termlens, workflow release.yml, environment release. Then run the failed jobs again. They leave out what crates.io has. See docs/RELEASING.md, If something fails mid-release."
+              exit 1
+            }
+          done
 
   github-release:
     name: GitHub release

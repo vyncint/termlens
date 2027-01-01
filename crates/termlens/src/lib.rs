@@ -292,6 +292,13 @@ macro_rules! assert_screen_snapshot {
             @capture $source, ::core::option::Option::Some(__after), $styles $(, @$inline)?
         )
     }};
+    // The two options in the other order.
+    ($source:expr, styles = $styles:expr, after = $after:ident $(, @$inline:literal)? $(,)?) => {
+        $crate::assert_screen_snapshot!($source, after = $after, styles = $styles $(, @$inline)?)
+    };
+    ($source:expr, styles = $styles:expr, after = $after:expr $(, @$inline:literal)? $(,)?) => {
+        $crate::assert_screen_snapshot!($source, after = $after, styles = $styles $(, @$inline)?)
+    };
     (@capture $source:expr, $after:expr, $styles:expr $(, @$inline:literal)?) => {{
         use $crate::SnapshotSource as _;
         let __screen = ($source).screen_for_snapshot($after)?;
@@ -321,7 +328,7 @@ macro_rules! assert_screen_snapshot {
 /// ```ignore
 /// Terminal::builder()
 ///     .size(80, 24)                       // a fixed grid, so snapshots are stable
-///     .env_clear()                        // nothing on the host leaks into the app
+///     .env_clear()                        // none of your variables reach the app
 ///     .timeout(Duration::from_secs(5))    // a hang is a readable failure, not a stuck job
 ///     .spawn(env!("CARGO_BIN_EXE_myapp"))
 /// ```
@@ -334,6 +341,10 @@ macro_rules! assert_screen_snapshot {
 /// let mut t = termlens::bin!("myapp", size(120, 40), env("NO_COLOR", "1"))?;
 /// let mut t = termlens::bin!("myapp", timeout(Duration::from_secs(30)), args(["--fast"]))?;
 /// ```
+///
+/// The app finds your home folder without `HOME` too, because the system
+/// knows it. Give one that keeps settings there a folder of its own, with
+/// `env("HOME", dir)`, or the test depends on what you have saved.
 ///
 /// The test has to be in a file under `tests/`, not in `src/`, and in the
 /// package the program belongs to: Cargo says where the program is, in

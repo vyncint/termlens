@@ -30,7 +30,11 @@ enum Filled {
 /// one that was never saved is at the top left corner with no attributes.
 #[derive(Clone, Copy, Debug, Default)]
 struct SavedCursor {
-    pos: Pos,
+    /// Counted from the top of the screen, and below 0 for as long as a
+    /// shorter window keeps the row in the history. None is the top row
+    /// whatever the size, for a cursor that was never saved.
+    row: Option<i32>,
+    col: u16,
     filled: Filled,
     origin_mode: bool,
     attrs: super::attrs::Attrs,
@@ -132,13 +136,14 @@ impl Grid {
         // Both cursors go with the text. The saved one is brought onto the
         // screen when it is restored, as in xterm, and not before: a screen
         // that is small for a while does not change it.
-        for row in [&mut self.pos.row, &mut self.saved.pos.row] {
-            *row = if size.rows() < self.size.rows() {
-                row.saturating_sub(pos_diff)
-            } else {
-                row.saturating_add(pos_diff)
-            };
-        }
+        let down = if size.rows() < self.size.rows() {
+            -i32::from(pos_diff)
+        } else {
+            i32::from(pos_diff)
+        };
+        let moved = |row: i32| row.saturating_add(down);
+        self.pos.row = u16::try_from(moved(self.pos.row.into())).unwrap_or(0);
+        self.saved.row = self.saved.row.map(moved);
 
         self.pos.col = self.pos.col.min(size.cols() - 1);
         self.scroll_bottom = size.rows() - 1;
@@ -216,7 +221,8 @@ impl Grid {
     /// Saves the cursor, and `attrs` with it (`CursorSave2`, cursor.c).
     pub fn save_cursor(&mut self, attrs: super::attrs::Attrs) {
         self.saved = SavedCursor {
-            pos: self.pos,
+            row: Some(self.pos.row.into()),
+            col: self.pos.col,
             filled: self.filled,
             origin_mode: self.origin_mode,
             attrs,
@@ -234,9 +240,10 @@ impl Grid {
         } else {
             self.size.rows() - 1
         };
+        let row = saved.row.unwrap_or(0).clamp(0, last.into());
         self.place_cursor(Pos {
-            row: saved.pos.row.min(last),
-            ..saved.pos
+            row: u16::try_from(row).unwrap_or(last),
+            col: saved.col,
         });
         self.filled = saved.filled;
         saved.attrs
@@ -344,20 +351,21 @@ impl Grid {
         }
     }
 
-    /// The line still goes on in the next row if it did: xterm ends it only
-    /// where it erases to the right (`ClearLine` and `ClearRight`, util.c).
+    /// The line ends in the row that is erased. In xterm it does not: only an
+    /// erase to the right ends it there (`ClearLine` and `ClearRight`,
+    /// util.c). But what a program writes next in a row that it has erased is
+    /// a line of its own, like the one that replaces a question in a prompt.
     pub fn erase_row(&mut self, blank: super::Cell) {
         self.filled = Filled::No;
-        let cols = self.size.cols();
-        self.current_row_mut().erase(0..cols, blank);
+        self.current_row_mut().clear(blank);
     }
 
     pub fn erase_row_forward(&mut self, blank: super::Cell) {
         self.erase_cells(self.size.cols(), blank);
     }
 
-    /// The line goes on in the next row if it did, as after
-    /// [`erase_row`](Self::erase_row).
+    /// The line goes on in the next row if it did, as in xterm (`ClearLeft`,
+    /// util.c).
     pub fn erase_row_backward(&mut self, blank: super::Cell) {
         self.filled = Filled::No;
         let end = self.pos.col + 1;

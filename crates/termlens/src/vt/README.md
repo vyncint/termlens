@@ -58,7 +58,8 @@ section 4 says why termlens carries a copy.
   also a wide one that leaves the last column empty. The mark stays through an
   insertion, a resize and an erase from the left. A deletion, an erase to the
   right and the clearing of whole rows take it away. The crate marks fewer rows
-  and takes the mark away for more.
+  and takes the mark away for more. For `CSI 2 K` alone this module goes with the
+  crate: xterm keeps the mark of a row that is erased as a whole.
 - The cursor, the scroll region and origin mode belong to the terminal, and each
   screen has a saved cursor with its attributes. In the crate each screen has
   its own of the first three, and both have one save for the attributes.
@@ -80,7 +81,8 @@ section 4 says why termlens carries a copy.
   the alternate screen is up.
 - U+FE0F behind the last character of a row moves it to the next one when it
   becomes wide, also where the screen has to scroll for it. The crate loses it
-  there, and then panics.
+  there, and then panics. And a character that is wide stays so behind U+FE0E and
+  U+FE0F, where the crate makes it narrow and leaves its second half alone.
 - The cells of a row are in `cells.rs`, with the row that the last snapshot
   made of them. Each change of a cell drops that row, and `shown` makes it
   again, so a snapshot reads only what has changed.

@@ -23,7 +23,7 @@ in-process tests (`ratatui::backend::TestBackend`, plain unit tests).
 
 | You are about to | Read |
 |---|---|
-| write a test: ten everyday jobs with a complete test for each (a command that prints, keys, a form, a password, colours, another size, the mouse, a clock, a crash, a program in another language) | [references/cookbook.md](references/cookbook.md) |
+| write a test: eleven everyday jobs with a complete test for each (a command that prints, keys, a form, a password, colours, another size, the mouse, a clock, a crash, a program in another language) | [references/cookbook.md](references/cookbook.md) |
 | find out why a test fails, times out, or fails only now and then | [references/when-a-test-fails.md](references/when-a-test-fails.md) |
 | repair or review tests that exist | [references/review.md](references/review.md) |
 | look up a method: arguments, results, special cases | [references/api.md](references/api.md) |
@@ -118,8 +118,10 @@ enough that the program pauses after drawing it, even for a millisecond.
 6. **`bin!` hands down no environment.** The program sees `TERM`, `SHELL` and
    what you add with `env(…)`: no `HOME`, `PATH`, `LANG`, `NO_COLOR`. A plain
    `Terminal::builder()` hands down everything unless you call `env_clear()`.
-   Then a shell or an editor writes into your home folder: give it another one
-   with `env("HOME", dir)`.
+   Either way a program finds your home folder, and reads and writes there:
+   give it another one with `env("HOME", dir)`.
+   [Recipe 10](references/cookbook.md#10-a-program-that-remembers-something)
+   has it ready.
 7. **Think in cells.** 漢 or an emoji fills two. A line that wraps is two
    rows: `contains` does not join them, `logical_text()` does. What has
    scrolled away is in `full_text()`.

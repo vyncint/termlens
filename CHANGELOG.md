@@ -86,8 +86,7 @@ error of `spawn`. Before, a test could pass with it.
   `#[non_exhaustive]`, all but `Io`, so that one can get a further field
   without breaking a test that matches it. `Pty`, `Size`, `Input` and `Parse`,
   which held one `String`, have a `message`, and `Parse` has the number of the
-  `line` beside it, which stood in its text alone. What an error prints is
-  unchanged. (#992)
+  `line` beside it, which stood in its text alone. (#992)
 
   | 0.11 | 0.12 |
   | --- | --- |
@@ -185,10 +184,13 @@ error of `spawn`. Before, a test could pass with it.
   that had crashed. Now its first line says `the program has ended: exit code
   0`, or `killed by signal: Segmentation fault`, or that the program closed its
   terminal and is still running. A wait that runs out of time says it too,
-  where something that the program started holds the terminal open. The status
-  is only looked at: `wait_exit` returns it afterwards, and the drop stops
-  helpers that were left behind, as before. An exit code of Windows with the
-  first bit set, its way to report a crash, is written as `0xc0000005`. (#996)
+  where something that the program started holds the terminal open, or where
+  termlens is still at work on what the program wrote last.
+
+  The status is only looked at: `wait_exit` returns it afterwards, and the drop
+  stops helpers that were left behind, as before. An exit code of Windows with
+  the first bit set, its way to report a crash, is written as `0xc0000005`.
+  (#996)
 - A wait that runs out of time names the last thing the application wrote,
   where that is a sequence that termlens does not carry out: the application
   may be waiting for an answer to it. Only the questions that termlens knows
@@ -198,7 +200,9 @@ error of `spawn`. Before, a test could pass with it.
   call, as the failed waits do: a key, a paste, the mouse, the focus, a signal
   and a resize, and so does `Recorder::stop`. In the message of a failed send
   the reason follows a colon: ``failed to send Char('x') to `app`: the program
-  has ended: exit code 7 (tests/app.rs:12)``. (#996)
+  has ended: exit code 7 (tests/app.rs:12)``. A command or a pattern of several
+  lines is named on one, with `\n` for each break, so that the first line says it
+  all. (#996)
 - The `report` action heads each screen with the name of its test and what
   happened, such as `main_screen`: changed, where it showed the path of the
   file; the path now stands below. The first screen is open, and a `styles:`
@@ -305,7 +309,7 @@ error of `spawn`. Before, a test could pass with it.
   and five lines of a test. The README also explains its first saved screen
   part by part, and shows a failed test as two pictures. termlens draws them
   itself, and CI compares them with what the program shows. (#1019)
-- A cookbook (`docs/COOKBOOK.md`): ten everyday jobs, such as a form, the
+- A cookbook (`docs/COOKBOOK.md`): eleven everyday jobs, such as a form, the
   mouse, a clock or a crash, each with its screen, a complete test to copy and
   what goes wrong most often. CI runs the tests on the page against a small
   program, `fixtures/cookbook`, and compares the page's screens with what it
@@ -333,6 +337,8 @@ error of `spawn`. Before, a test could pass with it.
   line as one word. (#1024)
 - The documentation now explains what a failed test can disclose in
   logs and artifacts, including text hidden by SGR 8. (#1011)
+- `assert_screen_snapshot!` takes `after = …` and `styles = …` in either order.
+  With `styles` first, the compiler refused the other.
 
 ### Fixed
 
@@ -343,6 +349,12 @@ error of `spawn`. Before, a test could pass with it.
   who work on termlens itself were affected.
   [#1078](https://github.com/vyncint/termlens/issues/1078) says how to see it,
   and what may still bring the old lines back. (#1078)
+- The text of `termlens::bin!` said that nothing of your machine reaches the
+  program. But a program finds your home folder without `HOME` too, because the
+  system knows it. So a test of one that keeps settings there depended on those
+  of whoever ran it, and could change them. The documents say so now, and
+  recipe 10 of the cookbook tests such a program in a folder of its own.
+  (#1078)
 - On Windows, a program started with `answer_queries(false)` never showed
   anything: the console asks the terminal a question of its own before it
   starts the program, and that went unanswered too. termlens now answers the
@@ -414,6 +426,10 @@ error of `spawn`. Before, a test could pass with it.
   `./x` or an absolute path it did so when a directory on the way may not be
   entered, and when the path is a link to itself. The error now has the
   system's own reason, as with `sub/x` since 0.11.8. (#1002)
+- On Linux and macOS, a program that is not installed is an error of one line:
+  ``failed to spawn `myapp`: there is no program `myapp` on PATH (PATH is …)``.
+  That line ended in `because:`, and the reason stood on the next one, which a
+  short log leaves out. A file of that name that cannot be run is named too.
 - In a test process that ignores `SIGCHLD`, a program that cannot be executed
   is an error of `spawn` on Linux with glibc 2.34 or newer. It looked like a
   program that had started and died. (#1003)
@@ -490,10 +506,24 @@ error of `spawn`. Before, a test could pass with it.
   They took it for two after a character was inserted into it, and after
   `Terminal::resize` to another width. They also did where a wide character,
   such as 漢, had to go to the next row because only one column was left. And
-  `CSI X` in a row now ends its line there, as `CSI K` does. Where the screen
-  has become wider, `logical_text` has no gap between the two rows. Both can
-  give another answer now, and the `wrapped` of a screen saved as JSON with
-  them: look at the difference, then accept the new one. (#994)
+  `CSI X` in a row now ends its line there, as `CSI K` does. `CSI 2 K` ends it
+  too, as before, though it does not in xterm.
+
+  Where the screen has become wider, `logical_text` has no gap between the two
+  rows. Both can give another answer now, and the `wrapped` of a screen saved as
+  JSON with them: look at the difference, then accept the new one. (#994)
+- A saved cursor (`ESC 7`) is at its text again after the window was shorter for
+  a while. If the text was in the history meanwhile, `ESC 8` went to a row too
+  far down. And a program that has saved nothing goes to the top left corner,
+  also when a taller window has brought rows back from the history.
+- The comparison of two screens of different widths, `Screen::diff`, looks at
+  the styles in the part that both have, as it does at the text. So
+  `ScreenDiff::style_changes` has no row any more in which only the wider screen
+  goes on.
+- An SVG's `<title>` and the JSON of `termlens render --json` hold no DEL and no
+  character from U+0080 to U+009F any more, which a window title can have. The
+  SVG has U+FFFD there, as for the control characters below U+0020. The JSON
+  writes them out, as `\u009b`, and reads back the same.
 - A large repeat count (`CSI n b`) does no more than a few screens full of
   characters do. 400 times `CSI 65535 b`, 4 KB in one write, held up a wait of
   500 ms for 11.7 s in a debug build. Now it takes the emulator 0.1 s. The
@@ -526,6 +556,9 @@ error of `spawn`. Before, a test could pass with it.
   dim only, and after `CSI 2 ; 1 m` bold only. `CSI 22 m` ends both, as before.
   A snapshot with a `styles:` block can change: look at the difference, then
   accept the new one.
+- A wide emoji keeps its two columns behind both of its selectors, `👍` with
+  U+FE0E and then U+FE0F. It became narrow there, and left its second half alone
+  in the next column.
 - `Screen::unsupported()` names a colour that is cut short or malformed, such
   as `CSI 48 m`. Such a colour changes nothing, and the list said so only when
   blink, conceal or strikethrough stood in the same sequence. These three are

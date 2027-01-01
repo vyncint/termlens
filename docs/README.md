@@ -3,7 +3,7 @@
 | You want to | Read |
 | --- | --- |
 | write your first test | the [Quick start](../README.md#quick-start): from an empty folder to a green test |
-| copy a test that is close to yours | the [cookbook](COOKBOOK.md): ten everyday jobs, each with a complete test |
+| copy a test that is close to yours | the [cookbook](COOKBOOK.md): eleven everyday jobs, each with a complete test |
 | test a program that is not written in Rust | [Test a program in any language](ANY-LANGUAGE.md) |
 | understand why a test failed | [When a test fails](WHEN-A-TEST-FAILS.md): every message, what it means and what to do |
 | look up a key, a colour, a default | the [cheat sheet](CHEATSHEET.md) |

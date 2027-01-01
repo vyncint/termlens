@@ -51,6 +51,11 @@
 #     alone is open; and a `styles:` block with spans gets a line that says
 #     how to read it, one without none (#1028)
 #
+# The install step's block is run as well, with a stub for cargo that prints
+# its arguments: each choice of `cli` and `cli-version` has to give the exact
+# command. CI uses the action with `cli: workspace` alone, so nothing else here
+# runs the command that every other repository gets.
+#
 # Root reads a chmod 000 directory anyway, so as root the first two cases
 # cannot fail and are skipped by name rather than passed.
 #
@@ -62,15 +67,20 @@ root="$(cd ../.. && pwd)"
 action="$root/.github/actions/report/action.yml"
 status=0
 
-body="$(awk '
-  /^    - name: Render the screens into the summary$/ { step = 1; next }
-  step && /^      run: [|]$/ { run = 1; next }
-  run && /^$/ { print ""; next }
-  run && /^        / { print substr($0, 9); next }
-  run { exit }
-' "$action")"
-if [ -z "$body" ]; then
-  echo "::error::no \"Render the screens into the summary\" step with a run: block in $action" >&2
+# `run_of <step>`: the run: block of the step of that name.
+run_of() {
+  awk -v name="$1" '
+    $0 == "    - name: " name { step = 1; next }
+    step && /^      run: [|]$/ { run = 1; next }
+    run && /^$/ { print ""; next }
+    run && /^        / { print substr($0, 9); next }
+    run { exit }
+  ' "$action"
+}
+body="$(run_of "Render the screens into the summary")"
+install="$(run_of "Install termlens-cli")"
+if [ -z "$body" ] || [ -z "$install" ]; then
+  echo "::error::a step is missing in $action, or has no run: block: \"Install termlens-cli\" and \"Render the screens into the summary\"" >&2
   exit 1
 fi
 
@@ -109,6 +119,36 @@ echo "stub termlens $*"
 STUB
   chmod +x "$rt/termlens-cli/bin/termlens"
 }
+
+# `installs <label> <cli> <cli-version> <exit> <output>`: what the install
+# step does for the two inputs. `@` in the output is its RUNNER_TEMP.
+installs() {
+  rt="$scratch/install"
+  mkdir -p "$rt/bin"
+  printf '#!/bin/sh\necho "cargo $*"\n' > "$rt/bin/cargo"
+  chmod +x "$rt/bin/cargo"
+  got=0
+  said="$(PATH="$rt/bin:$PATH" RUNNER_TEMP="$rt" CLI="$2" CLI_VERSION="$3" \
+    bash -c "$install" 2>&1)" || got=$?
+  if [ "$got" -eq "$4" ] && [ "$said" = "${5//@/$rt}" ]; then
+    printf '  ok    %-58s\n' "$1"
+  else
+    printf '  FAIL  %-58s exit %s, expected %s\n        said      %s\n        expected  %s\n' \
+      "$1" "$got" "$4" "$said" "${5//@/$rt}" >&2
+    status=1
+  fi
+}
+
+installs "the command of the version that the action was made with" crates.io 1.2.3 0 \
+  "cargo install termlens-cli --version 1.2.3 --locked --root @/termlens-cli"
+installs "the newest command, by name" crates.io latest 0 \
+  "cargo install termlens-cli --locked --root @/termlens-cli"
+installs "the newest command, for an empty cli-version" crates.io "" 0 \
+  "cargo install termlens-cli --locked --root @/termlens-cli"
+installs "the command of the workspace" workspace 1.2.3 0 \
+  "cargo install --path crates/termlens-cli --locked --root @/termlens-cli"
+installs "no other word for cli" crates 1.2.3 1 \
+  "::error::cli must be crates.io or workspace, got 'crates'"
 
 unreadable() {
   mkdir -p "$1"
@@ -526,6 +566,6 @@ else
 fi
 
 if [ "$status" -eq 0 ]; then
-  echo "report action selftest: the render step writes its summary in every case"
+  echo "report action selftest: the command is installed as asked, and the render step writes its summary in every case"
 fi
 exit "$status"

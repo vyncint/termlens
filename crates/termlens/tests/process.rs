@@ -220,6 +220,42 @@ fn refusal(builder: termlens::TerminalBuilder, program: impl AsRef<std::ffi::OsS
     }
 }
 
+/// That a program is not installed is the most common reason for a start that
+/// fails, and the first line of the error gives it. It is the only line that
+/// many logs show. The PTY layer's own text has several, and its first one
+/// ended in "because:".
+#[cfg(unix)]
+#[test]
+fn a_program_that_is_not_on_path_is_an_error_of_one_line() -> termlens::Result<()> {
+    let dir = helper_dir("not-on-path")?;
+    std::fs::create_dir_all(dir.join("a folder"))?;
+    std::fs::write(dir.join("plain"), "no program")?;
+    let path = std::env::join_paths([&dir, std::path::Path::new("/no/such\nfolder")]);
+    let path = path.expect("no colon in either");
+    let shown = dir.display();
+    for (name, named, there) in [
+        ("missing", "missing", String::new()),
+        ("two\nlines", r"two\nlines", String::new()),
+        (
+            "plain",
+            "plain",
+            format!("; {shown}/plain is not executable"),
+        ),
+        (
+            "a folder",
+            "a folder",
+            format!("; {shown}/a folder is a directory"),
+        ),
+    ] {
+        assert_eq!(
+            refusal(Terminal::builder().env("PATH", &path), name),
+            format!("there is no program `{named}` on PATH{there} (PATH is {path:?})")
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// A file that this machine cannot execute does not start (#1002). The
 /// C library hands whatever the kernel does not know to the shell, binaries
 /// too. So a program built for another processor "started" and ended with a

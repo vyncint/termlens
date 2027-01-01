@@ -32,6 +32,11 @@
 # Usage: tools/dco-gate-selftest/run.sh
 set -euo pipefail
 
+# Git gives a hook the folder of its repository, and the commits below would
+# land there. And who the caller is must not count.
+unset $(git rev-parse --local-env-vars) \
+  GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+
 cd "$(dirname "${BASH_SOURCE[0]}")"
 root="$(cd ../.. && pwd)"
 gate="$root/.github/scripts/check-dco.sh"

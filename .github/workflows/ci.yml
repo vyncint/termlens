@@ -88,10 +88,14 @@ jobs:
           INSTA_UPDATE: new
       # A shell keeps its history in the home folder of whoever runs it, and so
       # does one that a test starts, unless it gets a file of its own. One did
-      # not get any for a month.
+      # not get any for a month. Other programs write to one of these two.
       - name: The tests have left the home folder alone
         run: |
-          if find ~ -maxdepth 1 -type f -newer "$RUNNER_TEMP/before-the-tests" | grep .; then
+          before="$RUNNER_TEMP/before-the-tests"
+          if {
+            find ~ -maxdepth 1 -type f -newer "$before"
+            find ~/.config ~/.local -type f -newer "$before" 2> /dev/null
+          } | grep .; then
             echo "::error::A test wrote this into the home folder. Give its program a HOME of its own."
             exit 1
           fi

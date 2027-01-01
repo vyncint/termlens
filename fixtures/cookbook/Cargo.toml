@@ -22,6 +22,8 @@ ratatui.workspace = true
 # With the default features, as a reader has them: the recipes take snapshots.
 [dev-dependencies]
 insta.workspace = true
+# The one that insta brings along.
+tempfile = "3"
 termlens = { path = "../../crates/termlens" }
 
 [lints]

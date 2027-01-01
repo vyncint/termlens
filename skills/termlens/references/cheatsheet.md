@@ -71,9 +71,10 @@ on the terminal's theme, so termlens keeps the number.
 | `PATH`, `HOME`, `LANG`, `NO_COLOR`, `COLORTERM`, all others | yours | not set |
 | to set one | `.env("NO_COLOR", "1")` | `bin!("app", env("NO_COLOR", "1"))` |
 
-With your `HOME` a program writes where it always does: a shell or a Python
-prompt into its history, an editor into its settings. `.env("HOME", dir)` gives
-it a folder of its own.
+A program finds your home folder without `HOME` too, because the system knows
+it. A shell or a Python prompt keeps its history there, and an editor its
+settings. `.env("HOME", dir)` gives a program a folder of its own:
+[recipe 10](cookbook.md#10-a-program-that-remembers-something) shows how.
 
 ## Limits, and how to change them
 
