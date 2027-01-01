@@ -45,9 +45,9 @@ pub enum Key {
     /// Escape (`0x1B`).
     ///
     /// **Before the next key, wait for what Esc does.** Is there nothing to wait for? Then send the
-    /// key at once. termlens lets the program read the Esc first, for 50 ms at the most, so that
-    /// it does not take the two for Alt and that key. A program made with Node.js waits half a
-    /// second for more: see [`send_after`](crate::Terminal::send_after).
+    /// key at once. termlens lets the program read the Esc first, so that it does not take the two
+    /// for Alt and that key. But some programs wait for more after an Esc, such as vim and those
+    /// made with Node.js: see [`send_after`](crate::Terminal::send_after).
     #[doc(alias = "escape")]
     Esc,
     /// Tab (`0x09`).

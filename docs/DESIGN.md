@@ -1179,13 +1179,19 @@ encoding can change that, and a program that reads both in one go cannot tell. O
 18 of 100 pairs of keys.
 
 So nothing goes out behind an `Esc` before the program has read it. Linux says when that
-is, mostly after some 20 µs. Elsewhere termlens waits for 50 ms. It is the same for a
-key, a text, a paste, the mouse, the focus and the answer to a query. `send(Key::Esc)`
-itself returns at once, so a test that sends nothing after it loses no time.
+is, mostly after some 20 µs, and termlens waits for 150 ms at the most. Elsewhere nobody
+says it, and termlens waits for 50 ms. It is the same for a key, a text, a paste, the mouse,
+the focus and the answer to a query. `send(Key::Esc)` itself returns at once, so a test that
+sends nothing after it loses no time.
 
-Alt with a key is one input, so no test needs two of them for it. And a program that
-itself waits for more after an `Esc`, as Node.js does for half a second, needs a longer
-pause than termlens can know: that is `send_after(delay, key)`.
+That is for a program in raw mode. Before a program has switched to it, the terminal
+collects whole lines, and Linux calls nothing unread. So a test waits for the first screen
+before it types.
+
+Alt with a key is one input, so no test needs two of them for it. And some programs
+themselves wait for more after an `Esc`: Neovim for 50 ms, vim for 100, those made with
+Node.js for 500. They need a longer pause than termlens can know, and that is
+`send_after(delay, key)`.
 
 **A line prompt deletes characters, and not bytes** (#924). A program that reads whole
 lines leaves the editing to the terminal driver, and that takes one byte for a

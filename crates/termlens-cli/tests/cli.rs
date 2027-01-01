@@ -1245,6 +1245,21 @@ fn inspect_keeps_an_esc_and_the_next_key_apart() {
     assert!(err.contains("--- exited: exit code 0 ---"), "{err}");
 }
 
+/// Some programs themselves wait for more after an Esc, those made with Node.js
+/// for half a second. Who calls `inspect` cannot say how long to wait.
+#[test]
+fn inspect_leaves_an_esc_alone_for_longer_than_half_a_second() {
+    let emit = emit();
+    let program = [&*emit, "--raw-mode", "Go? ", "--read", "2", "--wait"];
+    let keys = ["--press", "Esc", "--press", "x"];
+    let begun = std::time::Instant::now();
+    let (code, out, err) = inspected(&[&keys[..], &program].concat());
+    let took = begun.elapsed();
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("Go? Ex"), "{out}{err}");
+    assert!(took > std::time::Duration::from_millis(550), "{took:?}");
+}
+
 /// A text that does not come: exit code 1, nothing on standard output, where
 /// it would be saved as the screen that was asked for, and on standard error
 /// the message with the screen under it, once (#1034).
