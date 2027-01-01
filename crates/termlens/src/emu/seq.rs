@@ -3102,12 +3102,8 @@ impl SeqTracker {
                 // UTF-8 the parser then swallowed inside the escape. A
                 // character above U+00FF ends it (#931).
                 0x00..=0x1f | 0x7f..=0xff => {
-                    if self.execute_in_sequence(b) {
-                        State::Esc
-                    } else {
-                        event = SeqEvent::GivenUp;
-                        State::Ground
-                    }
+                    event = self.execute_in_sequence(b);
+                    self.state
                 }
                 // RIS (`ESC c`), the hard reset: the terminal returns to its
                 // power-on state, so the cursor is the terminal's default
@@ -3227,12 +3223,8 @@ impl SeqTracker {
                 // C0 executes and the rest is ignored or ends it, as in
                 // `Esc` (#627, #931).
                 _ => {
-                    if self.execute_in_sequence(b) {
-                        State::EscIntermediate
-                    } else {
-                        event = SeqEvent::GivenUp;
-                        State::Ground
-                    }
+                    event = self.execute_in_sequence(b);
+                    self.state
                 }
             },
             State::Csi => match b {
@@ -3246,12 +3238,8 @@ impl SeqTracker {
                 // states do the same, so `CSI 6 CR n` is still a question
                 // (#627). A character above U+00FF ends it here too (#931).
                 0x00..=0x1f | 0x7f..=0xff => {
-                    if self.execute_in_sequence(b) {
-                        State::Csi
-                    } else {
-                        event = SeqEvent::GivenUp;
-                        State::Ground
-                    }
+                    event = self.execute_in_sequence(b);
+                    self.state
                 }
                 0x30..=0x3b => {
                     self.scan_csi_params(&[b]);
@@ -3313,25 +3301,22 @@ impl SeqTracker {
     /// A byte that arrived inside an escape and is not part of it: a C0
     /// control is carried out as in ground state, and anything else (DEL,
     /// 0x80 and up) is ignored. CAN, SUB and ESC never reach here; they end
-    /// or restart the sequence. Returns whether the escape goes on: a
-    /// character above U+00FF ends it with its last byte — see
+    /// or restart the sequence. A character above U+00FF ends the escape with
+    /// its last byte, which the event and the state then say — see
     /// [`PassingChar`].
-    ///
-    /// Only the tracker's own share of the control is done. `HT` is not
-    /// turned into a tab-stop request: the column it moves to would be
-    /// written as a `CHA` while the parser is still inside the escape,
-    /// which would abort that escape there and not here. vt100 moves it by
-    /// its own fixed stops instead — a divergence confined to a tab inside
-    /// an escape, against a desynchronised parser for everything after it.
-    fn execute_in_sequence(&mut self, b: u8) -> bool {
+    fn execute_in_sequence(&mut self, b: u8) -> SeqEvent {
         match b {
             0x07 => self.bells = self.bells.saturating_add(1),
+            0x09 => return SeqEvent::Tabs(TabOp::Forward(1)),
             0x0e => self.shifted_out = true,
             0x0f => self.shifted_out = false,
-            0x80..=0xff => return !self.passing.ends_escape(b),
+            0x80..=0xff if self.passing.ends_escape(b) => {
+                self.state = State::Ground;
+                return SeqEvent::GivenUp;
+            }
             _ => {}
         }
-        true
+        SeqEvent::None
     }
 
     fn track_utf8(&mut self, b: u8) {
@@ -6372,6 +6357,11 @@ mod tests {
         assert_eq!(tab_ops(b"\x1b[3I"), vec![TabOp::Forward(3)]);
         assert_eq!(tab_ops(b"\x1b[Z"), vec![TabOp::Back(1)]);
         assert_eq!(tab_ops(b"\x1b[2Z"), vec![TabOp::Back(2)]);
+        // A tab is carried out inside another sequence too.
+        for sequence in ["\x1b\tM", "\x1b(\tB", "\x1b[\t2S", "\x1b[2\tS"] {
+            let ops = tab_ops(sequence.as_bytes());
+            assert_eq!(ops, vec![TabOp::Forward(1)], "{sequence:?}");
+        }
     }
 
     #[test]

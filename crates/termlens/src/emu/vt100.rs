@@ -8079,6 +8079,27 @@ mod tests {
         }
     }
 
+    /// A tab inside a sequence went by stops of eight, whatever stops the
+    /// application had set.
+    #[test]
+    fn a_tab_inside_a_sequence_goes_to_the_stops_that_are_set() {
+        // Stops at the columns 2 and 5 only.
+        let stops = "\x1b[3g\x1b[3G\x1bH\x1b[6G\x1bH\r";
+        for (stream, text) in [
+            ("\x1b[\tmX", "  X"),
+            ("\x1b[1\t;4mX", "  X"),
+            ("\x1b[1\t;4\tmX", "     X"),
+            ("\x1b\t7X", "  X"),
+            ("\x1b(\tBX", "  X"),
+            ("\x1b[2\tCX", "    X"),
+            // None is left: the last column.
+            ("\x1b[7G\x1b[\tmX", "           X"),
+        ] {
+            let emu = cut_anywhere(2, 12, 0, &format!("{stops}{stream}"));
+            assert_eq!(emu.snapshot().text(), format!("{text}\n"), "{stream:?}");
+        }
+    }
+
     /// A resize keeps a pending wrap, as xterm's `ScreenResize` does: it
     /// clamps the cursor's column with `set_cur_col` and leaves the wrap
     /// flag, so the next character starts the next row (#814), on a wider

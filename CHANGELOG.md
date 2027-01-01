@@ -348,9 +348,9 @@ error of `spawn`. Before, a test could pass with it.
   is full, the next character starts a new one. That now holds after a back tab
   (`CSI Z`) and after a resize to a wider screen too. A resize in the middle of
   an escape sequence counts at once, where parts of it waited for the end of the
-  sequence. And a list of modes such as `CSI ? 6 ; 1049 h` is carried out one by
-  one. A saved screen can change by this: look at the difference, then accept
-  the new one. (#997)
+  sequence. A tab in such a place goes to the tab stops that are set. And a list
+  of modes such as `CSI ? 6 ; 1049 h` is carried out one by one. A saved screen
+  can change by this: look at the difference, then accept the new one. (#997)
 - A line that goes on in the next row stays one line for
   `Screen::row_wrapped` and `Screen::logical_text` as long as it does in xterm.
   They took it for two after a character was inserted into it, and after
