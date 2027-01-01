@@ -31,8 +31,8 @@ fn unix_now() -> u64 {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
 )]
 fn a_recording_holds_every_frame_in_order_with_its_time() -> termlens::Result<()> {
     let mut t = emit(
@@ -65,8 +65,8 @@ fn a_recording_holds_every_frame_in_order_with_its_time() -> termlens::Result<()
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
 )]
 fn the_budget_drops_the_oldest_frames_and_says_so() -> termlens::Result<()> {
     // Two 40x6 frames fit; the third pushes the first out.
@@ -169,8 +169,8 @@ fn end_a_recording_in_the_predicate_of(wait: Wait) -> termlens::Result<()> {
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
 )]
 fn a_recording_can_end_in_the_predicate_of_wait_until() -> termlens::Result<()> {
     end_a_recording_in_the_predicate_of(|t, predicate| t.wait_until(predicate))
@@ -178,8 +178,8 @@ fn a_recording_can_end_in_the_predicate_of_wait_until() -> termlens::Result<()> 
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
 )]
 fn a_recording_can_end_in_the_predicate_of_wait_frame() -> termlens::Result<()> {
     end_a_recording_in_the_predicate_of(|t, predicate| t.wait_frame(predicate))
@@ -187,8 +187,8 @@ fn a_recording_can_end_in_the_predicate_of_wait_frame() -> termlens::Result<()> 
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
 )]
 fn a_recording_can_end_in_the_predicate_of_resize_and_wait() -> termlens::Result<()> {
     end_a_recording_in_the_predicate_of(|t, predicate| t.resize_and_wait(50, 8, predicate))
@@ -196,8 +196,8 @@ fn a_recording_can_end_in_the_predicate_of_resize_and_wait() -> termlens::Result
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
 )]
 fn the_asciicast_is_a_v2_header_and_one_full_repaint_per_frame() -> termlens::Result<()> {
     let mut t = emit(
@@ -244,8 +244,8 @@ fn the_asciicast_is_a_v2_header_and_one_full_repaint_per_frame() -> termlens::Re
 
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
 )]
 fn the_asciicast_emits_a_resize_before_the_first_frame_at_new_geometry() -> termlens::Result<()> {
     let mut t = emit(
@@ -301,8 +301,8 @@ fn the_asciicast_emits_a_resize_before_the_first_frame_at_new_geometry() -> term
 /// recording was replayed, so a player showed a screen the test never saw.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
 )]
 fn the_asciicast_replays_every_row_of_every_frame() -> termlens::Result<()> {
     // 8x3, and the bottom row is filled edge to edge: a frame whose last row
@@ -359,10 +359,6 @@ fn the_asciicast_replays_every_row_of_every_frame() -> termlens::Result<()> {
 /// `duration()` is the span a recording covers, and the arithmetic every
 /// caller was writing by hand over `frames().last()` (#307).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
-)]
 fn a_recording_spans_up_to_its_last_frame() -> termlens::Result<()> {
     let mut t = emit(
         Terminal::builder(),
@@ -408,10 +404,6 @@ fn a_recording_spans_up_to_its_last_frame() -> termlens::Result<()> {
 /// An application stalled inside its first DEC 2026 update did emit one:
 /// `stop` names the open update rather than "never emitted" (#837).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
-)]
 fn stop_names_an_update_left_open() -> termlens::Result<()> {
     let mut t = emit(
         Terminal::builder(),
@@ -436,10 +428,6 @@ fn stop_names_an_update_left_open() -> termlens::Result<()> {
 /// has done by then, not what it had when the recording began: an update
 /// begun since is named too, and once it has ended there is a frame.
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
-)]
 fn stop_names_an_update_begun_since_the_recording() -> termlens::Result<()> {
     let mut t = emit(
         Terminal::builder(),
@@ -477,10 +465,6 @@ fn stop_names_an_update_begun_since_the_recording() -> termlens::Result<()> {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
-)]
 fn the_asciicast_header_dates_and_names_the_recording() -> termlens::Result<()> {
     let mut t = emit(
         Terminal::builder(),
@@ -540,10 +524,6 @@ fn the_asciicast_header_dates_and_names_the_recording() -> termlens::Result<()> 
 /// child was given, and for a recording with no frame the terminal's own
 /// size rather than 80x24 (#850).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
-)]
 fn the_asciicast_header_describes_the_recorded_terminal() -> termlens::Result<()> {
     let mut t = common::spawn_emit(
         Terminal::builder()
@@ -595,8 +575,8 @@ fn the_asciicast_header_describes_the_recorded_terminal() -> termlens::Result<()
 /// against a 4 KiB budget, 20 KiB held at worst.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY does not forward kitty or sixel payloads, and closes a DEC 2026 bracket before the content it wrapped (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console does not forward kitty or sixel payloads, and closes a DEC 2026 bracket before the content it wrapped (#149)"
 )]
 fn a_recording_keeps_no_more_image_data_than_capture_graphics() -> termlens::Result<()> {
     const BUDGET: usize = 4096;
@@ -714,8 +694,8 @@ fn live_bytes() -> usize {
 /// until the terminal was dropped.
 #[test]
 #[cfg_attr(
-    windows,
-    ignore = "ConPTY closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
 )]
 fn a_dropped_recorder_stops_collecting_frames() -> termlens::Result<()> {
     const FRAME: &str = r"\e[?2026h\e[H\e[2JTICK\e[?2026l";

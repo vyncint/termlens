@@ -96,14 +96,14 @@ fn the_readmes_ways_to_test_a_resize_see_the_whole_new_screen() -> termlens::Res
 /// lines, against a clock that moves all the time (#1020). The clock goes on
 /// once its question behind a picture is answered, so termlens has each one in
 /// turn. A sleep of a millisecond takes more than 100 on a busy macOS machine,
-/// and there every picture did come to rest. A Windows console answers by
+/// and there every picture did come to rest. Windows' own console answers by
 /// itself and draws at most once in 8 ms, so there each stays for a while.
 #[test]
 fn the_readmes_way_with_a_moving_screen_masks_the_clock() -> termlens::Result<()> {
     let mut steps = vec!["--raw-mode", "q quits", "--loop"];
     for clock in ["tick 00001", "tick 00002"] {
         steps.extend(["--csi", "2;1H", clock]);
-        steps.extend(if cfg!(windows) {
+        steps.extend(if cfg!(all(windows, not(newer_conpty))) {
             ["--sleep", "30ms"].as_slice()
         } else {
             // The answer is `ESC [ 2 ; 11 R`.

@@ -438,10 +438,6 @@ mod patterns {
 /// a needle crossing a row boundary was reported and then left on screen —
 /// the one failure mode a mask exists to prevent (#300).
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY re-renders the grid, so the wide-character columns this asserts on are its own (#149)"
-)]
 fn a_mask_covers_a_needle_that_spans_rows() -> termlens::Result<()> {
     // Two occurrences, one of them crossing a wide character, and a row that
     // must survive untouched between them.

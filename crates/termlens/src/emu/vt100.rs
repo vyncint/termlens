@@ -1121,6 +1121,14 @@ impl Emulator for Vt100Emulator {
         }
     }
 
+    fn console_asks_for_focus(&mut self) {
+        self.tracker.console_asks_for_focus();
+    }
+
+    fn drawn_by_a_console(&mut self, drawn: bool) {
+        self.parser.screen_mut().set_drawn_by_a_console(drawn);
+    }
+
     fn set_size(&mut self, rows: u16, cols: u16) {
         // The parser's own resize, not the screen's: it reports each row it
         // drops off the front of a full history, which the capture below

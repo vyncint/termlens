@@ -23,27 +23,23 @@ use std::time::{Duration, Instant, SystemTime};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtyPair, PtySize};
 
+use crate::console::{Console, Kind};
 use crate::emu::{
     Emulator, InputModes, KittyLoad, MouseEncoding, Query, Stop, Vt100Emulator, TERMCAP_NAMES_MAX,
 };
 use crate::error::{Error, Result, CONDITION_OF};
-use crate::intake::{Intake, Piece, READ_AT_ONCE};
+use crate::intake::{Intake, Piece};
 use crate::keys::Input;
 use crate::keys::{mouse_legacy, mouse_sgr, mouse_urxvt, mouse_utf8};
 #[cfg(unix)]
 use crate::output::Polled;
-use crate::output::{left_to_read, Output, ReadOnly, PTY_HOLDS};
+use crate::output::{left_to_read, Output, ReadOnly};
 use crate::screen::{MouseMode, Screen};
 use crate::spawn::{spawn_child, PtyChild};
 use crate::stillness::{Silence, Watch};
 use crate::wait::{
     deadline_after, next_backoff, Check, Expired, Monitor, Owed, INITIAL_BACKOFF, POLL_CAP,
 };
-
-/// How long `wait_exit` waits for EOF once the child has been reaped, for
-/// what a descendant that has the PTY open still writes. After that it waits
-/// for output written by then alone: see [`Terminal::drain`].
-const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 /// How long a resize waits, at most, until what the application had written
 /// before it is on the grid (#989). In a debug build that took up to 46 ms for
@@ -57,23 +53,12 @@ const CATCH_UP: Duration = Duration::from_secs(1);
 /// terminal a moment before it is gone.
 const EXIT_GRACE: Duration = Duration::from_millis(100);
 
-/// More output than can be on its way to the reader at any one time: in the
-/// PTY, and in a read that is just returning. On Windows the console keeps a
-/// picture of the screen, and may still have to draw all of it.
-fn on_its_way((cols, rows): (u16, u16)) -> u64 {
-    /// A cell with both its colours in 24 bits, its attributes and its text.
-    const CELL: u64 = 64;
-    let to_draw = if cfg!(windows) {
-        u64::from(cols) * u64::from(rows) * CELL
-    } else {
-        0
-    };
-    (PTY_HOLDS + READ_AT_ONCE) as u64 + to_draw
-}
-
-/// How long after the PTY was found empty all that the console had yet to
-/// draw has come, where nothing says whether there is more (Windows). It
-/// draws some sixty times a second.
+/// How long the reader has to find the PTY empty, once the child is reaped,
+/// before all of its output is in, where nothing says whether there is more
+/// (Windows). Windows' own console draws some sixty times a second, and may
+/// have a last drawing to send. Behind the newer one nothing is left to come
+/// by then, and the time is for the reader, which waits for its turn on a busy
+/// machine.
 const DRAWN: Duration = Duration::from_millis(50);
 
 /// Whether the child being reaped is what closes the terminal.
@@ -85,7 +70,7 @@ const DRAWN: Duration = Duration::from_millis(50);
 /// Windows the pseudoconsole's output pipe stays open until the console
 /// itself is closed, whoever has exited, so EOF never arrives while a
 /// `Terminal` is alive and the process is the only witness there is
-/// (#149). There, a reaped child plus [`DRAIN_GRACE`] of drain is the
+/// (#149). There, a reaped child plus [`Kind::grace`] of drain is the
 /// terminal closing.
 const EXIT_CLOSES_THE_TERMINAL: bool = cfg!(windows);
 
@@ -103,7 +88,7 @@ const QUIET_SLEEP: Duration = if EXIT_CLOSES_THE_TERMINAL {
 };
 
 /// Watches the child from inside a wait, on the platform where nothing
-/// else will say it is gone: once it is reaped and [`DRAIN_GRACE`] has
+/// else will say it is gone: once it is reaped and [`Kind::grace`] has
 /// passed with the terminal still open, the terminal is marked closed and
 /// every wait sees the same EOF it would have seen on Unix. Not while the
 /// reader is still busy with what the child wrote: a wait for text among it
@@ -114,11 +99,14 @@ const QUIET_SLEEP: Duration = if EXIT_CLOSES_THE_TERMINAL {
 struct ExitWatch {
     shared: Arc<Monitor<EmuState>>,
     reaped: Option<Reaped>,
+    /// Whether nothing had come for [`DRAWN`] when last asked, once the grace
+    /// was over.
+    idle: bool,
 }
 
 /// When the child was first seen reaped, and by which byte of the output all
 /// that it wrote has come: what the reader had taken in by then, and what may
-/// have been [`on_its_way`].
+/// have been on its way ([`Kind::on_its_way`]).
 #[derive(Clone, Copy)]
 struct Reaped {
     at: Instant,
@@ -130,6 +118,7 @@ impl ExitWatch {
         Self {
             shared,
             reaped: None,
+            idle: false,
         }
     }
 
@@ -152,7 +141,8 @@ impl ExitWatch {
         // terminal: a watch made per wait restarted the grace at every wait,
         // so waits shorter than it never saw the terminal close (#593).
         let reaped = self.reaped(state, Instant::now());
-        if reaped.at.elapsed() >= DRAIN_GRACE && self.output_is_in(state, None) {
+        let grace = state.console.kind().grace();
+        if reaped.at.elapsed() >= grace && self.output_is_in(state, None) {
             state.eof = true;
             // A wait that skips unchanged state must see this change: EOF
             // is a fact about the stream even when no byte carried it.
@@ -167,7 +157,8 @@ impl ExitWatch {
             state.emptied = None;
             Reaped {
                 at,
-                output_ends_by: state.bytes_taken.load(Ordering::SeqCst) + on_its_way(state.size()),
+                output_ends_by: state.bytes_taken.load(Ordering::SeqCst)
+                    + state.console.kind().on_its_way(state.size()),
             }
         })
     }
@@ -187,7 +178,13 @@ impl ExitWatch {
     /// Where nothing says what is left, the reader has caught up when it finds
     /// the PTY empty [`DRAWN`] after it had found it so before: by a read that
     /// comes back with room to spare, or because nothing comes.
-    fn output_is_in(&self, state: &EmuState, left: Option<bool>) -> bool {
+    ///
+    /// A machine can stand still for longer than the newer Windows console's
+    /// short grace. It then wakes the reader and this thread at once, and
+    /// what the reader is about to take in would pass for silence. So behind
+    /// that console it takes two looks, and the reader has its turn between
+    /// them.
+    fn output_is_in(&mut self, state: &EmuState, left: Option<bool>) -> bool {
         let Some(reaped) = self.reaped else {
             return false;
         };
@@ -197,9 +194,11 @@ impl ExitWatch {
         let caught_up = match left {
             Some(left) => !left && !held,
             None => {
-                let idle = !held && state.last_activity.elapsed() >= DRAWN;
+                let idle = !held && state.last_output.elapsed() >= DRAWN;
+                let seen_before = std::mem::replace(&mut self.idle, idle);
+                let sure = seen_before || state.console.kind() != Kind::PassesOn;
                 let twice = |(first, last): (Instant, Instant)| last.duration_since(first) >= DRAWN;
-                idle || state.emptied.is_some_and(twice)
+                (idle && sure) || state.emptied.is_some_and(twice)
             }
         };
         caught_up || state.bytes_read >= reaped.output_ends_by
@@ -1775,8 +1774,14 @@ thread_local! {
 /// Shared between the test thread and the PTY reader thread.
 struct EmuState {
     emu: Box<dyn Emulator>,
+    /// What stands between the program and the emulator on Windows.
+    console: Console,
     /// When the last byte arrived (or the terminal was spawned/resized).
     last_activity: Instant,
+    /// When the last byte arrived (or the terminal was spawned). Not when it
+    /// was resized: that is the test's doing, and a program that has ended
+    /// says nothing to it.
+    last_output: Instant,
     /// Set once the PTY read side reaches EOF; nothing more can arrive.
     eof: bool,
     /// The emulator panicked while processing output, with its message.
@@ -1979,11 +1984,13 @@ impl EmuState {
         let (drawn, shown) = (emu.drawn(), emu.has_shown());
         Self {
             emu,
+            console: Console::of_this_system(),
             last_input_modes,
             drawn,
             shown,
             untouched_in: None,
             last_activity: Instant::now(),
+            last_output: Instant::now(),
             eof: false,
             utf8_pending: false,
             emu_panic: None,
@@ -2286,10 +2293,48 @@ impl EmuState {
         Some(reply)
     }
 
+    /// Answer what the console asks before it starts the program. It waits
+    /// for that, so a test that leaves the program without answers
+    /// (`answer_queries(false)`) does not leave the console without them.
+    fn answer_the_console(&mut self, question: &Query) -> Option<Vec<u8>> {
+        let respond = std::mem::replace(&mut self.respond, true);
+        let reply = self.answer(question);
+        self.respond = respond;
+        reply
+    }
+
+    /// Whether all that the application had written at `began` is on the
+    /// grid. `left` says whether the PTY has output nobody has read yet,
+    /// `None` where nothing says, and `held` whether the reader has some that
+    /// it has not applied.
+    fn has_taken_in(&self, began: Instant, left: Option<bool>, held: bool) -> Check<()> {
+        let quiet = match left {
+            Some(true) => return Check::Wait,
+            Some(false) => began,
+            None => match self.console.kind().silence_before_a_resize() {
+                Some(silence) => began.max(self.last_output) + silence,
+                None => return Check::Done(()),
+            },
+        };
+        if held {
+            Check::Wait
+        } else if Instant::now() < quiet {
+            Check::WaitUntil(quiet)
+        } else {
+            Check::Done(())
+        }
+    }
+
     /// Record a state change: waiters must re-evaluate, snapshots rebuild.
     fn touch(&mut self) {
         self.last_activity = Instant::now();
         self.generation += 1;
+    }
+
+    /// Record a change that output made.
+    fn touch_by_output(&mut self) {
+        self.touch();
+        self.last_output = self.last_activity;
     }
 
     /// Snapshot the screen and remember it, rebuilding only if the state
@@ -2626,6 +2671,20 @@ impl EmuState {
         }
     }
 
+    /// Said where not one byte has come from a Windows console. Each asks the
+    /// terminal something before it starts the program, so the empty screen
+    /// is no doing of the program or the test (#978).
+    fn silent_console_note(&self) -> &'static str {
+        let heard = self.bytes_taken.load(Ordering::SeqCst) > 0;
+        if heard || self.console.kind() == Kind::Nothing {
+            return "";
+        }
+        " — note: the Windows console has sent nothing at all, not even the \
+         question it asks before it starts a program, so the program has most \
+         likely not started. This is a fault of the console that shows when \
+         many start at once: run the test again"
+    }
+
     /// The note of a wait that ran out of time on what the application asked
     /// the terminal: [`query_note`](Self::query_note) names the questions
     /// termlens knows, and this one any other it can have asked (#993).
@@ -2673,7 +2732,7 @@ impl EmuState {
     fn query_note(&self) -> String {
         let backlog = self.backlog_note();
         if self.unanswered.is_empty() {
-            return backlog;
+            return format!("{}{backlog}", self.silent_console_note());
         }
         let mut blocking: Vec<&str> = Vec::new();
         let mut moved_past: Vec<&str> = Vec::new();
@@ -3091,6 +3150,13 @@ impl TerminalBuilder {
     /// would otherwise hang until the test times out. Disable only to
     /// test how your app behaves against a mute terminal; unanswered
     /// queries are then named inside wait-timeout errors.
+    ///
+    /// On Windows this needs Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
+    /// Windows' own answers most of them itself. What a console asks for
+    /// itself as it starts is answered always. With the newer one and `false`,
+    /// an application can wait half a second after a resize, as
+    /// `docs/LIMITATIONS.md` explains.
     #[must_use]
     pub fn answer_queries(mut self, answer: bool) -> Self {
         self.answer_queries = answer;
@@ -3779,8 +3845,9 @@ fn frames_phrase(n: u64) -> String {
 /// and spacing evaluations only moves when the wait answers: on Windows,
 /// where a timed sleep can last a scheduler tick whatever it asks for,
 /// spacing an ordinary screen's evaluations made `resize_and_wait` answer
-/// on ConPTY's repaint of the old screen in 9 of 200 runs, against none in
-/// 240 without it (windows.yml runs 47642410377 and 47642938151).
+/// on the repaint of the old screen by Windows' own console in 9 of 200
+/// runs, against none in 240 without it (windows.yml runs 47642410377 and
+/// 47642938151).
 const PACE_FROM: Duration = Duration::from_millis(5);
 
 /// When a wait should look next instead of now, given when its last
@@ -4164,6 +4231,32 @@ fn write_burst(
     Ok(())
 }
 
+/// How long an answer to a query waits behind an Esc the test has typed, at
+/// most.
+///
+/// An answer begins with an ESC of its own, and whoever reads the two in one
+/// go does not see the Escape key. Microsoft's newer Windows console drops
+/// the first ESC: of 2,186 Esc typed right behind a resize, which makes that
+/// console ask a question, 103 never reached the program (#978). crossterm
+/// takes the two for one Esc on Unix, and the rest of the answer for text.
+///
+/// Typed keys are not held: a test that wants them read apart says so with
+/// [`Terminal::send_after`].
+const ESC_ALONE: Duration = Duration::from_millis(50);
+
+/// Wait until an Esc that went out at `since` has been read, which only
+/// Linux tells, or until [`ESC_ALONE`] has passed. Most are read at once:
+/// on Linux half of the answers wait less than 20 µs.
+fn leave_the_esc_alone(pty: &mut dyn PtyInput, since: Instant, closing: &AtomicBool) {
+    while !closing.load(Ordering::Relaxed) {
+        let left = ESC_ALONE.saturating_sub(since.elapsed());
+        if left.is_zero() || (cfg!(target_os = "linux") && pty.unread() == 0) {
+            break;
+        }
+        thread::sleep(left.min(FIRST_LOOK));
+    }
+}
+
 /// Write what the test types and the reader answers into the PTY, until
 /// the queue closes, the terminal is dropped or a write fails. Runs on a
 /// dedicated thread.
@@ -4188,24 +4281,38 @@ fn writer_loop(
             let _ = ack.send(outcome);
         }
     };
-    while let Ok(request) = requests.recv() {
+    // When an Esc was the last to go out, and an answer held back for it.
+    let mut esc: Option<Instant> = None;
+    let mut held: Option<WriteRequest> = None;
+    while let Some(request) = held.take().or_else(|| requests.recv().ok()) {
+        if let Some(since) = esc.filter(|_| request.replies > 0) {
+            leave_the_esc_alone(pty, since, closing);
+        }
         // Take everything already queued behind this one and write it as
         // one burst. A write per burst instead of one per entry is what
         // keeps the writer from becoming the bottleneck the reader outruns;
         // a long one goes in pieces.
         let mut burst = Burst::default();
         burst.push(request);
+        let mut ends_in_esc = burst.bytes.ends_with(b"\x1b");
         while let Ok(next) = requests.try_recv() {
+            if ends_in_esc && next.replies > 0 {
+                held = Some(next);
+                break;
+            }
             burst.push(next);
+            ends_in_esc = burst.bytes.ends_with(b"\x1b");
         }
         flow.busy.store(true, Ordering::Relaxed);
         let result = write_burst(pty, &mut burst, flow, closing, |request| {
             settle(request, Ok(()));
         });
         flow.busy.store(false, Ordering::Relaxed);
+        esc = ends_in_esc.then(Instant::now);
         if let Err(e) = result {
             // Every sender left learns why, and nothing more can be written.
-            for (_, request) in burst.requests {
+            let left = burst.requests.into_iter().map(|(_, request)| request);
+            for request in left.chain(held) {
                 settle(request, Err(io::Error::new(e.kind(), e.to_string())));
             }
             break;
@@ -4259,16 +4366,17 @@ fn reader_loop(
     queued_bytes: &AtomicUsize,
     ended: &OutputEnd,
 ) {
-    let (bytes_taken, watching) = {
+    let mut intake = {
         let state = shared.lock();
-        (Arc::clone(&state.bytes_taken), Arc::clone(&state.watching))
+        let (bytes_taken, watching) = (Arc::clone(&state.bytes_taken), Arc::clone(&state.watching));
+        let pause = state.console.kind().pause();
+        Intake::new(output, shared, bytes_taken, watching, pause)
     };
-    let mut intake = Intake::new(output, shared, bytes_taken, watching);
     while let Some(piece) = intake.next_piece() {
         let Piece {
             taken,
             read,
-            chunk,
+            mut chunk,
             utf8_pending,
             pause,
             emptied,
@@ -4311,7 +4419,20 @@ fn reader_loop(
             // At least how many frames the rest of the read completes
             // after the next frame end, once a frame end has asked.
             let mut ahead: Option<u64> = None;
+            // What a Windows console says for itself before it starts the
+            // program goes no further than here.
+            let questions = state.console.opening(&mut chunk);
+            intake.a_pause_is(state.console.kind().pause());
             state.emulate(|state| {
+                for question in &questions {
+                    replies.extend(state.answer_the_console(question));
+                    asked = chunk.is_empty();
+                }
+                let console = state.console.kind();
+                state.emu.drawn_by_a_console(console == Kind::Draws);
+                if !questions.is_empty() && console == Kind::PassesOn {
+                    state.emu.console_asks_for_focus();
+                }
                 while offset < chunk.len() {
                     intake.catch_up();
                     let rest = &chunk[offset..];
@@ -4415,7 +4536,7 @@ fn reader_loop(
                 }
             });
             state.utf8_pending = utf8_pending;
-            state.touch();
+            state.touch_by_output();
             // Queued before the lock is released: a waiter that sees
             // this read's screen — woken by the release, or by its own
             // tick — and types in response must find the replies ahead
@@ -4428,7 +4549,7 @@ fn reader_loop(
     ended.announce();
     shared.mutate(|state| {
         state.eof = true;
-        state.touch();
+        state.touch_by_output();
     });
 }
 
@@ -4711,6 +4832,10 @@ impl Terminal {
     /// terminal; drive the application as usual while it runs, and drop it
     /// — or [`stop`](Recorder::stop) it — when the recording is over; a
     /// recorder that goes out of scope stops collecting.
+    ///
+    /// On Windows this needs Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
+    /// Windows' own ends an update before it sends what was drawn in it.
     pub fn record(&mut self) -> Recorder {
         let mut state = RecordingState::new(self.record_budget, self.capture_graphics);
         let started = SystemTime::now()
@@ -4764,6 +4889,9 @@ impl Terminal {
     /// the eight frames [`wait_frame`](Self::wait_frame) retains: a timing is
     /// three words where a frame is a whole grid, so there is no reason for a
     /// cost to be forgotten as soon as its content ages out.
+    ///
+    /// On Windows this needs Microsoft's newer console, as
+    /// [`wait_frame`](Self::wait_frame) does.
     #[must_use]
     pub fn frame_timings(&self) -> Vec<FrameTiming> {
         self.shared.lock().timings.iter().copied().collect()
@@ -5101,6 +5229,12 @@ impl Terminal {
     /// what selection handling usually needs. Under X10 (`?9`) there is
     /// no release at all, so a drag cannot be expressed and this is a
     /// typed error rather than a misleading half-gesture.
+    ///
+    /// On Windows the console puts moves together that the application has
+    /// not read yet, so one with crossterm can hear the press, the last cell
+    /// and the release alone. If the cells on the way matter, use
+    /// [`mouse_down`](Self::mouse_down), [`mouse_move`](Self::mouse_move) and
+    /// [`mouse_up`](Self::mouse_up), and wait for the effect of each move.
     ///
     /// # Errors
     ///
@@ -5713,7 +5847,8 @@ impl Terminal {
             // the reaped child takes to count as the terminal closing where
             // there is no EOF.
             Ok(Err(e)) => {
-                let closes = deadline.max(Instant::now() + DRAIN_GRACE);
+                let grace = self.shared.lock().console.kind().grace();
+                let closes = deadline.max(Instant::now() + grace);
                 let closed = self.shared.wait_until(closes, |state| {
                     self.exit_watch
                         .tick(&mut self.child, &mut self.exit_status, state);
@@ -6138,9 +6273,9 @@ impl Terminal {
     /// # }
     /// ```
     ///
-    /// (Unix in the example, because `wait_frame` is: ConPTY closes a DEC
-    /// 2026 bracket before the content it wrapped — see the Windows section
-    /// of `docs/LIMITATIONS.md`.)
+    /// On Windows this needs Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
+    /// Windows' own ends an update before it sends what was drawn in it.
     ///
     /// # Errors
     ///
@@ -6746,14 +6881,15 @@ impl Terminal {
     /// Between two snapshots the reader watches the picture too, comparing
     /// what is on display with what the last snapshot showed whenever more
     /// output comes. Another picture is a change if the application left it
-    /// there, pausing for 2 ms, or for 25 on Windows, or for a reply, even
-    /// when the next snapshot finds the first again: two pictures in turn, or
-    /// a spinner whose cycle has come round, are not still (#899). Another in
-    /// the middle of its output may be the first part of a repaint of the
-    /// same one, so an unchanging screen repainted on a timer settles however
-    /// many reads a repaint takes, once pauses with the picture there make up
-    /// seven tenths of the time (#909). What is still not seen, such as a
-    /// change made and undone within one read, is in `docs/LIMITATIONS.md`.
+    /// there, pausing for 2 ms, or for 25 with Windows' own console, or for a
+    /// reply, even when the next snapshot finds the first again: two pictures
+    /// in turn, or a spinner whose cycle has come round, are not still
+    /// (#899). Another in the middle of its output may be the first part of a
+    /// repaint of the same one, so an unchanging screen repainted on a timer
+    /// settles however many reads a repaint takes, once pauses with the
+    /// picture there make up seven tenths of the time (#909). What is still
+    /// not seen, such as a change made and undone within one read, is in
+    /// `docs/LIMITATIONS.md`.
     ///
     /// # Errors
     ///
@@ -7156,9 +7292,14 @@ impl Terminal {
     ///
     /// A child that has exited is `Ok` even if the deadline passes in the
     /// meantime, with the screen as far as it has come, and the next call goes
-    /// on waiting for the rest. On Windows nothing says when the output has
-    /// ended, so the wait takes the 500 ms there, and longer only while more
-    /// output is there each time some is read.
+    /// on waiting for the rest.
+    ///
+    /// On Windows nothing says when the output has ended. With the console
+    /// that ships with Windows the wait takes the 500 ms, and longer only
+    /// while more output is there each time some is read. With Microsoft's
+    /// newer console it takes about 100 ms: all that the child wrote has been
+    /// passed on before it can exit. What a descendant writes later than that
+    /// is not waited for.
     ///
     /// # Errors
     ///
@@ -7239,7 +7380,7 @@ impl Terminal {
     /// reaped (#921).
     ///
     /// EOF says so. A descendant that has the terminal open holds that back,
-    /// and has [`DRAIN_GRACE`] for output of its own. After that the wait is
+    /// and has [`Kind::grace`] for output of its own. After that the wait is
     /// for the child's alone, up to `deadline`: see
     /// [`ExitWatch::output_is_in`].
     fn drain(&mut self, deadline: Instant) {
@@ -7248,8 +7389,10 @@ impl Terminal {
         }
         // Before the lock, which can take as long as the reader holds it.
         let now = Instant::now();
-        let reaped = self.exit_watch.reaped(&mut self.shared.lock(), now);
-        let grace = reaped.at + DRAIN_GRACE;
+        let grace = {
+            let mut state = self.shared.lock();
+            self.exit_watch.reaped(&mut state, now).at + state.console.kind().grace()
+        };
         let drained = self.shared.wait_until(deadline.max(grace), |state| {
             let left = || left_to_read(self.master.as_deref()?);
             (state.eof || (Instant::now() >= grace && self.exit_watch.output_is_in(state, left())))
@@ -7339,9 +7482,9 @@ impl Terminal {
     /// - one that writes more than termlens can take in: the resize waits for
     ///   its output for a second at most, and goes ahead then.
     ///
-    /// With these, wait for something that only the new layout shows. On
-    /// Windows that is always the way: ConPTY draws the old screen again after
-    /// a resize, so there is nothing to wait for before it.
+    /// With these, wait for something that only the new layout shows. With
+    /// Windows' own console that is always the way: it draws the old screen
+    /// again after a resize, so there is nothing to wait for before it.
     ///
     /// # Wait before typing
     ///
@@ -7426,27 +7569,27 @@ impl Terminal {
     /// The end is that of the wait for the output of a child that has exited
     /// ([`ExitWatch::output_is_in`]): nothing is left in the PTY and nothing
     /// is held, or as much is applied as can have been written by now, which
-    /// an application that goes on writing reaches as well. Nothing is done
-    /// where nothing says what is left: on Windows, where ConPTY draws the old
-    /// screen again after a resize anyway.
+    /// an application that goes on writing reaches as well. Where nothing says
+    /// what is left, as on Windows, a silence has to
+    /// ([`EmuState::has_taken_in`]).
     fn catch_up(&self, timeout: Duration) {
         let Some(master) = &self.master else { return };
-        if left_to_read(master.as_ref()).is_none() {
-            return;
-        }
+        let began = Instant::now();
         let mut written = None;
         // At the deadline the resize goes on all the same.
         let _ = self
             .shared
-            .wait_until(deadline_after(CATCH_UP.min(timeout)), |state| {
+            .wait_paced(deadline_after(CATCH_UP.min(timeout)), |state| {
                 let written = *written.get_or_insert_with(|| {
-                    state.bytes_taken.load(Ordering::SeqCst) + on_its_way(state.size())
+                    state.bytes_taken.load(Ordering::SeqCst)
+                        + state.console.kind().on_its_way(state.size())
                 });
-                let over = state.eof || state.emu_panic.is_some();
+                if state.eof || state.emu_panic.is_some() || state.bytes_read >= written {
+                    return Check::Done(());
+                }
                 // In this order, as output is held before it has left the PTY.
-                let caught_up =
-                    left_to_read(master.as_ref()) != Some(true) && !self.shared.input_held();
-                (over || caught_up || state.bytes_read >= written).then_some(())
+                let left = left_to_read(master.as_ref());
+                state.has_taken_in(began, left, self.shared.input_held())
             });
     }
 
@@ -7639,28 +7782,31 @@ impl Terminal {
     /// once, so it tells nothing apart — as the stale-frame trap advises for
     /// every resize.
     ///
-    /// # On Windows
+    /// # With Windows' own console
     ///
-    /// **Name something only the new layout has.** ConPTY repaints the
-    /// screen itself after a resize, with the text from before it, so the
-    /// old frame arrives after this call as output that draws, even when the
-    /// application draws nothing at all, and a predicate it satisfies can
-    /// pass on that repaint: measured on `windows-latest` (run 45393517904),
-    /// where a program that ignores the resize satisfied `contains("READY")`
-    /// with the text it had drawn before it. ConPTY also applies the resize
-    /// on a thread of its own, so what the application writes right after
-    /// this call can still be laid out at the old width (#499).
+    /// **Name something only the new layout has.** The console that ships
+    /// with Windows repaints the screen itself after a resize, with the text
+    /// from before it, so the old frame arrives after this call as output
+    /// that draws, even when the application draws nothing at all, and a
+    /// predicate it satisfies can pass on that repaint: measured on
+    /// `windows-latest` (run 45393517904), where a program that ignores the
+    /// resize satisfied `contains("READY")` with the text it had drawn
+    /// before it. It also applies the resize on a thread of its own, so what
+    /// the application writes right after this call can still be laid out at
+    /// the old width (#499). Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support))
+    /// repaints nothing.
     ///
     /// # Errors
     ///
     /// Whatever [`resize`](Self::resize) returns, before anything is waited
     /// for. Then [`Error::Timeout`] at the deadline (builder `timeout`) and
     /// [`Error::Eof`] as soon as the terminal closes with the predicate
-    /// false, each carrying the screen, as from `wait_until`. On Linux and
-    /// macOS a timeout says when nothing at all was read after the resize,
-    /// or when what was read drew nothing. An application that does not
-    /// repaint when resized produces that, and so does one that was not
-    /// listening yet; on Windows ConPTY's own repaint arrives regardless.
+    /// false, each carrying the screen, as from `wait_until`. A timeout says
+    /// when nothing at all was read after the resize, or when what was read
+    /// drew nothing. An application that does not repaint when resized
+    /// produces that, and so does one that was not listening yet; with
+    /// Windows' own console its repaint arrives regardless.
     #[track_caller]
     pub fn resize_and_wait(
         &mut self,
@@ -8681,6 +8827,21 @@ fn unread_on(slave: &Path) -> Option<usize> {
         .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
         .open(slave)
         .ok()?;
+    // On Linux a kernel thread moves what was written to where a read finds
+    // it, and until then the count is 0, as if all of it had been read. A
+    // look with `poll` waits for that thread.
+    #[cfg(target_os = "linux")]
+    {
+        use filedescriptor::{poll, pollfd, POLLIN};
+
+        let fd = slave.as_raw_fd();
+        let mut look = [pollfd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        }];
+        let _ = poll(&mut look, Some(Duration::ZERO));
+    }
     let mut queued: libc::c_int = 0;
     // SAFETY: `slave` is an open descriptor for the whole call, and
     // FIONREAD writes one `int` through the pointer, which points at one.
@@ -10097,6 +10258,154 @@ mod tests {
         reader.join().expect("the reader ends at EOF");
     }
 
+    /// What `reads` come to, read one after the other from a Windows console
+    /// that has just been opened: the screen, what was typed in reply, and
+    /// what a wait that runs out would say of questions.
+    fn through_a_console(respond: bool, reads: &[&[u8]]) -> (Screen, Vec<u8>, String) {
+        struct Reads(std::collections::VecDeque<Vec<u8>>);
+
+        impl std::io::Read for Reads {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.0.pop_front().unwrap_or_default();
+                buf[..read.len()].copy_from_slice(&read);
+                Ok(read.len())
+            }
+        }
+
+        let mut state = kitty_responder();
+        state.respond = respond;
+        state.console = super::Console::starting();
+        let shared = Monitor::new(state);
+        let (tx, rx) = std::sync::mpsc::channel::<super::WriteRequest>();
+        let reads = reads.iter().map(|read| read.to_vec()).collect();
+        let nothing = AtomicUsize::new(0);
+        reader_loop(
+            Box::new(ReadOnly(Reads(reads))),
+            &shared,
+            &tx,
+            &nothing,
+            &nothing,
+            &OutputEnd::default(),
+        );
+        let state = shared.lock();
+        let replies = rx.try_iter().flat_map(|reply| reply.bytes).collect();
+        (state.build_snapshot(), replies, state.query_note())
+    }
+
+    /// The console's questions are answered, also where the program's are
+    /// not to be, and nothing that it says for itself reads as something the
+    /// program said (#978).
+    #[test]
+    fn what_a_console_says_for_itself_is_not_the_program_s() {
+        let newer: [&[u8]; 3] = [
+            b"\x1b[1t",
+            b"\x1b[6n\x1b[c\x1b[?1004h\x1b[?9001h",
+            b"\x1b[1;1Hhello",
+        ];
+        let drawing: [&[u8]; 2] = [
+            b"\x1b[6n",
+            b"\x1b[m\x1b]0;C:\\Windows\\system32\\cmd.exe\x07\x1b[?25hhello",
+        ];
+        for respond in [true, false] {
+            let (screen, replies, note) = through_a_console(respond, &newer);
+            assert_eq!(screen.row_text(0).trim_end(), "hello");
+            assert_eq!(replies, b"\x1b[1;1R\x1b[?62;22c", "respond: {respond}");
+            assert_eq!(note, "", "respond: {respond}");
+            assert!(!screen.focus_events());
+            assert!(
+                screen.unsupported().is_empty(),
+                "{:?}",
+                screen.unsupported()
+            );
+
+            let (screen, replies, note) = through_a_console(respond, &drawing);
+            assert_eq!(screen.row_text(0).trim_end(), "hello");
+            assert_eq!(replies, b"\x1b[1;1R", "respond: {respond}");
+            assert_eq!(note, "", "respond: {respond}");
+            assert_eq!(screen.title(), "");
+        }
+    }
+
+    /// Windows' own console on Windows Server 2022 ends a row that it drew
+    /// to the edge with an erase, and goes on with the next row. termlens
+    /// took the erase as xterm does, which has the cursor on the last column
+    /// still: the row lost its last cell, and the next one began there. And
+    /// that console erases in reverse where the program wrote spaces in
+    /// reverse. xterm erases in colours only, so the highlight ended with its
+    /// text (#978). What a program writes itself is for a terminal like
+    /// xterm, and means what it does there.
+    #[test]
+    fn an_erase_from_a_console_that_draws_is_not_xterm_s() {
+        // As the console sends it, on a screen of 20 columns: the first row
+        // is highlighted to the edge, and then the second one is.
+        let drawn = "\x1b[7m> one               \x1b[K\x1b[27m  two               \x1b[K";
+        let moved = "\x1b[1;1H  one               \x1b[K\x1b[7m> two               \x1b[K\x1b[27m";
+        // All but the last column of the first row, as the program wrote it.
+        let back = "\x1b[1;1H\x1b[7m> one\x1b[14X\x1b[27m";
+        let title = "\x1b[m\x1b]0;C:\\Windows\\system32\\cmd.exe\x07\x1b[?25h";
+        let styles = |screen: &Screen| {
+            let styled = screen.with_styles().to_string();
+            styled.split_once("styles:\n").expect("styles").1.to_owned()
+        };
+
+        let first = format!("{title}{drawn}");
+        let own: [&[u8]; 2] = [b"\x1b[6n", first.as_bytes()];
+        let (screen, ..) = through_a_console(true, &own);
+        assert_eq!(screen.text(), "> one\n  two\n\n");
+        assert_eq!(styles(&screen), "0: 0-19 reverse");
+        let (screen, ..) = through_a_console(true, &[own[0], own[1], moved.as_bytes()]);
+        assert_eq!(screen.text(), "  one\n> two\n\n");
+        assert_eq!(styles(&screen), "1: 0-19 reverse");
+        let (screen, ..) = through_a_console(true, &[own[0], own[1], back.as_bytes()]);
+        assert_eq!(screen.text(), "> one\n  two\n\n");
+        assert_eq!(styles(&screen), "0: 0-19 reverse");
+        let only_back = format!("{title}{back}");
+        let (screen, ..) = through_a_console(true, &[own[0], only_back.as_bytes()]);
+        assert_eq!(styles(&screen), "0: 0-18 reverse");
+
+        // The same from a program, behind the console that passes it on and
+        // with none in between.
+        let (passed_on, ..) = through_a_console(true, &[b"\x1b[6n\x1b[c", drawn.as_bytes()]);
+        let mut state = kitty_responder();
+        state.emu.process(drawn.as_bytes());
+        for screen in [passed_on, state.build_snapshot()] {
+            assert_eq!(screen.text(), "> one\n two\n\n");
+            assert_eq!(styles(&screen), "0: 0-18 reverse");
+        }
+        let (screen, ..) = through_a_console(true, &[b"\x1b[6n\x1b[c", back.as_bytes()]);
+        assert_eq!(styles(&screen), "0: 0-4 reverse");
+    }
+
+    /// A wait that runs out says so if the console never sent a byte, which
+    /// nothing else tells from a program that draws nothing. Not once it has
+    /// said anything, and not on Unix, where such a program is silent (#978).
+    #[test]
+    fn a_console_that_never_sent_a_byte_is_named() {
+        let (_, _, note) = through_a_console(true, &[]);
+        assert!(
+            note.contains("the Windows console has sent nothing"),
+            "{note}"
+        );
+        let (_, _, note) = through_a_console(true, &[b"\x1b[6n"]);
+        assert_eq!(note, "");
+        #[cfg(not(windows))]
+        assert_eq!(kitty_responder().query_note(), "");
+    }
+
+    /// The program's own question is answered or not as the test chose, and
+    /// named if not.
+    #[test]
+    fn what_a_program_asks_behind_a_console_is_the_program_s() {
+        let asks: [&[u8]; 2] = [b"\x1b[6n\x1b[c", b"\x1b[?1004h\x1b[?9001hhi\x1b[6n"];
+        let console = b"\x1b[1;1R\x1b[?62;22c".to_vec();
+        let (_, replies, note) = through_a_console(true, &asks);
+        assert_eq!(replies, [console.clone(), b"\x1b[1;3R".to_vec()].concat());
+        assert_eq!(note, "");
+        let (_, replies, note) = through_a_console(false, &asks);
+        assert_eq!(replies, console);
+        assert!(note.contains("(^[[6n)"), "{note}");
+    }
+
     /// A writer that finishes a burst only when the test lets it, as a PTY
     /// takes none while its application is not reading, and reports the
     /// size of each burst as it is flushed. The writer flushes once a
@@ -10827,6 +11136,179 @@ mod tests {
             .expect("the writer ends when its queue closes");
     }
 
+    /// An answer does not go out with an Esc typed just before it: read in
+    /// one go, `ESC ESC [1;1R` is no Escape key to anybody (#978). It waits
+    /// until the Esc has been read, and not for ever. Keys typed behind an
+    /// Esc still go out with it, as the test wrote them.
+    #[test]
+    fn an_answer_leaves_an_esc_typed_before_it_alone() {
+        use std::io;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        use super::{writer_loop, InputFlow, PtyInput, WriteRequest, ESC_ALONE};
+
+        /// Whoever reads the input finds an Esc after so many looks, or
+        /// has closed the terminal.
+        struct Reader {
+            looks: Option<usize>,
+            asked: usize,
+            writes: Vec<(Instant, Vec<u8>)>,
+        }
+
+        impl io::Write for Reader {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.looks.ok_or(io::ErrorKind::BrokenPipe)?;
+                self.writes.push((Instant::now(), bytes.to_vec()));
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl PtyInput for Reader {
+            fn unread(&mut self) -> usize {
+                self.asked += 1;
+                usize::from(self.looks.is_some_and(|looks| self.asked < looks))
+            }
+        }
+
+        let typed = |bytes: &[u8]| WriteRequest {
+            bytes: bytes.to_vec(),
+            ack: None,
+            replies: 0,
+            reply_bytes: 0,
+            written: None,
+        };
+        let answer = || WriteRequest {
+            replies: 1,
+            reply_bytes: 6,
+            ..typed(b"\x1b[1;1R")
+        };
+        // Write what is queued, and see what went out, and how far apart.
+        let write = |looks, queued: Vec<WriteRequest>| {
+            let (tx, rx) = mpsc::channel();
+            let pending = AtomicUsize::new(queued.iter().map(|request| request.replies).sum());
+            let bytes = AtomicUsize::new(queued.iter().map(|request| request.reply_bytes).sum());
+            for request in queued {
+                tx.send(request).unwrap();
+            }
+            drop(tx);
+            let mut reader = Reader {
+                looks,
+                asked: 0,
+                writes: Vec::new(),
+            };
+            let (flow, closing) = (InputFlow::default(), AtomicBool::new(false));
+            writer_loop(&mut reader, &rx, &pending, &bytes, &flow, &closing);
+            assert_eq!(pending.into_inner() + bytes.into_inner(), 0, "all settled");
+            let gaps = reader.writes.windows(2).map(|pair| pair[1].0 - pair[0].0);
+            let gaps: Vec<Duration> = gaps.collect();
+            let writes = reader.writes.into_iter().map(|(_, bytes)| bytes);
+            (writes.collect::<Vec<_>>(), gaps, reader.asked)
+        };
+        const NEVER: Option<usize> = Some(usize::MAX);
+
+        // Nobody reads the Esc, or nobody knows.
+        let queued = vec![typed(b"a"), typed(b"\x1b"), answer(), typed(b"b")];
+        let (writes, gaps, _) = write(NEVER, queued);
+        assert_eq!(writes, [&b"a\x1b"[..], b"\x1b[1;1Rb"]);
+        assert!(gaps[0] >= ESC_ALONE, "{gaps:?}");
+
+        // It is read at the third look.
+        if cfg!(target_os = "linux") {
+            let (writes, _, asked) = write(Some(3), vec![typed(b"\x1b"), answer(), answer()]);
+            assert_eq!(writes, [&b"\x1b"[..], b"\x1b[1;1R\x1b[1;1R"]);
+            assert_eq!(asked, 3);
+        }
+
+        // Neither of these is an answer behind an Esc.
+        for queued in [
+            vec![typed(b"\x1b"), typed(b"j"), answer()],
+            vec![answer(), typed(b"\x1b")],
+        ] {
+            let one = queued.iter().flat_map(|request| request.bytes.clone());
+            let one: Vec<u8> = one.collect();
+            let (writes, _, asked) = write(NEVER, queued);
+            assert_eq!((writes, asked), (vec![one], 0));
+        }
+
+        // The answer that was held back is given up with the Esc.
+        let (writes, ..) = write(None, vec![typed(b"\x1b"), answer()]);
+        assert!(writes.is_empty());
+    }
+
+    /// The same on a real terminal: the program's read returns the Esc alone.
+    /// A kernel thread takes what is written to where a read finds it, and a
+    /// count taken before that said that the Esc had been read. Then 4 to 12
+    /// answers in 100 were read together with it (#978).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_reads_an_esc_without_the_answer_behind_it() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        use super::{writer_loop, InputFlow, MasterDup, PtyWriter, WriteRequest};
+
+        let pair = {
+            let _lifecycle = super::pty_lifecycle_guard();
+            portable_pty::native_pty_system()
+                .openpty(portable_pty::PtySize::default())
+                .expect("a PTY opens")
+        };
+        let name = pair.master.tty_name().expect("its slave has a name");
+        let mut program = std::fs::File::open(&name).expect("the slave opens");
+        let raw = std::process::Command::new("stty")
+            .args(["raw", "-echo"])
+            .stdin(program.try_clone().unwrap())
+            .status();
+        assert!(raw.expect("stty runs").success());
+        let (read_tx, reads) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0; 64];
+            while let Ok(len @ 1..) = program.read(&mut buf) {
+                if read_tx.send(buf[..len].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let master = pair.master.as_raw_fd().expect("the master is open");
+        let out = filedescriptor::FileDescriptor::dup(&master).unwrap();
+        let mut pty = PtyWriter {
+            ask: Some((out.as_raw_fd(), Some(name))),
+            out: MasterDup(Some(Box::new(out))),
+        };
+        for round in 0..500 {
+            let (tx, rx) = mpsc::channel();
+            for (bytes, replies) in [(&b"\x1b"[..], 0), (b"\x1b[1;1R", 1)] {
+                let request = WriteRequest {
+                    bytes: bytes.to_vec(),
+                    ack: None,
+                    replies,
+                    reply_bytes: replies * bytes.len(),
+                    written: None,
+                };
+                tx.send(request).unwrap();
+            }
+            drop(tx);
+            let (pending, queued) = (AtomicUsize::new(1), AtomicUsize::new(6));
+            let (flow, closing) = (InputFlow::default(), AtomicBool::new(false));
+            writer_loop(&mut pty, &rx, &pending, &queued, &flow, &closing);
+            let read = || reads.recv_timeout(Duration::from_secs(30)).expect("a read");
+            assert_eq!(read(), b"\x1b", "round {round}");
+            let mut answer = read();
+            while answer.len() < 6 {
+                answer.append(&mut read());
+            }
+            assert_eq!(answer, b"\x1b[1;1R", "round {round}");
+        }
+    }
+
     /// Where the master cannot be duplicated, as on Windows, a send keeps
     /// its deadline all the same (#771). The writer thread was started only
     /// with a duplicate; without one a send wrote on the calling thread with
@@ -11271,16 +11753,31 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{mpsc, Arc, Mutex};
         use std::thread;
-        use std::time::Instant;
+        use std::time::{Duration, Instant};
 
         use super::super::{
-            on_its_way, reader_loop, EmuState, ExitWatch, Graphics, Monitor, Output, OutputEnd,
-            RecordingState, Responder, Vt100Emulator, WriteRequest, DRAWN, READ_AT_ONCE,
+            reader_loop, Check, EmuState, ExitWatch, Graphics, Monitor, Output, OutputEnd,
+            RecordingState, Responder, Vt100Emulator, WriteRequest, DRAWN,
         };
         use super::CountingEmulator;
+        use crate::console::{Console, Kind};
         use crate::emu::Emulator;
+        use crate::intake::READ_AT_ONCE;
         use crate::output::Waited;
-        use crate::stillness::Silence;
+
+        /// The shortest pause there is on this system, before a console has
+        /// said that it is the newer one.
+        fn a_pause() -> std::time::Duration {
+            Console::of_this_system().kind().pause()
+        }
+
+        /// The newer Windows console, which has just asked what it always
+        /// asks first.
+        fn passes_on() -> Console {
+            let mut console = Console::starting();
+            console.opening(&mut b"\x1b[6n\x1b[c".to_vec());
+            console
+        }
 
         #[derive(Clone, Copy)]
         enum Step {
@@ -11308,7 +11805,7 @@ mod tests {
             fn wait_for_more(&mut self) {
                 while let Some(Pause | Reply | Busy) = self.steps.front() {
                     if let Some(Pause) = self.steps.pop_front() {
-                        thread::sleep(Silence::PAUSE * 3);
+                        thread::sleep(a_pause() * 3);
                     }
                 }
             }
@@ -11326,7 +11823,7 @@ mod tests {
 
             fn more(&mut self) -> Option<bool> {
                 if let (Some(Busy), true) = (self.steps.front(), self.asked) {
-                    thread::sleep(Silence::PAUSE * 3);
+                    thread::sleep(a_pause() * 3);
                     self.steps.pop_front();
                 }
                 self.asked = true;
@@ -11451,22 +11948,29 @@ mod tests {
         /// for (#921).
         #[test]
         fn a_child_s_output_is_in_once_all_that_can_be_its_own_is() {
-            let shared = Arc::new(showing(""));
-            let mut watch = ExitWatch::new(Arc::clone(&shared));
-            let _held = shared.take();
-            let mut state = shared.lock();
-            state.bytes_read = 1_000;
-            state.bytes_taken.store(9_000, Ordering::SeqCst);
-            watch.reaped(&mut state, Instant::now());
-            state.bytes_taken.store(9_000_000, Ordering::SeqCst);
-            let all = 9_000 + on_its_way(state.size());
-            for (applied, is_in) in [(9_000, false), (all - 1, false), (all, true)] {
-                state.bytes_read = applied;
-                assert_eq!(
-                    watch.output_is_in(&state, Some(true)),
-                    is_in,
-                    "{applied} of {all} bytes"
-                );
+            for (console, kind) in [
+                (Console::of_this_system(), Console::of_this_system().kind()),
+                (Console::starting(), Kind::Draws),
+                (passes_on(), Kind::PassesOn),
+            ] {
+                let shared = Arc::new(showing(""));
+                let mut watch = ExitWatch::new(Arc::clone(&shared));
+                let _held = shared.take();
+                let mut state = shared.lock();
+                state.console = console;
+                state.bytes_read = 1_000;
+                state.bytes_taken.store(9_000, Ordering::SeqCst);
+                watch.reaped(&mut state, Instant::now());
+                state.bytes_taken.store(9_000_000, Ordering::SeqCst);
+                let all = 9_000 + kind.on_its_way(state.size());
+                for (applied, is_in) in [(9_000, false), (all - 1, false), (all, true)] {
+                    state.bytes_read = applied;
+                    assert_eq!(
+                        watch.output_is_in(&state, Some(true)),
+                        is_in,
+                        "{applied} of {all} bytes, {kind:?}"
+                    );
+                }
             }
         }
 
@@ -11493,7 +11997,7 @@ mod tests {
                 (Some((start, start + DRAWN)), busy, true),
                 (None, start, true),
             ] {
-                (state.emptied, state.last_activity) = (emptied, last);
+                (state.emptied, state.last_output) = (emptied, last);
                 if last == start {
                     thread::sleep(DRAWN);
                 }
@@ -11502,6 +12006,182 @@ mod tests {
             // Not while the reader has yet to apply some.
             let _held = shared.take();
             assert!(!watch.output_is_in(&state, None));
+        }
+
+        /// The newer Windows console gets a short grace, in which the machine
+        /// may have stood still. One look that finds nothing does not say
+        /// that there is nothing then, and two in a row do.
+        #[test]
+        fn a_silence_behind_the_newer_console_takes_two_looks() {
+            let shared = Arc::new(showing(""));
+            let mut watch = ExitWatch::new(Arc::clone(&shared));
+            let mut state = shared.lock();
+            state.console = passes_on();
+            let long_ago = Instant::now() - DRAWN;
+            state.last_output = long_ago;
+            watch.reaped(&mut state, Instant::now());
+            assert!(!watch.output_is_in(&state, None));
+            // The reader was about to take some in after all.
+            state.touch_by_output();
+            assert!(!watch.output_is_in(&state, None));
+            state.last_output = long_ago;
+            assert!(!watch.output_is_in(&state, None));
+            assert!(watch.output_is_in(&state, None));
+        }
+
+        /// A resize is no output. Behind the newer Windows console nothing
+        /// comes in answer to one once the program has ended. A test that
+        /// resized again and again put the end off each time, and no resize
+        /// was ever refused.
+        #[test]
+        fn a_resize_does_not_put_the_end_of_the_output_off() {
+            for (console, looks) in [(Console::starting(), 1), (passes_on(), 2)] {
+                let shared = Arc::new(showing(""));
+                let mut watch = ExitWatch::new(Arc::clone(&shared));
+                let mut state = shared.lock();
+                state.console = console;
+                state.last_output = Instant::now() - DRAWN;
+                watch.reaped(&mut state, Instant::now());
+                let found = (0..looks).map(|_| {
+                    // As a resize does.
+                    state.touch();
+                    watch.output_is_in(&state, None)
+                });
+                let found: Vec<bool> = found.collect();
+                assert_eq!(found.last(), Some(&true), "{found:?}");
+            }
+        }
+
+        /// Each read that is applied is output that came, also while more of
+        /// it is to come: the end is put off from there.
+        #[test]
+        fn what_the_reader_applies_puts_the_end_of_the_output_off() {
+            struct Notes {
+                shared: Arc<Monitor<EmuState>>,
+                reads: VecDeque<&'static str>,
+                came: Arc<Mutex<Vec<Instant>>>,
+            }
+
+            impl Output for Notes {
+                fn wait(&mut self) -> Waited {
+                    Waited::Unsaid
+                }
+
+                fn more(&mut self) -> Option<bool> {
+                    None
+                }
+
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    let came = self.shared.lock().last_output;
+                    self.came.lock().unwrap().push(came);
+                    thread::sleep(Duration::from_millis(1));
+                    let read = self.reads.pop_front().unwrap_or_default();
+                    buf[..read.len()].copy_from_slice(read.as_bytes());
+                    Ok(read.len())
+                }
+            }
+
+            let shared = Arc::new(showing(""));
+            let came = Arc::default();
+            let output = Notes {
+                shared: Arc::clone(&shared),
+                reads: VecDeque::from(["one", "two"]),
+                came: Arc::clone(&came),
+            };
+            read_out(output, &shared);
+            // Before each of them, and before the end.
+            let came = came.lock().unwrap();
+            assert!(
+                came.len() == 3 && came.is_sorted_by(|a, b| a < b),
+                "{came:?}"
+            );
+        }
+
+        /// A resize waits for what was written before it. Where nothing says
+        /// what is left of that, it goes by a silence from its own beginning
+        /// on, or from the last output if that came later. Behind the console
+        /// that draws it does not wait, as the old screen comes after it
+        /// anyway.
+        #[test]
+        fn a_resize_goes_by_a_silence_where_nothing_says_what_is_left() {
+            let shared = Arc::new(showing(""));
+            let mut state = shared.lock();
+            let now = Instant::now();
+            let long_ago = now - Duration::from_secs(10);
+            let soon = now + Duration::from_secs(10);
+            let silence = Kind::PassesOn.silence_before_a_resize().unwrap();
+            let until = |at: Instant| Some(at + silence);
+            /// When to look again: `None` on the next change.
+            fn next(check: Check<()>) -> Result<(), Option<Instant>> {
+                match check {
+                    Check::Done(()) => Ok(()),
+                    Check::Wait => Err(None),
+                    Check::WaitUntil(at) => Err(Some(at)),
+                }
+            }
+            for (console, began, last, left, held, found) in [
+                // The PTY says what it has, whatever the console.
+                (passes_on(), soon, soon, Some(true), false, Err(None)),
+                (passes_on(), long_ago, soon, Some(false), true, Err(None)),
+                (passes_on(), long_ago, soon, Some(false), false, Ok(())),
+                // It does not.
+                (passes_on(), soon, long_ago, None, false, Err(until(soon))),
+                (passes_on(), long_ago, soon, None, false, Err(until(soon))),
+                (passes_on(), long_ago, long_ago, None, true, Err(None)),
+                (passes_on(), long_ago, long_ago, None, false, Ok(())),
+                (Console::starting(), soon, soon, None, true, Ok(())),
+            ] {
+                state.console = console;
+                state.last_output = last;
+                let says = format!("{:?} {left:?} {held}", state.console.kind());
+                assert_eq!(next(state.has_taken_in(began, left, held)), found, "{says}");
+            }
+        }
+
+        /// How long a pause is depends on the console, which the reader knows
+        /// by what it says first, in the middle of a wait too. Here another
+        /// picture is on display for 5 ms. Behind the console that passes
+        /// output on the application left it there. Behind the one that
+        /// draws it may be half a repaint; only a machine that stood still
+        /// makes it a pause, and not every time.
+        #[test]
+        fn a_pause_is_shorter_behind_a_console_that_passes_output_on() {
+            /// Each a read of its own, where nothing says whether there is more.
+            struct Slowly(VecDeque<&'static str>);
+
+            impl Output for Slowly {
+                fn wait(&mut self) -> Waited {
+                    Waited::Unsaid
+                }
+
+                fn more(&mut self) -> Option<bool> {
+                    None
+                }
+
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    let text = self.0.pop_front().unwrap_or_default();
+                    // Not asleep: on GitHub's macOS runners the shortest
+                    // sleep takes longer than either console's pause.
+                    let asked = Instant::now();
+                    while asked.elapsed() < std::time::Duration::from_millis(5) {
+                        std::hint::spin_loop();
+                    }
+                    buf[..text.len()].copy_from_slice(text.as_bytes());
+                    Ok(text.len())
+                }
+            }
+
+            let moved = |opening| {
+                let shared = showing(ONE);
+                shared.lock().console = Console::starting();
+                look_at(&shared);
+                let output = [opening, "\x1b[Hsix\x1b[2;4H", ONE];
+                read_out(Slowly(output.into()), &shared);
+                let state = shared.lock();
+                state.watch.as_ref().expect("the wait goes on").moved
+            };
+            assert!((0..10).all(|_| moved("\x1b[1t\x1b[6n\x1b[c")));
+            assert!((0..200).any(|_| !moved("\x1b[6n\x1b[m")));
         }
 
         /// A read that comes back with room to spare has emptied the PTY,
@@ -11701,7 +12381,7 @@ mod tests {
                     look_at(&shared);
                 }
                 if !self.has_come() {
-                    thread::sleep(Silence::PAUSE * 3);
+                    thread::sleep(a_pause() * 3);
                     self.applied.store(self.comes[0].0, Ordering::SeqCst);
                 }
                 Waited::Ready
@@ -11741,7 +12421,7 @@ mod tests {
                         inner: Box::new(emu),
                         snapshots: Arc::default(),
                         applied: Arc::clone(&applied),
-                        pace: Silence::PAUSE * 2,
+                        pace: a_pause() * 2,
                     })));
                     if waits_already {
                         look_at(&shared);

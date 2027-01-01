@@ -1,25 +1,12 @@
 //! A picture that the application finished before a resize is no answer to it,
 //! also when termlens has not read it by then (#989).
-//!
-//! Unix only: ConPTY repaints the old screen after a resize by itself, so
-//! there is nothing to tell apart there.
-#![cfg(unix)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use termlens::{Error, Key, Screen, Terminal};
 
 mod common;
-
-/// Copies the frames from a file to the terminal, says so by making another
-/// file, and draws one frame for each resize. What `cat` has written is in
-/// the PTY then, or with termlens.
-const APP: &str = r#"trap 'printf "\033[?2026h\033[2J\033[Hnew\033[?2026l"' WINCH
-stty -echo
-cat "$1"
-: >"$2"
-while :; do sleep 0.01; done"#;
 
 /// A screen, the frames that are drawn before the resize, and the lines of
 /// each: the rows of the issue, from a few hundred bytes to what a PTY holds.
@@ -31,32 +18,29 @@ const CASES: [((u16, u16), usize, usize); 5] = [
     ((300, 100), 2, 20),
 ];
 
-fn frames((cols, _): (u16, u16), count: usize, lines: usize) -> String {
-    let line = "x".repeat(usize::from(cols) - 10);
-    let mut all = String::new();
-    for frame in 1..=count {
-        all.push_str("\x1b[?2026h\x1b[H");
-        for _ in 0..lines {
-            all.push_str(&format!("old {frame} {line}\r\n"));
+/// The frames, as `emit --raw` takes them.
+fn frames(cols: u16, count: usize, lines: usize) -> String {
+    let line = format!(r"old \{{{} x}}\r\n", cols - 10).repeat(lines);
+    format!(r"\e[?2026h\e[H{line}\e[?2026l").repeat(count)
+}
+
+/// A file that the application makes once it has written its frames. What it
+/// has written is in the PTY then, or with termlens.
+struct Written(PathBuf);
+
+impl Written {
+    fn wait(&self) {
+        let by = Instant::now() + Duration::from_secs(30);
+        while !self.0.exists() {
+            assert!(Instant::now() < by, "{} did not appear", self.0.display());
+            std::thread::sleep(Duration::from_millis(1));
         }
-        all.push_str("\x1b[?2026l");
     }
-    all
 }
 
-struct Dir(PathBuf);
-
-impl Drop for Dir {
+impl Drop for Written {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn wait_for(file: &Path) {
-    let by = Instant::now() + Duration::from_secs(30);
-    while !file.exists() {
-        assert!(Instant::now() < by, "{} did not appear", file.display());
-        std::thread::sleep(Duration::from_millis(1));
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -65,6 +49,10 @@ fn wait_for(file: &Path) {
 /// an old one in most runs, which has the new size and the old layout, and so
 /// was the screen of `resize_and_wait`.
 #[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console draws the old screen again after a resize"
+)]
 fn a_frame_from_before_a_resize_does_not_answer_it() -> termlens::Result<()> {
     type Answer = fn(&mut Terminal, u16, u16) -> termlens::Result<Screen>;
     const ANSWERS: [(&str, Answer); 2] = [
@@ -78,27 +66,34 @@ fn a_frame_from_before_a_resize_does_not_answer_it() -> termlens::Result<()> {
     ];
     const RUNS: usize = 5;
 
-    let dir = Dir(PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("resize-old-output-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0)?;
     let mut old = Vec::new();
     for ((cols, rows), count, lines) in CASES {
-        let drawn = dir.0.join("frames");
-        std::fs::write(&drawn, frames((cols, rows), count, lines))?;
-        for (name, answer) in ANSWERS {
+        let drawn = frames(cols, count, lines);
+        for (way, (name, answer)) in ANSWERS.into_iter().enumerate() {
             let mut wrong = 0;
             for run in 0..RUNS {
-                let written = dir
-                    .0
-                    .join(format!("written-{cols}-{count}-{lines}-{name}-{run}"));
-                let mut t = Terminal::builder()
-                    .size(cols, rows)
-                    .timeout(Duration::from_secs(30))
-                    .args(["-c", APP, "app"])
-                    .arg(&drawn)
-                    .arg(&written)
-                    .spawn("/bin/sh")?;
-                wait_for(&written);
+                let file = format!(
+                    "resize-old-output-{}-{cols}-{count}-{lines}-{way}-{run}",
+                    std::process::id()
+                );
+                let written = Written(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(file));
+                let mut t = common::spawn_emit(
+                    Terminal::builder()
+                        .size(cols, rows)
+                        .timeout(Duration::from_secs(30)),
+                    &[
+                        "--raw-mode",
+                        "--raw",
+                        &drawn,
+                        "--create",
+                        &written.0.display().to_string(),
+                        "--resized",
+                        "--raw",
+                        r"\e[?2026h\e[2J\e[Hnew\e[?2026l",
+                        "--wait",
+                    ],
+                )?;
+                written.wait();
                 let screen = answer(&mut t, cols + 20, rows + 6)?;
                 assert_eq!(screen.size(), (cols + 20, rows + 6));
                 wrong += usize::from(!screen.contains("new"));
@@ -156,6 +151,10 @@ fn an_application_that_never_stops_writing_does_not_hold_a_resize_up() -> termle
 /// each frame takes longer to apply than to write, so the reader does not
 /// catch up in time.
 #[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so no frame holds what was drawn (#149)"
+)]
 fn a_resize_keeps_to_a_short_timeout() -> termlens::Result<()> {
     let mut t = common::spawn_emit(
         Terminal::builder()

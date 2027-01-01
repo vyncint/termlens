@@ -47,7 +47,8 @@ pushing and nothing in CI should surprise you.
 and prints one line per gate; `--fast` narrows it to fmt, clippy and the test
 suite. A gate whose optional tooling is not installed — `cargo-deny`,
 `cargo-semver-checks`, `pipx`, `xterm` with `Xvfb`, the 1.85 toolchain, the
-Windows or illumos target — is skipped by name rather than failed.
+Windows or illumos target, Microsoft's newer console — is skipped by name rather
+than failed.
 
 ```sh
 cargo fmt --all --check
@@ -64,6 +65,7 @@ cargo test -p termlens --no-default-features --features decode
 cargo test -p termlens --no-default-features --features regex
 cargo test -p termlens --no-default-features --features serde
 cargo test --workspace                                   # default features
+RUSTFLAGS='--cfg newer_conpty' cargo test --workspace --all-features   # on Windows, with Microsoft's newer console on PATH (§3)
 cargo build -p termlens-cli                              # then the CLI's documented exit codes:
 .github/scripts/check-cli-contract.sh target/debug/termlens
 .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md skills/*/references/*.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md tools/*/README.md   # every in-repo link target exists, resolved against the linking file's directory; the packaged READMEs and the pull-request template may not use relative ones
@@ -123,7 +125,7 @@ source of truth and this list is the bug.
 
 The `gates-listed` CI job (`.github/scripts/check-ci-gates-listed.sh`) fails
 when the two disagree. It compares each line whole, with the toolchain and
-`RUSTDOCFLAGS` CI gives the step, and both ways: a
+the flags CI gives the step, and both ways: a
 gate CI runs that is missing here fails it, and so does a gate listed here
 that CI no longer runs. The same job holds §7's list
 of required checks to the jobs `required-green` needs, and those to every
@@ -149,6 +151,8 @@ cargo insta review            # inspect and accept/reject each diff
 - `.github/actions/report/` — the composite action that renders failing
   screens into a pull request's step summary; this repository's `test` job
   runs it with `if: failure()`.
+- `.github/actions/conpty/` — the composite action that puts Microsoft's
+  newer Windows console on PATH, checked against its hash (#978).
 - `fixtures/` — deterministic terminal apps the integration suite drives;
   workspace members, never published. Two of them are ratatui applications
   and carry their own tests. `fixtures/ratatui-app` compares the same `draw`
@@ -161,7 +165,7 @@ cargo insta review            # inspect and accept/reject each diff
   contributors. A new page joins it.
 - `docs/DESIGN.md` — the architecture in four layers and the semantics of the
   waits. **Read this before touching `wait.rs`, `stillness.rs`, `intake.rs`,
-  `output.rs`, `terminal.rs`, or the emulator.**
+  `output.rs`, `console.rs`, `terminal.rs`, or the emulator.**
 - `docs/SNAPSHOT-FORMAT.md` — what is in a saved screen. Users' files depend on
   it, so `tests/snapshot_format.rs` holds each of its rows to the code.
 - `docs/STABILITY.md` — what 1.0 means: three decisions (Windows, backend,
@@ -234,9 +238,9 @@ cargo insta review            # inspect and accept/reject each diff
 
   Two sleeps are allowed here, and each says so where it sits. One is a sleep
   that is the *subject* of the assertion: in `stable.rs` stillness has to
-  elapse before `wait_stable` can show what it does with it. The other is the
-  drain window in `conpty_probe.rs`, a diagnostic on a raw PTY with no
-  condition to wait on.
+  elapse before `wait_stable` can show what it does with it. The others are
+  those in `conpty_probe.rs`, a diagnostic on a raw PTY with no wait of the
+  crate to use.
   A sleep inside the *program under inspection* — a child that must outlive
   a wait — is the program's behaviour, not the test's, and is fine.
 - **A short deadline belongs on the wait that must expire, and nowhere
@@ -249,6 +253,26 @@ cargo insta review            # inspect and accept/reject each diff
   query the test expects to be blamed: output after an unanswered probe
   turns the diagnosis from cause into context. `queries.rs`'s
   `alive_then_blocked` is the shape.
+- **Windows has two consoles, and the suite runs on either** (#978). A plain
+  `cargo test` there uses the one that ships with Windows. For Microsoft's
+  newer one, put its folder on PATH, as
+  [the `conpty` action's page](.github/actions/conpty/README.md) shows, and
+  say so to the build:
+
+  ```powershell
+  $env:RUSTFLAGS = '--cfg newer_conpty'
+  cargo test --workspace --all-features
+  ```
+
+  A test that only Windows' own console cannot honour is skipped with
+  `#[cfg_attr(all(windows, not(newer_conpty)), ignore = "…")]`, and one that
+  Windows itself cannot with `#[cfg_attr(windows, ignore = "…")]`. Either way
+  the reason says what is missing. A test fails when the setting and the
+  console do not match. Without a Windows machine, start `windows.yml` on
+  your branch: it runs both, tries the skipped tests too, and prints what
+  each console does with the output and with what is typed. To run one part
+  of that probe alone, name it: `gh workflow run windows.yml --ref BRANCH -f
+  probe=what_becomes`.
 - Snapshot updates must be **reviewed diffs**: run `cargo insta review` and
   look at every change. Never blind-accept with `cargo insta accept` or
   `INSTA_UPDATE=always`. A snapshot diff you can't explain is a bug report.
@@ -369,9 +393,9 @@ allowlist is a list on purpose, so that widening it is a visible decision.
 - Required checks: `required-green`, which needs every CI job — `fmt`,
   `clippy`, `test` (Ubuntu + macOS), `features`, `features-regex-serde`,
   `features-default`, `package`, `windows-check`, `illumos-check`,
-  `windows`, `msrv`, `semver`, `docs`, `deny`, `zizmor`, `gates-listed`,
-  `skill` and `xterm` — plus `commit-policy` (DCO + attribution). All must
-  pass before merge; direct pushes to `main` are blocked by a ruleset.
+  `windows`, `windows-newer-console`, `msrv`, `semver`, `docs`, `deny`,
+  `zizmor`, `gates-listed`, `skill` and `xterm` — plus `commit-policy` (DCO +
+  attribution). All must pass before merge; direct pushes to `main` are blocked by a ruleset.
 - **Every change lands with a test, and the test must be able to fail.** If
   you add a guard, break it once and watch it go red before you commit.
 - **Say what you did not do.** A PR that lists what it left out and why is

@@ -197,8 +197,8 @@ fresh random token for each run.
   change where the application paused, for 2 ms or for a reply. In the
   middle of its output it may be the first part of a repaint of the same
   screen, and counts only as time that screen was not there (#909). From
-  that follows what is not seen, and what does not settle, on Windows with
-  25 ms in place of the 2 ([Windows](#windows)):
+  that follows what is not seen, and what does not settle, with Windows' own
+  console with 25 ms in place of the 2 ([Windows](#windows)):
   - A change made and undone within one read is not seen: the bytes of a
     read are applied together, and with them those of the next ones if there
     was no pause in between, up to 8 KB. So an application that draws a
@@ -469,75 +469,140 @@ fresh random token for each run.
   holds; a raw-mode program can have more queued behind that, so at 4,095
   the note says "at least 4095 bytes" (5,000 and 10,000 queued were both
   counted as 4,095). Elsewhere the note is left out rather than guessed:
-  the other Unixes are not measured, and on Windows ConPTY keeps typed
+  the other Unixes are not measured, and on Windows the console keeps typed
   input on its own side of the pipe, where nothing can count it.
 
 ## Windows
 
-- **Windows: screen assertions yes, frame assertions no.** The crate builds
-  and the whole suite runs on `windows-latest` in CI, over ConPTY through
-  `portable-pty`. ConPTY is not a passthrough — it renders the child's
-  output into a screen of its own and re-emits *that* — so what termlens
-  can honestly claim there is what survives the re-render: the grid (text,
-  cells, styles, cursor, wide characters, box drawing, title, links by URL,
-  clipboard, bracketed paste, cursor shape, bell, the alternate screen),
-  resize, typed input, `wait_until` / `wait_stable` / `snapshot_after`,
-  `bin!`. What it cannot claim, and documents as Unix-only: `wait_frame` and
-  `frame_timings` (ConPTY closes a DEC 2026 bracket *before* the content it
-  wrapped); `GraphicsPayload` and everything under `graphics` (kitty and
-  sixel never arrive); the responder's outbound claims — `Graphics`,
-  `background_rgb`, `foreground_rgb`, `cell_size` — since DA1, OSC 10/11,
-  XTGETTCAP and DECRQM are answered by ConPTY itself and never reach
-  termlens; `mouse_modes` and `mouse_mode`; `focus_events` (ConPTY turns
-  1004 on for itself); link ids (ConPTY assigns its own); `Terminal::signal`;
-  the tab-stop extension a `resize` performs (ConPTY applies
-  `ResizePseudoConsole` on its own thread, so a program's output written
-  right after a resize can be laid out at the old width — after `resize()`
-  on Windows, wait for the program's own repaint before asserting on
-  layout, with a predicate naming what only the new layout shows — and its
-  re-render never forwards the program's HT); a timeout
-  that names the escape sequence or character a quiet program stopped
-  inside (ConPTY keeps the unfinished sequence to itself, so `wait_idle`
-  and `wait_stable` see a terminal that is simply quiet); a timeout's count
-  of the input a program left unread (ConPTY keeps typed input on its own
-  side of the pipe); whether a send that ran out of time went to a program
-  reading slowly or to one that stopped (ConPTY takes input in whether or
-  not the program reads it, so the error says only that the input was
-  still going in); and bytes that are not UTF-8 (Rust's console stdio
-  refuses to write them). The
-  tests for each are `#[cfg_attr(windows, ignore = "…")]` with
-  the reason in the attribute; the probe that measured all of this is
-  `tests/conpty_probe.rs`, and the `windows` workflow re-runs it on demand.
-  The `windows-latest` leg is a required check. This is decision 1 of
-  [STABILITY.md](STABILITY.md).
-- **On Windows, a wait after a resize must name something only the new
-  layout has.** ConPTY repaints the screen itself after a resize, with the
-  text from before it, so output that draws arrives even when the program
-  draws nothing, and a predicate the content from before the resize
-  satisfies passes on that repaint. Measured on `windows-latest` (run
-  45393517904): `resize_and_wait` with `contains("READY")`, against a
-  program that ignores the resize, returned on the text it had drawn
-  before, where Linux and macOS time out. So `resize_and_wait` keeps the
-  old screen from answering only on Linux and macOS; on Windows the
-  predicate has to tell the layouts apart — the size as the program
-  reports it, or text that needs the new width, never `Screen::size`,
-  which is new at once — and the tests that pin it on Linux and macOS (the
-  two timeouts, and a cursor hide or a query ahead of the repaint) are
-  Windows-ignored for it.
-- **On Windows, `wait_stable` takes 25 ms without output for a pause**, and
-  so do `snapshot_after` and `assert_screen_snapshot!`, where 2 ms are one
-  on Linux and macOS. What arrives is what conhost draws, and it draws a
-  repaint in two goes or more, up to 24 ms apart (measured on
-  `windows-latest` and Windows Server 2022). An unchanging screen repainted
+On Windows a console stands between an application and termlens, and there are
+two: the one that ships with Windows, and a newer one that Microsoft publishes
+by itself. termlens uses the newer one once its folder is on PATH, and
+[the `conpty` action's page](../.github/actions/conpty/README.md) shows how to
+get it. This is decision 1 of [STABILITY.md](STABILITY.md), and
+`tests/conpty_probe.rs` measured what follows, on Windows Server 2022 and
+2025 and on Windows 11 on ARM.
+
+- **With Windows' own console: screen assertions yes, frame assertions no.**
+  It draws the application's output on a screen of its own and sends its
+  drawing. What survives that can be asserted: the grid (text, cells, styles,
+  cursor, wide characters, box drawing, title, links by URL, clipboard,
+  bracketed paste, cursor shape, bell, the alternate screen), resize, typed
+  input, `wait_until`, `wait_stable`, `snapshot_after`, `wait_exit` and
+  `bin!`. What does not survive:
+  - `wait_frame`, `frame_timings` and `record`. The console ends a DEC 2026
+    update *before* what was drawn in it.
+  - `GraphicsPayload` and everything under `graphics`. Kitty and sixel
+    pictures never arrive.
+  - What `answer_queries` was told to answer: `Graphics`, `background_rgb`,
+    `foreground_rgb` and `cell_size`. The console answers DA1, OSC 10/11,
+    XTGETTCAP and DECRQM itself.
+  - `focus_events`. On Server 2025 the console keeps the application's
+    request back and makes one of its own, so this is true from the start.
+  - `unsupported`, and the ids of links. The console drops what it does not
+    know and gives links ids of its own.
+  - A tab stop that a `resize` adds, and the layout of what is written right
+    after one. The console applies the resize on a thread of its own, so
+    both can be as for the old width. Wait for the application's own repaint
+    first.
+  - The name of an escape sequence that a quiet application stopped inside.
+    The console keeps the unfinished sequence, so a wait sees silence.
+  - On Windows Server 2022 also `alternate_screen`, insert mode (`CSI 4 h`)
+    and colours written with colons (`38:2::10:20:30`). That console shows
+    what is on the alternate screen and does not say that it is one, so the
+    method is false all the time. The console of Server 2025 has all three.
+  - On Windows Server 2022 also the mouse of an application that uses
+    crossterm. The application asks for it with a console call, and that
+    console does not pass it on: `mouse_mode` stays `None`, and `click`, `drag`
+    and `scroll` refuse to send. A report that the test writes itself still
+    arrives: `send_str("\x1b[<0;11;6M\x1b[<0;11;6m")` is a click at column 10,
+    row 5. An application that writes the mouse modes itself, and reads its
+    input as escape sequences, has the mouse there too.
+- **With Microsoft's newer console: what Linux and macOS have, without what
+  Windows has not.** It sends the output as the application wrote it, with
+  frames, pictures, modes and questions. The next point is what remains.
+- **What Windows does not have, with either console:**
+  - `Terminal::signal`. Windows has no signals.
+  - How much typed input an application left unread, and whether a send that
+    ran out of time went to one that reads slowly or to one that stopped. The
+    console takes typed input whether or not the application reads it, so the
+    error says only that the input was still going in.
+  - An application that closes its terminal and goes on. The console stays
+    open until the test ends, so no wait ends with `Error::Eof` before the
+    application has exited.
+  - Bytes that are not UTF-8. Rust's standard output writes U+FFFD for them
+    since Rust 1.101 and refused them before, and it keeps half a character
+    until the rest of it is written.
+  - A typed tab that is echoed as a tab: the console echoes spaces. And
+    crossterm has no paste event there, so a paste arrives as keys.
+  - Every cell of a `drag`, for an application that uses crossterm. The
+    console puts moves of the mouse together that the application has not read
+    yet. So it can hear the press, a move to the last cell and the release,
+    and nothing of the cells on the way. If those matter, use `mouse_down`,
+    `mouse_move` and `mouse_up`, and wait for the effect of each move.
+  - The three mouse modes that crossterm asks for. On Windows the console asks
+    in its place, and for `CSI ? 1003 h` alone. `mouse_mode` is `AnyMotion` as
+    on Linux and macOS, but `mouse_modes` has one mode where it has three
+    there, and so has a screen saved as JSON.
+  - Typed control characters from U+0080 to U+009F. Windows' own console
+    drops them all on Server 2025. On Server 2022 it takes five of them,
+    U+0090, U+0098 and U+009D to U+009F, for the start of a control string,
+    as the newer console does, and the application does not get what is typed
+    behind one. A mouse report in the UTF-8 encoding, mode 1005, has such a
+    character for each column and row from 96 to 127, counted from 1.
+- **With Windows' own console, the last of several inputs can wait for the
+  next one.** A test sends several keys close together, a call for each, and
+  an application that reads its input as text gets the last one only once more
+  is typed. On Server 2025 that happened in 45 of 31,119 rounds of five keys
+  or mouse events. It never did where all five went in one write, nor with an
+  application that uses crossterm, which reads events and not text (20,944
+  and 23,756 rounds). So send a text with one `send_str`, and wait for the
+  effect of a key before the next. The newer console holds nothing back.
+- **With Windows' own console, a wait after a resize must name something only
+  the new layout has.** It repaints the screen itself after a resize, with the
+  text from before it, so output that draws arrives even when the application
+  draws nothing, and a predicate the content from before the resize satisfies
+  passes on that repaint. Measured on `windows-latest` (run 45393517904):
+  `resize_and_wait` with `contains("READY")`, against a program that ignores
+  the resize, returned on the text it had drawn before, where Linux and macOS
+  time out. So the predicate has to tell the layouts apart — the size as the
+  program reports it, or text that needs the new width, never `Screen::size`,
+  which is new at once. Microsoft's newer console repaints nothing, and there
+  `resize_and_wait` keeps the old screen from answering as it does on Linux
+  and macOS.
+- **With Windows' own console, `wait_stable` takes 25 ms without output for a
+  pause**, and so do `snapshot_after` and `assert_screen_snapshot!`, where 2 ms
+  are one everywhere else. What arrives is what the console draws, and it
+  draws a repaint in two goes or more, up to 26 ms apart (measured on Windows
+  Server 2022 and 2025). An unchanging screen repainted
   every 50 ms settles that way, and hardly ever did before, with every
   first part taken for a change. The price is that a picture shown for 20
   ms between longer showings of another is not a change either. A screen
   repainted every 33 ms leaves no such pause and did not settle on an idle
-  machine, and DEC 2026 updates do not help, as ConPTY ends each before
-  what was drawn in it. Two pictures in turn faster than conhost draws can
+  machine, and DEC 2026 updates do not help, as the console ends each before
+  what was drawn in it. Two pictures in turn faster than it draws can
   settle: it shows either, by chance the same for a while.
+- **With Microsoft's newer console, `wait_exit` does not wait for a helper.**
+  A program can leave one behind that writes to its terminal once the program
+  has exited. On Linux and macOS, and with Windows' own console, such a helper
+  has half a second. Here nothing says that it is there, and the wait ends
+  after a tenth of a second (#978). If a test needs the helper's text, have
+  the program stay until `wait_until` has seen it.
+- **With Microsoft's newer console and `answer_queries(false)`, an application
+  can wait half a second after a resize.** When it asks Windows for the size
+  of its window or for the cursor, the console first asks the terminal where
+  the cursor is, `CSI 6 n`. termlens cannot tell that question from one of the
+  application's, so it leaves it unanswered too, and the console goes on
+  without the answer after half a second.
+- **On a busy Windows machine a console may never start.** This is a known
+  fault of Microsoft's newer one
+  ([reported](https://redirect.github.com/microsoft/terminal/issues/20970),
+  still open): when hundreds start under heavy load, a few never send a
+  byte. The program does not start then, and a wait runs out on an empty
+  screen. termlens cannot prevent it, but the error says "the Windows console
+  has sent nothing at all". Run the test again, and fewer at a time if it
+  comes back.
 - **`termlens inspect` on Windows learns of an exit from the reap, not the
-  terminal.** ConPTY never reports the terminal closing, so a program that
+  terminal.** No console reports the terminal closing, so a program that
   has just exited ends inspect's wait by the silence window rather than an
   EOF, and inspect then gives the reap 2 s (500 ms elsewhere) before its
   trailer calls the program still running. A program whose exit status

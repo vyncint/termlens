@@ -54,6 +54,79 @@ fn moving_a_highlight_changes_the_styled_rendering_only() -> termlens::Result<()
     Ok(())
 }
 
+/// A row that is highlighted to the edge of the window is highlighted in its
+/// last cell too, and the row below it begins in the first one. So it is once
+/// the highlight has moved, and if the program writes only the cells that
+/// change, as a library does that knows what is on the screen.
+///
+/// The console of Windows Server 2022 erases behind such a row. termlens
+/// erased its last cell, and drew the rest of the screen from there (#978).
+#[test]
+fn a_row_highlighted_to_the_edge_ends_there_and_not_before() -> termlens::Result<()> {
+    const COLS: u16 = 30;
+    let styles = |t: &mut Terminal, end: &str| -> termlens::Result<(String, String)> {
+        let s = t.wait_until(|s| s.contains(end))?;
+        let styled = s.with_styles().to_string();
+        let styles = styled.split_once("styles:\n").expect("a highlight").1;
+        Ok((s.text(), styles.to_owned()))
+    };
+    let list = |rows: [&str; 2], end: &str| {
+        format!("\x1b[1;1H{}\x1b[2;1H{}\x1b[4;1H{end}", rows[0], rows[1])
+    };
+    let spaces = " ".repeat(25);
+    let (one, two) = (format!("  one{spaces}"), format!("  two{spaces}"));
+    let lit = |row: &str| format!("\x1b[7m{}\x1b[27m", row.replacen(' ', ">", 1));
+    let drawn = list([&lit(&one), &two], "drawn");
+    let moved = list([&one, &lit(&two)], "moved");
+    // Between two borders, and only what is between them the second time.
+    let inside = |row: &str| row[..28].to_owned();
+    let (one, two) = (inside(&one), inside(&two));
+    let framed = list([&format!("|{}|", lit(&one)), &format!("|{two}|")], "framed");
+    let within = format!("\x1b[1;2H{one}\x1b[2;2H{}\x1b[4;1Hwithin", lit(&two));
+
+    let mut t = common::spawn_emit(
+        Terminal::builder()
+            .size(COLS, 5)
+            .timeout(Duration::from_secs(10)),
+        &[
+            "--raw-mode",
+            "--text",
+            &drawn,
+            "--wait",
+            "--text",
+            &moved,
+            "--wait",
+            "--text",
+            &framed,
+            "--wait",
+            "--text",
+            &within,
+            "--wait",
+        ],
+    )?;
+    let expected = [
+        ("drawn", "> one\n  two\n\ndrawn\n", "0: 0-29 reverse"),
+        ("moved", "  one\n> two\n\nmoved\n", "1: 0-29 reverse"),
+        (
+            "framed",
+            "|> one$|\n|  two$|\n\nframed\n",
+            "0: 1-28 reverse",
+        ),
+        (
+            "within",
+            "|  one$|\n|> two$|\n\nwithin\n",
+            "1: 1-28 reverse",
+        ),
+    ];
+    for (end, text, highlight) in expected {
+        let text = text.replace('$', &" ".repeat(23));
+        assert_eq!(styles(&mut t, end)?, (text, highlight.to_owned()), "{end}");
+        t.send(Key::Enter)?;
+    }
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 #[test]
 fn styled_screen_snapshot() -> termlens::Result<()> {
     let mut t = emit(&[

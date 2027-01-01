@@ -12,7 +12,8 @@
 # of their own release, not the ones on `main`, which can describe something
 # that is not released yet. Two kinds of files are linked on `main`: one that
 # the last release did not have, until the next one, and one about the project
-# as it is today, such as SECURITY.md.
+# as it is today, such as SECURITY.md. An action in a workflow is named the same
+# way: `conpty@main` until a release has it, and the release after that (#978).
 #
 # Usage: tools/version.sh            put every copy right
 #        tools/version.sh X.Y.Z      set a new version, everywhere
@@ -64,7 +65,7 @@ COPIES = [
     (["Cargo.toml"], rf'^version = "({NUMBER})"$', version),
     (["crates/termlens-cli/Cargo.toml"], rf'^termlens = \{{ version = "({NUMBER})"', version),
     (["README.md", ".github/actions/report/README.md", "skills/termlens/references/snapshots-and-ci.md"],
-     rf"vyncint/termlens/\.github/actions/[\w-]+@v({NUMBER})", version),
+     rf"vyncint/termlens/\.github/actions/report@v({NUMBER})", version),
     # The `default:` of this input, and not of a later one.
     ([".github/actions/report/action.yml"],
      rf'^  cli-version:\n(?:    .*\n)*?    default: "?([^"\n]*)"?$', version),
@@ -80,6 +81,8 @@ ADDRESS = (
     rf"https://(?:{OURS}/(?:blob|tree)|raw\.githubusercontent\.com/vyncint/termlens)"
     r"/([^/\s)\"]+)/([^\s)\"#?<>]*)"
 )
+# An action of this repository, as a workflow names it.
+ACTION = r"vyncint/termlens/(\.github/actions/[\w-]+)@([\w.-]+)"
 
 
 def git(*command):
@@ -149,16 +152,20 @@ for paths, pattern, value in COPIES:
                 sys.exit(1)
 
 
-def wrong(match, value):
-    if TODAY.fullmatch(match[2]):
-        return f"{match[2]} is about the project as it is today: link it on `main`"
+def wrong(path, now, value):
+    if TODAY.fullmatch(path):
+        return f"{path} is about the project as it is today: link it on `main`"
     if value == "main":
-        return f"{match[2]} is not in v{version}, so link it on `main` until the next release"
-    return f"`{match[1]}` in the address of {match[2]}: name the release, `{value}`"
+        return f"{path} is not in v{version}, so link it on `main` until the next release"
+    return f"`{now}` in the address of {path}: name the release, `{value}`"
 
 
 for path in PUBLISHED:
-    addresses += put(path, ADDRESS, 1, lambda match: reference(match[2], match[1]), wrong)
+    addresses += put(path, ADDRESS, 1, lambda match: reference(match[2], match[1]),
+                     lambda match, value: wrong(match[2], match[1], value))
+for path in PUBLISHED + files(".github/actions/*/README.md"):
+    addresses += put(path, ACTION, 2, lambda match: reference(match[1], match[2]),
+                     lambda match, value: wrong(match[1], match[2], value))
 
 if mode == "check":
     if faults:
