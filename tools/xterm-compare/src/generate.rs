@@ -91,12 +91,12 @@ const FAVOURITES: [About; 22] = [
     About::Broken,
 ];
 
-/// Every sequence a stream can hold, with a letter in braces for what is
-/// made up each time; see [`Generator::fill`]. The list is wider than what
-/// termlens carries out. At the start each word is tried, and one that
-/// termlens names in `Screen::unsupported` is then left out wherever it
-/// comes up, which leaves the rest of every stream as it is. So a sequence
-/// termlens learns is compared from that day on.
+/// Every sequence a stream can hold, with a letter in braces for what
+/// [`Filler::fill`] makes up each time. The list is wider than what termlens
+/// carries out. At the start each word is tried, and one that termlens names
+/// in `Screen::unsupported` is then left out wherever it comes up, which
+/// leaves the rest of every stream as it is. So a sequence termlens learns is
+/// compared from that day on.
 ///
 /// Numbers with a colon are only in SGRs. xterm forgets those of any other
 /// sequence and carries it out without them, by an oversight that its source

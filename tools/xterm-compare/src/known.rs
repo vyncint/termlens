@@ -62,6 +62,10 @@ enum Pattern {
     Mark,
     /// `<move>`: what puts the cursor somewhere, or decides where it can go.
     Move,
+    /// `<edit>`: what erases, inserts, deletes or scrolls.
+    Edit,
+    /// `<switch>`: from one screen to the other.
+    Switch,
     /// The piece itself.
     Like(Like),
 }
@@ -77,6 +81,8 @@ impl Pattern {
             "<wide>" => return Ok(Self::Wide),
             "<mark>" => return Ok(Self::Mark),
             "<move>" => return Ok(Self::Move),
+            "<edit>" => return Ok(Self::Edit),
+            "<switch>" => return Ok(Self::Switch),
             _ if text.starts_with('<') => return Err(format!("no such pattern as `{text}`")),
             _ => {}
         }
@@ -95,6 +101,8 @@ impl Pattern {
             Self::Mark => std::str::from_utf8(piece)
                 .is_ok_and(|text| text.chars().all(crate::stream::joins) && !text.is_empty()),
             Self::Move => moves(piece),
+            Self::Edit => edits(piece),
+            Self::Switch => switches(piece),
             Self::Like(like) => like.matches(piece),
         }
     }
@@ -119,6 +127,27 @@ fn moves(piece: &[u8]) -> bool {
         }
         _ => false,
     }
+}
+
+/// See [`Pattern::Edit`]. With a `?` it is one of the two erases that leave
+/// what is protected.
+fn edits(piece: &[u8]) -> bool {
+    let (last_ones, numbers) = match piece {
+        [0x1b, b'[', b'?', numbers @ .., last] => (b"JK".contains(last), numbers),
+        [0x1b, b'[', numbers @ .., last] => (b"@JKLMPSTX".contains(last), numbers),
+        _ => return false,
+    };
+    last_ones && numbers.iter().all(|b| matches!(b, b'0'..=b'9' | b';'))
+}
+
+/// See [`Pattern::Switch`].
+fn switches(piece: &[u8]) -> bool {
+    let [0x1b, b'[', b'?', modes @ .., b'h' | b'l'] = piece else {
+        return false;
+    };
+    modes
+        .split(|b| *b == b';')
+        .any(|mode| matches!(mode, b"47" | b"1047" | b"1049"))
 }
 
 /// Whether each of `needs` finds a piece of its own.
@@ -173,7 +202,7 @@ impl Known {
     pub(crate) fn taken_out_of(&self, stream: &Stream) -> Stream {
         let mut out = stream.clone();
         out.0.retain(|piece| !self.needs[0].matches(piece));
-        out
+        Stream::cut(&out.bytes())
     }
 }
 
@@ -223,8 +252,9 @@ pub(crate) fn read(list: &str) -> Result<Vec<Known>, String> {
             let (_, value) = fields
                 .last_mut()
                 .ok_or_else(|| wrong("nothing that this goes on with"))?;
-            // Nothing goes between two patterns that are `a|b`.
-            if !value.ends_with('|') {
+            // Nothing goes between two patterns that are `a|b`, and a blank
+            // between two sentences that are `a | b`.
+            if !value.ends_with('|') || value.ends_with(" |") {
                 value.push(' ');
             }
             value.push_str(line.trim());
@@ -373,7 +403,7 @@ mod tests {
 
     #[test]
     fn an_entry_can_tell_what_must_be_said() {
-        let list = ENTRY.replace("why: ", "shows: * is red in *, plain | gone\nwhy: ");
+        let list = ENTRY.replace("why: ", "shows: * is red in *, plain |\n  gone\nwhy: ");
         let list = read(&list).unwrap();
         let asked = |says: &[&str]| {
             let all: Vec<Difference> = says.iter().map(|says| differs(Part::Look, says)).collect();

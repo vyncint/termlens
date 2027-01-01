@@ -9,7 +9,8 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
-[dependencies]
+# xterm and its X server are programs of a Unix. Elsewhere the tool says so.
+[target.'cfg(unix)'.dependencies]
 # Raw mode, without unsafe code of our own.
 crossterm.workspace = true
 termlens = { path = "../../crates/termlens", default-features = false }

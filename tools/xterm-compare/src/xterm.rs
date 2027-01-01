@@ -60,6 +60,8 @@ const SETTLE: &[u8] = b"\x1b[?4h\x1b[?4l";
 
 /// `stream` with [`SETTLE`] wherever a scroll can have been put off.
 fn settled(stream: &Stream) -> Vec<u8> {
+    // One that lost a piece can be cut in the middle of a sequence.
+    let stream = Stream::cut(&stream.bytes());
     let mut out = Vec::new();
     let mut before: &[u8] = b"";
     for piece in &stream.0 {
@@ -82,18 +84,34 @@ fn settled(stream: &Stream) -> Vec<u8> {
 }
 
 /// An xterm that ends when nothing holds it any more.
-struct Running(Child);
+struct Running {
+    child: Child,
+    /// Where its standard error goes.
+    log: PathBuf,
+}
+
+impl Running {
+    /// How it ended and what it said, if it has ended.
+    fn ended(&mut self) -> io::Result<Option<String>> {
+        let status = self.child.try_wait()?;
+        Ok(status.map(|status| format!("xterm ended ({status}). {}", self.said())))
+    }
+
+    fn said(&self) -> String {
+        let said = std::fs::read(&self.log).unwrap_or_default();
+        format!("It said: {:?}", String::from_utf8_lossy(&said).trim_end())
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 pub(crate) struct Xterm {
-    /// Held for its end.
-    _running: Running,
+    running: Running,
     relay: UnixStream,
     printer: UnixStream,
     size: Size,
@@ -138,12 +156,11 @@ impl Xterm {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log)?);
-        let mut running = Running(
-            command
-                .spawn()
-                .map_err(|e| io::Error::other(format!("cannot start xterm: {e}")))?,
-        );
-        let mut relay = accept(&relay, &mut running, &log, "the program inside xterm")?;
+        let child = command
+            .spawn()
+            .map_err(|e| io::Error::other(format!("cannot start xterm: {e}")))?;
+        let mut running = Running { child, log };
+        let mut relay = accept(&relay, &mut running, "the program inside xterm")?;
         // The printer starts with the first thing printed.
         relay::exchange(
             &mut relay,
@@ -156,9 +173,9 @@ impl Xterm {
             .concat(),
             || Ok(()),
         )?;
-        let printer = accept(&printer, &mut running, &log, "xterm's printer")?;
+        let printer = accept(&printer, &mut running, "xterm's printer")?;
         let mut xterm = Self {
-            _running: running,
+            running,
             relay,
             printer,
             size,
@@ -179,10 +196,23 @@ impl Xterm {
             LAST_QUESTION,
         ]
         .concat();
-        let answer = relay::exchange(&mut self.relay, &bytes, || Ok(()))?;
-        let printed = self.printed()?;
+        let answer = relay::exchange(&mut self.relay, &bytes, || Ok(()));
+        let answer = answer.map_err(|e| self.why(e))?;
+        let printed = self.printed().map_err(|e| self.why(e))?;
         self.picture(&answer, &printed)
             .map_err(|says| io::Error::other(format!("xterm's answers do not read: {says}")))
+    }
+
+    /// `error`, or what it comes from when xterm itself has ended.
+    fn why(&mut self, error: io::Error) -> io::Error {
+        // The program inside it is gone a little before it is.
+        for _ in 0..100 {
+            if let Ok(Some(ended)) = self.running.ended() {
+                return io::Error::new(error.kind(), ended);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        error
     }
 
     /// Everything printed up to [`PRINT_END`].
@@ -334,14 +364,8 @@ impl<'a> Printed<'a> {
 /// there, and the title.
 const CLEAN: &[u8] = b"\x18\x1bc\x1b[?47h\x1b[2J\x1b7\x1b[?47l\x1b]2;\x1b\\\x1bc";
 
-/// The connection of a program that `xterm` starts. `log` is where its
-/// standard error goes.
-fn accept(
-    from: &UnixListener,
-    xterm: &mut Running,
-    log: &Path,
-    who: &str,
-) -> io::Result<UnixStream> {
+/// The connection of a program that `xterm` starts.
+fn accept(from: &UnixListener, xterm: &mut Running, who: &str) -> io::Result<UnixStream> {
     from.set_nonblocking(true)?;
     let until = Instant::now() + START;
     loop {
@@ -353,22 +377,40 @@ fn accept(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e),
         }
-        let what = if let Some(status) = xterm.0.try_wait()? {
-            format!("xterm ended ({status}) before {who} reported")
-        } else if Instant::now() > until {
-            format!("{who} did not report within {} s", START.as_secs())
-        } else {
-            thread::sleep(Duration::from_millis(1));
-            continue;
-        };
-        let said = std::fs::read_to_string(log).unwrap_or_default();
-        return Err(io::Error::other(format!("{what}. xterm said: {said:?}")));
+        if let Some(ended) = xterm.ended()? {
+            return Err(io::Error::other(format!("{who} did not report: {ended}")));
+        }
+        if Instant::now() > until {
+            let (seconds, said) = (START.as_secs(), xterm.said());
+            return Err(io::Error::other(format!(
+                "{who} did not report within {seconds} s. {said}"
+            )));
+        }
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_xterm_that_ends_says_how_and_why() {
+        let log = std::env::temp_dir().join(format!("xterm-compare-log-{}", std::process::id()));
+        let child = Command::new("sh")
+            .args(["-c", "echo no display >&2; exit 3"])
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let mut running = Running { child, log };
+        running.child.wait().unwrap();
+        let ended = running.ended().unwrap().unwrap();
+        std::fs::remove_file(&running.log).unwrap();
+        assert_eq!(
+            ended,
+            "xterm ended (exit status: 3). It said: \"no display\""
+        );
+    }
 
     #[test]
     fn xterm_is_made_to_scroll_between_the_pieces_where_that_changes_nothing() {
@@ -384,7 +426,11 @@ mod tests {
         assert_eq!(quoted(r"\033\rMa"), r"\033\rM|a");
         assert_eq!(quoted(r"\033[3\033[K"), r"\033[3|\033[K");
         assert_eq!(quoted("a"), "a");
+        // However the stream is cut: this is a REP.
+        let cut = Stream(vec![b"a".to_vec(), b"\x1b[3".to_vec(), b"b".to_vec()]);
+        assert_eq!(settled(&cut), b"a\x1b[3b");
     }
+
     #[test]
     fn the_rows_and_the_history_are_read_from_what_xterm_prints() {
         let read = |all: &str| {

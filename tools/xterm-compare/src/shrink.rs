@@ -2,25 +2,26 @@
 
 use std::collections::HashMap;
 
-use crate::stream::{controls_apart, Stream};
+use crate::stream::{controls_apart, is_text, Stream};
 
 /// After this many tries the best so far is good enough.
 const MOST_TRIES: usize = 2000;
 
 /// The shortest stream that still fails: first by leaving pieces out, then
-/// by writing the ones that are left in a simpler way.
+/// by writing the ones that are left in a simpler way, and so on.
 pub(crate) fn shrink<E>(
     stream: &Stream,
     mut fails: impl FnMut(&Stream) -> Result<bool, E>,
 ) -> Result<Stream, E> {
     // The last round tries everything once more, and finds most of it here.
-    let mut tried: HashMap<Stream, bool> = HashMap::new();
+    let mut tried: HashMap<Vec<u8>, bool> = HashMap::new();
     let mut fails = |candidate: &Stream| {
-        if let Some(failed) = tried.get(candidate) {
+        let bytes = candidate.bytes();
+        if let Some(failed) = tried.get(&bytes) {
             return Ok(*failed);
         }
         let failed = tried.len() < MOST_TRIES && fails(candidate)?;
-        tried.insert(candidate.clone(), failed);
+        tried.insert(bytes, failed);
         Ok(failed)
     };
     let mut best = stream.clone();
@@ -29,6 +30,9 @@ pub(crate) fn shrink<E>(
         leave_out(&mut best, &mut fails)?;
         part_controls(&mut best, &mut fails)?;
         simplify(&mut best, &mut fails)?;
+        spell_out(&mut best, &mut fails)?;
+        // What follows a sequence that was cut off can be its end by now.
+        best = Stream::cut(&best.bytes());
         if best == before {
             return Ok(best);
         }
@@ -118,10 +122,47 @@ fn simplify<E>(
     Ok(())
 }
 
+/// Writes the characters that REP repeats instead of it, so that it stays
+/// only in a stream that is about REP.
+fn spell_out<E>(
+    best: &mut Stream,
+    fails: &mut impl FnMut(&Stream) -> Result<bool, E>,
+) -> Result<(), E> {
+    for at in (1..best.0.len()).rev() {
+        let Some((b"\x1b[", count, b"b")) = parameters(&best.0[at]) else {
+            continue;
+        };
+        let count = if count.is_empty() {
+            Ok(1)
+        } else {
+            count.parse::<usize>()
+        };
+        let before = best.0[at - 1].clone();
+        if let (Ok(count @ 1..=MOST_REPEATED), true) = (count, is_text(&before)) {
+            let mut candidate = best.clone();
+            candidate.0.splice(at..=at, vec![before; count]);
+            if fails(&candidate)? {
+                *best = candidate;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A REP of more would make the stream longer than anybody reads.
+const MOST_REPEATED: usize = 200;
+
+/// Does nothing where no attribute is set, and ends a run of text as any
+/// control does.
+const NOTHING: &[u8] = b"\x1b[m";
+
 /// Simpler ways to write a piece, the simplest first. Each is simpler than
 /// the piece in a way that comes to an end.
 fn simpler(piece: &[u8]) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
+    if !is_text(piece) && piece != NOTHING {
+        out.push(NOTHING.to_vec());
+    }
     if let Some((before, parameters, after)) = parameters(piece) {
         let with = |parameters: &str| [before, parameters.as_bytes(), after].concat();
         if !parameters.is_empty() {
@@ -222,13 +263,13 @@ mod tests {
     #[test]
     fn a_control_goes_out_of_the_sequence_it_is_in_unless_it_matters_there() {
         assert_eq!(
-            shortest("\x1b[2\rm\x1b\n[5H", |s| s.contains('m')
+            shortest("\x1b[2\rJ\x1b\n[5H", |s| s.contains('J')
                 && s.contains('\n')),
-            "\\033[m\\n"
+            "\\033[J\\n"
         );
         assert_eq!(
-            shortest("a\x1b[2\rm", |s| s.contains("2\rm")),
-            "\\033[2\\rm"
+            shortest("a\x1b[2\rJ", |s| s.contains("2\rJ")),
+            "\\033[2\\rJ"
         );
     }
 
@@ -254,6 +295,58 @@ mod tests {
         );
         // Any other character becomes a letter, and the first is an `a`.
         assert_eq!(shortest("…", |s| !s.is_empty()), "a");
+    }
+
+    /// The REPs of `stream` that have a letter before them, and how many
+    /// letters it draws.
+    fn repeats(stream: &str) -> (usize, usize) {
+        let (mut repeats, mut letters, mut letter) = (0, 0, false);
+        for piece in Stream::cut(stream.as_bytes()).0 {
+            match parameters(&piece) {
+                Some((_, count, b"b")) if letter => {
+                    repeats += 1;
+                    letters += count.parse().unwrap_or(1);
+                    letter = false;
+                }
+                _ => {
+                    letter = is_text(&piece);
+                    letters += usize::from(letter);
+                }
+            }
+        }
+        (repeats, letters)
+    }
+
+    #[test]
+    fn a_repeat_becomes_what_it_repeats_unless_it_matters_itself() {
+        assert_eq!(shortest("a\x1b[9b", |s| repeats(s).1 > 4), "abcde");
+        assert_eq!(shortest("a\x1b[9b", |s| repeats(s).0 > 0), "a\\033[b");
+    }
+
+    /// As between two letters that xterm draws one at a time for it.
+    #[test]
+    fn what_only_keeps_two_characters_apart_is_always_the_same() {
+        for apart in ["\x0f", "\x1b[?1h", "\x1b[1m", "\x1b(B"] {
+            assert_eq!(
+                shortest(&format!("a{apart}b"), |s| s.starts_with('a')
+                    && s.ends_with('b')
+                    && s.len() > 2),
+                "a\\033[mb"
+            );
+        }
+    }
+
+    /// What is left of `ESC [ 3` and `b` when the piece between them has gone
+    /// is one sequence.
+    #[test]
+    fn a_sequence_that_closes_up_is_one_piece() {
+        let stream = Stream::cut(b"a\x1b[3\x1b[3Cb");
+        assert_eq!(stream.0.len(), 4);
+        let got = shrink(&stream, |s| {
+            let bytes = s.bytes();
+            Ok::<_, Infallible>(repeats(std::str::from_utf8(&bytes).unwrap()).0 > 0)
+        });
+        assert_eq!(got.unwrap().0, [b"a".to_vec(), b"\x1b[b".to_vec()]);
     }
 
     #[test]

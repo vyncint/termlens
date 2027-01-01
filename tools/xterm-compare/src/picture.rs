@@ -168,17 +168,27 @@ pub(crate) struct Difference {
     pub(crate) says: String,
 }
 
-/// Text as xterm keeps it. A letter and an accent are one character where
-/// Unicode has one. What draws nothing is left out: xterm drops the marks
-/// for a direction and the joiners, and a variation selector where it
+/// Text as xterm keeps it. What draws nothing is left out: xterm drops the
+/// marks for a direction and the joiners, and a variation selector where it
 /// changes nothing. Whether a selector made a character wider is seen in the
-/// cells.
+/// cells. Then a letter and an accent are one character where Unicode has
+/// one, also where a joiner was between them.
 pub(crate) fn as_drawn(text: &str) -> String {
     let draws = |c: &char| {
         !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}')
     };
-    text.nfc().filter(draws).collect()
+    text.chars().filter(draws).nfc().collect()
+}
+
+/// A cell's character without its accents. Of a letter with two accents
+/// xterm keeps one and the letter together, and Unicode's order decides
+/// which one that should be, so two that read the same differ here. What the
+/// accents are is seen in the row's text.
+fn base(code: u16) -> u16 {
+    char::from_u32(u32::from(code))
+        .and_then(|c| c.nfd().next())
+        .map_or(code, |c| u32::from(c) as u16)
 }
 
 impl Picture {
@@ -313,7 +323,7 @@ impl Picture {
         }
         (0..usize::from(self.cols))
             .map(|col| (col, self.cell(row, col).code, other.cell(row, col).code))
-            .find(|(_, a, b)| a != b)
+            .find(|(_, a, b)| base(*a) != base(*b))
             .map(|(col, a, b)| {
                 format!(
                     "row {}, column {} holds {} in xterm, {} in termlens",
@@ -445,15 +455,25 @@ fn code(code: u16) -> String {
     }
 }
 
-/// Whether both keep the same history.
+/// How the two histories differ: in where their rows end, or in what they
+/// say.
 fn history(xterm: &Picture, termlens: &Picture) -> Option<String> {
     let (History::Printed(printed), History::Rows(rows)) = (&xterm.history, &termlens.history)
     else {
         return None;
     };
-    (!printed_as(printed, rows, usize::from(xterm.cols))).then(|| {
-        format!("the history prints as {printed:?} in xterm, and has the rows {rows:?} in termlens")
-    })
+    if printed_as(printed, rows, usize::from(xterm.cols)) {
+        return None;
+    }
+    let drawn = |text: &str| -> String { text.split_whitespace().collect() };
+    let what = if drawn(printed) == drawn(&rows.concat()) {
+        "the history has other row ends: it prints"
+    } else {
+        "the history prints"
+    };
+    Some(format!(
+        "{what} as {printed:?} in xterm, and has the rows {rows:?} in termlens"
+    ))
 }
 
 /// Whether `printed` is `rows` of `cols` columns, one after another, with
@@ -616,6 +636,8 @@ mod tests {
             let found = xterm.differences(&termlens);
             assert_eq!(found.len(), 1, "{found:?}");
             assert_eq!(found[0].part, Part::History);
+            // A blank row more, and the text is the same.
+            assert_eq!(found[0].says.contains("other row ends"), wrong.len() == 3);
         }
     }
 
@@ -691,6 +713,22 @@ mod tests {
     #[test]
     fn what_draws_nothing_is_left_out_of_the_text() {
         assert_eq!(as_drawn("e\u{301}a\u{200d}\u{fe0f}b\u{353}"), "éab\u{353}");
+        assert_eq!(as_drawn("a\u{200b}\u{308}"), "ä");
+    }
+
+    /// xterm keeps `x` and two marks, where Unicode puts the second one with
+    /// the letter.
+    #[test]
+    fn two_accents_read_the_same_whichever_is_with_the_letter() {
+        let mut a = plain(4, &["x\u{323}\u{308}"]);
+        a.lines[0] = as_drawn(&a.lines[0]);
+        a.cells.truncate(4);
+        a.cells[0].code = 'x' as u32 as u16;
+        let mut b = a.clone();
+        b.cells[0].code = '\u{1e8d}' as u32 as u16;
+        assert_eq!(a.differences(&b), []);
+        b.cells[0].code = 'y' as u32 as u16;
+        assert_eq!(a.differences(&b).len(), 1);
     }
 
     #[test]
