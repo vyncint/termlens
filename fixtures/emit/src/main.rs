@@ -18,12 +18,13 @@
 //!
 //! Fixture rules: **no timing but the explicit `--sleep` and `--sip`, the 2s
 //! of `--read-quiet`, and the 10 ms poll `--idle` waits for SIGTERM with; std,
-//! plus `libc` on Unix for the terminal-mode, ioctl and signal steps, one
-//! console call on Windows for `--winsize`, and nothing else.** A dependency
-//! with behaviour of its own would make this a second thing the suite tests; a
-//! clock would make it a second source of flakiness. Off Unix the terminal-mode
-//! steps are accepted and do nothing — the tests that need them are Unix-only
-//! for other reasons.
+//! plus `libc` on Unix for the terminal-mode, ioctl and signal steps, the
+//! console's own calls on Windows for the first two, and nothing else.** A
+//! dependency with behaviour of its own would make this a second thing the
+//! suite tests; a clock would make it a second source of flakiness. Windows
+//! has no signals, and elsewhere there is no terminal to ask: the steps that
+//! need one are accepted there and do nothing, so that a program reads the
+//! same everywhere.
 
 use std::io::{self, BufRead, Write};
 use std::process;
@@ -376,7 +377,7 @@ fn main() {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let stdin = io::stdin();
-    let mut stdin = stdin.lock();
+    let mut stdin = tty::typed(stdin.lock());
     let mut on_term = None;
     // A write that fails is the terminal going away under us — the harness
     // has torn down. Nothing to report to, so nothing to report.
@@ -403,6 +404,12 @@ mod tty {
     use std::time::{Duration, Instant};
 
     static TERM_RECEIVED: AtomicBool = AtomicBool::new(false);
+
+    /// What the terminal types, as the steps read it: the line discipline
+    /// has turned a CR into a newline already, where it is to.
+    pub(super) fn typed(stdin: impl BufRead) -> impl BufRead {
+        stdin
+    }
 
     fn termios() -> io::Result<libc::termios> {
         // SAFETY: a zeroed termios is a valid value for tcgetattr to fill.
@@ -530,13 +537,223 @@ mod tty {
     }
 }
 
-/// Off Unix there is no line discipline to switch off and no signal to
-/// trap; the steps are accepted so a program reads the same everywhere,
-/// and the tests that depend on them are Unix-only for other reasons.
-#[cfg(not(unix))]
+/// The same steps by the console's own calls: `SetConsoleMode` for
+/// `tcsetattr`, `GetConsoleScreenBufferInfo` for the ioctl. There are no
+/// signals on Windows, so `--kill-self` exits with the code a shell gives a
+/// program that SIGTERM ended, and no SIGTERM is ever received.
+#[cfg(windows)]
+mod tty {
+    use std::io::{self, BufRead, Read};
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const ENABLE_LINE_INPUT: u32 = 0x0002;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+    const KEY_EVENT: u16 = 0x0001;
+
+    /// `INPUT_RECORD`, with the `KEY_EVENT_RECORD` in it, the largest event
+    /// there is.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct InputRecord {
+        kind: u16,
+        _padding: u16,
+        key_down: i32,
+        _repeat: u16,
+        _key: u16,
+        _scan: u16,
+        character: u16,
+        _control: u32,
+    }
+
+    /// `CONSOLE_SCREEN_BUFFER_INFO`, of which only `window` is read.
+    #[repr(C)]
+    #[derive(Default)]
+    struct ScreenBufferInfo {
+        _size: [i16; 2],
+        _cursor: [i16; 2],
+        _attributes: u16,
+        /// Left, top, right, bottom, all inclusive.
+        window: [i16; 4],
+        _max_window: [i16; 2],
+    }
+
+    #[allow(unsafe_code)]
+    extern "system" {
+        fn GetConsoleMode(console: RawHandle, mode: *mut u32) -> i32;
+        fn SetConsoleMode(console: RawHandle, mode: u32) -> i32;
+        fn GetConsoleScreenBufferInfo(console: RawHandle, info: *mut ScreenBufferInfo) -> i32;
+        fn PeekConsoleInputW(
+            console: RawHandle,
+            records: *mut InputRecord,
+            room: u32,
+            found: *mut u32,
+        ) -> i32;
+    }
+
+    /// Whether a CR is to be read as a newline, as ICRNL has it on Unix. In
+    /// the console's line mode, which starts out on, the console does that.
+    static CR_IS_NEWLINE: AtomicBool = AtomicBool::new(false);
+
+    /// How many bytes have been read from the console and not yet by a step.
+    static READ_AHEAD: AtomicUsize = AtomicUsize::new(0);
+
+    fn check(done: i32) -> io::Result<()> {
+        if done == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Line input and echo off, and keys as the escape sequences a terminal
+    /// types, which a console otherwise turns into events of its own.
+    pub(super) fn raw_mode(no_icrnl: bool) -> io::Result<()> {
+        let console = io::stdin().as_raw_handle();
+        let mut mode = 0;
+        // SAFETY: a live handle, and a u32 for the call to fill.
+        #[allow(unsafe_code)]
+        check(unsafe { GetConsoleMode(console, &mut mode) })?;
+        mode &= !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+        mode |= ENABLE_VIRTUAL_TERMINAL_INPUT;
+        // SAFETY: a live handle, and a number.
+        #[allow(unsafe_code)]
+        check(unsafe { SetConsoleMode(console, mode) })?;
+        CR_IS_NEWLINE.store(!no_icrnl, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub(super) fn sip(stdin: &mut impl BufRead, pause: Duration) -> io::Result<()> {
+        while stdin.read(&mut [0u8; 1])? > 0 {
+            std::thread::sleep(pause);
+        }
+        Ok(())
+    }
+
+    /// Up to `max` bytes, ending after two seconds without one.
+    pub(super) fn read_quiet(stdin: &mut impl BufRead, max: usize) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        while out.len() < max {
+            if READ_AHEAD.load(Ordering::SeqCst) == 0 && !typed_within(Duration::from_secs(2))? {
+                break;
+            }
+            let there = stdin.fill_buf()?;
+            if there.is_empty() {
+                break;
+            }
+            let n = there.len().min(max - out.len());
+            out.extend_from_slice(&there[..n]);
+            stdin.consume(n);
+        }
+        Ok(out)
+    }
+
+    /// Whether there is a character to read by the time `limit` is over. A
+    /// read would wait for one: the console also lists keys let go, and
+    /// changes of its size and its focus, and a read passes over those.
+    fn typed_within(limit: Duration) -> io::Result<bool> {
+        let console = io::stdin().as_raw_handle();
+        let asked = Instant::now();
+        let mut records = [InputRecord::default(); 256];
+        loop {
+            let mut found = 0;
+            // SAFETY: a live handle, room for as many records as the call is
+            // told, laid out as it fills them, and a u32 for their number.
+            #[allow(unsafe_code)]
+            check(unsafe { PeekConsoleInputW(console, records.as_mut_ptr(), 256, &mut found) })?;
+            let typed = records
+                .iter()
+                .take(found as usize)
+                .any(|r| r.kind == KEY_EVENT && r.key_down != 0 && r.character != 0);
+            if typed || asked.elapsed() >= limit {
+                return Ok(typed);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The console window's size, as `COLSxROWS px 0x0`: a console has no
+    /// size in pixels.
+    pub(super) fn winsize() -> io::Result<String> {
+        let mut info = ScreenBufferInfo::default();
+        let console = io::stdout().as_raw_handle();
+        // SAFETY: a live handle, and a struct laid out as the call fills it.
+        #[allow(unsafe_code)]
+        check(unsafe { GetConsoleScreenBufferInfo(console, &mut info) })?;
+        let [left, top, right, bottom] = info.window;
+        Ok(format!("{}x{} px 0x0", right - left + 1, bottom - top + 1))
+    }
+
+    pub(super) fn kill_self() -> ! {
+        std::process::exit(143)
+    }
+
+    pub(super) fn trap_term() {}
+
+    pub(super) fn term_received() -> bool {
+        false
+    }
+
+    /// What the terminal types, as the steps read it: with a CR turned into
+    /// a newline once raw mode is on and ICRNL is not off, which a console
+    /// has no mode for.
+    pub(super) fn typed(stdin: impl BufRead) -> impl BufRead {
+        Typed {
+            stdin,
+            ahead: Vec::new(),
+            taken: 0,
+        }
+    }
+
+    struct Typed<R> {
+        stdin: R,
+        ahead: Vec<u8>,
+        /// How much of `ahead` a step has read.
+        taken: usize,
+    }
+
+    impl<R: BufRead> Read for Typed<R> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let n = self.fill_buf()?.read(out)?;
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl<R: BufRead> BufRead for Typed<R> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.taken == self.ahead.len() {
+                self.ahead = self.stdin.fill_buf()?.to_vec();
+                self.stdin.consume(self.ahead.len());
+                self.taken = 0;
+                if CR_IS_NEWLINE.load(Ordering::SeqCst) {
+                    for byte in self.ahead.iter_mut().filter(|byte| **byte == b'\r') {
+                        *byte = b'\n';
+                    }
+                }
+                READ_AHEAD.store(self.ahead.len(), Ordering::SeqCst);
+            }
+            Ok(&self.ahead[self.taken..])
+        }
+
+        fn consume(&mut self, n: usize) {
+            self.taken += n;
+            READ_AHEAD.store(self.ahead.len() - self.taken, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Elsewhere there is no line discipline to switch off and no signal to
+/// trap; the steps are accepted so a program reads the same everywhere.
+#[cfg(not(any(unix, windows)))]
 mod tty {
     use std::io::{self, BufRead};
     use std::time::Duration;
+
+    pub(super) fn typed(stdin: impl BufRead) -> impl BufRead {
+        stdin
+    }
 
     pub(super) fn raw_mode(_no_icrnl: bool) -> io::Result<()> {
         Ok(())
@@ -556,41 +773,6 @@ mod tty {
         Ok(out)
     }
 
-    /// The console window's size, as `COLSxROWS px 0x0`: a console has no
-    /// size in pixels.
-    #[cfg(windows)]
-    pub(super) fn winsize() -> io::Result<String> {
-        use std::os::windows::io::{AsRawHandle, RawHandle};
-
-        /// `CONSOLE_SCREEN_BUFFER_INFO`, of which only `window` is read.
-        #[repr(C)]
-        #[derive(Default)]
-        struct Info {
-            _size: [i16; 2],
-            _cursor: [i16; 2],
-            _attributes: u16,
-            /// Left, top, right, bottom, all inclusive.
-            window: [i16; 4],
-            _max_window: [i16; 2],
-        }
-
-        #[allow(unsafe_code)]
-        extern "system" {
-            fn GetConsoleScreenBufferInfo(console: RawHandle, info: *mut Info) -> i32;
-        }
-
-        let mut info = Info::default();
-        let console = io::stdout().as_raw_handle();
-        // SAFETY: a live handle, and a struct laid out as the call fills it.
-        #[allow(unsafe_code)]
-        if unsafe { GetConsoleScreenBufferInfo(console, &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let [left, top, right, bottom] = info.window;
-        Ok(format!("{}x{} px 0x0", right - left + 1, bottom - top + 1))
-    }
-
-    #[cfg(not(windows))]
     pub(super) fn winsize() -> io::Result<String> {
         Ok("unsupported".to_owned())
     }

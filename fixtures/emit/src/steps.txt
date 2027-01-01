@@ -29,7 +29,8 @@ mouse report, a paste — which need the line discipline out of the way:
 
 --raw-mode       ICANON and ECHO off: bytes arrive as sent, unechoed
                  (what `stty -icanon -echo` did); ICRNL is left on, so
-                 --wait still ends at Enter
+                 --wait still ends at Enter. On Windows the console's line
+                 input and echo off, and its keys as escape sequences
 --no-icrnl       ICRNL off too, so a CR arrives as CR (what raw mode
                  does in an application) — --wait then needs a LF
 --read N         read exactly N bytes and write them, ESC as `E` and
