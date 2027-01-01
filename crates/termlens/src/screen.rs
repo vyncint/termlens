@@ -2558,7 +2558,7 @@ impl Screen {
         for row in 0..self.rows {
             let line = self.searchable_row(row, search::push_nfc);
             for m in re.find_iter(line.text()) {
-                for &col in line.cols(m.range()) {
+                for &col in line.cols(m.start()..m.end()) {
                     hits[usize::from(row) * width + usize::from(col)] = true;
                 }
             }
