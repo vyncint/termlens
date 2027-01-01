@@ -15,13 +15,13 @@ fn emit(steps: &[&str]) -> termlens::Result<Terminal> {
 
 /// One program walks the whole state surface: set everything, assert, then
 /// unwind everything and assert the way back.
+///
+/// It is in raw mode, as an application with such modes is. Windows' own
+/// console passes the modes of the input on only then (#978).
 #[test]
-#[cfg_attr(
-    all(windows, not(newer_conpty)),
-    ignore = "Windows' own console does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
-)]
 fn screen_reports_title_alternate_screen_and_input_modes() -> termlens::Result<()> {
     let mut t = emit(&[
+        "--raw-mode",
         "--raw",
         r"\e]0;termlens state\x07",
         "--raw",
@@ -64,7 +64,8 @@ fn screen_reports_title_alternate_screen_and_input_modes() -> termlens::Result<(
 /// `--cfg newer_conpty` decides which tests are skipped on Windows, and PATH
 /// decides which console they run on. Set for one and not for the other, a
 /// run would skip what it could test, or fail where nothing is wrong. Only
-/// the newer console passes a mouse mode on (#978).
+/// the newer console passes on a mouse mode of a program that reads its input
+/// by the line (#978).
 #[cfg(windows)]
 #[test]
 fn the_tests_are_built_for_the_console_they_run_on() -> termlens::Result<()> {
@@ -359,12 +360,9 @@ fn a_soft_reset_returns_the_modes_xterm_resets() -> termlens::Result<()> {
 }
 
 #[test]
-#[cfg_attr(
-    all(windows, not(newer_conpty)),
-    ignore = "Windows' own console does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
-)]
 fn mouse_mode_reports_the_exact_tracking_mode() -> termlens::Result<()> {
     let mut t = emit(&[
+        "--raw-mode",
         "--raw",
         r"\e[?9h9\n",
         "--wait",
@@ -393,12 +391,9 @@ fn mouse_mode_reports_the_exact_tracking_mode() -> termlens::Result<()> {
 /// entirely — was indistinguishable from one that never had it (#151). The
 /// input path keeps the collapsed value; the set is reported beside it.
 #[test]
-#[cfg_attr(
-    all(windows, not(newer_conpty)),
-    ignore = "Windows' own console does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
-)]
 fn mouse_modes_reports_the_set_the_application_asked_for() -> termlens::Result<()> {
     let mut t = emit(&[
+        "--raw-mode",
         "--raw",
         r"\e[?1000h\e[?1002h\e[?1003h\e[?1006h",
         "all three\n",

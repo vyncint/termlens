@@ -349,11 +349,10 @@ fn every_call_that_fails_names_its_line() -> termlens::Result<()> {
         assert!(line.starts_with("timed out after 10ms"), "{line}");
     }
 
-    // To one that tracks the mouse, with a position it cannot have.
-    let mut t = emit(&["--csi", "?1003h", "up", "--wait"])?;
+    // To one that tracks the mouse, with a position it cannot have. In raw
+    // mode, as Windows' own console passes its request on only then.
+    let mut t = emit(&["--raw-mode", "--csi", "?1003h", "up", "--wait"])?;
     t.wait_until(|s| s.contains("up"))?;
-    // And it keeps to itself that this program asks for the mouse.
-    #[cfg(any(unix, newer_conpty))]
     for line in [
         fails_here!(t.click(99, 1)),
         fails_here!(t.drag(left, 1, 1, 2, 99)),

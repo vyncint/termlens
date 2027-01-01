@@ -633,16 +633,12 @@ fn a_release_keeps_the_modifier_keys_in_every_encoding() -> termlens::Result<()>
 /// and the message says the legacy form is in force because nothing else
 /// was enabled — not that the application selected it (#640).
 #[test]
-#[cfg_attr(
-    all(windows, not(newer_conpty)),
-    ignore = "Windows' own console does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
-)]
 fn the_legacy_limit_names_the_encodings_that_would_reach_past_it() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
         Terminal::builder()
             .size(240, 6)
             .timeout(Duration::from_secs(10)),
-        &["--csi", "?1000h", "READY", "--wait"],
+        &["--raw-mode", "--csi", "?1000h", "READY", "--wait"],
     )?;
     t.wait_until(|s| s.contains("READY"))?;
     let err = t.click(229, 2).expect_err("the legacy form stops at 222");
@@ -1123,6 +1119,141 @@ fn crossterm_reads_a_hover_and_a_drag_driven_by_hand() -> termlens::Result<()> {
     Ok(())
 }
 
+/// Whether this is a Windows console that does not say that a program with
+/// crossterm asks for the mouse. The one of Windows Server 2022, build 20348,
+/// does not, and the one of Windows Server 2025, build 26100, does. Those in
+/// between were not tried.
+fn may_keep_crossterms_mouse_to_itself() -> bool {
+    if !cfg!(all(windows, not(newer_conpty))) {
+        return false;
+    }
+    // `Microsoft Windows [Version 10.0.20348.6019]`
+    let ver = std::process::Command::new("cmd")
+        .args(["/d", "/c", "ver"])
+        .output()
+        .expect("cmd runs");
+    let ver = String::from_utf8_lossy(&ver.stdout).into_owned();
+    let build = ver.split('.').nth(2).and_then(|build| build.parse().ok());
+    let build: u32 = build.unwrap_or_else(|| panic!("no build number in {ver:?}"));
+    build < 26100
+}
+
+/// `form-echo`, which lists with `--mouse` every event that it hears, in a
+/// window so wide that the list stays on its row.
+fn spawn_mouse_log() -> termlens::Result<Terminal> {
+    Terminal::builder()
+        .size(300, 24)
+        .timeout(Duration::from_secs(10))
+        .env_clear()
+        .args(["--mouse"])
+        .spawn(util::fixture_bin("form-echo"))
+}
+
+/// The list, which is the last thing that a frame draws.
+fn heard(s: &termlens::Screen) -> Option<String> {
+    let list = s.row_text(6);
+    Some(list.trim_end().strip_prefix("heard:")?.trim().to_owned())
+}
+
+/// A program with crossterm has the mouse on Windows as well, with either
+/// console. There crossterm asks for it with a console call, and the console
+/// passes that on to termlens as a mode of its own: `?1003` alone, where
+/// crossterm writes three modes elsewhere. Windows' own console does so since
+/// Windows Server 2025. The one before it says nothing, and takes a report in
+/// all the same (#978).
+#[test]
+fn a_program_with_crossterm_hears_the_mouse() -> termlens::Result<()> {
+    use termlens::{MouseButton, MouseMode};
+
+    let mut t = spawn_mouse_log()?;
+    let s = t.wait_until(|s| heard(s).is_some())?;
+    let click = "down:left:10,5 up:left:10,5";
+    if s.mouse_mode() == MouseMode::None && may_keep_crossterms_mouse_to_itself() {
+        let err = t.click(10, 5).expect_err("the console said nothing of it");
+        assert!(matches!(err, Error::Input { .. }), "got: {err}");
+        t.send_str("\x1b[<0;11;6M\x1b[<0;11;6m")?;
+        t.wait_until(|s| heard(s).is_some_and(|all| all == click))?;
+        t.send(Key::Esc)?;
+        assert!(t.wait_exit()?.success());
+        return Ok(());
+    }
+    assert_eq!(s.mouse_mode(), MouseMode::AnyMotion, "{s}");
+    let asked_for: Vec<_> = s.mouse_modes().iter().collect();
+    if cfg!(windows) {
+        assert_eq!(asked_for, [MouseMode::AnyMotion], "{s}");
+    } else {
+        let all = [
+            MouseMode::PressRelease,
+            MouseMode::ButtonMotion,
+            MouseMode::AnyMotion,
+        ];
+        assert_eq!(asked_for, all, "{s}");
+    }
+
+    t.click(10, 5)?;
+    t.wait_until(|s| heard(s).is_some_and(|all| all == click))?;
+    t.scroll(3, 2, Scroll::Up)?;
+    let s = t.wait_until(|s| heard(s).is_some_and(|all| all.ends_with("scrollup:3,2")))?;
+    let before = heard(&s).expect("the wait found it");
+
+    // One report for each cell on the way goes out. A Windows console puts
+    // those together that the program has not read yet, and so a drag may
+    // have its last cell only.
+    t.drag(MouseButton::Left, 2, 2, 5, 2)?;
+    let s = t.wait_until(|s| heard(s).is_some_and(|all| all.ends_with("up:left:5,2")))?;
+    let all = heard(&s).expect("the wait found it");
+    let drag = all.strip_prefix(&before).expect("the list only grows");
+    let drag: Vec<_> = drag.split_whitespace().collect();
+    assert_eq!(drag.first(), Some(&"down:left:2,2"), "{s}");
+    let on_the_way = ["drag:left:3,2", "drag:left:4,2", "drag:left:5,2"];
+    if cfg!(windows) {
+        assert_eq!(drag.get(drag.len() - 2), on_the_way.last(), "{s}");
+    } else {
+        assert_eq!(drag[1..drag.len() - 1], on_the_way, "{s}");
+    }
+
+    // A step at a time, each waited for, it has every cell there too.
+    let mut all = all;
+    let mut step = |t: &mut Terminal, event: &str| -> termlens::Result<()> {
+        all = format!("{all} {event}");
+        t.wait_until(|s| heard(s).is_some_and(|now| now == all))?;
+        Ok(())
+    };
+    t.mouse_down(MouseButton::Left, 2, 3)?;
+    step(&mut t, "down:left:2,3")?;
+    for col in [3, 4] {
+        t.mouse_move(col, 3)?;
+        step(&mut t, &format!("drag:left:{col},3"))?;
+    }
+    t.mouse_up(MouseButton::Left, 4, 3)?;
+    step(&mut t, "up:left:4,3")?;
+
+    // F3 switches the mouse off, and the program goes on.
+    t.send(Key::F(3))?;
+    let s = t.wait_until(|s| s.contains("mouse: off"))?;
+    assert_eq!(s.mouse_mode(), MouseMode::None, "{s}");
+    assert!(s.mouse_modes().is_empty(), "{s}");
+    let err = t.click(10, 5).expect_err("the program has given it back");
+    assert!(matches!(err, Error::Input { .. }), "got: {err}");
+
+    t.send(Key::Esc)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// A test finds the mouse still on behind a program that ends without giving
+/// it back, on Windows as well (#978).
+#[test]
+fn a_crash_leaves_the_mouse_of_a_program_with_crossterm_on() -> termlens::Result<()> {
+    let mut t = spawn_mouse_log()?;
+    let running = t.wait_until(|s| heard(s).is_some())?.mouse_mode();
+    // F4 ends it as a crash does.
+    t.send(Key::F(4))?;
+    assert_eq!(t.wait_exit()?.code(), Some(101));
+    assert_eq!(t.screen().mouse_mode(), running, "{}", t.screen());
+    Ok(())
+}
+
 #[test]
 fn arrows_follow_the_apps_cursor_key_mode() -> termlens::Result<()> {
     // The program enables DECCKM (CSI ?1 h), reads 3 bytes, reports them,
@@ -1187,10 +1318,6 @@ fn clicking_without_mouse_tracking_is_a_typed_error() -> termlens::Result<()> {
 /// would have sent nothing (#693). A reset of `?1001`, highlight tracking,
 /// does the same, though termlens implements no more of that mode (#962).
 #[test]
-#[cfg_attr(
-    all(windows, not(newer_conpty)),
-    ignore = "Windows' own console does not forward the mode sets an application sends, so mouse and focus modes are never observed (#149)"
-)]
 fn a_reset_of_another_tracking_mode_turns_reporting_off() -> termlens::Result<()> {
     use termlens::MouseMode;
     for (set, reset, in_force) in [
@@ -1203,7 +1330,15 @@ fn a_reset_of_another_tracking_mode_turns_reporting_off() -> termlens::Result<()
                 .size(40, 4)
                 .timeout(Duration::from_secs(10)),
             &[
-                "--csi", set, "ON", "--wait", "--csi", reset, "OFF", "--wait",
+                "--raw-mode",
+                "--csi",
+                set,
+                "ON",
+                "--wait",
+                "--csi",
+                reset,
+                "OFF",
+                "--wait",
             ],
         )?;
         t.wait_until(|s| s.contains("ON") && s.mouse_mode() == in_force)?;

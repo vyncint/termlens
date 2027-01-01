@@ -8,7 +8,9 @@ name: windows
 # This workflow is for reading rather than gating:
 #
 # - the suite with nothing stopping early, and the README's Quick start: the
-#   two things that the gate runs, so that a branch can have both seen first;
+#   two things that the gate runs, so that a branch can have both seen first.
+#   Windows' own console on Windows Server 2022 is not a part of the gate. The
+#   tests of what LIMITATIONS.md says it lacks fail there;
 # - the tests that are skipped there, each of which names what this console
 #   or Windows cannot do. One that passes needs its skip no longer;
 # - the probe (`tests/conpty_probe.rs`): per escape sequence whether the
@@ -49,6 +51,7 @@ jobs:
         os: [windows-2022, windows-2025]
         console: [own, newer]
         include:
+          - { os: windows-11-arm, console: own }
           - { os: windows-11-arm, console: newer }
     env:
       # Which console the tests are built for (CONTRIBUTING §3).
