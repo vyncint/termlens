@@ -17,6 +17,20 @@ reads that marker.
 
 ## [Unreleased]
 
+### In short
+
+**New:** a wait returns the screen it accepted, and a failed one names its line
+in your test.
+
+**Look at your tests if they** match on `Error`, end a helper function with a
+wait, or look for a letter without the mark on it.
+[docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md)
+shows what to write instead.
+
+**Better without a change of yours:** a terminal starts and ends faster on
+Linux. A program file that is empty, or built for another processor, is an
+error of `spawn`. Before, a test could pass with it.
+
 ### Changed
 
 - **Breaking:** a needle matches whole characters. `contains`, `find`,
@@ -78,6 +92,21 @@ reads that marker.
   | the line number cut out of the text of `Error::Parse(text)` | `Error::Parse { line, .. }`, an `Option<usize>` |
   | a test that builds such a variant itself | not possible outside of termlens; call something that fails that way |
 
+- **Breaking:** the quiet time of `wait_idle`, `wait_stable`, `snapshot_after`
+  and `assert_screen_snapshot!` counts from the last output or the last input,
+  whichever came later, and it does not begin before the program has drawn
+  something. On a screen at rest the four returned at once after a key, with
+  the picture from before it. So a test could record that picture as the
+  answer to the key, and pass for good. And a program that took longer than
+  the quiet time to its first text was recorded as a blank screen. A timeout
+  now says so where the program has drawn nothing since it was started.
+  (#988)
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `t.send(key)?; t.wait_stable(q)?;` could return at once, with the screen from before the key | takes `q` at least, and returns the screen with the answer if that begins within `q`. A snapshot that was recorded too early fails: look at the difference, and accept the new one |
+  | `t.wait_idle(q)?;` as a pause before the first input to a program that draws nothing, such as `cat` | times out. Send at once: the terminal keeps the input until the program reads it |
+
 - A saved screen in JSON is refused over a key that termlens does not know in
   a cell or a style. The message names the key and says that a newer termlens
   may have written the file, and so does the one for an unknown token in the
@@ -96,6 +125,25 @@ reads that marker.
   `wait_until` never became true`` and ``terminal closed (EOF) before the
   condition of `wait_until` became true``. They begin as before, with
   `timed out after` and `terminal closed (EOF)`. (#995)
+- An error says how the program ended. A wait or an input that met a closed
+  terminal said the same of a program that had finished too early and of one
+  that had crashed. Now its first line says `the program has ended: exit code
+  0`, or `killed by signal: Segmentation fault`, or that the program closed its
+  terminal and is still running. A wait that runs out of time says it too,
+  where something that the program started holds the terminal open. The status
+  is only looked at: `wait_exit` returns it afterwards, and the drop stops
+  helpers that were left behind, as before. An exit code of Windows with the
+  first bit set, its way to report a crash, is written as `0xc0000005`. (#996)
+- A wait that runs out of time names the last thing the application wrote,
+  where that is a sequence that termlens does not carry out: the application
+  may be waiting for an answer to it. Only the questions that termlens knows
+  were named, and a program blocked on any other looked as if it hung by
+  itself. (#993)
+- All errors of a `Terminal` but `Error::Io` name the file and line of the
+  call, as the failed waits do: a key, a paste, the mouse, the focus, a signal
+  and a resize, and so does `Recorder::stop`. In the message of a failed send
+  the reason follows a colon: ``failed to send Char('x') to `app`: the program
+  has ended: exit code 7 (tests/app.rs:12)``. (#996)
 - The `report` action heads each screen with the name of its test and what
   happened, such as `main_screen`: changed, where it showed the path of the
   file; the path now stands below. The first screen is open, and a `styles:`
@@ -112,14 +160,57 @@ reads that marker.
   rustdoc now says the predicate should depend on the frame alone, and that
   it can be asked about up to eight frames after the deadline, so it should
   be quick. (#990)
+- The skill for coding agents is a folder. An agent reads its `SKILL.md` for
+  every task, and that is a fifth of its former size. Seven pages in
+  `references/` are read when a task needs them: the cookbook, all messages,
+  all methods, faults to look for in a review, and more. Install it again with
+  the command in the README, because the one file alone is no longer enough.
+  (#1029)
 - The help of the `termlens` command is shorter, shows examples and fits a
   window of 80x24, where the main help had lines of 89 columns and `inspect
   --help` had 34 lines. The command's page is in a new order, with real
   output, a table of every option and how to read a saved screen, and the
   README links it. (#1027)
+- A terminal starts faster on Linux with glibc 2.34 or newer: in 1.4 ms,
+  where it took 2 ms in a small test process and 29 ms in one that held a
+  gigabyte, and no other terminal could start or end meanwhile. termlens used
+  to `fork`, which copies the memory tables of the test process. It now lets
+  the C library do the whole start, with `posix_spawn`. macOS, musl and older
+  systems still `fork`. (#1003)
+- A terminal ends faster too. `wait_exit` returns 0.1 to 0.3 ms after the
+  program's end, where that could take 20 ms, because the thread that reads
+  the output notices the end first and now wakes the wait. Windows, macOS,
+  musl and a glibc before 2.34 keep the old intervals. On Linux, dropping a
+  `Terminal` whose program still waits for input takes 0.9 ms instead of 4.3,
+  in a debug build on a machine with 540 processes. 300 terminals on 12
+  threads take 0.7 s instead of 2.1 with this and the faster start. (#1008)
 
 ### Added
 
+- The README begins with a table of what one may want to do and where it is
+  described, and `docs/README.md` is an index of all documents. Every long
+  page begins with links to its sections. The pages on crates.io and docs.rs,
+  `termlens --help` and the agent skill link the documents of their own
+  release, where they linked the ones on `main`, which can describe something
+  that is not released yet. (#1031)
+- `docs/WHEN-A-TEST-FAILS.md` says for each message what happened and what to
+  do. It also explains a saved screen part by part, helps with a test that
+  fails only now and then, and lists which failures leave a file for the
+  report. Tests provoke the failures and compare the messages with the page.
+  (#1021)
+- `docs/SNAPSHOT-FORMAT.md` says what each line of a saved screen means, as text
+  and as JSON, what the two readers accept, and how the files of older versions
+  are read. A test holds each of its rules to what termlens does. The reasons
+  behind them stay in `docs/DESIGN.md`. (#1033)
+- The README and the start page on docs.rs begin with a picture of a program
+  and five lines of a test. The README also explains its first saved screen
+  part by part, and shows a failed test as two pictures. termlens draws them
+  itself, and CI compares them with what the program shows. (#1019)
+- A cookbook (`docs/COOKBOOK.md`): ten everyday jobs, such as a form, the
+  mouse, a clock or a crash, each with its screen, a complete test to copy and
+  what goes wrong most often. CI runs the tests on the page against a small
+  program, `fixtures/cookbook`, and compares the page's screens with what it
+  draws. (#1023)
 - `termlens inspect` reaches a screen behind a key: `--wait TEXT`, `--press KEY`
   and `--type TEXT` are done in the order in which they are written, and then
   the screen is printed. If the text does not come or a key cannot be sent, the
@@ -134,6 +225,9 @@ reads that marker.
 - A cheat sheet (`docs/CHEATSHEET.md`) covering keys, coordinate orders,
   colour numbers, environment variables and defaults on one page, backed by
   integration tests and linked from `README.md`, `docs.rs` and `SKILL.md`. (#1022)
+- `docs/UPGRADING.md` shows what to change in your tests for a new version,
+  before and now, and the notes of a release begin with a part "In short": what
+  is new, and when to look at your snapshots and tests. (#1030)
 - A page that shows how to test a program written in any language, with a
   Python program as the example. CI follows it. `termlens inspect` also asks
   whether you meant a command without quotes when you pass a whole command
@@ -143,6 +237,9 @@ reads that marker.
 
 ### Fixed
 
+- The sides of a box are unbroken lines in a screen drawn as SVG or HTML. Each
+  row was higher than a line character, so every side was a dashed line. An
+  SVG row is 16 px high now, and was 18. (#1019)
 - The `report` action reads regular files only. A link named like a new
   snapshot, `*.snap.new`, put the first line of the file it points at into the
   log of the job. (#1010)
@@ -156,12 +253,66 @@ reads that marker.
   and builder defaults in `STABILITY.md`, `unsupported()` with `ratatui`
   0.30, trailing spaces in `contains`, `HPR`/`VPR`/`DECALN` in
   `LIMITATIONS.md`, and the `ratatui` 0.29 workaround). (#998)
+- `wait_frame` after a `resize`, and `resize_and_wait`, no longer return a
+  picture that the application had finished before the resize. What it had
+  written, and termlens had not read yet, counted as drawn after it: at 80x24
+  that went wrong in 12 to 20 of 20 runs, and on larger screens in nearly all.
+  A resize now takes that output in first. Mostly there is none, and it costs
+  nothing; it waits for a second at most. On Windows, where the console draws
+  the old screen again after a resize, nothing changes. (#989)
+- `resize_and_wait` takes an image for the answer to a resize. It timed out
+  on a program that draws its new layout as one sixel or kitty image, without
+  a character. (#988)
 - A panic over a wrong argument names the line that made the call, not a
   line inside termlens: `send` and `send_after` with a key that has no
   encoding, `Screen::row_text` with a row off the screen, `rect_text` and
   `mask_rect` with a backwards range, and `mask_matching` and
   `mask_matches` with a fill that is not one column wide. `send` and
   `send_after` now document their panic. (#999)
+- `spawn` no longer hangs in a test binary whose memory allocator takes a
+  lock, as a heap profiler's does. Between `fork` and the start of the
+  program, termlens asked that allocator for memory. When another thread held
+  its lock at that moment, the new process waited for ever, `spawn` with it,
+  and every other test that wanted a terminal. No timeout covers that. Nothing
+  there asks for memory now, on any system. (#1003)
+- On musl, a script without a `#!` line runs. `/bin/sh` reads it, as on every
+  other system, where `spawn` gave `Exec format error`. (#1003)
+- A file that is no program for this machine is an error of `spawn`. An empty
+  file, as an interrupted build leaves it, "started" and exited with code 0,
+  so a test that asked no more passed. A program built for another processor
+  "started" and ended in a syntax error of the shell. Both now say `Exec
+  format error` and why. A script without a `#!` line still runs. (#1002)
+- `spawn` no longer says "it does not exist" of a program that is there. With
+  `./x` or an absolute path it did so when a directory on the way may not be
+  entered, and when the path is a link to itself. The error now has the
+  system's own reason, as with `sub/x` since 0.11.8. (#1002)
+- In a test process that ignores `SIGCHLD`, a program that cannot be executed
+  is an error of `spawn` on Linux with glibc 2.34 or newer. It looked like a
+  program that had started and died. (#1003)
+- On Linux, a helper that a program's `SIGHUP` handler starts to save the state
+  has the same 200 ms at the drop of the `Terminal` as the handler itself. If
+  the program had no other process, the helper was killed at once, and the
+  state was lost. And helpers that the handler starts in process groups of
+  their own are stopped now, where they ran on. (#1009)
+- On Linux, dropping a `Terminal` no longer signals a program that has nothing
+  to do with it. That could happen in two cases. One is a sandbox with process
+  numbers of its own that shows the `/proc` of the system outside. The other is
+  a test process that ignores `SIGCHLD`, once the number of a program that had
+  ended belonged to another, even to the program of another terminal.
+  `Terminal::signal` could reach that one too. For the same reason a helper
+  that the program starts only as it is hung up is left alone in such a test
+  process. (#1009, #1008)
+- Dropping a `Terminal` runs the `SIGHUP` handler of a program that is stopped
+  at that moment. A stopped program handles a signal only once it goes on, and
+  nothing continued it. So it was killed 200 ms later, its state unsaved. The
+  drop continues it now, as the system does when a terminal window closes.
+  (#1000)
+- A program that the test may not signal, such as one started through `sudo`,
+  no longer makes every drop take two seconds and leave a zombie process. The
+  drop now closes its terminal first, which tells it to end. And
+  `Terminal::signal` says which signal it could not deliver to which program,
+  where it only said `Operation not permitted`. Compare the `kind()` of that
+  error, which is as before: its `raw_os_error()` is `None` now. (#1000)
 - `cargo add --dev termlens` works in a project with `ratatui` 0.29. It ended
   in ``failed to select a version for `unicode-width` ``, because that version
   of `ratatui` allows `unicode-width` 0.2.0 only and the crate `vt100`, which

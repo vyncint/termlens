@@ -10,6 +10,16 @@ change from your editor into `main`.
 > [launchbound](https://github.com/vyncint/launchbound),
 > [reconverge](https://github.com/vyncint/reconverge). Learn it once.
 
+On this page:
+[Where to start](#where-to-start) · [1. Dev setup](#1-dev-setup) ·
+[2. Project layout](#2-project-layout) ·
+[3. Testing policy](#3-testing-policy) ·
+[4. Commit conventions](#4-commit-conventions) ·
+[5. Sign-off (DCO)](#5-developer-certificate-of-origin-dco) ·
+[6. AI tooling policy](#6-ai-tooling-policy) · [7. PR flow](#7-pr-flow) ·
+[8. Release process](#8-release-process) ·
+[9. Documents that everybody can read](#9-documents-that-everybody-can-read)
+
 ## Where to start
 
 - New here? The [`good first issue`](https://github.com/vyncint/termlens/labels/good%20first%20issue)
@@ -56,29 +66,35 @@ cargo test -p termlens --no-default-features --features serde
 cargo test --workspace                                   # default features
 cargo build -p termlens-cli                              # then the CLI's documented exit codes:
 .github/scripts/check-cli-contract.sh target/debug/termlens
-.github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md tools/*/README.md   # every in-repo link target exists, resolved against the linking file's directory; the packaged READMEs and the pull-request template may not use relative ones
+.github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md skills/*/references/*.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md tools/*/README.md   # every in-repo link target exists, resolved against the linking file's directory; the packaged READMEs and the pull-request template may not use relative ones
 .github/scripts/check-emit-steps.sh                      # the emit fixture documents exactly the steps it implements
 .github/scripts/check-grep-pipes.sh                      # no script pipes into `grep -q` under pipefail, which can read a match as no match
+.github/scripts/check-prose.sh                           # the documents for users have no sentence above 45 words and no paragraph above 120 (§9)
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 .github/scripts/check-candidate-statement.sh              # README, CHANGELOG and STABILITY state the candidate in the same words
-.github/scripts/check-report-pin.sh                       # the three report@v refs and the version the action installs agree with the workspace version
+tools/version.sh --check                                  # the version is the same wherever a reader copies it, and the published texts link the documents of their own release; without --check it puts them right
+.github/scripts/check-contents.sh                         # every page is in docs/README.md, a long one begins with its contents, and a link to a heading leads to one
 .github/scripts/check-package-contents.sh                 # neither published crate ships its tests/, which cannot pass outside the workspace, and both ship LICENSE-MIT and LICENSE-APACHE, the library the licence of `vt100` too
 cargo package -p termlens -p termlens-cli --locked --allow-dirty   # both crates build from what crates.io gets, the command against the library beside it
 .github/scripts/check-unsafe-blocks.sh                    # SECURITY.md's audited unsafe block count matches the codebase, and there is no other unsafe code
-.github/scripts/check-skill-snippets.sh                   # every Rust block in SKILL.md and README.md still compiles
+.github/scripts/check-skill-snippets.sh                   # every Rust block in the agent skill, README.md and the pages for users still compiles
 .github/scripts/check-quick-start.sh                      # the README's Quick start, followed from an empty folder: red, accepted, green, red again
 .github/scripts/check-any-language.sh                     # docs/ANY-LANGUAGE.md, followed: its steps pass, then see a change
+tools/pictures.sh --check                                 # the pictures in docs/images are what the programs draw; without --check it draws them again
+tools/skill.sh --check                                    # the agent skill: its copies of docs/ are up to date, SKILL.md is short, api.md names every method; without --check it makes the copies again
 cargo deny check                          # cargo install cargo-deny
 pipx run zizmor==1.29.0 --persona=pedantic .github/   # workflow and action audit; needs GH_TOKEN for the online checks
-cargo +1.85 check --workspace --exclude ratatui-app --locked --all-targets    # the MSRV: `rust-version` in Cargo.toml (the ratatui fixture needs 1.88)
+cargo +1.85 check --workspace --exclude ratatui-app --exclude cookbook --locked --all-targets    # the MSRV: `rust-version` in Cargo.toml (the two ratatui fixtures need 1.88)
 cargo +1.85 check -p termlens --all-features --all-targets --locked           # …and every optional feature at the same floor
 cargo +1.85 check -p termlens --no-default-features --all-targets --locked
 cargo clippy --workspace --all-targets --all-features --target x86_64-pc-windows-msvc -- -D warnings   # the Windows build, from any host: `rustup target add x86_64-pc-windows-msvc` once
 cargo clippy --workspace --all-targets --all-features --target x86_64-unknown-illumos -- -D warnings   # …and illumos (#748), likewise: `rustup target add x86_64-unknown-illumos` once
 tools/semver-gate-selftest/run.sh                       # the semver gate can fail (cargo install cargo-semver-checks)…
 tools/link-gate-selftest/run.sh                         # …and so can the link gate, with no extra tooling
-tools/report-pin-gate-selftest/run.sh                   # …and the report-pin gate, likewise
+tools/version-selftest/run.sh                           # …and the check of the version fails an old copy, one that is gone, and the address of a released page on `main`
+tools/contents-gate-selftest/run.sh                     # …and the contents gate fails a page that the index leaves out, and a link to a heading that is gone
+tools/candidate-gate-selftest/run.sh                    # …and the candidate gate fails another word, number or link, and lets the README name its own release
 tools/attribution-gate-selftest/run.sh                  # …and the AI-attribution gate, likewise
 tools/dco-gate-selftest/run.sh                          # …and the DCO gate, its one-commit squash exemption included
 tools/preflight-selftest/run.sh                         # …and the runner accounts for each gate it runs, failures included
@@ -86,13 +102,15 @@ tools/report-action-selftest/run.sh                     # …and the report acti
 tools/gates-listed-selftest/run.sh                      # …and the gates-listed gate, named, quoted and folded gates included
 tools/snippet-gate-selftest/run.sh                      # …and the snippet gate reads indented, tilde-fenced and variant-tagged Rust blocks
 tools/quick-start-gate-selftest/run.sh                  # …and the quick-start gate takes the blocks a reader takes, and fails a page that is wrong
-tools/release-notes-selftest/run.sh                     # …and the release notes carry the link definitions their section uses, and a candidate becomes a pre-release
+tools/release-notes-selftest/run.sh                     # …and the release notes begin with a short part and carry the link definitions their section uses, a breaking change has its table in docs/UPGRADING.md, and a candidate becomes a pre-release
 tools/unsafe-gate-selftest/run.sh                       # …and the unsafe gate counts two blocks on one line, and fails an `unsafe impl`
 tools/minimal-versions-selftest/run.sh                  # …and the minimal-versions gate fails a requirement that is too low
 tools/beside-ratatui-selftest/run.sh                    # …and the beside-ratatui gate fails a library that ratatui 0.29 does not fit beside
 tools/grep-pipes-gate-selftest/run.sh                   # …and the grep-pipes gate finds such a pipe, broken over two lines too
 tools/xterm-compare-selftest/run.sh                     # …and the comparison with xterm fails a difference, an entry that is not true, and a missing xterm
 tools/xterm-compare/run.sh                              # a real xterm shows what termlens shows, but for the differences that are known (apt-get install xterm xvfb xauth)
+tools/prose-gate-selftest/run.sh                        # …and the prose gate counts as a reader does, and fails one word past each limit
+tools/skill-selftest/run.sh                             # …and the check of the agent skill fails an old copy, a long SKILL.md and a method left out
 .github/scripts/check-semver.sh 0.11.16                 # …and the public API is compatible with the last published release
 ```
 
@@ -100,10 +118,11 @@ The list is written out here rather than left as a pointer because a first
 PR that fails on `cargo fmt` after following the setup to the letter is an
 avoidable bad first experience. If it ever disagrees with
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml), the workflow is the
-source of truth and this list is the bug — and the `gates-listed` CI job
-(`.github/scripts/check-ci-gates-listed.sh`) fails when the two disagree,
-so the bug cannot sit here unnoticed again. It compares each line whole,
-with the toolchain and `RUSTDOCFLAGS` CI gives the step, and both ways: a
+source of truth and this list is the bug.
+
+The `gates-listed` CI job (`.github/scripts/check-ci-gates-listed.sh`) fails
+when the two disagree. It compares each line whole, with the toolchain and
+`RUSTDOCFLAGS` CI gives the step, and both ways: a
 gate CI runs that is missing here fails it, and so does a gate listed here
 that CI no longer runs. The same job holds §7's list
 of required checks to the jobs `required-green` needs, and those to every
@@ -130,23 +149,39 @@ cargo insta review            # inspect and accept/reject each diff
   screens into a pull request's step summary; this repository's `test` job
   runs it with `if: failure()`.
 - `fixtures/` — deterministic terminal apps the integration suite drives;
-  workspace members, never published. `fixtures/ratatui-app` is the one
-  ratatui application, and carries its own test: the same `draw` through
-  the PTY and through `TestBackend`, diffed cell by cell.
-- `docs/DESIGN.md` — the architecture in four layers, wait semantics, and the
-  snapshot format spec. **Read this before touching `wait.rs`,
-  `stillness.rs`, `intake.rs`, `output.rs`, `terminal.rs`, or the
-  emulator.**
+  workspace members, never published. Two of them are ratatui applications
+  and carry their own tests. `fixtures/ratatui-app` compares the same `draw`
+  through the PTY and through `TestBackend`, cell by cell.
+  `fixtures/cookbook` is the `myapp` of [docs/COOKBOOK.md](docs/COOKBOOK.md):
+  each recipe on that page is a file in its `tests/recipes/`, word for word.
+  Change the file first, then copy it into the page. The pictures in
+  `docs/images` show the same program, and `tools/pictures.sh` draws them.
+- `docs/README.md` — the index of all documents, for users and for
+  contributors. A new page joins it.
+- `docs/DESIGN.md` — the architecture in four layers and the semantics of the
+  waits. **Read this before touching `wait.rs`, `stillness.rs`, `intake.rs`,
+  `output.rs`, `terminal.rs`, or the emulator.**
+- `docs/SNAPSHOT-FORMAT.md` — what is in a saved screen. Users' files depend on
+  it, so `tests/snapshot_format.rs` holds each of its rows to the code.
 - `docs/STABILITY.md` — what 1.0 means: three decisions (Windows, backend,
   styled history) with their measurements, and what the promise covers.
   `docs/BACKENDS.md` is the emulator comparison behind the second.
 - `skills/termlens/` — the skill for AI coding agents that write tests
-  *with* termlens (`AGENTS.md` briefs agents working *on* it). Every Rust
-  block in `SKILL.md` is compiled against the crate by
-  `.github/scripts/check-skill-snippets.sh`, and so is every one in
-  `README.md`; run it after editing either file. The README's Quick start is
-  followed for real, by `.github/scripts/check-quick-start.sh`.
-  `.claude/skills/termlens` links to it so Claude Code finds it here.
+  *with* termlens (`AGENTS.md` briefs agents working *on* it).
+  - An agent reads `SKILL.md` for every task, so it stays short. What only
+    some tasks need is in `references/`.
+  - Four pages there are copies from `docs/`. Change the page in `docs/`, then
+    run `tools/skill.sh`.
+  - `.claude/skills/termlens` links to the folder, so Claude Code finds it
+    here.
+- Every Rust block in the skill, in `README.md` and in `docs/UPGRADING.md` is
+  compiled by `.github/scripts/check-skill-snippets.sh`. Run it after you have
+  changed one. The README's Quick start is followed for real, by
+  `.github/scripts/check-quick-start.sh`.
+- The READMEs of the two crates, the comments in their source and the skill
+  are published, so their links name the documents of their own release and not
+  `main`. A page that the last release did not have is linked on `main` until
+  the next one. `tools/version.sh` puts each address right.
 - `tools/` — contributor tooling. `preflight.sh` runs §1's gate list in
   order, one line per gate (`--fast` for fmt, clippy and the tests), and
   each `*-selftest/run.sh` proves that a gate — or the runner itself — goes
@@ -166,8 +201,8 @@ cargo insta review            # inspect and accept/reject each diff
   `--test-threads` values). Trigger it from the Actions tab on your branch,
   or ask a maintainer to. So must a change to how the child is started
   (`spawn.rs`), which every test goes through, and a test that *adds* PTY
-  spawns: three of the tests added on one day in September 2026 passed
-  locally and went red only under stress, and stress on `main` is what told
+  spawns. Three of the tests added on one day in September 2026 passed
+  locally and went red only under stress. A stress run on `main` then told
   one author's flake apart from an inherited one.
 - **A change to the emulator, the reader or a snapshot is measured.**
   `tools/speed/run.sh 0.11.16 .` takes the time of one step of a test, one
@@ -194,11 +229,12 @@ cargo insta review            # inspect and accept/reject each diff
   fails, the log says only that time passed. Wait on what you mean —
   `wait_until`, `wait_frame`, `wait_stable`, `wait_exit` — so a failure says
   what never happened. `skills/termlens/SKILL.md` has the same rule for its
-  readers: "Never `thread::sleep`". Two sleeps are allowed here, and each
-  says so where it sits: a sleep that is the *subject* of the assertion
-  (`stable.rs` lets stillness elapse to prove `wait_stable` returns at once
-  on a grid already still — remove the sleep and you remove the test), and
-  the drain window in `conpty_probe.rs`, a diagnostic on a raw PTY with no
+  readers: "Never `thread::sleep`".
+
+  Two sleeps are allowed here, and each says so where it sits. One is a sleep
+  that is the *subject* of the assertion: in `stable.rs` stillness has to
+  elapse before `wait_stable` can show what it does with it. The other is the
+  drain window in `conpty_probe.rs`, a diagnostic on a raw PTY with no
   condition to wait on.
   A sleep inside the *program under inspection* — a child that must outlive
   a wait — is the program's behaviour, not the test's, and is fine.
@@ -348,7 +384,8 @@ allowlist is a list on purpose, so that widening it is a visible decision.
   including the offending commit and the command that fixes it.
 - Review: expect actionable review within a few days. Small, focused PRs get
   reviewed faster. Update `CHANGELOG.md` under `[Unreleased]` for any
-  user-facing change.
+  user-facing change. A change that can turn a user's test or snapshot red also
+  gets a line under "In short" there ([§9](#9-documents-that-everybody-can-read)).
 - **The public API is frozen.** 0.11.0 is the stability candidate
   ([docs/STABILITY.md](docs/STABILITY.md)): the `semver` job checks every
   PR against the last published release with the release type forced to
@@ -363,3 +400,54 @@ allowlist is a list on purpose, so that widening it is a visible decision.
 
 Releases are cut by maintainers only; the checklist lives in
 [docs/RELEASING.md](docs/RELEASING.md).
+
+## 9. Documents that everybody can read
+
+Most readers want to test a program of their own, and many have never heard of a
+pseudo-terminal. Seven rules for everything that users read:
+
+1. **One thought per sentence,** 25 words or fewer as a rule. An exception goes
+   into a sentence of its own.
+2. **Say first what the reader notices or does.** The reason follows, then the
+   name of the control sequence.
+3. **Explain a special word where it appears first,** in half a sentence: "the
+   alternate screen, the second page that full-screen programs draw on".
+4. **One name for one thing.** Write "pseudo-terminal (PTY)" once and then PTY.
+   Write "condition", and "predicate" only where the API says so.
+5. **Three or more cases are a table.** An order or a choice is a picture. A
+   shape on the screen is the screen itself.
+6. **No numbers of issues and no history.** Both belong in the commit, and in
+   the changelog.
+7. **An example that can be copied for each thing one can do,** and CI runs it.
+
+`.github/scripts/check-prose.sh` counts the words of the documents in its list
+and fails above 45 in a sentence or 120 in a paragraph. It is there for the
+monsters, not for style. A new document for users joins the list, and the table
+in [docs/README.md](docs/README.md).
+
+A document of more than 150 lines begins with links to its sections. A link to
+a heading breaks without a word when somebody rewrites the heading.
+`.github/scripts/check-contents.sh` finds both mistakes.
+
+### The changelog
+
+Who gets a new version wants to know three things: do I have to do something,
+will my snapshots change, and what is new for me? So the section of a release
+begins with a part `### In short`, and the release notes do too. The full
+entries follow below it. `.github/scripts/extract-changelog.sh` refuses a release
+without it, or with one of more than 150 words.
+
+It has up to four parts, in plain words, each only when there is something to
+say:
+
+- **New:** what one can do now.
+- **Look at your snapshots if your program …**
+- **Look at your tests if they …**
+- **Better without a change of yours:** what was wrong and is not any more.
+
+A pull request that can change a snapshot or break a test adds its line there. A
+change that needs an edit in a test is a row in
+[docs/UPGRADING.md](docs/UPGRADING.md) as well, before and now, with its check in
+`crates/termlens/tests/upgrading.rs`. What concerns only this project's own
+scripts and workflows goes into the commit, or under `### For contributors` at
+the end of the section.

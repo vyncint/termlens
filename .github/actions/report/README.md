@@ -4,6 +4,11 @@ When a [termlens](https://crates.io/crates/termlens) test fails in CI, this
 action puts the screen it failed on next to the run: as text on the run's
 summary page, and as SVG and HTML in a download.
 
+On this page:
+[What you get](#what-you-get) ·
+[The smallest workflow](#the-smallest-workflow) ·
+[Questions people ask first](#questions-people-ask-first) · [Details](#details)
+
 ## What you get
 
 A run with a failed wait and a changed snapshot. The first screen is open, the
@@ -58,6 +63,9 @@ others open with a click:
 **Summary** at the top of the left column. The screens are on that page. The
 pictures are in the `termlens-report` download under **Artifacts**, on the same
 page: one `.svg` and one `.html` for each screen.
+
+What the message of a failed test means, and what to do, is in
+[When a test fails](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md).
 
 **Check the text summary as well as the pictures.** SVG and HTML leave
 SGR 8 text blank. The summary, test errors and ANSI renderings still

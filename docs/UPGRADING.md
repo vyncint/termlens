@@ -1,0 +1,83 @@
+# Upgrading termlens
+
+What to change in your tests when you move to a new version. Each table has
+what you have now on the left, and what to write instead on the right. Versions
+that are not here need no change. What else is new is in the
+[changelog](../CHANGELOG.md), and each section there begins with a short part.
+
+- [From 0.11 to 0.12](#from-011-to-012)
+- [From 0.10 to 0.11](#from-010-to-011)
+- [From 0.9 to 0.10](#from-09-to-010)
+
+To upgrade, ask for the new version and run your tests:
+
+```sh
+cargo add --dev termlens@0.12
+cargo test
+cargo insta review     # if snapshots have changed: look, then accept
+```
+
+## From 0.11 to 0.12
+
+Most tests compile and pass as they are. First the changes that the compiler
+shows, then those that only a run shows.
+
+### The compiler shows these
+
+| Before | Now |
+| --- | --- |
+| `t.wait_until(a)` or `t.wait_idle(q)` is the last expression of a function that returns `Result<()>` | `t.wait_until(a).map(drop)`, or let the function return the `Screen` |
+| `match t.wait_until(a) { Ok(()) => …` | `Ok(_) => …` |
+| `t.wait_until(a).map(\|()\| t.screen())` | `t.wait_until(a)`: it returns that screen |
+| `Error::Timeout { waiting_for, timeout, screen }` in a pattern | `Error::Timeout { waiting_for, timeout, screen, .. }` |
+| the same for `Eof`, `Spawn`, `Emulator` and `Write` | add `..` |
+| `Error::Size(_)`, `Error::Pty(_)`, `Error::Input(_)`, `Error::Parse(_)` | `Error::Size { .. }`, and so on |
+| `Error::Input(message)` | `Error::Input { message, .. }` |
+| a test that builds an `Error` itself, other than `Error::Io` | call something that fails that way |
+| a `match` on `GraphicsTransmission` with all five variants | add an arm `_ => …` |
+
+### A run shows these
+
+| Before | Now |
+| --- | --- |
+| `t.send(key)?; t.wait_stable(q)?;` could return the screen from before the key | It waits for the answer to the key. A snapshot that was recorded too early fails: look at the difference, then accept the new one. |
+| `t.wait_idle(q)?;` as a pause before the first input to a program that draws nothing, such as `cat` | It times out. Send at once: the terminal keeps the input until the program reads it. |
+| `s.contains("q")` is true where the screen shows a `q` with a mark under it | Write the whole character: `s.contains("q\u{353}")`. |
+| `s.contains("\u{353}")` looks for the mark alone | `s.text().contains('\u{353}')` |
+| `s.contains("⚠ Low")` is false where the screen shows `⚠️ Low` | It is true. |
+| the line number is cut out of the text of `Error::Parse` | `Error::Parse { line, .. }` has it, as an `Option<usize>`. |
+
+### Better, and not needed
+
+`wait_until` and `wait_idle` return the screen that they accepted, as the other
+waits do. So a test can look at that one, and not at a later one:
+
+```rust
+let screen = t.wait_until(|s| s.contains("Saved"))?;
+assert!(!screen.contains("modified"));
+```
+
+## From 0.10 to 0.11
+
+`Screen::unsupported()` returns a view, `Unsupported`, in place of a slice, and
+`Screen::unsupported_overflow()` is gone.
+
+| Before | Now |
+| --- | --- |
+| `assert!(s.unsupported().is_empty()); assert_eq!(s.unsupported_overflow(), 0);` | `assert_eq!(s.unsupported(), []);` |
+| `s.unsupported().iter().map(\|q\| &**q)` | `s.unsupported().iter()` |
+| `s.unsupported().iter().any(\|q\| &**q == "^[[5m")` | `s.unsupported().contains("^[[5m")` |
+| `&*s.unsupported()[0]` | `s.unsupported().iter().next()` |
+| `s.unsupported_overflow()` | `s.unsupported().overflow()` |
+
+## From 0.9 to 0.10
+
+| Before | Now |
+| --- | --- |
+| `assert_screen_snapshot!(t)` records text only, at once | It waits until the picture is at rest, and records the styles too. `styles = false` leaves them out. The test has to return a `Result`, since the macro uses `?`. |
+| `t.drag(MouseButton::Left, (2, 1), (8, 4))` | `t.drag(MouseButton::Left, 2, 1, 8, 4)`: column and row, then column and row |
+| `s.row_text(99)` is an empty text when the screen has no such row | It panics. Ask `s.rows()` first. |
+| `Style { bold: true, ..Style::default() }` | `let mut style = Style::default(); style.bold = true;` |
+
+Breaking changes before 0.10 are in the [changelog](../CHANGELOG.md), under
+"Changed" and "Removed".

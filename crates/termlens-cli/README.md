@@ -8,6 +8,11 @@ between two saved screens, and turns one into a picture.
 cargo install termlens-cli --locked
 ```
 
+On this page:
+[Three examples](#three-examples) · [All options](#all-options) ·
+[How to read the output](#how-to-read-the-output) · [In CI](#in-ci) ·
+[Details](#details)
+
 ## Three examples
 
 `todo.sh` is a small full-screen program. It shows a list with one selected
@@ -134,19 +139,20 @@ styles:                     everything that is not plain text
 3: 0-7 reverse              row 3, columns 0 to 7: swapped colours, usually the selected entry
 ```
 
-In a terminal, `inspect` prints the plain text without the `styles:` list. Use
-`--ansi` to see the colours there.
+[The format of a saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md)
+has all the rules. In a terminal, `inspect` prints the plain text without the
+`styles:` list. Use `--ansi` to see the colours there.
 
 `--- still running (killed on exit) ---` is the normal case for a program with
 a screen: it waits for a key, and `inspect` ends it once it has the picture.
 `--- still running at the deadline (killed on exit) ---` means that the output
 never went quiet, or that nothing appeared, until `--timeout`.
 
-Exit codes: `0` done, also when the program ended with an error; `1` when
-`diff` found a difference, or when a text that `inspect` waited for never came
-or a key could not be sent; `2` when termlens could not do it, for example
-because of bad arguments, an unreadable file or a program that could not be
-started.
+| Exit code | Meaning |
+|---|---|
+| `0` | done, also when the program ended with an error |
+| `1` | `diff` found a difference; or a text that `inspect` waited for never came, or a key could not be sent |
+| `2` | termlens could not do it: bad arguments, an unreadable file, or a program that could not be started |
 
 ## In CI
 
@@ -162,7 +168,7 @@ with `1` on a difference, so the step fails and shows what changed:
 ```
 
 For tests written with the library, the
-[report action](https://github.com/vyncint/termlens/blob/main/.github/actions/report/README.md)
+[report action](https://github.com/vyncint/termlens/blob/v0.11.16/.github/actions/report/README.md)
 in this repository uses this command to put the screens of failed tests on the
 run's summary page.
 
@@ -176,8 +182,9 @@ when the wait ends is killed.
 **Keys and waits.** Put a `--wait` with a text of the next screen before a key
 that belongs to it. Without one, the first key waits until the program has drawn
 its screen, as above, and the others follow at once. After the last key,
-`inspect` gives the program `--idle` milliseconds to answer, and then waits as
-above. Each of these waits has its own `--timeout`.
+`inspect` waits as above, and its quiet time begins with that key, so the
+program has `--idle` milliseconds to begin its answer. Each of these waits has
+its own `--timeout`.
 
 - `--wait` looks for the text as `Screen::contains` does, within one row and
   without the blanks at the row's end, so `"> "` at an empty prompt is never
@@ -225,15 +232,15 @@ termlens diff expected.snap -   < actual.snap
 `--` ends the options, so a file whose name begins with `-` can be named
 (`termlens render --text -- -x.snap`); a `-` after it is still standard input.
 
-**Large files.** `diff` and `render` refuse an input in the text format larger
-than 1 GiB with exit code `2`: the format holds the grid alone, and the
-largest, 1000x1000 cells each styled differently, is about 110 MB, so nothing
-real is near it, and `render --text /dev/zero` stops there rather than filling
-memory. JSON has no size limit. It carries the history and the captured
-images, which grow with `scrollback(n)` and `capture_graphics(n)` — 50,000
-rows of styled history on 120x40 are 1.25 GiB — so it is read as it arrives,
-holding memory for the screen and history it declares rather than for its
-length.
+**Large files.** `diff` and `render` refuse an input in the text format that is
+larger than 1 GiB, with exit code `2`. The format holds one screen, and the
+largest possible one takes about 110 MB, so no real file comes near. The limit is
+there so that `render --text /dev/zero` stops instead of filling the memory.
+
+JSON has no such limit, because it also holds the history and the images.
+50,000 rows of history with their styles, 120 columns wide, are 1.25 GiB. So
+JSON is read as it arrives. The memory it takes depends on the screen and the
+history, not on the length of the file.
 
 **Writing with `--out`.** `render --out PATH` writes there instead of to
 stdout, and creates nothing when the render fails. `--out -` is standard

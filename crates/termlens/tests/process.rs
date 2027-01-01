@@ -74,6 +74,8 @@ fn a_relative_current_dir_is_the_test_process_s_and_a_relative_program_resolves_
     );
 
     let mut t = Terminal::builder()
+        // A path that wraps is not found, and a checkout can be anywhere.
+        .size(400, 5)
         .timeout(Duration::from_secs(10))
         .current_dir(&relative)
         .args(["--cwd", "--wait"])
@@ -159,6 +161,207 @@ fn a_script_whose_interpreter_cannot_run_fails_to_spawn_and_names_it() -> termle
     let reason = refused("execute-only", "#!/nonexistent/interpreter\n", 0o111)?;
     assert!(reason.contains("#! interpreter"), "{reason}");
     let _ = std::fs::remove_dir_all(&scratch);
+    Ok(())
+}
+
+/// A script without a `#!` line runs, as it does in a shell. The kernel
+/// refuses to execute it, and it is the C library's `execvp` that hands such
+/// a file to `/bin/sh`. `posix_spawn` and `execve` do not, so termlens has to
+/// (#1003).
+///
+/// It may carry data behind its last line, as a self-extracting archive does.
+#[cfg(unix)]
+#[test]
+fn a_script_without_an_interpreter_line_is_run_by_the_shell() -> termlens::Result<()> {
+    let dir = helper_dir("no-interpreter-line")?;
+    let script = r#"echo "ran as $0 with $# arguments: $1, $2"\nread _\nexit 7\n"#;
+    write_bytes(&dir.join("script"), script);
+    write_bytes(&dir.join("archive"), &format!(r"{script}\000\001\000"));
+    for name in ["./script", "./archive"] {
+        let mut t = Terminal::builder()
+            .timeout(Duration::from_secs(10))
+            .size(250, 5)
+            .current_dir(&dir)
+            .args(["one", "two words"])
+            .spawn(name)?;
+        t.wait_until(|s| s.contains(&format!("{name} with 2 arguments: one, two words")))?;
+        t.send(Key::Enter)?;
+        assert_eq!(t.wait_exit()?.code(), Some(7), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Write an executable file whose bytes are spelled as `printf` spells them
+/// (`\177ELF`), for the reason that `common::write_script` gives.
+#[cfg(unix)]
+fn write_bytes(path: &std::path::Path, spelled: &str) {
+    let status = std::process::Command::new("sh")
+        .args(["-c", r#"printf "$2" > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .arg(spelled)
+        .status()
+        .expect("sh runs");
+    assert!(status.success(), "writing {} failed", path.display());
+}
+
+/// The reason `spawn` gives for a program that cannot run. That it starts is
+/// a failure of the test, which shows what became of it.
+#[cfg(unix)]
+fn refusal(builder: termlens::TerminalBuilder, program: impl AsRef<std::ffi::OsStr>) -> String {
+    let program = program.as_ref();
+    match builder.timeout(Duration::from_secs(10)).spawn(program) {
+        Err(Error::Spawn { reason, .. }) => reason,
+        Err(other) => panic!("{program:?}: not a spawn error: {other}"),
+        Ok(mut t) => {
+            let status = t.wait_exit();
+            panic!("{program:?} started: {status:?}\n{}", t.screen())
+        }
+    }
+}
+
+/// A file that this machine cannot execute does not start (#1002). The
+/// C library hands whatever the kernel does not know to the shell, binaries
+/// too. So a program built for another processor "started" and ended with a
+/// syntax error of the shell. An empty one, as an interrupted build leaves
+/// it, even ended with exit code 0, and a test that asked no more passed.
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_no_program_for_this_machine_does_not_start() -> termlens::Result<()> {
+    let dir = helper_dir("no-program")?;
+    // The header of a 64-bit ELF program for a processor that nobody made.
+    // (A real one may run here after all, through qemu.)
+    let zeros = |n: usize| r"\000".repeat(n);
+    let foreign = format!(
+        r"\177ELF\002\001\001{}\002\000\177\177\001{}",
+        zeros(9),
+        zeros(43)
+    );
+    write_bytes(&dir.join("foreign"), &foreign);
+    write_bytes(&dir.join("empty"), "");
+    write_bytes(
+        &dir.join("script"),
+        &format!("#!{}\\necho ran\\n", dir.join("empty").display()),
+    );
+    for (name, hint) in [
+        ("foreign", "built for another processor"),
+        ("empty", "the file is empty"),
+        ("script", "its #! interpreter"),
+    ] {
+        let in_dir = || Terminal::builder().current_dir(&dir);
+        let mut reasons = vec![
+            refusal(in_dir(), format!("./{name}")),
+            refusal(Terminal::builder().env("PATH", &dir), name),
+        ];
+        for program in common::each_way(&dir.join(name)) {
+            reasons.push(refusal(in_dir(), &program.name));
+        }
+        for reason in reasons {
+            assert!(
+                reason.starts_with("cannot execute ")
+                    && reason.contains("Exec format error")
+                    && reason.contains(hint),
+                "{name}: {reason}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A program that is there is not said to be missing (#1002). For `./x` and
+/// for an absolute path the PTY layer's own search came first, which takes
+/// whatever it cannot look at for "does not exist": a file behind a directory
+/// that may not be entered, or a link that leads to itself.
+#[cfg(unix)]
+#[test]
+fn a_program_that_cannot_be_reached_says_what_the_system_says() -> termlens::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    /// `cargo clean` cannot delete a directory that is locked, so it is opened
+    /// again however the test ends.
+    struct Unlock(std::path::PathBuf);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            let open = std::fs::Permissions::from_mode(0o755);
+            let _ = std::fs::set_permissions(&self.0, open);
+        }
+    }
+
+    let dir = helper_dir("unreachable")?;
+    let mode = |name: &str, mode| {
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(mode))
+    };
+    std::fs::create_dir_all(dir.join("sub/locked"))?;
+    for name in ["sub/locked/prog", "sub/plain"] {
+        common::write_script(&dir.join(name), "#!/bin/sh\necho unreachable\n");
+    }
+    mode("sub/plain", 0o644)?;
+    let locked = Unlock(dir.join("sub/locked"));
+    mode("sub/locked", 0o600)?;
+    std::os::unix::fs::symlink("loop", dir.join("sub/loop"))?;
+    // Root may enter every directory.
+    let root = std::fs::metadata(dir.join("sub/locked/prog")).is_ok();
+
+    // In the words of this system, which differ a little.
+    let says = |errno| std::io::Error::from_raw_os_error(errno).to_string();
+    for (name, expected) in [
+        ("sub/locked/prog", says(libc::EACCES)),
+        ("sub/loop", says(libc::ELOOP)),
+        (
+            "sub/plain",
+            format!("it is not executable: {}", says(libc::EACCES)),
+        ),
+        ("sub/locked", "it is a directory".to_owned()),
+        ("sub/missing", says(libc::ENOENT)),
+    ] {
+        if root && name == "sub/locked/prog" {
+            eprintln!("run as root, so {name} can be reached and says nothing here");
+            continue;
+        }
+        for program in [
+            name.to_owned(),
+            format!("./{name}"),
+            format!("sub/../{name}"),
+            dir.join(name).display().to_string(),
+        ] {
+            let reason = refusal(Terminal::builder().current_dir(&dir), &program);
+            assert!(
+                reason.starts_with(&format!("cannot execute {}", dir.display()))
+                    && reason.ends_with(&expected)
+                    && (name == "sub/plain" || !reason.contains("not executable")),
+                "{program}: {reason}"
+            );
+        }
+    }
+    drop(locked);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A program, and a working directory, can be named by a descriptor of the
+/// test process (`/proc/self/fd/9`), as for a program that was built in
+/// memory and is in no directory. The child closes its copies of the
+/// descriptors before the exec, and must not do so too early (#1003).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_and_its_directory_can_be_named_by_a_descriptor() -> termlens::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let dir = helper_dir("by-descriptor")?;
+    std::fs::write(dir.join("marker"), b"")?;
+    let (program, directory) = (std::fs::File::open("/bin/sh")?, std::fs::File::open(&dir)?);
+    let by_descriptor = |file: &std::fs::File| format!("/proc/self/fd/{}", file.as_raw_fd());
+    for program in ["sh".to_owned(), by_descriptor(&program)] {
+        let mut t = Terminal::builder()
+            .timeout(Duration::from_secs(10))
+            .current_dir(by_descriptor(&directory))
+            .args(["-c", "ls; echo done; read _"])
+            .spawn(&program)?;
+        t.wait_until(|s| s.contains("done"))?;
+        assert!(t.screen().contains("marker"), "{program}: {}", t.screen());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -525,6 +728,34 @@ fn drop_stops_a_hangup_ignoring_job_of_a_job_control_shell() -> termlens::Result
     Ok(())
 }
 
+/// The same where the kernel does not say which session or group a process is
+/// in, as the filter of a sandbox can have it: the files under `/proc` say it
+/// too (#1008).
+#[cfg(target_os = "linux")]
+#[test]
+fn drop_stops_a_job_where_the_kernel_does_not_say_whose_it_is() -> termlens::Result<()> {
+    for (call, number) in [("getsid", libc::SYS_getsid), ("getpgid", libc::SYS_getpgid)] {
+        let dir = helper_dir(&format!("session-no-{call}"))?;
+        std::fs::write(dir.join("job.sh"), HUP_PROOF_JOB)?;
+        let mut t = sh_in(&dir, "set -m; sh job.sh & read _")?;
+        let helper = Helper::armed(&mut t, &dir)?;
+        let refused = std::thread::spawn(move || {
+            let refused = common::refuse(number, libc::EPERM);
+            drop(t);
+            refused
+        });
+        if !refused.join().expect("the drop does not panic") {
+            return Ok(()); // no filter allowed here, so nothing to see
+        }
+        assert!(
+            helper.gone(),
+            "job {} outlived a drop that may not call {call}",
+            helper.pid
+        );
+    }
+    Ok(())
+}
+
 /// The same with an interactive `bash`, the shell a suite most often
 /// drives with job control: the job is typed at its prompt (#835).
 #[cfg(unix)]
@@ -570,18 +801,19 @@ fn drop_stops_a_hangup_ignoring_job_an_interactive_shell_started() -> termlens::
 const SAVES_ON_HUP: &str = "trap 'trap \"\" HUP; sleep 0.02; echo state > saved; exit 0' HUP; \
      echo up; while :; do sleep 5 & wait; done\n";
 
-/// Whether the program saves its state after `hang_up`: once in 25 tries,
+/// Whether `program` saves its state after `hang_up`: once in 25 tries,
 /// since on a machine too busy to run it the handler can need more than the
 /// 200 ms a drop gives it. Five in a row did on a macOS runner; so many
 /// outlast the tests beside this one.
 #[cfg(unix)]
 fn saves_on(
     dir: &std::path::Path,
+    program: &str,
     start: &str,
     hang_up: impl Fn(Terminal) -> termlens::Result<()>,
 ) -> termlens::Result<bool> {
     let saved = dir.join("saved");
-    std::fs::write(dir.join("app.sh"), SAVES_ON_HUP)?;
+    std::fs::write(dir.join("app.sh"), program)?;
     for _ in 0..25 {
         let mut t = sh_in(dir, start)?;
         t.wait_until(|s| s.contains("up"))?;
@@ -616,7 +848,7 @@ fn drop_lets_a_hangup_handler_finish_however_the_program_was_started() -> termle
         "set -m; sh app.sh; true",
     ] {
         assert!(
-            saves_on(&dir, start, |t| {
+            saves_on(&dir, SAVES_ON_HUP, start, |t| {
                 drop(t);
                 Ok(())
             })?,
@@ -634,7 +866,7 @@ fn drop_lets_a_hangup_handler_finish_however_the_program_was_started() -> termle
 #[test]
 fn drop_lets_a_hangup_handler_finish_after_the_shell_died() -> termlens::Result<()> {
     let dir = helper_dir("hup-handler-orphan")?;
-    let saved = saves_on(&dir, "sh app.sh; true", |mut t| {
+    let saved = saves_on(&dir, SAVES_ON_HUP, "sh app.sh; true", |mut t| {
         let pid = t.pid().expect("a pid");
         t.signal(Signal::Hup)?;
         let deadline = Instant::now() + GROUP_DEADLINE;
@@ -646,6 +878,301 @@ fn drop_lets_a_hangup_handler_finish_after_the_shell_died() -> termlens::Result<
         Ok(())
     })?;
     assert!(saved, "the program was killed in its hang-up handler");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Stop the process group that `pid` leads, as Ctrl-Z does, and wait until
+/// `pid` is stopped.
+///
+/// A shell that starts a program with `vfork` waits in the kernel until the
+/// new process runs it, and cannot stop before that. If the stop holds the new
+/// process up first, the shell waits for ever. So they go on then, and are
+/// stopped once more.
+#[cfg(unix)]
+fn stop_group(pid: &str) {
+    let group: libc::pid_t = pid.parse().expect("a pid");
+    let tell = |signal| {
+        // SAFETY: kill touches no memory, and the group is led by a program of
+        // the calling test, which runs until its terminal is dropped.
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::kill(-group, signal) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    };
+    let mut told = false;
+    let deadline = Instant::now() + GROUP_DEADLINE;
+    loop {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .expect("ps runs");
+        let stat = String::from_utf8_lossy(&out.stdout);
+        if stat.trim_start().starts_with('T') {
+            return;
+        }
+        // macOS says U of a process that waits in the kernel.
+        let waits = stat.trim_start().starts_with(['D', 'U']);
+        if !told && !waits {
+            tell(libc::SIGSTOP);
+            told = true;
+        } else if told && waits {
+            tell(libc::SIGCONT);
+            told = false;
+        }
+        assert!(Instant::now() < deadline, "{pid} did not stop: {stat:?}");
+        std::thread::yield_now();
+    }
+}
+
+/// A program that is stopped as its terminal is dropped gets to save its
+/// state like any other (#1000). It handles a hang-up once it goes on, and
+/// nobody made it: it was killed when the 200 ms were over. So a drop that
+/// took as long does not count here.
+#[cfg(unix)]
+#[test]
+fn drop_lets_the_hangup_handler_of_a_stopped_program_finish() -> termlens::Result<()> {
+    let dir = helper_dir("hup-stopped")?;
+    let program = SAVES_ON_HUP.replace("echo up", "echo \"up helper:$$;\"");
+    let mut starts = vec!["exec sh app.sh"];
+    if cfg!(target_os = "linux") {
+        // A job, whose shell does not die of the hang-up: from one that does,
+        // the kernel itself continues a stopped job.
+        starts.push(
+            "trap : HUP; set -m; sh app.sh & set +m; \
+             while [ ! -e saved ]; do sleep 0.01; done",
+        );
+    }
+    for start in starts {
+        let saved = saves_on(&dir, &program, start, |mut t| {
+            t.wait_until(|s| helper_pid(&s.text()).is_some())?;
+            stop_group(helper_pid(&t.screen().text()).expect("the program printed its pid"));
+            let began = Instant::now();
+            drop(t);
+            if began.elapsed() >= Duration::from_millis(200) {
+                let _ = std::fs::remove_file(dir.join("saved"));
+            }
+            Ok(())
+        })?;
+        assert!(
+            saved,
+            "the stopped program started with `{start}` was killed, or not continued at once"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A stopped program that ignores the hang-up is gone all the same.
+#[cfg(unix)]
+#[test]
+fn drop_stops_a_stopped_program_that_ignores_the_hangup() -> termlens::Result<()> {
+    let dir = helper_dir("stopped-ignores")?;
+    let mut t = sh_in(&dir, HUP_PROOF_JOB)?;
+    let program = Helper::armed(&mut t, &dir)?;
+    stop_group(&program.pid);
+    drop(t);
+    assert!(
+        program.gone(),
+        "the stopped program {} outlived the drop",
+        program.pid
+    );
+    Ok(())
+}
+
+/// A program that the test may not signal, as one that `sudo` started, ends
+/// with its terminal, for which nobody needs a permission (#1000). The drop
+/// closed the terminal only when it had given up waiting for the program: each
+/// took two seconds and left a zombie behind. A job of such a program that may
+/// be signalled is gone as well.
+///
+/// A filter stands in for the other user. It answers for the program and for
+/// its group, which takes a signal if anyone in it may get it. A security
+/// module can allow the question whether a program may be signalled, and then
+/// refuse the signal: the last case.
+#[cfg(target_os = "linux")]
+#[test]
+fn drop_ends_a_program_that_may_not_be_signalled() -> termlens::Result<()> {
+    for (case, program, group) in [
+        ("both", Some(libc::EPERM), libc::EPERM),
+        ("program", Some(libc::EPERM), 0),
+        ("group", None, libc::EACCES),
+    ] {
+        let dir = helper_dir(&format!("may-not-signal-{case}"))?;
+        std::fs::write(dir.join("job.sh"), HUP_PROOF_JOB)?;
+        // It reads nothing, and its terminal echoes nothing: so only the
+        // hang-up can end it.
+        let mut t = sh_in(&dir, "stty raw -echo; set -m; sh job.sh & exec sleep 120")?;
+        let job = Helper::armed(&mut t, &dir)?;
+        let id = t.pid().expect("a pid");
+        let pid = libc::pid_t::try_from(id).expect("a pid");
+        let dropped = std::thread::spawn(move || {
+            let mut targets = vec![(-pid, group)];
+            targets.extend(program.map(|errno| (pid, errno)));
+            let refused = common::refuse_to_signal(&targets);
+            let told = (refused && program.is_some()).then(|| t.signal(Signal::Term));
+            drop(t);
+            (refused, told)
+        });
+        let (refused, told) = dropped.join().expect("the drop does not panic");
+        if !refused {
+            return Ok(()); // no filter allowed here, so nothing to see
+        }
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the program is not reaped (signal refused for: {case})"
+        );
+        assert!(job.gone(), "job {} outlived the drop ({case})", job.pid);
+        let error = match told {
+            None => continue,
+            Some(Err(Error::Io(error))) => error,
+            Some(other) => panic!("the program took the signal: {other:?}"),
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        let error = error.to_string();
+        assert!(
+            error.starts_with("cannot deliver Term to `sh -c stty raw -echo;"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+/// How a program that is alone in its session waits for the hang-up. On Linux
+/// by reading, so that it has no process beside it: the end of one made the
+/// drop look at the session again. Elsewhere `sh` can be a bash 3.2, which
+/// runs no trap before the `read` is over.
+#[cfg(unix)]
+const WAITS_ALONE: &str = if cfg!(target_os = "linux") {
+    "read _"
+} else {
+    "while :; do sleep 5 & wait; done"
+};
+
+/// The same when the handler leaves the saving to a helper and the program
+/// exits at once (#1009). The drop looked for the members of the session
+/// before the hang-up only. A program that was alone then was taken to be
+/// still alone as it went, and the helper was killed within a millisecond.
+#[cfg(unix)]
+#[test]
+fn drop_lets_a_helper_the_hangup_handler_started_finish() -> termlens::Result<()> {
+    let dir = helper_dir("hup-helper")?;
+    let program = format!(
+        "trap 'trap \"\" HUP; (sleep 0.02; echo state > saved) & exit 0' HUP; \
+         echo up; {WAITS_ALONE}\n"
+    );
+    let saved = saves_on(&dir, &program, "exec sh app.sh", |t| {
+        drop(t);
+        Ok(())
+    })?;
+    assert!(saved, "the helper was killed before it had saved");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The reverse: helpers that the handler starts in process groups of their
+/// own, and that ignore the hang-up, were never found, and ran on (#1009).
+#[cfg(target_os = "linux")]
+#[test]
+fn drop_stops_a_job_the_hangup_handler_started() -> termlens::Result<()> {
+    let dir = helper_dir("hup-job")?;
+    std::fs::write(
+        dir.join("job.sh"),
+        "echo \"helper:$$;\" > new; mv new pid; exec sleep 120\n",
+    )?;
+    // Once in 25 tries, as in `saves_on`: a handler that the machine has no
+    // time for is killed before it has started anything.
+    for _ in 0..25 {
+        let mut t = sh_in(
+            &dir,
+            "set -m; trap 'trap \"\" HUP; sh job.sh & exit 0' HUP; echo up; read _",
+        )?;
+        t.wait_until(|s| s.contains("up"))?;
+        drop(t);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if let Ok(pid) = std::fs::read_to_string(dir.join("pid")) {
+                let helper = Helper {
+                    pid: helper_pid(&pid).expect("the job wrote its pid").to_owned(),
+                    dir,
+                };
+                assert!(
+                    helper.gone(),
+                    "job {}, started by the handler, outlived the drop",
+                    helper.pid
+                );
+                return Ok(());
+            }
+            std::thread::yield_now();
+        }
+    }
+    panic!("the handler never started its job");
+}
+
+/// Set where this binary is itself the program in a terminal: the file that
+/// it locks.
+#[cfg(target_os = "linux")]
+const MOVES_ON: &str = "TERMLENS_TEST_MOVES_ON";
+
+/// No test, but the program of the one below. Its helper ignores the hang-up,
+/// and forks and exits again and again, for a minute at most: so it is a new
+/// process each time, in the same group. All of them hold the lock.
+#[cfg(target_os = "linux")]
+#[test]
+fn moves_on_by_fork() {
+    let Some(path) = std::env::var_os(MOVES_ON) else {
+        return;
+    };
+    let file = std::fs::File::create(path).expect("the file to lock");
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+    // SAFETY: after the `fork` in this process, which has other threads, the
+    // child calls nothing but signal, time, usleep, fork and _exit, none of
+    // which can wait for a lock that one of those held.
+    #[allow(unsafe_code)]
+    unsafe {
+        assert_eq!(libc::flock(fd, libc::LOCK_EX), 0);
+        if libc::fork() == 0 {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            let end = libc::time(std::ptr::null_mut()) + 60;
+            while libc::time(std::ptr::null_mut()) < end {
+                libc::usleep(100);
+                if libc::fork() != 0 {
+                    libc::_exit(0);
+                }
+            }
+            libc::_exit(0);
+        }
+    }
+    println!("up");
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// A look at the session can miss a helper that moves on by `fork`: it is gone
+/// when it is asked about, and its successor was not listed yet. The group is
+/// killed even if nobody was found in it, and the kernel misses nobody (#1008).
+#[cfg(target_os = "linux")]
+#[test]
+fn drop_stops_a_helper_that_moves_on_by_fork() -> termlens::Result<()> {
+    let dir = helper_dir("moves-on")?;
+    let lock = dir.join("lock");
+    for _ in 0..5 {
+        let mut t = Terminal::builder()
+            .timeout(Duration::from_secs(10))
+            .env(MOVES_ON, &lock)
+            .args(["--exact", "moves_on_by_fork", "--nocapture"])
+            .spawn(std::env::current_exe()?)?;
+        t.wait_until(|s| s.contains("up"))?;
+        drop(t);
+        let file = std::fs::File::open(&lock)?;
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let deadline = Instant::now() + GROUP_DEADLINE;
+        // SAFETY: `file` is open for the whole loop, and flock touches no
+        // memory.
+        #[allow(unsafe_code)]
+        while unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            assert!(Instant::now() < deadline, "the helper outlived the drop");
+            std::thread::yield_now();
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -683,6 +1210,48 @@ fn drop_stops_a_hangup_ignoring_helper_after_the_child_exited_unreaped() -> term
         "helper {} outlived the drop of an exited child",
         helper.pid
     );
+    Ok(())
+}
+
+/// An error that says how the program ended has only looked (#996). A drop
+/// stops what an ended program left behind as long as nobody has reaped the
+/// program, so a helper that ignores the hang-up is gone after it, as above.
+#[cfg(unix)]
+#[test]
+fn an_error_that_says_how_the_program_ended_leaves_its_helper_to_the_drop() -> termlens::Result<()>
+{
+    type Call = fn(&mut Terminal) -> termlens::Result<()>;
+    let calls: [(&str, Call); 2] = [
+        ("wait", |t| t.wait_until(|_| false).map(drop)),
+        ("send", |t| t.send(Key::Enter)),
+    ];
+    for (name, call) in calls {
+        let dir = helper_dir(&format!("group-after-error-{name}"))?;
+        // It lets go of the terminal once it has printed its pid, which
+        // would not close for the program's end otherwise.
+        let start = HUP_PROOF_HELPER.replace("while", "exec <&- >&- 2>&-; while");
+        let mut t = sh_in(&dir, &format!("{start} read _; exit 3"))?;
+        let helper = Helper::armed(&mut t, &dir)?;
+        t.send(Key::Enter)?;
+        let deadline = Instant::now() + GROUP_DEADLINE;
+        let error = loop {
+            match call(&mut t) {
+                Err(error) => break error,
+                Ok(()) => assert!(Instant::now() < deadline, "the child did not exit"),
+            }
+            std::thread::yield_now();
+        };
+        assert!(
+            error.to_string().contains("has ended: exit code 3"),
+            "{name}: {error}"
+        );
+        drop(t);
+        assert!(
+            helper.gone(),
+            "helper {} outlived the drop after a failed {name}",
+            helper.pid
+        );
+    }
     Ok(())
 }
 
@@ -883,7 +1452,7 @@ fn signal_after_reap_is_a_typed_error_not_a_stray_kill() {
     let err = t.signal(Signal::Term).unwrap_err();
     assert!(matches!(err, Error::Input { .. }), "got: {err}");
     assert!(
-        err.to_string().contains("already exited"),
+        err.to_string().contains("the program has ended: "),
         "unhelpful message: {err}"
     );
 }
@@ -915,7 +1484,7 @@ fn a_signal_to_a_program_that_already_exited_is_refused() -> termlens::Result<()
         std::thread::yield_now();
     };
     assert!(matches!(err, Error::Input { .. }), "got: {err}");
-    assert!(err.to_string().contains("already exited"), "{err}");
+    assert!(err.to_string().contains("the program has ended: "), "{err}");
     // The refusal took nothing: the exit is still there to be waited for.
     let status = t.wait_exit()?;
     assert_eq!(status.code(), Some(0), "status: {status}");
@@ -1012,10 +1581,9 @@ fn a_normally_exited_child_still_reports_its_code() -> termlens::Result<()> {
     Ok(())
 }
 
-/// The README's "What `TestBackend` cannot see" table promises a panic is
-/// assertable with `s.contains("panicked")`, and `skills/termlens/SKILL.md`
-/// §1 says the same; until #311 nothing in `fixtures/` ever panicked, so
-/// neither claim had a test. This is the case users reach for when their
+/// A panic can be found on the screen with `s.contains("panicked")`, as the
+/// README has promised since early on; until #311 nothing in `fixtures/` ever
+/// panicked, so the claim had no test. This is the case users reach for when their
 /// TUI dies in CI, and the alternate screen is the part that could have
 /// eaten the message.
 ///

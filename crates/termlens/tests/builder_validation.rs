@@ -261,7 +261,7 @@ fn resize_after_the_child_exits_is_refused_like_send() -> termlens::Result<()> {
     assert!(matches!(err, Error::Write { .. }), "got: {err}");
     let msg = err.to_string();
     assert!(msg.contains("resize"), "{msg}");
-    assert!(msg.contains("the child is gone"), "{msg}");
+    assert!(msg.contains("the program has ended: exit code 0"), "{msg}");
     // The final screen is untouched: still the size the child exited with,
     // and the very same observation.
     assert_eq!(t.screen().size(), (20, 4));

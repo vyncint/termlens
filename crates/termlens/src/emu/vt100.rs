@@ -55,6 +55,9 @@ pub(crate) struct Vt100Emulator {
     /// in lockstep with `graphics`, one entry each, and so bounded by the
     /// same two bounds.
     graphics_named: VecDeque<Named>,
+    /// How many images the stream has put on the screen, ever: part of what
+    /// [`drawn`](Emulator::drawn) counts.
+    images_shown: u64,
     /// Payload bytes currently retained, so eviction is a subtraction
     /// rather than a walk.
     graphics_bytes: usize,
@@ -81,6 +84,9 @@ pub(crate) struct Vt100Emulator {
     /// feed. A line feed or a backspace is read against the grid, which
     /// splits the feed, only when this is clear (#814).
     wrap_settled: bool,
+    /// Whether what the grid was fed last ends in a sequence that nobody
+    /// carried out — see [`feed_end`](Self::feed_end).
+    ends_unheeded: bool,
     /// The cursor save of each screen, main then alternate, as xterm keeps
     /// one per screen (`screen->sc[screen->whichBuf]`, cursor.c 419):
     /// vt100 keeps the position per grid but the rendition in one slot for
@@ -210,6 +216,7 @@ impl Vt100Emulator {
             history_reset: false,
             graphics: Arc::new(Vec::new()),
             graphics_named: VecDeque::new(),
+            images_shown: 0,
             graphics_bytes: 0,
             capture,
             image_support: Graphics::None,
@@ -220,6 +227,7 @@ impl Vt100Emulator {
             lent: [None, None],
             pending_saves: [None, None],
             wrap_settled: false,
+            ends_unheeded: false,
         }
     }
 
@@ -444,15 +452,32 @@ impl Vt100Emulator {
         for (fin, shape) in self.colors.take_written() {
             self.parser.process(&normalized[from..fin]);
             self.parser.callbacks_mut().expect_written(shape);
-            self.parser.process(&normalized[fin..=fin]);
+            self.feed_end(&normalized[fin..=fin]);
             self.parser.callbacks_mut().forget_written();
             from = fin + 1;
         }
-        self.parser.process(&normalized[from..]);
+        let rest = &normalized[from..];
+        if !rest.is_empty() {
+            // The last byte ends a sequence, but for ST, whose ESC ends the
+            // string. The rewriters hand both on together.
+            let end = if rest.ends_with(b"\x1b\\") { 2 } else { 1 };
+            let (before, end) = rest.split_at(rest.len() - end);
+            self.parser.process(before);
+            self.feed_end(end);
+        }
         // What the emulator told the record of a CSI this feed carried ends
         // here, taken or not.
         self.parser.callbacks_mut().settle();
         self.capture_scrolled_rows();
+    }
+
+    /// Feed the end of what the grid is fed, and note whether that put a
+    /// sequence on record: then the stream ends in one that nobody carried
+    /// out.
+    fn feed_end(&mut self, end: &[u8]) {
+        let reports = self.parser.callbacks().reports();
+        self.parser.process(end);
+        self.ends_unheeded = self.parser.callbacks().reports() > reports;
     }
 
     /// Hand the grid everything staged so far followed by `tail`, in order.
@@ -559,6 +584,7 @@ impl Vt100Emulator {
     /// Carry out a completed payload: stamp it, file it, and move the cursor
     /// past it as the declared terminal does.
     fn place_graphics(&mut self, payload: GraphicsPayload, placement: &Placement) {
+        self.images_shown += u64::from(placement.shows);
         // Sized before the payload joins the log, so a placement finds the
         // earlier transmission and not itself; moved after it is stamped, so
         // `at` is the top-left corner.
@@ -643,6 +669,8 @@ impl Vt100Emulator {
         self.parser
             .callbacks_mut()
             .record_string(introducer, head, len);
+        // Until something else is fed.
+        self.ends_unheeded = true;
     }
 
     /// Feed `before`, then `last` — the byte that completes RIS (`hard`) or
@@ -2552,6 +2580,12 @@ impl Emulator for Vt100Emulator {
         self.tracker.open_sequence()
     }
 
+    fn ends_unheeded(&self) -> Option<&str> {
+        // The rewriters may hold the start of the next sequence back.
+        (self.ends_unheeded && !self.tracker.mid_sequence())
+            .then(|| self.parser.callbacks().newest())
+    }
+
     fn in_sync_update(&self) -> bool {
         self.tracker.in_sync_update()
     }
@@ -2614,8 +2648,12 @@ impl Emulator for Vt100Emulator {
         (self.tracker.bells(), self.parser.callbacks().visual_bells())
     }
 
-    fn printed(&self) -> u64 {
-        self.tracker.printed_count()
+    fn drawn(&self) -> u64 {
+        self.tracker.printed_count() + self.images_shown
+    }
+
+    fn has_shown(&self) -> bool {
+        self.tracker.printed_text() || self.images_shown > 0
     }
 
     fn input_modes(&self) -> InputModes {
@@ -4053,6 +4091,61 @@ mod tests {
         assert!(!emu.update_ends_in(rest), "no update is open");
         assert!(emu.process(rest).stop.is_none());
         assert!(emu.snapshot().contains("frame1next"));
+    }
+
+    /// The sequence a stream ends in is known, if nobody carried it out, as
+    /// the record lists it, whatever came before it in the same feed, and
+    /// however the stream was split (#993). One that something came after, a
+    /// question termlens knows, and one that it carried out are none.
+    #[test]
+    fn a_stream_that_ends_in_a_sequence_nobody_carried_out_names_it() {
+        for (stream, want) in [
+            // What the issue tried, and other questions of xterm, kitty and
+            // iTerm2 that termlens has no table for.
+            ("\x1b[?4m", Some("^[[?4m")),
+            ("\x1b[x", Some("^[[x")),
+            // The record leaves a lone zero out.
+            ("\x1b[0x", Some("^[[x")),
+            ("\x1b[1$w", Some("^[[1$w")),
+            ("\x1b[&u", Some("^[[&u")),
+            ("\x05", Some("^E")),
+            ("\x1b]21;foreground=?\x07", Some("^[]21;foreground=?")),
+            ("\x1b]21;foreground=?\x1b\\", Some("^[]21;foreground=?")),
+            (
+                "\x1b]1337;ReportCellSize\x07",
+                Some("^[]1337;ReportCellSize"),
+            ),
+            ("\x1bP?z\x1b\\", Some("^[P?z")),
+            ("\x1b_question\x1b\\", Some("^[_question")),
+            // With something before it, listed already, or after a colour
+            // that the emulator rewrites.
+            ("ab \x1b[?4m", Some("^[[?4m")),
+            ("\x1b[?4mab\x1b[?4m", Some("^[[?4m")),
+            ("\x1b[x\x1b[?4m", Some("^[[?4m")),
+            ("\x1b[38;5;3m\x1b[?4m", Some("^[[?4m")),
+            ("\x1b[58;5;3m", Some("^[[58;5;3m")),
+            // Something came after it, if only the start of a sequence.
+            ("\x1b[?4ma", None),
+            ("\x1b[?4m\r", None),
+            ("\x1b[?4m\x1b[H", None),
+            ("\x1b[?4m\x1b", None),
+            ("\x1b[?4m\x1b[", None),
+            ("\x1b_question\x1b\\a", None),
+            ("\x1b]21;foreground=?\x07\x1b]0;title\x07", None),
+            // A question termlens answers or names, and what it carries out.
+            ("\x1b[6n", None),
+            ("\x1b[>q", None),
+            ("\x1b[?4m\x1b[>q", None),
+            ("\x1b[1m", None),
+            ("\x1b[3b", None),
+            ("\x1b]0;title\x07", None),
+            ("ab", None),
+            ("", None),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(4, 20, 2, stream.as_bytes());
+            assert_eq!(whole.ends_unheeded(), want, "{stream:?}");
+            assert_eq!(bytewise.ends_unheeded(), want, "{stream:?}, by bytes");
+        }
     }
 
     /// A Begin inside an open update neither restarts the frame's clock nor
@@ -7348,6 +7441,52 @@ mod tests {
         let dropped = format!("{sent}{evict}\x1b_Ga=p,i=5");
         assert_eq!(x_after(&format!("{dropped}\x1b\\")), Some((0, 0)));
         assert_eq!(x_after(&format!("{dropped},c=2,r=3\x1b\\")), Some((2, 2)));
+    }
+
+    /// What counts as drawn (#988): a character printed and an image shown,
+    /// each once. An upload, a delete and an animation frame show nothing,
+    /// nor does a placement whose image has no data yet, or one that
+    /// Unicode placeholders show later: those are characters. The count only
+    /// grows, past an erase and a reset too.
+    #[test]
+    fn an_image_counts_as_drawn_where_it_is_shown() {
+        let drawn = |wire: &str| graphics_emu(Graphics::Kitty, 6, 10, wire.as_bytes()).drawn();
+        const SENT: &str = "\x1b_Ga=t,i=1,f=24,s=1,v=1;AAAA\x1b\\";
+        for (wire, count) in [
+            ("", 0),
+            ("\x1b[2J\x1b[H\x1b[?25l\x1b]0;title\x07\n", 0),
+            ("ab", 2),
+            ("\x1b_Ga=T,f=24,s=1,v=1,C=1;AAAA\x1b\\", 1),
+            ("\x1b_Ga=T,f=24,s=1,v=1,U=1;AAAA\x1b\\", 0),
+            // In two parts: one image.
+            (
+                "\x1b_Ga=T,f=24,s=2,v=1,m=1;AAAA\x1b\\\x1b_Gm=0;AAAA\x1b\\",
+                1,
+            ),
+            ("\x1b_Ga=T,f=24,s=2,v=1,m=1;AAAA\x1b\\", 0),
+            (SENT, 0),
+            (&format!("{SENT}\x1b_Ga=p,i=1\x1b\\\x1b_Ga=p,i=1\x1b\\"), 2),
+            (&format!("{SENT}\x1b_Ga=p,i=1,U=1\x1b\\"), 0),
+            (
+                &format!("{SENT}\x1b_Ga=d,d=a\x1b\\\x1b_Ga=f,i=1,s=1,v=1;AAAA\x1b\\"),
+                0,
+            ),
+            // Beside an upload that is not complete, which has no data.
+            (
+                "\x1b_Ga=t,i=1,f=24,s=2,v=1,m=1;AAAA\x1b\\\x1b_Ga=p,i=1\x1b\\",
+                0,
+            ),
+            // Refused for its size, so the placement after it finds nothing.
+            (
+                "\x1b_Ga=t,i=1,f=24,s=0,v=1;AAAA\x1b\\\x1b_Ga=p,i=1\x1b\\",
+                0,
+            ),
+            ("\x1bPq#0;2;0;0;0#0~\x1b\\", 1),
+            ("\x1bPq\x1b\\", 0),
+            ("\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\x\x1b[2J\x1bc", 2),
+        ] {
+            assert_eq!(drawn(wire), count, "{wire:?}");
+        }
     }
 
     /// A query that kitty took as an upload's last chunk completes the

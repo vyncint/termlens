@@ -360,6 +360,35 @@ fn resize_and_wait_is_answered_by_an_identical_repaint() -> termlens::Result<()>
     Ok(())
 }
 
+/// A repaint that only shows an image again answers `resize_and_wait`, and
+/// one that only uploads it does not (#988): neither changes a cell.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY does not forward kitty or sixel payloads (#149)"
+)]
+fn resize_and_wait_is_answered_by_an_image_that_is_shown() -> termlens::Result<()> {
+    let mut t = spawn_resize_echo("image-only")?;
+    let s = t.resize_and_wait(100, 30, |s| s.contains("press q to quit"))?;
+    assert_eq!(s.graphics().total(), 1, "{s}");
+
+    let mut t = spawn_resize_echo("upload-only")?;
+    let expired = t.resize_and_wait_for(
+        100,
+        30,
+        |s| s.contains("press q to quit"),
+        Duration::from_millis(500),
+    );
+    match expired {
+        Err(err @ termlens::Error::Timeout { .. }) => assert!(
+            err.to_string().contains("but none of it drew anything"),
+            "{err}"
+        ),
+        other => panic!("nothing was shown, so the wait must time out: {other:?}"),
+    }
+    Ok(())
+}
+
 /// A repaint that only clears answers `resize_and_wait`: no printable
 /// character, but every cell that held text changed (#788).
 #[test]

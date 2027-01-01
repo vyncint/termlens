@@ -1,5 +1,7 @@
 //! Headless PTY test harness for CLI/TUI applications.
 //!
+//! <img src="https://raw.githubusercontent.com/vyncint/termlens/main/docs/images/myapp.svg" width="478" alt="A terminal with a list of three tasks. The first one, Buy milk, is highlighted. The line below the list names the keys.">
+//!
 //! `termlens` spawns your program in a **real pseudo-terminal**, feeds its
 //! output through a **VT emulator** into an in-memory **screen grid**, and
 //! lets tests **assert and snapshot on the rendered screen** instead of raw
@@ -105,8 +107,13 @@
 //! cleared environment, a deadline — with builder calls after the name to
 //! override any of them.
 //!
-//! For keys, coordinate orders, colour numbers, environment variables and
-//! defaults on one page, see the
+//! Ten complete tests to copy, from a command that prints something to a
+//! crash, are in the
+//! [cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md).
+//! What a failed test prints, what it means and what to do are in
+//! ["When a test fails"](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md).
+//! Keys, coordinate orders, colour numbers, environment variables and defaults
+//! are on one page, the
 //! [cheat sheet](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md).
 
 #![warn(missing_docs)]
@@ -221,7 +228,10 @@ pub use insta;
 ///    ([`wait_stable`](Terminal::wait_stable)); with `after = pred` it waits
 ///    for the predicate first and then for the stillness
 ///    ([`snapshot_after`](Terminal::snapshot_after)). Name the *last* thing
-///    the application paints; `docs/DESIGN.md` §2 says why.
+///    the application paints; `docs/DESIGN.md` §2 says why. The 100 ms count
+///    from the last change or the last input, whichever came later, and not
+///    before the program has drawn something: a snapshot right after a key
+///    shows what the key did, if the program answers within that time.
 /// 2. **Snapshot the styles, not only the text.** A TUI regression is as often
 ///    a colour as a character — a highlight on the wrong row, a masked field
 ///    printed in clear — and the text rendering cannot see either. Styles are

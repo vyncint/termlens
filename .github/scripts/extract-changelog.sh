@@ -14,6 +14,12 @@
 # An empty [Unreleased] section is valid and prints nothing with exit status 0.
 # An empty numbered release section is an error, as is a missing section.
 #
+# The section of a release begins with `### In short`, a part of at most 150
+# words that says what the release means for a user's tests (CONTRIBUTING.md
+# §9), or it is an error (#1030). The notes of 0.11.15 had 74 entries and 7,019
+# words, and a reader had to read them all to find the one that mattered.
+# Releases before 0.12.0 have no such part, and [Unreleased] need not have one.
+#
 # A section is printed with the link reference definitions it uses. Keep a
 # Changelog puts them at the foot of the file, below every section, so a
 # section copied alone kept its `` [`Unsupported`] `` and lost what it
@@ -186,6 +192,18 @@ __EXTRACT_CHANGELOG_EMPTY__)
   ;;
 __EXTRACT_CHANGELOG_CONTENT__*)
   out="${result#*$'\n'}"
+  IFS=. read -r major minor _ <<<"$version"
+  if [ "$version" != "Unreleased" ] && { [ "$major" -gt 0 ] || [ "$minor" -ge 12 ]; }; then
+    if [ "${out%%$'\n'*}" != "### In short" ]; then
+      echo "::error::${changelog} section for version '${version}' does not begin with '### In short' (CONTRIBUTING.md §9)." >&2
+      exit 1
+    fi
+    words="$(awk 'NR > 1 && /^##/ { exit } NR > 1' <<<"$out" | wc -w | tr -d ' ')"
+    if [ "$words" -eq 0 ] || [ "$words" -gt 150 ]; then
+      echo "::error::'In short' of version '${version}' has ${words} words, and 1 to 150 are allowed (CONTRIBUTING.md §9)." >&2
+      exit 1
+    fi
+  fi
   printf '%s\n' "$out"
   ;;
 esac

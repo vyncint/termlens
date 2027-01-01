@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# check-skill-snippets.sh — compile every Rust block in skills/termlens/SKILL.md
-# and README.md against the crate in this checkout.
+# check-skill-snippets.sh — compile every Rust block in the agent skill,
+# README.md and the pages for users against the crate in this checkout.
 #
 # The skill is what a coding agent copies from, so a snippet that no longer
 # compiles teaches the wrong API to everyone who installed it. Every fenced
-# block tagged exactly ```rust must be a complete integration test that
-# compiles in a consumer package owning a binary called `myapp` — the shape
-# the recipes are written for — and one called `hello`, the program of the
-# README's Quick start. Blocks tagged ```rust,ignore are fragments and are
-# skipped; ```toml, ```sh and ```text are never Rust.
+# block tagged exactly ```rust in its SKILL.md must be a complete integration
+# test that compiles in a consumer package owning a binary called `myapp` —
+# the shape the recipes are written for — and one called `hello`, the program
+# of the README's Quick start. Blocks tagged ```rust,ignore are fragments and
+# are skipped; ```toml, ```sh and ```text are never Rust.
 #
 # README.md is held to the same tags, with one difference: its blocks are
 # mostly fragments of a test, so a block without `#[test]` is compiled as the
@@ -16,7 +16,9 @@
 # `t: Terminal` and a `screen: Screen` in scope — the names the prose uses.
 # It compiles with every library feature on, because it shows `decode` and
 # `regex`. README's decode example used `?` on a `DecodeError`, which does not
-# convert into `termlens::Error`, and nothing compiled it (#660).
+# convert into `termlens::Error`, and nothing compiled it (#660). The pages
+# under `docs/` that show Rust follow the README's rules, and so do the ones in
+# the skill's folder `references/`. Of those, some have no Rust at all.
 #
 # Any other Rust tag fails rather than being skipped, and so does a fence the
 # extraction cannot place: this matched only an unindented, bare ```rust, so a
@@ -33,13 +35,20 @@
 # snippet files are: for tools/snippet-gate-selftest/ only, which checks the
 # extraction without a toolchain. CI never sets it.
 #
-# Usage: check-skill-snippets.sh [SKILL.md [README.md]]
+# Usage: check-skill-snippets.sh [SKILL.md [README.md [page.md ...]]]
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 skill="${1:-$root/skills/termlens/SKILL.md}"
 readme="${2:-$root/README.md}"
-for f in "$skill" "$readme"; do
+if [ $# -gt 2 ]; then
+  pages=("${@:3}")
+elif [ $# -eq 0 ]; then
+  pages=("$root/docs/UPGRADING.md" "$root"/skills/termlens/references/*.md)
+else
+  pages=()
+fi
+for f in "$skill" "$readme" ${pages[@]+"${pages[@]}"}; do
   [ -f "$f" ] || { echo "::error::$f does not exist"; exit 1; }
 done
 
@@ -175,6 +184,9 @@ run() {
     return
   fi
   if [ "$count" -eq 0 ]; then
+    case "$1" in
+      */references/*) return ;;
+    esac
     echo "::error::no \`\`\`rust blocks found in $1"
     status=1
     return
@@ -193,6 +205,9 @@ run() {
 
 run "$skill" "$tmp/skill" test '' ''
 run "$readme" "$tmp/readme" fragment '"decode", "regex"' 'regex = "1"'
+for page in ${pages[@]+"${pages[@]}"}; do
+  run "$page" "$tmp/$(basename "$page" .md)" fragment '"decode", "regex"' 'regex = "1"'
+done
 
 if [ -n "${SNIPPETS_EXTRACT_ONLY:-}" ]; then
   # The selftest reads the files, so they must outlive this script.
@@ -205,4 +220,4 @@ if [ "$status" -ne 0 ]; then
   cat "$tmp/index" 2>/dev/null || true
   exit 1
 fi
-echo "check-skill-snippets: $total Rust blocks in ${skill#"$root"/} and ${readme#"$root"/} compile against crates/termlens"
+echo "check-skill-snippets: $total Rust blocks in $((2 + ${#pages[@]})) documents compile against crates/termlens"

@@ -17,7 +17,7 @@ use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe, Location};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, PoisonError, Weak};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -44,6 +44,18 @@ use crate::wait::{
 /// what a descendant that has the PTY open still writes. After that it waits
 /// for output written by then alone: see [`Terminal::drain`].
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+/// How long a resize waits, at most, until what the application had written
+/// before it is on the grid (#989). In a debug build that took up to 46 ms for
+/// two frames on a 300x100 grid, and up to 360 ms on a busy machine. Beside an
+/// application that draws frame after frame without a pause it would take 1.7
+/// seconds there, and a fifth of one at 80x24.
+const CATCH_UP: Duration = Duration::from_secs(1);
+
+/// How long a program has to end once its terminal has closed, before an
+/// error says that it is still running (#996): a program that exits closes its
+/// terminal a moment before it is gone.
+const EXIT_GRACE: Duration = Duration::from_millis(100);
 
 /// More output than can be on its way to the reader at any one time: in the
 /// PTY, and in a read that is just returning. On Windows the console keeps a
@@ -76,6 +88,9 @@ const DRAWN: Duration = Duration::from_millis(50);
 /// (#149). There, a reaped child plus [`DRAIN_GRACE`] of drain is the
 /// terminal closing.
 const EXIT_CLOSES_THE_TERMINAL: bool = cfg!(windows);
+
+/// Why a wait for quiet timed out on the screen of a new terminal (#988).
+const NOTHING_DRAWN: &str = "the program has drawn nothing since it was started";
 
 /// How long a wait for quiet sleeps at most while nothing changes. An EOF
 /// wakes it, as all output does. An exit wakes nobody: where that is what
@@ -1095,6 +1110,13 @@ impl MouseChord {
     }
 }
 
+/// The error of a call that the application cannot receive, with the file
+/// and line of that call: every function between is `#[track_caller]`.
+#[track_caller]
+fn refused(message: impl Into<String>) -> Error {
+    Error::input(message).placed(Location::caller())
+}
+
 /// The error every mouse action shares: bytes the application never
 /// asked for would be misparsed as keys.
 ///
@@ -1102,8 +1124,9 @@ impl MouseChord {
 /// reporting, whichever one was set (#693), so "no `h` was seen" is false
 /// of an application that set one mode and reset another, and that is the
 /// application whose author needs telling.
+#[track_caller]
 fn no_mouse_tracking() -> Error {
-    Error::input(
+    refused(
         "the application has not enabled mouse tracking \
          (no CSI ?9/?1000/?1002/?1003 h is in force: none was seen, or \
          reporting was turned off after it, as a CSI ? … l of any of the \
@@ -1117,11 +1140,12 @@ fn no_mouse_tracking() -> Error {
 /// [`Terminal::resize`] that shrank the window, a coordinate that was
 /// in-bounds earlier is rejected against the new size, and the message
 /// says so rather than leaving the size implicit.
+#[track_caller]
 fn check_mouse_in_grid(col: u16, row: u16, cols: u16, rows: u16) -> Result<()> {
     if col < cols && row < rows {
         return Ok(());
     }
-    Err(Error::input(format!(
+    Err(refused(format!(
         "mouse at ({col}, {row}) is outside the {cols}x{rows} grid \
          (columns x rows at the time of the call; valid cells are \
          col 0..{}, row 0..{})",
@@ -1390,6 +1414,7 @@ impl Recorder {
     /// [`Error::Emulator`] once the emulation has failed, as every wait
     /// returns it: no frame after the failure was seen, so the recording
     /// would end there without saying so.
+    #[track_caller]
     pub fn stop(self) -> Result<Recording> {
         let state = self.take();
         // Ahead of the frames, as `resize` puts it ahead of its own refusal
@@ -1397,12 +1422,14 @@ impl Recorder {
         // "never emitted a synchronized update" could be false, and frames
         // recorded before it made a recording cut at the panic (#776).
         if let Some((detail, screen)) = state.failure {
-            return Err(Error::Emulator { detail, screen }.recorded());
+            return Err(Error::Emulator { detail, screen }
+                .placed(Location::caller())
+                .recorded());
         }
         if !state.frame_seen && state.open_update {
             // It emitted one and stalled inside it, which "never emitted"
             // misdescribed (#837): the wording wait_frame gives.
-            return Err(Error::input(
+            return Err(refused(
                 "nothing to record yet — the application began a DEC 2026 synchronized \
                  update and has not ended it (Begin with no End), so no frame has completed. \
                  A recording is made of complete frames, as wait_frame is; stop once the \
@@ -1411,7 +1438,7 @@ impl Recorder {
             ));
         }
         if !state.frame_seen {
-            return Err(Error::input(
+            return Err(refused(
                 "nothing to record — the application never emitted a DEC 2026 synchronized \
                  update. A recording is made of complete frames, as wait_frame is; an \
                  application that does not bracket its repaints has no frames to record, and \
@@ -1699,6 +1726,9 @@ impl fmt::Display for ExitStatus {
             // No "(code 1)" tail: that number is the OS placeholder, not a
             // status the process ever returned.
             (Some(signal), _) => write!(f, "killed by signal: {signal}"),
+            // How Windows reports a crash: 0xc0000005 is an access violation,
+            // and nobody knows it as 3221225477. `std` writes it so too.
+            (None, Some(code)) if code >> 31 == 1 => write!(f, "exit code {code:#x}"),
             (None, Some(code)) => write!(f, "exit code {code}"),
             // Neither: not reachable through `from_pty`, but the type
             // allows it, so say so rather than printing a made-up code.
@@ -1866,11 +1896,16 @@ struct EmuState {
     /// seen reaped, of what has been applied, where nothing but the reads
     /// says so ([`Piece::emptied`]).
     emptied: Option<(Instant, Instant)>,
-    /// The emulator's [`printed`](Emulator::printed) count as of the last
+    /// The emulator's [`drawn`](Emulator::drawn) count as of the last
     /// `process` call that returned, kept here as `last_input_modes` is, so
     /// that it can be read without calling into an emulator that may since
     /// have panicked.
-    printed: u64,
+    drawn: u64,
+    /// The same of its [`has_shown`](Emulator::has_shown).
+    shown: bool,
+    /// The generation in which [`has_drawn`](EmuState::has_drawn) last found
+    /// the screen of a new terminal.
+    untouched_in: Option<u64>,
     /// How many bytes have come since the newest frame in `frames`
     /// completed, or `None` where the grid may have changed besides.
     since_frame: Option<usize>,
@@ -1941,11 +1976,13 @@ impl EmuState {
         } = responder;
         let emu_snapshot = emu.snapshot();
         let last_input_modes = emu.input_modes();
-        let printed = emu.printed();
+        let (drawn, shown) = (emu.drawn(), emu.has_shown());
         Self {
             emu,
             last_input_modes,
-            printed,
+            drawn,
+            shown,
+            untouched_in: None,
             last_activity: Instant::now(),
             eof: false,
             utf8_pending: false,
@@ -2329,6 +2366,23 @@ impl EmuState {
         self.emu_panic.is_none() && self.emu.in_sync_update()
     }
 
+    /// Whether the application has drawn anything that can be seen since it
+    /// was started (#988): a character other than a space or an image,
+    /// whatever became of it since, or a coloured cell, or the cursor away
+    /// from the top left and not hidden, as they are now. A title, a mode or
+    /// a clear draws nothing. Windows' own console carries a clear out by
+    /// painting every row, and leaves a hidden cursor on the last one.
+    fn has_drawn(&mut self) -> bool {
+        if self.shown {
+            return true;
+        }
+        if self.untouched_in != Some(self.generation) {
+            let untouched = self.snapshot().is_untouched();
+            self.untouched_in = untouched.then_some(self.generation);
+        }
+        self.untouched_in.is_none()
+    }
+
     /// Whether the DEC 2026 update the application is inside may be one it
     /// never ends: it has been open for `quiet`, or no update has ended
     /// since a wait began, when `frames_before` had. An application that
@@ -2569,6 +2623,33 @@ impl EmuState {
                  ({} could not be delivered)",
                 replies(undelivered)
             )
+        }
+    }
+
+    /// The note of a wait that ran out of time on what the application asked
+    /// the terminal: [`query_note`](Self::query_note) names the questions
+    /// termlens knows, and this one any other it can have asked (#993).
+    ///
+    /// Whether a sequence that nobody carried out is a question cannot be
+    /// told from it. But an application that waits for the answer writes
+    /// nothing after it, so the last one is named, and only while it is the
+    /// last thing the application wrote. That it waits is not claimed: of 19
+    /// installed programs, `vim -u NONE` ends its first picture with
+    /// `CSI ? 4 m`, a question, and goes on without the answer.
+    fn asked_note(&self) -> String {
+        let note = self.query_note();
+        // A panicked emulator is never asked again (#211).
+        let last = match self.emu_panic {
+            None => self.emu.ends_unheeded(),
+            Some(_) => None,
+        };
+        match last {
+            None => note,
+            Some(last) => format!(
+                "{note} — note: the last thing the application wrote was `{last}`, which \
+                 termlens does not carry out; if it waits for an answer to that, none \
+                 will come"
+            ),
         }
     }
 
@@ -3169,8 +3250,9 @@ impl TerminalBuilder {
     /// [`current_dir`](Self::current_dir), a bare program name under
     /// [`env_clear`](Self::env_clear) with no `PATH` to resolve it) or the
     /// program cannot be executed, with the reason the OS gave (on Unix a
-    /// missing `#!` interpreter is named); [`Error::Size`] when the configured
-    /// [`size`](Self::size) has a dimension below 2 or past the
+    /// missing `#!` interpreter is named, and a file that is empty or built
+    /// for another processor is said to be that); [`Error::Size`] when the
+    /// configured [`size`](Self::size) has a dimension below 2 or past the
     /// 1000-per-axis limit; [`Error::Pty`] when the PTY cannot be opened.
     pub fn spawn(self, program: impl AsRef<OsStr>) -> Result<Terminal> {
         let program = program.as_ref();
@@ -3374,6 +3456,8 @@ impl TerminalBuilder {
         let reader_tx = write_tx.clone();
         let reader_pending = Arc::clone(&replies_pending);
         let reader_queued = Arc::clone(&queued_bytes);
+        let output_end = Arc::new(OutputEnd::new());
+        let reader_end = Arc::clone(&output_end);
         thread::Builder::new()
             .name("termlens-pty-reader".into())
             .spawn(move || {
@@ -3383,6 +3467,7 @@ impl TerminalBuilder {
                     &reader_tx,
                     &reader_pending,
                     &reader_queued,
+                    &reader_end,
                 )
             })
             .map_err(Error::Io)?;
@@ -3395,18 +3480,23 @@ impl TerminalBuilder {
         })?;
 
         Ok(Terminal {
+            #[cfg(unix)]
+            child_id: ChildId::of(&child),
             child,
             master: Some(opening.spawned()),
             writer,
             write_tx,
             flow,
             exit_watch: ExitWatch::new(Arc::clone(&shared)),
+            output_end,
             shared,
             dropped,
             default_timeout: self.timeout,
+            last_input: None,
             exit_status: None,
             reaped_elsewhere: false,
             drained: false,
+            ends_by: None,
             command_desc,
             frame_cursor: 0,
             frame_cursor_resize: None,
@@ -4169,6 +4259,7 @@ fn reader_loop(
     replies_to: &mpsc::Sender<WriteRequest>,
     pending: &AtomicUsize,
     queued_bytes: &AtomicUsize,
+    ended: &OutputEnd,
 ) {
     let (bytes_taken, watching) = {
         let state = shared.lock();
@@ -4230,9 +4321,10 @@ fn reader_loop(
                     let processed = state.emu.process(next);
                     // Kept per call rather than per read, so a panic
                     // later in this chunk keeps the modes up to the
-                    // last call that returned. The printed count too.
+                    // last call that returned. The count of what it drew too.
                     state.last_input_modes = state.emu.input_modes();
-                    state.printed = state.emu.printed();
+                    state.drawn = state.emu.drawn();
+                    state.shown = state.emu.has_shown();
                     offset += processed.consumed;
                     state.since_frame = state
                         .since_frame
@@ -4335,6 +4427,7 @@ fn reader_loop(
             state.silence = intake.silence(asked);
         });
     }
+    ended.announce();
     shared.mutate(|state| {
         state.eof = true;
         state.touch();
@@ -4400,7 +4493,7 @@ fn queue_replies(
 #[derive(Debug, Clone)]
 struct Resized {
     reads: u64,
-    printed: u64,
+    drawn: u64,
     /// The grid as the resize left it, the old frame at the new size: kept
     /// for `resize_and_wait`, which compares against it, and not by
     /// `resize`, which would only have paid to build it.
@@ -4411,9 +4504,9 @@ struct Resized {
 
 impl Resized {
     /// Whether the application has drawn on the grid since the resize, as
-    /// `state` and its current `screen` show: a printable character, an
-    /// identical repaint included, or a cell whose text or style is no
-    /// longer what the resize left, a clear included.
+    /// `state` and its current `screen` show: a printable character or an
+    /// image, an identical repaint included, or a cell whose text or style is
+    /// no longer what the resize left, a clear included.
     ///
     /// A read is not enough. Output that draws nothing — a cursor hidden, a
     /// mode set, a query, the start of a synchronized update — leaves the
@@ -4422,7 +4515,7 @@ impl Resized {
     /// hid its cursor before repainting, or asked where its cursor was,
     /// passed every time on the screen from before the resize (#788).
     fn drawn_since(&self, state: &EmuState, screen: &Screen) -> bool {
-        state.printed > self.printed
+        state.drawn > self.drawn
             || self
                 .left
                 .as_ref()
@@ -4463,6 +4556,9 @@ enum Undrawn {
 /// Unix kills what is left of the child's process group.
 pub struct Terminal {
     child: PtyChild,
+    /// What to signal it by. `None` where the platform reports no pid.
+    #[cfg(unix)]
+    child_id: Option<ChildId>,
     // Option only so Drop can close it under the PTY lifecycle lock;
     // Some for the entire life of the value outside Drop.
     master: Option<Box<dyn portable_pty::MasterPty + Send>>,
@@ -4481,6 +4577,9 @@ pub struct Terminal {
     /// ends its last read.
     dropped: Arc<AtomicBool>,
     default_timeout: Duration,
+    /// When input or a signal was sent last. Quiet counts from there, where
+    /// the last output is older (#988).
+    last_input: Option<Instant>,
     exit_status: Option<ExitStatus>,
     /// The child was reaped by someone other than termlens, with its status
     /// lost: the kernel, where SIGCHLD is ignored (#630). Its pid may name
@@ -4489,9 +4588,15 @@ pub struct Terminal {
     /// Where nothing else says the child is gone, when it was first seen
     /// reaped — across waits, not per wait (#593).
     exit_watch: ExitWatch,
+    /// Announced by the reader thread once the output has ended.
+    output_end: Arc<OutputEnd>,
     /// The child was reaped, and what it wrote is on the screen
     /// ([`drain`](Self::drain)).
     drained: bool,
+    /// Until when the program has to end after its terminal closed:
+    /// [`EXIT_GRACE`] from the first error that was about to say how it did.
+    /// The ones after it look once.
+    ends_by: Option<Instant>,
     command_desc: String,
     /// Index of the newest frame [`wait_frame`](Terminal::wait_frame) has
     /// already returned from this terminal. Each call looks only past it,
@@ -4771,6 +4876,7 @@ impl Terminal {
     /// # Errors
     ///
     /// Same contract as [`send`](Self::send).
+    #[track_caller]
     pub fn send_str(&mut self, s: &str) -> Result<()> {
         self.ensure_deliverable("literal text")?;
         self.write_input(s.as_bytes(), "literal text")
@@ -4804,6 +4910,7 @@ impl Terminal {
     /// # Errors
     ///
     /// Same contract as [`send`](Self::send).
+    #[track_caller]
     pub fn paste(&mut self, text: &str) -> Result<()> {
         self.ensure_deliverable("a paste")?;
         // Real terminals send CR for a pasted line break; \r\n collapses
@@ -4850,6 +4957,7 @@ impl Terminal {
     ///
     /// [`Error::Write`] when the child is gone, then [`Error::Input`] when
     /// the application has not enabled focus reporting.
+    #[track_caller]
     pub fn focus_in(&mut self) -> Result<()> {
         self.focus(true)
     }
@@ -4859,15 +4967,17 @@ impl Terminal {
     /// # Errors
     ///
     /// Same conditions as [`focus_in`](Self::focus_in).
+    #[track_caller]
     pub fn focus_out(&mut self) -> Result<()> {
         self.focus(false)
     }
 
+    #[track_caller]
     fn focus(&mut self, gained: bool) -> Result<()> {
         let what = if gained { "focus-in" } else { "focus-out" };
         self.ensure_deliverable(what)?;
         if !self.input_modes().focus_events {
-            return Err(Error::input(
+            return Err(refused(
                 "the application has not enabled focus reporting \
                  (no CSI ?1004 h was seen)",
             ));
@@ -4910,6 +5020,7 @@ impl Terminal {
     /// Under X10 tracking (`CSI ? 9 h`) the report carries the button
     /// alone, as xterm's does: modifiers given to
     /// [`click_with`](Self::click_with) are not sent.
+    #[track_caller]
     pub fn click(&mut self, col: u16, row: u16) -> Result<()> {
         self.click_with(MouseButton::Left, col, row)
     }
@@ -4937,6 +5048,7 @@ impl Terminal {
     /// # Errors
     ///
     /// Same conditions as [`click`](Self::click).
+    #[track_caller]
     pub fn click_with(&mut self, button: impl Into<MouseChord>, col: u16, row: u16) -> Result<()> {
         self.ensure_deliverable("a mouse click")?;
         let chord = button.into();
@@ -5003,6 +5115,7 @@ impl Terminal {
     /// Only the endpoints are checked against the grid. The interpolated
     /// path stays between them on both axes, so an interior step cannot
     /// leave the grid unless an endpoint already has.
+    #[track_caller]
     pub fn drag(
         &mut self,
         button: impl Into<MouseChord>,
@@ -5017,7 +5130,7 @@ impl Terminal {
         let report_motion = match modes.mouse {
             MouseMode::None => return Err(no_mouse_tracking()),
             MouseMode::Press => {
-                return Err(Error::input(
+                return Err(refused(
                     "the application enabled X10 mouse tracking (CSI ?9 h), which \
                      reports presses only — a drag has no release to report",
                 ))
@@ -5093,6 +5206,7 @@ impl Terminal {
     /// on `click`, when no tracking is enabled, when `(col, row)` is outside
     /// the current grid, or when the position is unrepresentable in the
     /// legacy encoding (columns/rows beyond 222).
+    #[track_caller]
     pub fn mouse_move(&mut self, col: u16, row: u16) -> Result<()> {
         self.ensure_deliverable("a mouse move")?;
         let modes = self.input_modes();
@@ -5107,13 +5221,13 @@ impl Terminal {
         match (modes.mouse, held) {
             (MouseMode::None, _) => return Err(no_mouse_tracking()),
             (MouseMode::Press, _) => {
-                return Err(Error::input(
+                return Err(refused(
                     "the application enabled X10 mouse tracking (CSI ?9 h), which \
                      reports presses only — a terminal sends no motion in that mode",
                 ))
             }
             (MouseMode::PressRelease, _) => {
-                return Err(Error::input(
+                return Err(refused(
                     "the application enabled press-and-release mouse tracking \
                      (CSI ?1000 h), which reports no motion — a move needs \
                      button-event tracking (?1002) with a button held, or any-event \
@@ -5121,7 +5235,7 @@ impl Terminal {
                 ))
             }
             (MouseMode::ButtonMotion, None) => {
-                return Err(Error::input(
+                return Err(refused(
                     "the application enabled button-event mouse tracking (CSI ?1002 h), \
                      which reports motion only while a button is held, and no \
                      mouse_down holds one — a move with no button needs any-event \
@@ -5172,6 +5286,7 @@ impl Terminal {
     /// Same conditions as [`click`](Self::click). A press whose write gave
     /// up is held all the same: [`Error::Write`] says its bytes stay queued
     /// for the application.
+    #[track_caller]
     pub fn mouse_down(&mut self, button: impl Into<MouseChord>, col: u16, row: u16) -> Result<()> {
         self.ensure_deliverable("a mouse press")?;
         let chord = button.into();
@@ -5210,6 +5325,7 @@ impl Terminal {
     /// Same conditions as [`click`](Self::click), and [`Error::Input`] under
     /// X10 tracking (`CSI ? 9 h`), in which a terminal reports no release.
     /// The button is then still held.
+    #[track_caller]
     pub fn mouse_up(&mut self, button: impl Into<MouseChord>, col: u16, row: u16) -> Result<()> {
         self.ensure_deliverable("a mouse release")?;
         let chord = button.into();
@@ -5217,7 +5333,7 @@ impl Terminal {
         match modes.mouse {
             MouseMode::None => return Err(no_mouse_tracking()),
             MouseMode::Press => {
-                return Err(Error::input(
+                return Err(refused(
                     "the application enabled X10 mouse tracking (CSI ?9 h), which \
                      reports presses only — a terminal sends no release in that mode",
                 ))
@@ -5239,6 +5355,7 @@ impl Terminal {
     /// # Errors
     ///
     /// Same conditions as [`scroll_with`](Self::scroll_with).
+    #[track_caller]
     pub fn scroll(&mut self, col: u16, row: u16, direction: Scroll) -> Result<()> {
         self.scroll_with(direction, col, row)
     }
@@ -5271,6 +5388,7 @@ impl Terminal {
     ///
     /// Same conditions as [`click`](Self::click), and [`Error::Input`] under
     /// X10 tracking (`CSI ? 9 h`), in which a terminal reports no wheel.
+    #[track_caller]
     pub fn scroll_with(
         &mut self,
         direction: impl Into<ScrollChord>,
@@ -5285,7 +5403,7 @@ impl Terminal {
             // xterm reports buttons 1 to 3 alone in X10 mode, so a wheel
             // notch never reaches an application that asked for it (#642).
             MouseMode::Press => {
-                return Err(Error::input(
+                return Err(refused(
                     "the application enabled X10 mouse tracking (CSI ?9 h), which \
                      reports button presses only — a terminal sends no wheel \
                      events in that mode",
@@ -5304,6 +5422,7 @@ impl Terminal {
         self.shared.lock().input_modes()
     }
 
+    #[track_caller]
     fn mouse_report(
         &self,
         modes: &InputModes,
@@ -5320,7 +5439,7 @@ impl Terminal {
         // this position rather than saying the application chose legacy:
         // an application that enabled 1015 was told that before #640.
         if modes.mouse_encoding == MouseEncoding::Legacy && (col > 222 || row > 222) {
-            return Err(Error::input(format!(
+            return Err(refused(format!(
                 "({col}, {row}) is unrepresentable in the legacy mouse \
                  encoding (max 222), which is in force because the \
                  application enabled no extended one (SGR ?1006, urxvt \
@@ -5349,17 +5468,17 @@ impl Terminal {
     }
 
     /// Hand `bytes` to the child, or report why it was impossible.
+    #[track_caller]
     fn write_input(&mut self, bytes: &[u8], what: &str) -> Result<()> {
         // Build the message (which takes the state lock for the screen)
         // strictly after the write attempt finishes, so no two locks are
         // ever held together.
-        match self.write_within_deadline(bytes) {
+        let written = self.write_within_deadline(bytes);
+        // Also where it failed: part of it may have arrived.
+        self.last_input = Some(Instant::now());
+        match written {
             Ok(()) => Ok(()),
-            Err(reason) => Err(Error::Write {
-                what: format!("{what} to `{}` ({reason})", self.command_desc).into(),
-                screen: self.screen(),
-            }
-            .recorded()),
+            Err(reason) => Err(self.not_sent(what, &reason, Location::caller())),
         }
     }
 
@@ -5388,19 +5507,58 @@ impl Terminal {
     /// Windows is the exception, and a documented one: a pseudoconsole
     /// never reports EOF while it is open, so there the reaped child is
     /// the signal (see [`EXIT_CLOSES_THE_TERMINAL`]).
+    #[track_caller]
     fn ensure_deliverable(&mut self, what: &str) -> Result<()> {
         if !self.terminal_closed() {
             return Ok(());
         }
-        let reason = match &self.exit_status {
-            Some(status) => format!("the child is gone ({status}) and the terminal is closed"),
-            None => "the child released the terminal (EOF), so nothing can read this".to_owned(),
-        };
-        Err(Error::Write {
-            what: format!("{what} to `{}` ({reason})", self.command_desc).into(),
+        let fate = self.fate();
+        Err(self.not_sent(what, &fate.to_string(), Location::caller()))
+    }
+
+    /// The error of an input that did not reach the program.
+    fn not_sent(&self, what: &str, reason: &str, place: &Location<'_>) -> Error {
+        Error::Write {
+            what: format!("{what} to `{}`: {reason}", self.command_desc).into(),
             screen: self.screen(),
         }
-        .recorded())
+        .placed(place)
+        .recorded()
+    }
+
+    /// What became of the program, now that its terminal has closed (#996).
+    fn fate(&mut self) -> Fate {
+        let by = *self
+            .ends_by
+            .get_or_insert_with(|| Instant::now() + EXIT_GRACE);
+        self.fate_by(by)
+    }
+
+    /// What has become of the program by `by`, or as soon as it has ended.
+    ///
+    /// Its status is looked at and not taken. That is
+    /// [`wait_exit`](Self::wait_exit)'s to do, and a drop stops what the
+    /// program left behind only while nobody has reaped it.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    fn fate_by(&mut self, by: Instant) -> Fate {
+        if let Some(status) = &self.exit_status {
+            return Fate::Ended(status.clone());
+        }
+        #[cfg(unix)]
+        if let (false, Some(child)) = (self.reaped_elsewhere, self.child_id) {
+            if settled_by(child, by, &self.output_end) == ChildState::Running {
+                return Fate::Running;
+            }
+            match child.look() {
+                (_, Some(status)) => return Fate::Ended(status),
+                (_, None) => self.reaped_elsewhere = true,
+            }
+        }
+        if self.reaped_elsewhere {
+            Fate::Lost
+        } else {
+            Fate::Running
+        }
     }
 
     /// Whether the terminal has closed, by the signal
@@ -5420,15 +5578,37 @@ impl Terminal {
     ///
     /// How much of it went is not said: what the terminal had taken in may
     /// never have been read, and is lost with it just the same.
-    fn closed_mid_write(&self, len: usize) -> String {
-        let closed = match &self.exit_status {
-            Some(status) => format!("the child is gone ({status}) and the terminal closed"),
-            None => "the child released the terminal (EOF)".to_owned(),
-        };
+    fn closed_mid_write(&mut self, len: usize) -> String {
+        let bytes = if len == 1 { "byte" } else { "bytes" };
         format!(
-            "{closed} before this write of {len} bytes finished; nothing can read \
-             what it had not written"
+            "{}; this write of {len} {bytes} had not finished, and nothing can read \
+             the rest of it",
+            self.fate()
         )
+    }
+
+    /// The timeout note's clause on a program that has ended, or nothing.
+    ///
+    /// A wait is over as soon as the terminal closes. So where it ran out of
+    /// time all the same, something else has the terminal open: a helper the
+    /// program started, which can write to it for as long as it likes. Said
+    /// only once the end of the output had its time to come in.
+    fn ended_note(&mut self) -> String {
+        if EXIT_CLOSES_THE_TERMINAL {
+            return String::new();
+        }
+        let fate = match self.fate_by(Instant::now()) {
+            Fate::Running => return String::new(),
+            fate => fate,
+        };
+        let closed = self
+            .shared
+            .wait_until(Instant::now() + EXIT_GRACE, |state| state.eof.then_some(()));
+        let open = match closed {
+            Ok(()) => "",
+            Err(Expired) => ", and something it started still has the terminal open",
+        };
+        format!(" — {fate}{open}")
     }
 
     /// The timeout note's clause on the input the application left unread,
@@ -5753,7 +5933,7 @@ impl Terminal {
             // Before the predicate: a frozen screen can still satisfy one,
             // and a match on a grid that stopped advancing is not an answer.
             if let Some(failure) = state.emulator_failure() {
-                return Check::Done(Err(failure));
+                return Check::Done(Err(Stopped::Failed(failure)));
             }
             // A read counts once it has been processed, and the resize took
             // its counts under the lock that processes them, so no read falls
@@ -5771,18 +5951,14 @@ impl Terminal {
                 }
             }
             if state.eof {
-                let screen = state.snapshot();
-                return Check::Done(Err(Error::Eof {
-                    waiting_for: format!("{what}{}{}", state.query_note(), history_note(&screen)),
-                    screen,
-                }
-                .recorded()));
+                return Check::Done(Err(Stopped::closed(state)));
             }
             last = Some((Instant::now(), began.elapsed()));
             Check::Wait
         });
         match outcome {
-            Ok(inner) => inner,
+            Ok(Ok(screen)) => Ok(screen),
+            Ok(Err(stopped)) => Err(self.stopped(stopped, &what)),
             Err(Expired) => {
                 let screen = self.screen();
                 let (note, undrawn, unheard) = {
@@ -5803,7 +5979,7 @@ impl Terminal {
                     let unheard = self
                         .last_resize
                         .filter(|last| resized.is_none() && state.reads == last.reads);
-                    (state.query_note(), undrawn, unheard)
+                    (state.asked_note(), undrawn, unheard)
                 };
                 // Nothing at all since the resize, or nothing that drew, is a
                 // different failure from a predicate that held on none of it,
@@ -5831,7 +6007,8 @@ impl Terminal {
                 };
                 Err(Error::Timeout {
                     waiting_for: format!(
-                        "{what}{silent}{note}{}{}",
+                        "{what}{silent}{}{note}{}{}",
+                        self.ended_note(),
                         self.unread_note(),
                         history_note(&screen)
                     ),
@@ -6003,6 +6180,20 @@ impl Terminal {
         )
     }
 
+    /// The error of a wait for `what` that stopped before its deadline. Made
+    /// with no lock held: what became of the program can take a moment to
+    /// show.
+    fn stopped(&mut self, stopped: Stopped, what: &str) -> Error {
+        match stopped {
+            Stopped::Failed(error) => error,
+            Stopped::Closed { screen, query } => Error::Eof {
+                waiting_for: format!("{what} — {}{query}{}", self.fate(), history_note(&screen)),
+                screen,
+            }
+            .recorded(),
+        }
+    }
+
     fn wait_frame_deadline(
         &mut self,
         mut predicate: impl FnMut(&Screen) -> bool,
@@ -6033,7 +6224,7 @@ impl Terminal {
             self.exit_watch
                 .tick(&mut self.child, &mut self.exit_status, state);
             if let Some(failure) = state.emulator_failure() {
-                return Some(Err(failure));
+                return Some(Err(Stopped::Failed(failure)));
             }
             if after_resize && state.stale_frame == Some(cursor + 1) {
                 cursor += 1;
@@ -6068,12 +6259,7 @@ impl Terminal {
                 }
             }
             if state.eof {
-                let screen = state.snapshot();
-                return Some(Err(Error::Eof {
-                    waiting_for: format!("{WHAT}{}{}", state.query_note(), history_note(&screen)),
-                    screen,
-                }
-                .recorded()));
+                return Some(Err(Stopped::closed(state)));
             }
             None
         });
@@ -6089,7 +6275,7 @@ impl Terminal {
                 self.last_frame = Some(frame.clone());
                 Ok(frame)
             }
-            Ok(Err(e)) => Err(e),
+            Ok(Err(stopped)) => Err(self.stopped(stopped, WHAT)),
             Err(Expired) => {
                 // The live screen, like every other wait: the error's
                 // header says "screen at timeout" and a CI log is often
@@ -6107,7 +6293,7 @@ impl Terminal {
                     (
                         guard.frames_seen,
                         screen,
-                        guard.query_note(),
+                        guard.asked_note(),
                         open,
                         open_at_resize,
                     )
@@ -6123,7 +6309,12 @@ impl Terminal {
                          only the newest {FRAME_HISTORY} are kept"
                     ),
                 };
-                let note = format!("{query}{}{}", self.unread_note(), history_note(&screen));
+                let note = format!(
+                    "{}{query}{}{}",
+                    self.ended_note(),
+                    self.unread_note(),
+                    history_note(&screen)
+                );
                 let open_note = if open {
                     "; the next one is open, begun and not yet ended"
                 } else {
@@ -6253,8 +6444,26 @@ impl Terminal {
     /// inside an escape sequence or a UTF-8 character it never finishes,
     /// and the error names that too, with the sequence's first bytes.
     ///
-    /// This is a heuristic: "no output for N ms" is evidence, not proof,
-    /// that the application finished rendering. Prefer
+    /// # What the quiet time counts from
+    ///
+    /// The last output or the last input, whichever came later. An input is
+    /// a key, a text, a paste, the mouse, the focus, a signal or a resize, so
+    /// the screen from before a key is not taken for the answer to it. Quiet
+    /// from before the call counts: on a terminal left alone for longer than
+    /// `quiet`, the wait returns at once.
+    ///
+    /// And it does not begin before the program has drawn something that can
+    /// be seen: a character, a colour, an image, or the cursor moved from the
+    /// top left. Blanks, a clear and a hidden cursor are nothing.
+    /// So a program that is slow to start is waited for, and not taken for
+    /// one with a blank screen. One that has ended without drawing is not
+    /// waited for.
+    ///
+    /// # A heuristic
+    ///
+    /// "No output for N ms" is evidence, not proof, that the application
+    /// finished rendering. One that needs longer than `quiet` to answer a
+    /// key still gives the screen from before it. Prefer
     /// [`wait_until`](Self::wait_until) on visible content where possible,
     /// or [`wait_frame`](Self::wait_frame) where the application emits
     /// DEC 2026 synchronized updates. `docs/DESIGN.md` §2 discusses the
@@ -6263,8 +6472,9 @@ impl Terminal {
     /// # Errors
     ///
     /// [`Error::Timeout`] when the overall deadline (builder `timeout`)
-    /// expires first — e.g. when `quiet` exceeds the timeout, or the child
-    /// keeps chattering.
+    /// expires first — e.g. when `quiet` exceeds the timeout, the child
+    /// keeps chattering, or it has drawn nothing since it was started, which
+    /// the message says.
     #[track_caller]
     pub fn wait_idle(&mut self, quiet: Duration) -> Result<Screen> {
         placed(
@@ -6313,14 +6523,16 @@ impl Terminal {
             if guard.eof {
                 return Ok(guard.snapshot());
             }
-            let elapsed = guard.last_activity.elapsed();
+            let elapsed = self.quiet_since(guard.last_activity).elapsed();
             // Bytes the reader holds, kept out while this wait or anything
-            // else held the lock, arrived: not silence (#893).
+            // else held the lock, arrived: not silence (#893). Asked last,
+            // whether anything was drawn can take a look at the whole grid.
             if elapsed >= quiet
                 && !self.shared.input_held()
                 && !guard.emu.mid_sequence()
                 && !guard.utf8_pending
                 && !guard.emu.in_sync_update()
+                && (guard.has_drawn() || self.program_ended())
             {
                 return Ok(guard.snapshot());
             }
@@ -6339,10 +6551,11 @@ impl Terminal {
                 } else {
                     None
                 };
+                let undrawn = !guard.has_drawn();
                 let screen = guard.snapshot();
-                let query = guard.query_note();
+                let query = guard.asked_note();
                 drop(guard);
-                let note = format!("{query}{}", self.unread_note());
+                let note = format!("{}{query}{}", self.ended_note(), self.unread_note());
                 let waiting_for = if stuck_mid_frame {
                     format!(
                         "{quiet:?} of output silence — the application is inside an \
@@ -6355,6 +6568,8 @@ impl Terminal {
                          long, but it stopped inside {unfinished}, and the terminal is \
                          still waiting for the rest of it{note}"
                     )
+                } else if undrawn {
+                    format!("{quiet:?} of output silence — {NOTHING_DRAWN}{note}")
                 } else {
                     format!("{quiet:?} of output silence{note}")
                 };
@@ -6410,6 +6625,12 @@ impl Terminal {
     /// Assert on the returned `Screen` rather than on a later
     /// [`screen`](Self::screen): the live grid may already have moved on,
     /// and the returned one is the instant that was seen to hold still.
+    /// The 100ms count from the last change or the last input, whichever
+    /// came later, and not before the program has drawn something
+    /// ([`wait_stable`](Self::wait_stable) says more). So with a predicate
+    /// that the screen from before a key satisfies too, the answer to the
+    /// key is still waited for, if it comes within that time.
+    ///
     /// The settle is a heuristic — stillness is evidence a render
     /// finished, not proof — so an application that emits DEC 2026
     /// synchronized updates should prefer [`wait_frame`](Self::wait_frame),
@@ -6483,13 +6704,31 @@ impl Terminal {
     /// the bell, rewrites a cell with the glyph already in it, or answers
     /// a query produces output that changes nothing, and `wait_idle` never
     /// sees silence through it; this does not care, because the grid is
-    /// what a snapshot asserts on. Stillness before the call counts — a
-    /// grid that has been quiet longer than `quiet` returns at once — and
-    /// the screen returned is the newest observation of that picture, so
-    /// its counters ([`Screen::bells`], [`Screen::repaints`]) are current.
+    /// what a snapshot asserts on. The screen returned is the newest
+    /// observation of that picture, so its counters ([`Screen::bells`],
+    /// [`Screen::repaints`]) are current.
+    ///
+    /// # What the quiet time counts from
+    ///
+    /// The last change or the last input, whichever came later. An input is
+    /// a key, a text, a paste, the mouse, the focus, a signal or a resize, so
+    /// the screen from before a key is not taken for the answer to it. Quiet
+    /// from before the call counts: on a screen that has held still for
+    /// longer than `quiet`, the wait returns at once.
+    ///
+    /// And it does not begin before the program has drawn something that can
+    /// be seen: a character, a colour, an image, or the cursor moved from the
+    /// top left. Blanks, a clear and a hidden cursor are nothing.
+    /// So a program that is slow to start is waited for, and not taken for
+    /// one with a blank screen. One that has ended without drawing is not
+    /// waited for.
+    ///
+    /// # A heuristic
     ///
     /// The same honest caveat as `wait_idle`: a picture that stopped
     /// changing is evidence the application finished rendering, not proof.
+    /// One that needs longer than `quiet` to answer a key still gives the
+    /// screen from before it.
     /// Prefer [`wait_until`](Self::wait_until) on visible content where
     /// possible, [`wait_frame`](Self::wait_frame) where the application
     /// emits DEC 2026 synchronized updates, and
@@ -6521,9 +6760,10 @@ impl Terminal {
     /// # Errors
     ///
     /// [`Error::Timeout`] when the deadline (builder `timeout`) expires
-    /// first — the picture kept changing, `quiet` exceeds the timeout, or
-    /// the application is inside an unfinished synchronized update, escape
-    /// sequence or UTF-8 character, which the message names.
+    /// first — the picture kept changing, `quiet` exceeds the timeout, or,
+    /// as the message then says, the program has drawn nothing since it was
+    /// started, or the application is inside an unfinished synchronized
+    /// update, escape sequence or UTF-8 character.
     /// [`Error::Emulator`] if the emulation failed.
     #[track_caller]
     pub fn wait_stable(&mut self, quiet: Duration) -> Result<Screen> {
@@ -6665,7 +6905,7 @@ impl Terminal {
                         owed.clear();
                         repainted = None;
                         moved_since = None;
-                        looked = Some((shown, guard.last_activity));
+                        looked = Some((shown, self.quiet_since(guard.last_activity)));
                         seen_generation = guard.generation;
                         unwatched = true;
                     }
@@ -6697,6 +6937,7 @@ impl Terminal {
             // look can settle on both.
             let still = left == Some(Duration::ZERO) && guard.generation == seen_generation;
             let settled = still
+                && (guard.has_drawn() || self.program_ended())
                 && if guard.in_open_update() {
                     let frames = guard.frames_seen;
                     let strayed = guard.watch.as_ref().and_then(|watch| watch.strayed);
@@ -6727,13 +6968,19 @@ impl Terminal {
                 } else {
                     None
                 };
+                let undrawn = !guard.has_drawn();
                 // The half-painted frame only where the message says so.
                 let shown = guard.on_display().filter(|_| !stuck_mid_frame);
                 let screen = shown.unwrap_or_else(|| guard.snapshot());
-                let query = guard.query_note();
+                let query = guard.asked_note();
                 watch.end(&mut guard);
                 drop(guard);
-                let note = format!("{query}{}{}", self.unread_note(), history_note(&screen));
+                let note = format!(
+                    "{}{query}{}{}",
+                    self.ended_note(),
+                    self.unread_note(),
+                    history_note(&screen)
+                );
                 let waiting_for = if stuck_mid_frame {
                     format!(
                         "the screen to hold still for {quiet:?} — the application is inside \
@@ -6746,6 +6993,8 @@ impl Terminal {
                          long, but the output is inside {unfinished}, and the terminal is \
                          still waiting for the rest of it{note}"
                     )
+                } else if undrawn {
+                    format!("the screen to hold still for {quiet:?} — {NOTHING_DRAWN}{note}")
                 } else {
                     format!("the screen to hold still for {quiet:?}{note}")
                 };
@@ -6824,43 +7073,31 @@ impl Terminal {
     /// # Errors
     ///
     /// [`Error::Input`] when the child has already exited, or reports no
-    /// pid; [`Error::Io`] when `kill(2)` itself fails. A signal does nothing
-    /// to a child that has exited, and reported as delivered it let a test
-    /// of a clean shutdown pass for a program that had quit by itself
-    /// before (#925). Once the child is reaped, its pid may be another
-    /// process's too.
+    /// pid; [`Error::Io`] when `kill(2)` itself fails, as it does for a
+    /// program of another user, such as one that `sudo` started. A signal
+    /// does nothing to a child that has exited, and reported as delivered
+    /// it let a test of a clean shutdown pass for a program that had quit
+    /// by itself before (#925). Once the child is reaped, its pid may be
+    /// another process's too.
     #[cfg(unix)]
+    #[track_caller]
     pub fn signal(&mut self, signal: Signal) -> Result<()> {
-        if let Some(status) = &self.exit_status {
-            return Err(Error::input(format!(
-                "cannot deliver {signal:?} to `{}`: it already exited ({status})",
+        // Looked at, and not reaped: its status is `wait_exit`'s to report,
+        // and its zombie holds its group's id for `Drop`.
+        let fate = self.fate_by(Instant::now());
+        let why = match fate {
+            Fate::Running => None,
+            Fate::Ended(_) => Some(""),
+            Fate::Lost => Some(", so its pid may be another process's now"),
+        };
+        if let Some(why) = why {
+            return Err(refused(format!(
+                "cannot deliver {signal:?} to `{}`: {fate}{why}",
                 self.command_desc
             )));
         }
-        // Asked, and not reaped: its status is `wait_exit`'s to report, and
-        // its zombie holds its group's id for `Drop`.
-        if !self.reaped_elsewhere {
-            match self.pid().map(child_state) {
-                Some(ChildState::Exited) => {
-                    return Err(Error::input(format!(
-                        "cannot deliver {signal:?} to `{}`: it already exited (wait_exit \
-                         has its status)",
-                        self.command_desc
-                    )))
-                }
-                state => self.reaped_elsewhere = state == Some(ChildState::Gone),
-            }
-        }
-        if self.reaped_elsewhere {
-            return Err(Error::input(format!(
-                "cannot deliver {signal:?} to `{}`: it already exited and {}, so its pid \
-                 may be another process's now",
-                self.command_desc,
-                reaped_elsewhere_cause()
-            )));
-        }
         let Some(pid) = self.pid() else {
-            return Err(Error::input(format!(
+            return Err(refused(format!(
                 "cannot deliver {signal:?} to `{}`: the platform reports no pid",
                 self.command_desc
             )));
@@ -6868,11 +7105,48 @@ impl Terminal {
         let pid = libc::pid_t::try_from(pid)
             .map_err(|_| Error::input(format!("pid {pid} exceeds the platform's pid range")))?;
         // Our own un-reaped child, guarded above.
-        send_signal(pid, signal.raw()).map_err(Error::Io)
+        send_signal(pid, signal.raw()).map_err(|error| {
+            Error::Io(io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot deliver {signal:?} to `{}`: {error}",
+                    self.command_desc
+                ),
+            ))
+        })?;
+        self.last_input = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Whether the program has ended, whoever else has its terminal open. It
+    /// is not reaped here: its status is [`wait_exit`](Self::wait_exit)'s to
+    /// report.
+    fn program_ended(&self) -> bool {
+        if self.exit_status.is_some() || self.reaped_elsewhere {
+            return true;
+        }
+        // Elsewhere the exit watch of each wait fills in the status.
+        #[cfg(unix)]
+        if let Some(child) = self.child_id {
+            return child.state() != ChildState::Running;
+        }
+        false
+    }
+
+    /// Since when the terminal has been left alone: the last output, or the
+    /// last input where that is later. Quiet from before an input is no
+    /// answer to it (#988). A resize counts as output: see
+    /// [`EmuState::touch`].
+    fn quiet_since(&self, last_output: Instant) -> Instant {
+        self.last_input
+            .map_or(last_output, |input| input.max(last_output))
     }
 
     /// Block until the child exits, then return its status. Idempotent:
     /// after the first success the cached status is returned.
+    ///
+    /// On Linux with glibc 2.34 or newer it notices the exit at once.
+    /// Elsewhere it asks for it again and again, at most 20 ms apart.
     ///
     /// It returns once the screen shows all that the child wrote. The end of
     /// the output says so, right after the exit where nothing else has the
@@ -6920,7 +7194,8 @@ impl Terminal {
             self.drain(deadline);
             return Ok(status);
         }
-        let mut backoff = INITIAL_BACKOFF;
+        let output_end = Arc::clone(&self.output_end);
+        let mut poll = output_end.poll();
         loop {
             let polled = match self.child.try_wait() {
                 Err(error) if self.reaped_elsewhere || is_reaped_elsewhere(&error) => {
@@ -6946,7 +7221,7 @@ impl Terminal {
             }
             let now = Instant::now();
             if now >= deadline {
-                let query = self.shared.lock().query_note();
+                let query = self.shared.lock().asked_note();
                 return Err(Error::Timeout {
                     waiting_for: format!(
                         "`{}` to exit{query}{}",
@@ -6958,8 +7233,7 @@ impl Terminal {
                 }
                 .recorded());
             }
-            thread::sleep(backoff.min(deadline - now));
-            backoff = next_backoff(backoff);
+            poll.sleep(deadline);
         }
     }
 
@@ -7053,6 +7327,24 @@ impl Terminal {
     /// and the frame the application last drew is the current truth.
     /// `docs/DESIGN.md` §2 shows the trap in full.
     ///
+    /// # What the application had written before
+    ///
+    /// It is put on the grid first, so that a picture finished before the
+    /// resize does not count as drawn after it, for
+    /// [`wait_frame`](Self::wait_frame) and for
+    /// [`resize_and_wait`](Self::resize_and_wait). Mostly all of it is there
+    /// already, and this takes no time. A picture of the old layout can still
+    /// come after the resize from two kinds of application:
+    ///
+    /// - one that draws on its own, such as an animation or a clock, and draws
+    ///   once more before it learns of the new size;
+    /// - one that writes more than termlens can take in: the resize waits for
+    ///   its output for a second at most, and goes ahead then.
+    ///
+    /// With these, wait for something that only the new layout shows. On
+    /// Windows that is always the way: ConPTY draws the old screen again after
+    /// a resize, so there is nothing to wait for before it.
+    ///
     /// # Wait before typing
     ///
     /// Let the application acknowledge the resize before sending it anything.
@@ -7119,19 +7411,67 @@ impl Terminal {
     /// [`Error::Write`] when the child has
     /// released the terminal, carrying the final screen; [`Error::Pty`] if
     /// the ioctl fails.
+    #[track_caller]
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
-        self.resize_counted(cols, rows, false).map(drop)
+        self.resize_counted(cols, rows, false, self.default_timeout)
+            .map(drop)
+    }
+
+    /// Wait until what the application has written so far is on the grid, for
+    /// [`CATCH_UP`] at most, and `timeout`. What is applied after a resize
+    /// counts as drawn after it, and a frame that was finished before it and
+    /// not read yet was taken for the answer to it (#989).
+    ///
+    /// The end is that of the wait for the output of a child that has exited
+    /// ([`ExitWatch::output_is_in`]): nothing is left in the PTY and nothing
+    /// is held, or as much is applied as can have been written by now, which
+    /// an application that goes on writing reaches as well. Nothing is done
+    /// where nothing says what is left: on Windows, where ConPTY draws the old
+    /// screen again after a resize anyway.
+    fn catch_up(&self, timeout: Duration) {
+        let Some(master) = &self.master else { return };
+        if left_to_read(master.as_ref()).is_none() {
+            return;
+        }
+        let mut written = None;
+        // At the deadline the resize goes on all the same.
+        let _ = self
+            .shared
+            .wait_until(deadline_after(CATCH_UP.min(timeout)), |state| {
+                let written = *written.get_or_insert_with(|| {
+                    state.bytes_taken.load(Ordering::SeqCst) + on_its_way(state.size())
+                });
+                let over = state.eof || state.emu_panic.is_some();
+                // In this order, as output is held before it has left the PTY.
+                let caught_up =
+                    left_to_read(master.as_ref()) != Some(true) && !self.shared.input_held();
+                (over || caught_up || state.bytes_read >= written).then_some(())
+            });
     }
 
     /// [`resize`](Self::resize), and what a wait after it needs to know:
     /// `None` for a resize to the size the grid already has, which nothing
     /// answers. With `keep_left`, the grid as the resize left it as well.
-    fn resize_counted(&mut self, cols: u16, rows: u16, keep_left: bool) -> Result<Option<Resized>> {
-        check_size(cols, rows)?;
+    /// `timeout` is that of the call.
+    #[track_caller]
+    fn resize_counted(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        keep_left: bool,
+        timeout: Duration,
+    ) -> Result<Option<Resized>> {
+        placed(check_size(cols, rows), Location::caller())?;
+        // First of all, as it can bring the end of the output with it. A
+        // resize to the size the grid has is none, and has nothing to tell
+        // apart.
+        if self.shared.lock().size() != (cols, rows) {
+            self.catch_up(timeout);
+        }
         // Ahead of the refusal after an exit, as in the waits: a reader that
         // drained to EOF behind a panicked emulator is not why this failed.
         if let Some(failure) = self.shared.lock().emulator_failure() {
-            return Err(failure);
+            return Err(failure.placed(Location::caller()));
         }
         self.ensure_deliverable("a resize")?;
         let size = PtySize {
@@ -7159,8 +7499,8 @@ impl Terminal {
         // hold for `wait_frame`: a frame drawn at the old size cannot be the
         // repaint that answers this resize, so it stops being offered.
         //
-        // The read and printed counts, and the grid as the resize left it,
-        // are taken under the same lock for the same reason:
+        // The counts of what was read and drawn, and the grid as the resize
+        // left it, are taken under the same lock for the same reason:
         // `resize_and_wait` asks its predicate only once the application has
         // drawn past them, and no read can be processed between the resize
         // and the counts.
@@ -7211,14 +7551,14 @@ impl Terminal {
                 state.frames_seen,
                 Resized {
                     reads: state.reads,
-                    printed: state.printed,
+                    drawn: state.drawn,
                     left,
                     cols,
                     rows,
                 },
             )))
-        })?;
-        let Some((cursor, resized)) = taken else {
+        });
+        let Some((cursor, resized)) = placed(taken, Location::caller())? else {
             return Ok(None);
         };
         self.frame_cursor = cursor;
@@ -7243,12 +7583,12 @@ impl Terminal {
     /// `wait_until(|s| s.contains("ready"))` returns at once on a screen
     /// still reading `size 80x24 ready`. Here the predicate is not asked
     /// about that screen at all. It is asked only once the application has
-    /// drawn on the grid since the resize: written a printable character, a
-    /// repaint of exactly what was there included, or changed a cell's text
-    /// or style, a clear included. Output that draws nothing — a cursor
-    /// hidden, a mode set, a query, the start of a synchronized update —
-    /// leaves the old frame on the grid, and does not count, so it cannot
-    /// answer the wait with that frame:
+    /// drawn on the grid since the resize: written a printable character or
+    /// shown an image, a repaint of exactly what was there included, or
+    /// changed a cell's text or style, a clear included. Output that draws
+    /// nothing — a cursor hidden, a mode set, a query, the start of a
+    /// synchronized update — leaves the old frame on the grid, and does not
+    /// count, so it cannot answer the wait with that frame:
     ///
     /// ```
     /// # fn main() -> termlens::Result<()> {
@@ -7290,7 +7630,9 @@ impl Terminal {
     ///
     /// What is drawn after the resize is not always drawn for it: an
     /// application that paints on its own, a clock or a spinner, can paint
-    /// the old layout before it handles the resize. Where that can happen,
+    /// the old layout before it handles the resize, and the output of one that
+    /// never pauses can be too much to take in first
+    /// ([`resize`](Self::resize) says more). Where that can happen,
     /// name what only the new layout shows — the size as the application
     /// reports it, or text that needs the new width; `s.size()` is new at
     /// once, so it tells nothing apart — as the stale-frame trap advises for
@@ -7343,7 +7685,7 @@ impl Terminal {
         predicate: impl FnMut(&Screen) -> bool,
         timeout: Duration,
     ) -> Result<Screen> {
-        let resized = self.resize_counted(cols, rows, true)?;
+        let resized = self.resize_counted(cols, rows, true, timeout)?;
         placed(
             self.wait_screen_deadline(predicate, timeout, resized, "resize_and_wait"),
             Location::caller(),
@@ -7409,15 +7751,52 @@ impl Terminal {
     }
 }
 
-/// Adds the file and line of the wait to a failed wait's message, so that a
-/// test ending in `?` says which of its waits it was (#995). It goes at the
-/// end of the first line: `wait_frame` can put a comparison of frames below.
-fn placed<T>(mut result: Result<T>, place: &Location<'_>) -> Result<T> {
-    if let Err(Error::Timeout { waiting_for, .. } | Error::Eof { waiting_for, .. }) = &mut result {
-        let end = waiting_for.find('\n').unwrap_or(waiting_for.len());
-        waiting_for.insert_str(end, &format!(" ({}:{})", place.file(), place.line()));
+/// [`Error::placed`], for the result of a call.
+fn placed<T>(result: Result<T>, place: &Location<'_>) -> Result<T> {
+    result.map_err(|error| error.placed(place))
+}
+
+/// Why a wait stopped before its deadline.
+enum Stopped {
+    /// The emulator failed, so the screen does not move any more.
+    Failed(Error),
+    /// The terminal closed.
+    Closed {
+        /// The last screen.
+        screen: Screen,
+        /// What there is to say about a question the application asked.
+        query: String,
+    },
+}
+
+impl Stopped {
+    fn closed(state: &mut EmuState) -> Self {
+        Stopped::Closed {
+            screen: state.snapshot(),
+            query: state.query_note(),
+        }
     }
-    result
+}
+
+/// What became of a program whose terminal has closed, in the words that
+/// every error has for it (#996).
+enum Fate {
+    /// It has ended, and so.
+    Ended(ExitStatus),
+    /// It has ended, and something else took its status.
+    Lost,
+    /// It closed its terminal, and goes on.
+    Running,
+}
+
+impl fmt::Display for Fate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Fate::Ended(status) => write!(f, "the program has ended: {status}"),
+            Fate::Lost => write!(f, "the program has ended, and {}", reaped_elsewhere_cause()),
+            Fate::Running => write!(f, "the program closed its terminal and is still running"),
+        }
+    }
 }
 
 /// Whether a wait's error means the child was reaped by someone else:
@@ -7458,18 +7837,19 @@ enum ChildState {
     Gone,
 }
 
-/// Ask where `pid`, our own child that no wait of ours has reaped, stands:
-/// with `WNOWAIT`, which leaves a child that has exited for the wait that
-/// will report it, rather than taking its status here.
+/// Ask where `pid`, our own child that no wait of ours has reaped, stands, and
+/// how one that has exited ended: with `WNOWAIT`, which leaves it for the wait
+/// that will report it, rather than taking its status here.
 #[cfg(unix)]
-fn child_state(pid: u32) -> ChildState {
+fn look_at(pid: u32) -> (ChildState, Option<ExitStatus>) {
     // id_t is u32 on Linux and macOS, but i32 on illumos and Solaris.
     #[allow(clippy::useless_conversion)]
     let id = libc::id_t::try_from(pid).expect("a child pid, which came from a pid_t, fits in id_t");
     // SAFETY: waitid only writes the zeroed siginfo_t it is handed, which
-    // outlives the call, and si_pid reads a field of that same value.
+    // outlives the call, and si_pid and si_status read fields of that same
+    // value.
     #[allow(unsafe_code)]
-    let (rc, exited) = unsafe {
+    let (rc, exited, code, status) = unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         let rc = libc::waitid(
             libc::P_PID,
@@ -7479,19 +7859,83 @@ fn child_state(pid: u32) -> ChildState {
         );
         // With WNOHANG and nothing to report, waitid returns 0 and leaves
         // si_pid as it was, zero; a child that has exited fills it in.
-        (rc, info.si_pid() != 0)
+        (rc, info.si_pid() != 0, info.si_code, info.si_status())
     };
-    if rc == 0 {
-        if exited {
-            ChildState::Exited
-        } else {
-            ChildState::Running
+    if rc != 0 {
+        let gone = io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
+        return match gone {
+            true => (ChildState::Gone, None),
+            // Nothing says it is gone, so it is taken as running, as before.
+            false => (ChildState::Running, None),
+        };
+    }
+    if !exited {
+        return (ChildState::Running, None);
+    }
+    (ChildState::Exited, Some(ended_as(code, status)))
+}
+
+/// The status of a child that ended as `waitid` says: `status` is the exit
+/// code where `code` is `CLD_EXITED`, and the signal where it is not. Put
+/// together as `waitpid` reports it, and turned into text on the way that
+/// `wait_exit` takes, so that both say the same.
+#[cfg(unix)]
+fn ended_as(code: libc::c_int, status: libc::c_int) -> ExitStatus {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let status = std::process::ExitStatus::from_raw(match code {
+        libc::CLD_EXITED => (status & 0xff) << 8,
+        _ => status & 0x7f,
+    });
+    ExitStatus::from_pty(&portable_pty::ExitStatus::from(status))
+}
+
+/// Our own child, as the system knows it.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+struct ChildId {
+    pid: u32,
+    /// When it was started, in the kernel's clock ticks. `None` where its
+    /// `stat` could not be read.
+    #[cfg(target_os = "linux")]
+    started: Option<u64>,
+}
+
+#[cfg(unix)]
+impl ChildId {
+    /// The identity of `child`, which has just been started.
+    fn of(child: &PtyChild) -> Option<Self> {
+        let pid = child.process_id()?;
+        Some(Self {
+            pid,
+            #[cfg(target_os = "linux")]
+            started: proc_is_own()
+                .then(|| stat_of(pid))
+                .flatten()
+                .map(|stat| stat.started),
+        })
+    }
+
+    /// Where it stands, and how it ended, as [`look_at`] has it.
+    ///
+    /// Once someone else has reaped it, the kernel where SIGCHLD is ignored, a
+    /// later child of this process can get its pid: the program of another
+    /// terminal, say. A wait answers for that one then, and only the time of
+    /// its start tells on Linux that it is not the one meant.
+    fn look(self) -> (ChildState, Option<ExitStatus>) {
+        let found = look_at(self.pid);
+        #[cfg(target_os = "linux")]
+        if found.0 != ChildState::Gone {
+            let now = self.started.and_then(|_| stat_of(self.pid));
+            if now.is_some_and(|now| Some(now.started) != self.started) {
+                return (ChildState::Gone, None);
+            }
         }
-    } else if io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-        ChildState::Gone
-    } else {
-        // Nothing says it is gone, so it is taken as running, as before.
-        ChildState::Running
+        found
+    }
+
+    fn state(self) -> ChildState {
+        self.look().0
     }
 }
 
@@ -7517,129 +7961,136 @@ fn reaped_elsewhere_cause() -> &'static str {
 #[cfg(unix)]
 const HANGUP_GRACE: Duration = Duration::from_millis(200);
 
-/// Stop the child, and on Unix the process group it leads, and reap it.
-/// Gives up at `deadline`, as `Drop` must terminate. Off Unix, and where
-/// the platform reports no pid, the PTY layer's own `kill` stops the child
-/// alone.
-fn stop_child(child: &mut PtyChild, deadline: Instant) {
-    #[cfg(unix)]
-    if let Some(id) = child.process_id() {
-        if let Ok(pid) = libc::pid_t::try_from(id) {
-            stop_group(child, id, pid, deadline);
-            return;
-        }
-    }
-    if !reaped_now(child) {
-        let _ = child.kill();
-        reaped_by(child, deadline);
-    }
-}
-
-/// Hang up the process group the child leads, give everything in it
-/// [`HANGUP_GRACE`] to go, then kill the group, and reap the child (#714).
+/// A child that has been told to end, and not been waited for yet.
+///
+/// On Unix that goes for everything in its session: the process group it
+/// leads is hung up, what is in it has [`HANGUP_GRACE`] to go, then the group
+/// is killed, and the child is reaped (#714).
 ///
 /// The child is a session and group leader (`setsid` in `spawn`), so its
 /// pid is its group's id. Signalling the group reaches what the program
-/// started in it and that ignores a hangup, a `nohup`ed helper or a
+/// started in it and that ignores a hang-up, a `nohup`ed helper or a
 /// background job that traps `SIGHUP`, which would otherwise keep running
-/// on a PTY nobody holds. The kernel's own hangup, as the session leader
+/// on a PTY nobody holds. The kernel's own hang-up, as the session leader
 /// exits, goes to the same group and such a member ignores it.
 ///
-/// The grace runs until nothing is left running, not until the child is
-/// gone (#920). When a shell started the program, the shell is the child,
-/// and dies of the hang-up at once: the kill that followed cut the program
-/// off in the middle of its `SIGHUP` handler, its state unsaved. A child
-/// that had exited before the stop is the same case, since the kernel hung
-/// the rest up only then.
-///
-/// The group id is safe to signal while the child is unreaped, or while
-/// anything else is in the group: POSIX reuses no process group id while a
-/// member of the group exists. So on Linux the child is not reaped before
-/// the last signal: its exit is polled with `WNOWAIT`, and an exited child
-/// is a zombie that holds the id. A child found reaped elsewhere before the
-/// stop began, where the kernel reaps children itself, ends it: nothing is
-/// signalled, since the group may have emptied long ago and its id gone to
-/// another (#630). One the kernel reaps during the stop, as the hang-up
-/// ends it, does not: what is left of the group is killed all the same
-/// (#774).
+/// The child is not reaped before the last signal on Linux: its exit is
+/// polled with `WNOWAIT`, and the zombie holds its number, which is the
+/// group's and the session's too. Nothing is signalled if the kernel has
+/// reaped it before (SIGCHLD ignored), since its number may have gone to
+/// another long ago (#630). If the kernel reaps it during the stop, as the
+/// hang-up ends it, what was there before the hang-up is killed all the same
+/// (#774), with whatever is found while that is there
+/// ([`Session::is_the_childs`]).
 ///
 /// This is portable-pty's `kill` sequence, aimed at the group, with the
-/// exit polled from 1 ms where portable-pty slept in fixed 50 ms steps, so a
-/// child that dies on SIGHUP at once is dealt with in about a millisecond
-/// rather than fifty (#589).
-#[cfg(unix)]
-fn stop_group(child: &mut PtyChild, id: u32, pid: libc::pid_t, deadline: Instant) {
-    // `Drop` has not reaped the child, and only this thread reaps it.
-    if child_state(id) == ChildState::Gone {
-        return;
+/// exit looked for as soon as the output ends ([`OutputEnd`]), where
+/// portable-pty slept in fixed 50 ms steps (#589, #1008).
+struct Ending {
+    /// Whom to signal. `None` where the platform reports no pid: there, as off
+    /// Unix, the PTY layer's own `kill` stops the child alone.
+    #[cfg(unix)]
+    session: Option<Session>,
+    /// This process may not signal the child, as one that `sudo` started is
+    /// not its own. Only the end of its terminal tells such a child to go
+    /// (#1000).
+    refused: bool,
+}
+
+impl Ending {
+    /// Hang everything up that belongs to the child of `terminal`, which no
+    /// wait of ours has reaped. `None` if another has, and nothing is left to
+    /// end.
+    fn begin(terminal: &mut Terminal) -> Option<Self> {
+        #[cfg(unix)]
+        if let Some(mut session) = terminal.child_id.and_then(Session::of) {
+            session.look();
+            // Asked after the look, which then found nobody else's processes
+            // either.
+            if session.child.state() == ChildState::Gone {
+                return None;
+            }
+            return Some(Self {
+                refused: session.hang_up(),
+                session: Some(session),
+            });
+        }
+        if reaped_now(&mut terminal.child) {
+            return None;
+        }
+        let _ = terminal.child.kill();
+        Some(Self {
+            #[cfg(unix)]
+            session: None,
+            refused: false,
+        })
     }
-    let group = -pid;
-    // Found while the child holds the session's id.
-    let members = session_members(pid);
-    let others = other_groups(pid, &members);
-    let _ = send_signal(group, libc::SIGHUP);
-    for &other in &others {
-        let _ = send_signal(-other, libc::SIGHUP);
+
+    /// Give everything in the session its time to go, kill what is left, and
+    /// reap the child. Gives up after [`DROP_REAP_GRACE`], as `Drop` must
+    /// terminate.
+    ///
+    /// The grace runs until nothing is left running, not until the child is
+    /// gone (#920). When a shell started the program, the shell is the child,
+    /// and dies of the hang-up at once: the kill that followed cut the
+    /// program off in the middle of its `SIGHUP` handler, its state unsaved.
+    /// A child that had exited before the stop is the same case, since the
+    /// kernel hung the rest up only then. And a handler can leave the saving
+    /// to a helper it starts, and exit: so the session is always looked at
+    /// again once the child has gone (#1009).
+    fn finish(self, child: &mut PtyChild, ended: &OutputEnd) {
+        let began = Instant::now();
+        #[cfg(unix)]
+        if let Some(mut session) = self.session {
+            let grace = began + HANGUP_GRACE;
+            let empty = settled_by(session.child, grace, ended) != ChildState::Running
+                && rest_gone_by(child, &mut session, grace, ended);
+            // Whatever is left ignored the hang-up, the drop's or the
+            // kernel's, or took too long. Off Linux an empty group was found
+            // by its id, which is free by now. On Linux the look at the
+            // session can miss a helper that moves on by `fork`: it is gone
+            // when it is asked about, and its successor is not listed yet.
+            // The kernel's own walk of the group misses none, so the group is
+            // killed even when nothing was found in it.
+            if (cfg!(target_os = "linux") || !empty) && session.is_the_childs() {
+                let _ = send_signal(-session.leader, libc::SIGKILL);
+                if !empty {
+                    kill_session_groups(&mut session);
+                }
+            }
+        }
+        reaped_by(child, began + DROP_REAP_GRACE, ended);
     }
-    let grace = (Instant::now() + HANGUP_GRACE).min(deadline);
-    if settled_by(id, grace) != ChildState::Running && rest_gone_by(child, pid, &members, grace) {
-        // Nothing is left to kill, and nothing but the child's zombie, if
-        // the kernel left one, holds the group's id.
-        reaped_by(child, deadline);
-        return;
-    }
-    // Whatever is left ignored the hang-up, the drop's or the kernel's, or
-    // took too long. It holds the group's id, or the child does, running or
-    // unreaped. Where the kernel has reaped the child (SIGCHLD ignored) and
-    // no other member was known of, neither may: an emptied group's id is
-    // taken again only once the pid space has wrapped, and this comes a poll
-    // step after the reap, the window `send_signal` accepts. Stopping there
-    // left a member running where the default disposition killed it (#774).
-    let _ = send_signal(group, libc::SIGKILL);
-    kill_session_groups(pid, &others);
-    reaped_by(child, deadline);
 }
 
 /// Wait until nothing in the session of the child, which is no longer
-/// running itself, runs any more, or `deadline` passes; whether the session
-/// is known to be empty then, the child aside.
+/// running itself, runs any more, or `deadline` passes; whether nothing of
+/// the child's is left in it then.
 ///
-/// `members` are those found before the hang-up. When none was running,
-/// nothing is waited for and nothing known, and the scan that would tell is
-/// spared: it reads every process's `stat`, about 2 ms with 500 processes,
-/// and most drops have a child alone. Otherwise the session is scanned again
-/// once those are gone, for what they started meanwhile.
+/// Those found before the hang-up come first. Once they are gone the session
+/// is looked at again, for what they and the child started meanwhile.
 ///
-/// A zombie found by that scan is not waited for, but the session is not
+/// A zombie found by that look is not waited for, but the session is not
 /// called empty either: `stat` reports a process as one when its main thread
 /// has ended and others run on, and such a process still has to be killed.
 #[cfg(target_os = "linux")]
 fn rest_gone_by(
     _child: &mut PtyChild,
-    sid: libc::pid_t,
-    members: &[Member],
+    session: &mut Session,
     deadline: Instant,
+    ended: &OutputEnd,
 ) -> bool {
-    let mut running: Vec<Member> = members.iter().copied().filter(|m| m.running).collect();
-    if running.is_empty() {
-        return false;
-    }
-    let mut backoff = INITIAL_BACKOFF;
+    let mut poll = ended.poll();
     loop {
-        running.retain(|m| session_member(m.pid, sid).is_some_and(|now| now.running));
-        if running.is_empty() {
-            let left = session_members(sid);
-            running = left.iter().copied().filter(|m| m.running).collect();
-            if running.is_empty() {
-                return left.is_empty();
+        if !session.runs() {
+            session.look();
+            if !session.members.iter().any(|found| found.running) {
+                return session.members.is_empty();
             }
         }
-        let now = Instant::now();
-        if now >= deadline {
+        if !poll.sleep(deadline) {
             return false;
         }
-        thread::sleep(backoff.min(deadline - now));
-        backoff = next_backoff(backoff);
     }
 }
 
@@ -7653,20 +8104,17 @@ fn rest_gone_by(
 #[cfg(all(unix, not(target_os = "linux")))]
 fn rest_gone_by(
     child: &mut PtyChild,
-    pid: libc::pid_t,
-    _members: &[Member],
+    session: &mut Session,
     deadline: Instant,
+    ended: &OutputEnd,
 ) -> bool {
-    reaped_by(child, deadline);
-    let mut backoff = INITIAL_BACKOFF;
+    reaped_by(child, deadline, ended);
+    let mut poll = ended.poll();
     // Signal 0 asks whether there is anything to signal, and sends nothing.
-    while send_signal(-pid, 0).is_ok() {
-        let now = Instant::now();
-        if now >= deadline {
+    while send_signal(-session.leader, 0).is_ok() {
+        if !poll.sleep(deadline) {
             return false;
         }
-        thread::sleep(backoff.min(deadline - now));
-        backoff = next_backoff(backoff);
     }
     true
 }
@@ -7679,38 +8127,19 @@ fn rest_gone_by(
 /// group only, and a job that ignores `SIGHUP` ran on, on a PTY nobody
 /// held: #714's group kill never reached it (#835).
 ///
-/// The session is scanned again first, so a group that emptied during the
-/// hang-up grace is not signalled by a stale id, and a job started during
-/// it is not missed. When `first`, the scan before the hang-up, found none,
-/// the second is skipped: a scan reads every process's `stat`, about 2 ms
-/// with 500 processes, and most drops have no job to find. What that skips
-/// is a first job started by the child's own group during the grace, while
-/// it is being hung up, which then outlives the drop.
+/// The session is looked at again first, so a group that emptied during the
+/// hang-up grace is not signalled by a stale id, and a job started during it
+/// is not missed.
 #[cfg(unix)]
-fn kill_session_groups(sid: libc::pid_t, first: &[libc::pid_t]) {
-    if first.is_empty() {
-        return;
-    }
-    for group in other_groups(sid, &session_members(sid)) {
+fn kill_session_groups(session: &mut Session) {
+    session.look();
+    for group in session.other_groups() {
         // A group id read from the session a moment ago: it names a group
         // while a member lives, and POSIX reuses no group id until then. One
-        // that emptied between the scan and this call frees its id in a
+        // that emptied between the look and this call frees its id in a
         // window no portable call closes, the window `send_signal` accepts.
         let _ = send_signal(-group, libc::SIGKILL);
     }
-}
-
-/// The process groups `members`, of session `sid`, are in, other than the
-/// one the session's leader leads.
-#[cfg(unix)]
-fn other_groups(sid: libc::pid_t, members: &[Member]) -> Vec<libc::pid_t> {
-    let mut groups = Vec::new();
-    for member in members {
-        if member.group != sid && !groups.contains(&member.group) {
-            groups.push(member.group);
-        }
-    }
-    groups
 }
 
 /// A process in the child's session, other than the child.
@@ -7723,116 +8152,403 @@ struct Member {
     /// Whether it still runs, as far as `stat` tells. A zombie does not: it
     /// waits for its own parent, and has nothing left to save.
     running: bool,
+    /// When it was started, in the kernel's clock ticks: what tells it from a
+    /// later process with the same pid. `None` where its `stat` cannot be
+    /// read.
+    started: Option<u64>,
 }
 
-/// The processes in session `sid` other than its leader, read from
-/// `/proc/<pid>/stat`. The session's id is the child's pid, which no other
-/// process can take while the child is unreaped or a member of the session
-/// lives: Linux frees a pid only once nothing uses it as a process, group or
-/// session id.
-///
-/// Elsewhere it is empty: macOS lists a session's processes through
-/// `sysctl` with `KERN_PROC_SESSION`, which is not done yet, and a job in a
-/// group of its own outlives the drop there (docs/LIMITATIONS.md).
-#[cfg(target_os = "linux")]
-fn session_members(sid: libc::pid_t) -> Vec<Member> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-        .filter_map(|pid| session_member(pid, sid))
-        .collect()
+/// The session the child leads. Its id is the child's pid.
+#[cfg(unix)]
+#[derive(Debug)]
+struct Session {
+    child: ChildId,
+    leader: libc::pid_t,
+    /// The others in it, as of the last look. Always empty off Linux. macOS
+    /// lists a session's processes through `sysctl` with
+    /// `KERN_PROC_SESSION`, which is not done yet, and a job in a group of
+    /// its own outlives the drop there (docs/LIMITATIONS.md).
+    members: Vec<Member>,
+    /// The kernel does not say which session a process is in, and the files
+    /// under `/proc` have to.
+    #[cfg(target_os = "linux")]
+    by_files: bool,
+    /// What [`proc_is_own`] said.
+    #[cfg(target_os = "linux")]
+    own_files: bool,
+}
+
+#[cfg(unix)]
+impl Session {
+    /// Hang up every process group in it, and say whether its leader, the
+    /// child, may not be signalled.
+    ///
+    /// `SIGCONT` goes after the hang-up, as the kernel does it when a terminal
+    /// closes. A stopped program handles a signal once it goes on: without it
+    /// its `SIGHUP` handler never ran, and it was killed when the time was up
+    /// (#1000).
+    fn hang_up(&self) -> bool {
+        // The hang-up can have ended a whole group by the second signal, and
+        // its number can be another's then. So that is asked in between.
+        let told = send_signal(-self.leader, libc::SIGHUP);
+        if self.is_the_childs() {
+            let _ = send_signal(-self.leader, libc::SIGCONT);
+        }
+        for group in self.other_groups() {
+            let _ = send_signal(-group, libc::SIGHUP);
+            if self.still_has(group) {
+                let _ = send_signal(-group, libc::SIGCONT);
+            }
+        }
+        // Any reason but that there is nobody: EPERM, or EACCES by SELinux.
+        let refused = |told: io::Result<()>| {
+            told.is_err_and(|error| error.raw_os_error() != Some(libc::ESRCH))
+        };
+        // The group answers for anyone in it, so the child is asked as well.
+        // One that has ended need not be told: on macOS a group with nothing
+        // but zombies in it says EPERM too.
+        (refused(told) || refused(send_signal(self.leader, 0)))
+            && self.child.state() == ChildState::Running
+    }
+
+    /// The process groups in it other than the one its leader leads.
+    fn other_groups(&self) -> Vec<libc::pid_t> {
+        let mut groups = Vec::new();
+        for member in &self.members {
+            if member.group != self.leader && !groups.contains(&member.group) {
+                groups.push(member.group);
+            }
+        }
+        groups
+    }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn session_members(_sid: libc::pid_t) -> Vec<Member> {
-    Vec::new()
+impl Session {
+    fn of(child: ChildId) -> Option<Self> {
+        Some(Self {
+            child,
+            leader: libc::pid_t::try_from(child.pid).ok()?,
+            members: Vec::new(),
+        })
+    }
+
+    fn look(&mut self) {}
+
+    /// No look finds another group, so nobody asks.
+    fn still_has(&self, _group: libc::pid_t) -> bool {
+        false
+    }
+
+    /// Whether the child's number still stands for the session and the group
+    /// that it led.
+    ///
+    /// It does while the child runs or is a zombie. After that, what is left
+    /// of them holds it, and no process has it: a process that does got it
+    /// after they had emptied, and is another's.
+    fn is_the_childs(&self) -> bool {
+        // Signal 0 asks whether there is anything to signal, and sends
+        // nothing.
+        self.child.state() != ChildState::Gone
+            || send_signal(self.leader, 0).is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
+    }
 }
 
-/// `pid`, if it is in session `sid` and does not lead it.
 #[cfg(target_os = "linux")]
-fn session_member(pid: libc::pid_t, sid: libc::pid_t) -> Option<Member> {
-    // Gone since it was listed, or another user's under hidepid: neither is
-    // a member this process could signal.
-    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let (group, running) = group_in_session(&stat, sid)?;
-    (pid != sid).then_some(Member {
-        pid,
-        group,
-        running,
+impl Session {
+    fn of(child: ChildId) -> Option<Self> {
+        let leader = libc::pid_t::try_from(child.pid).ok()?;
+        Some(Self {
+            child,
+            leader,
+            members: Vec::new(),
+            by_files: group_in(leader, leader)
+                .is_err_and(|e| e.raw_os_error() != Some(libc::ESRCH)),
+            own_files: proc_is_own(),
+        })
+    }
+
+    /// Whether the child's number still stands for the session and the group
+    /// that it led.
+    ///
+    /// Linux gives a number away only once nothing uses it as a process,
+    /// group or session id. So it does while the child runs or is a zombie.
+    /// Once the kernel has reaped the child (SIGCHLD ignored), it does while
+    /// a member that was known before is there. Nothing less will do: that no
+    /// process has the number proves nothing, because one that got it can
+    /// have made a session of its own, and gone (#1008).
+    fn is_the_childs(&self) -> bool {
+        self.child.state() != ChildState::Gone
+            || self.members.iter().any(|known| self.still(known).is_some())
+    }
+
+    /// Look for its members, among the processes that `/proc` lists.
+    fn look(&mut self) {
+        let mut found = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            found.extend(
+                entries
+                    .flatten()
+                    .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+                    .filter_map(|pid| self.member(pid)),
+            );
+        }
+        // Asked after the look: all that it found was in the child's session
+        // then, and not in another's with the same number.
+        if !self.is_the_childs() {
+            found.clear();
+        }
+        self.members = found;
+    }
+
+    /// Whether one of the known members is still in `group`, which so keeps
+    /// its number.
+    fn still_has(&self, group: libc::pid_t) -> bool {
+        let in_it = |known| self.still(known).is_some_and(|now| now.group == group);
+        self.members.iter().any(in_it)
+    }
+
+    /// Whether one of the known members still runs.
+    fn runs(&self) -> bool {
+        let running = |known| self.still(known).is_some_and(|now| now.running);
+        self.members.iter().any(running)
+    }
+
+    /// `known` as it is now, unless it has gone. Another process that got its
+    /// pid was started later.
+    fn still(&self, known: &Member) -> Option<Member> {
+        self.member(known.pid)
+            .filter(|now| now.started.is_some() && now.started == known.started)
+    }
+
+    /// `pid`, if it is in the session and does not lead it.
+    fn member(&self, pid: libc::pid_t) -> Option<Member> {
+        if pid == self.leader {
+            return None;
+        }
+        let (group, stat) = if self.by_files {
+            let stat = self.stat(pid)?;
+            if stat.session != self.leader {
+                return None;
+            }
+            (stat.group, Some(stat))
+        } else {
+            (group_in(self.leader, pid).ok()??, self.stat(pid))
+        };
+        (group > 0).then(|| Member {
+            pid,
+            group,
+            // One whose file cannot be read is taken to run: the kernel is
+            // asked for it again before anything waits for it.
+            running: stat.as_ref().is_none_or(|stat| stat.running),
+            started: stat.map(|stat| stat.started),
+        })
+    }
+
+    /// What `/proc/<pid>/stat` says of `pid`. `None` if it is gone, or hidden,
+    /// or if the file is about another process.
+    fn stat(&self, pid: libc::pid_t) -> Option<Stat> {
+        self.own_files.then(|| stat_of(pid)).flatten()
+    }
+}
+
+/// The process group of `pid`, if it is in `session`.
+///
+/// The kernel is asked, which takes one call for most processes where their
+/// `stat` takes three, and a text to write and to read: a drop asks it of
+/// every process on the machine (#1008). It also answers for the numbers that
+/// `kill` takes, which the files need not do (#1009).
+#[cfg(target_os = "linux")]
+fn group_in(session: libc::pid_t, pid: libc::pid_t) -> io::Result<Option<libc::pid_t>> {
+    let told = |answer: libc::pid_t| match answer {
+        -1 => Err(io::Error::last_os_error()),
+        answer => Ok(answer),
+    };
+    // SAFETY: getsid and getpgid take a pid by value and touch no memory of
+    // this process. For a process that is gone they fail with ESRCH.
+    #[allow(unsafe_code)]
+    unsafe {
+        if told(libc::getsid(pid))? != session {
+            return Ok(None);
+        }
+        let group = told(libc::getpgid(pid))?;
+        // Asked again: a helper that left with `setsid` between the two calls
+        // has a group of its own, which is not the drop's to signal. None can
+        // come back, so one that is still here was here for both.
+        Ok((told(libc::getsid(pid))? == session).then_some(group))
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+struct Stat {
+    running: bool,
+    group: libc::pid_t,
+    session: libc::pid_t,
+    started: u64,
+}
+
+/// Whether `/proc` tells of the processes that this one sees. A sandbox with
+/// process ids of its own can still show that of the system outside, where the
+/// same pids are other processes.
+#[cfg(target_os = "linux")]
+fn proc_is_own() -> bool {
+    std::fs::read_link("/proc/self")
+        .is_ok_and(|id| id == Path::new(&std::process::id().to_string()))
+}
+
+#[cfg(target_os = "linux")]
+fn stat_of(pid: impl std::fmt::Display) -> Option<Stat> {
+    read_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn read_stat(stat: &[u8]) -> Option<Stat> {
+    // The command name is parenthesised and may itself hold `)`, so the
+    // fields start after the last one. They are numbered from 3 on, the
+    // state, in proc(5).
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let fields: Vec<&str> = std::str::from_utf8(&stat[close + 1..])
+        .ok()?
+        .split_ascii_whitespace()
+        .collect();
+    let field = |number: usize| fields.get(number - 3).copied();
+    Some(Stat {
+        // A zombie, or a process being taken away: X, and x before Linux
+        // 3.13.
+        running: !matches!(field(3)?, "Z" | "X" | "x"),
+        group: field(5)?.parse().ok()?,
+        session: field(6)?.parse().ok()?,
+        started: field(22)?.parse().ok()?,
     })
 }
 
-/// The process group of the process `stat` tells of, and whether it still
-/// runs, if it is in session `sid`. The fields after the command name are
-/// state, ppid, pgrp and session (proc(5)).
-#[cfg(target_os = "linux")]
-fn group_in_session(stat: &[u8], sid: libc::pid_t) -> Option<(libc::pid_t, bool)> {
-    // The command name is parenthesised and may itself hold `)`, so the
-    // fields start after the last one.
-    let close = stat.iter().rposition(|&b| b == b')')?;
-    let mut fields = std::str::from_utf8(&stat[close + 1..])
-        .ok()?
-        .split_ascii_whitespace();
-    // A zombie, or a process being taken away: X, and x before Linux 3.13.
-    let running = !matches!(fields.next()?, "Z" | "X" | "x");
-    let group = fields.nth(1)?.parse().ok()?;
-    let session: libc::pid_t = fields.next()?.parse().ok()?;
-    (session == sid && group > 0).then_some((group, running))
-}
-
-/// Poll `id`, our own unreaped child, until it is no longer running or
-/// `deadline` passes, reaping nothing; where it stands then.
+/// Poll our own unreaped child until it is no longer running or `deadline`
+/// passes, reaping nothing; where it stands then.
 #[cfg(unix)]
-fn settled_by(id: u32, deadline: Instant) -> ChildState {
-    let mut backoff = INITIAL_BACKOFF;
+fn settled_by(child: ChildId, deadline: Instant, ended: &OutputEnd) -> ChildState {
+    let mut poll = ended.poll();
     loop {
-        let state = child_state(id);
-        if state != ChildState::Running {
+        let state = child.state();
+        if state != ChildState::Running || !poll.sleep(deadline) {
             return state;
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return state;
-        }
-        thread::sleep(backoff.min(deadline - now));
-        backoff = next_backoff(backoff);
     }
 }
 
 /// Poll for the child's exit until `deadline`; whether it was reaped.
-fn reaped_by(child: &mut PtyChild, deadline: Instant) -> bool {
-    let mut backoff = INITIAL_BACKOFF;
+fn reaped_by(child: &mut PtyChild, deadline: Instant, ended: &OutputEnd) -> bool {
+    let mut poll = ended.poll();
     loop {
         if reaped_now(child) {
             return true;
         }
+        if !poll.sleep(deadline) {
+            return false;
+        }
+    }
+}
+
+/// When the reader thread met the end of the output.
+///
+/// The terminal closes as the program ends, a moment before a wait can see
+/// that it has. So whoever waits for the exit is woken by that, and does not
+/// find out at its next look, 20 ms later at worst (#1008). It has a lock of
+/// its own, because the state's can be held for as long as a read takes to
+/// apply.
+#[derive(Debug, Default)]
+struct OutputEnd {
+    met: Mutex<Option<Instant>>,
+    changed: Condvar,
+    /// Whether it wakes those who wait for the exit.
+    wakes: bool,
+}
+
+impl OutputEnd {
+    fn new() -> Self {
+        Self {
+            // Not on Windows, where the output does not end with the
+            // program, and a wait on a condition is rounded up to whole
+            // milliseconds, which a sleep is not. And not where a start is a
+            // `fork`, which copies the page tables of this process while
+            // others wait to start. The sooner terminals end, the more of
+            // those meet, and many terminals on many threads take longer for
+            // it, not less (docs/DESIGN.md).
+            #[cfg(unix)]
+            wakes: crate::spawn::starts_without_fork(),
+            ..Self::default()
+        }
+    }
+
+    fn announce(&self) {
+        *self.met.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        self.changed.notify_all();
+    }
+
+    fn poll(&self) -> ExitPoll<'_> {
+        ExitPoll {
+            end: self,
+            step: INITIAL_BACKOFF,
+        }
+    }
+}
+
+/// The steps in which an exit is polled for.
+struct ExitPoll<'a> {
+    end: &'a OutputEnd,
+    step: Duration,
+}
+
+impl ExitPoll<'_> {
+    /// The first step once the output has ended: the exit is a few
+    /// microseconds away then.
+    const NEARLY: Duration = Duration::from_micros(20);
+
+    /// Wait for the next look at the child; false once `deadline` has passed.
+    fn sleep(&mut self, deadline: Instant) -> bool {
         let now = Instant::now();
         if now >= deadline {
             return false;
         }
-        thread::sleep(backoff.min(deadline - now));
-        backoff = next_backoff(backoff);
+        let step = self.step.min(deadline - now);
+        self.step = next_backoff(self.step);
+        if !self.end.wakes {
+            thread::sleep(step);
+            return true;
+        }
+        let met = self.end.met.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(at) = *met else {
+            let changed = &self.end.changed;
+            drop(changed.wait_timeout_while(met, step, |met| met.is_none()));
+            return true;
+        };
+        drop(met);
+        // No longer than it has been since, which doubles a step from look to
+        // look. So a program that closed its terminal long ago is asked about
+        // no more often than one that still has it.
+        let since = now.saturating_duration_since(at);
+        thread::sleep(step.min(since.max(Self::NEARLY)));
+        true
     }
 }
 
-/// `kill(2)`, the one call site. Every caller passes its own child, not yet
-/// reaped, or the negated pid of that child to signal the process group it
-/// leads, while the child is unreaped or, in `stop_group`, just after the
-/// kernel reaped it in answer to the hang-up there (#774).
+/// `kill(2)`, the one call site. Every caller passes its own child, or the
+/// negated id of a process group: the one that the child leads, or another in
+/// its session. Either the child is not reaped yet, or the kernel reaped it in
+/// answer to the hang-up, and a process known before still holds its number
+/// ([`Session::is_the_childs`], #774).
 #[cfg(unix)]
 fn send_signal(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     // SAFETY: kill(2) touches no memory. The pid is the caller's own child,
-    // or the group that child leads, and no wait of ours has reaped the
-    // child: worst case a zombie, for which kill is defined and harmless,
-    // and which holds its pid, and so the group id, from reuse. Where the
-    // kernel reaps children itself (SIGCHLD ignored) there is no zombie to
-    // hold either, so callers first ask whether the child is gone (#630);
-    // one that exits between that question and this call frees its pid in a
-    // window no portable call closes. `stop_group` kills the group once
-    // more after such a reap, which a member still alive keeps from reuse.
+    // or a group in the session that child leads, and no wait of ours has
+    // reaped the child: worst case a zombie, for which kill is defined and
+    // harmless, and which holds its pid, and so the group id, from reuse.
+    // Where the kernel reaps children itself (SIGCHLD ignored) there is no
+    // zombie to hold either, so callers first ask whether the child is gone
+    // (#630), and if it is, whether a member of its session known before is
+    // still there, which holds the number as well (#1008). One that goes
+    // between that question and this call frees its number in a window no
+    // portable call closes.
     #[allow(unsafe_code)]
     let rc = unsafe { libc::kill(pid, signal) };
     if rc == 0 {
@@ -7994,16 +8710,26 @@ impl Drop for Terminal {
     ///
     /// On Unix the whole process group the child leads is stopped: it is
     /// hung up, and whatever in it still runs 200 ms later is killed, a
-    /// helper that ignores `SIGHUP` included (#714). So a program's `SIGHUP`
-    /// handler has that long to save its state, whether the program is the
-    /// child or a shell started it (#920). Stopping the group takes the
-    /// child unreaped, so after `wait_exit`, or where the kernel reaped the
-    /// child itself (SIGCHLD ignored) before the drop, nothing is signalled:
-    /// the group's id may be another process's by then. Where SIGCHLD is
-    /// ignored and the hangup itself ends the child, the kernel reaps it at
-    /// once, and the group is killed all the same: a member still running
-    /// keeps its id from being reused (#774). A helper meant to outlive the
-    /// terminal has to leave the group, with `setsid`.
+    /// helper that ignores `SIGHUP` included (#714). On Linux so are the
+    /// other groups of its session, such as the jobs of a shell (#835). So a
+    /// program's `SIGHUP` handler has that long to save its state, whether
+    /// the program is the child or a shell started it (#920), and so has a
+    /// helper that the handler leaves the saving to (#1009). A stopped
+    /// program is continued for that (#1000). A helper meant to outlive the
+    /// terminal has to leave the session, with `setsid`.
+    ///
+    /// A program that this process may not signal, such as one that `sudo`
+    /// started, is hung up by the end of its terminal instead (#1000). If it
+    /// ignores that, it outlives the drop, which gives up after two seconds.
+    ///
+    /// Stopping the group takes the child unreaped, so after `wait_exit`, or
+    /// where the kernel reaped the child itself (SIGCHLD ignored) before the
+    /// drop, nothing is signalled: the group's id may be another process's by
+    /// then. Where SIGCHLD is ignored and the hang-up itself ends the child,
+    /// the kernel reaps it at once. What was there before the hang-up is
+    /// killed all the same, because it keeps the id from being reused (#774).
+    /// On Linux a helper that the program starts only as it is hung up is
+    /// left alone then.
     ///
     /// Closing the master and writer descriptors runs under the
     /// process-wide PTY lifecycle lock: on macOS, letting a master close
@@ -8024,8 +8750,12 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         // Not reaped first, even when the child has exited: on Unix its
         // zombie is what keeps its process group's id safe to signal.
+        let mut ending = None;
         if self.exit_status.is_none() && !self.reaped_elsewhere {
-            stop_child(&mut self.child, Instant::now() + DROP_REAP_GRACE);
+            ending = Ending::begin(self);
+        }
+        if let Some(ending) = ending.take_if(|ending| !ending.refused) {
+            ending.finish(&mut self.child, &self.output_end);
         }
         // Not before the child has been stopped: on macOS its exit waits
         // for the reader to take in what it wrote. But before the queue is
@@ -8036,7 +8766,7 @@ impl Drop for Terminal {
         if let Some(master) = &self.master {
             unblock_teardown(master.as_ref());
         }
-        let _lifecycle = pty_lifecycle_guard();
+        let lifecycle = pty_lifecycle_guard();
         // Both closes below are lifecycle edges, so both happen under the
         // lock (#589). Taking the PTY layer's writer out of the shared cell
         // closes its descriptor even though the reader thread keeps the
@@ -8067,6 +8797,16 @@ impl Drop for Terminal {
                 .take(),
         );
         drop(self.master.take());
+        drop(lifecycle);
+        if let Some(ending) = ending {
+            // The kernel hangs the child up as the last copy of the master
+            // closes. The reader's and the writer's are left, and both threads
+            // take the lock to close them, so it was given back first. The
+            // reader sees that the terminal was dropped. The writer waits for
+            // input as long as there is a sender.
+            self.write_tx = mpsc::channel().0;
+            ending.finish(&mut self.child, &self.output_end);
+        }
     }
 }
 
@@ -8077,8 +8817,8 @@ mod tests {
 
     use super::{
         cells_between, check_mouse_in_grid, check_size, history_note, paced_until, panic_detail,
-        reader_loop, EmuState, Graphics, Monitor, ReadOnly, RecordingState, Responder, Scroll,
-        ScrollChord, TerminalBuilder, Vt100Emulator, PACE_FROM,
+        reader_loop, EmuState, ExitStatus, Graphics, Monitor, OutputEnd, ReadOnly, RecordingState,
+        Responder, Scroll, ScrollChord, TerminalBuilder, Vt100Emulator, PACE_FROM,
     };
     use crate::emu::{Emulator, InputModes, KittyLoad, ModeState, MouseEncoding, Processed, Query};
     use crate::screen::{Cell, RowLog, Style, TermState};
@@ -8094,6 +8834,48 @@ mod tests {
         assert_eq!(builder.timeout, Duration::from_secs(5));
         assert_eq!(builder.scrollback, 1000);
         assert!(!builder.env_clear, "the environment is inherited");
+    }
+
+    /// What `waitid` says of a child that has ended, in the words that
+    /// `wait_exit` has for it (#996). A crash is not tried with a program:
+    /// some systems show their user a report of each.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_was_only_looked_at_ended_as_wait_exit_says() {
+        use super::ended_as;
+
+        for code in [0, 1, 3, 127, 255] {
+            let status = ended_as(libc::CLD_EXITED, code);
+            assert_eq!(status.code(), u32::try_from(code).ok());
+            assert_eq!(status.success(), code == 0);
+            assert_eq!(status.to_string(), format!("exit code {code}"));
+        }
+        // Beginnings: macOS puts the number of the signal behind the name.
+        for (code, signal, says) in [
+            (libc::CLD_KILLED, libc::SIGKILL, "killed by signal: Killed"),
+            (
+                libc::CLD_DUMPED,
+                libc::SIGSEGV,
+                "killed by signal: Segmentation ",
+            ),
+            (libc::CLD_KILLED, libc::SIGABRT, "killed by signal: Abort"),
+        ] {
+            let status = ended_as(code, signal);
+            assert_eq!(status.code(), None);
+            assert!(!status.success());
+            assert!(status.to_string().starts_with(says), "{status}");
+        }
+    }
+
+    /// Windows reports a crash as an exit code with its first bit set, which
+    /// is known by its hexadecimal form.
+    #[test]
+    fn the_exit_code_of_a_crash_on_windows_is_hexadecimal() {
+        let says = |code| ExitStatus::from_pty(&portable_pty::ExitStatus::with_exit_code(code));
+        assert_eq!(says(0xC000_0005).to_string(), "exit code 0xc0000005");
+        assert_eq!(says(0x8000_0000).to_string(), "exit code 0x80000000");
+        assert_eq!(says(0x7FFF_FFFF).to_string(), "exit code 2147483647");
+        assert_eq!(says(0xC000_0005).code(), Some(0xC000_0005));
     }
 
     /// An evaluation that cost [`PACE_FROM`] or more puts the next off by as
@@ -8245,8 +9027,11 @@ mod tests {
         fn bells(&self) -> (u64, u64) {
             (0, 0)
         }
-        fn printed(&self) -> u64 {
+        fn drawn(&self) -> u64 {
             0
+        }
+        fn has_shown(&self) -> bool {
+            false
         }
         fn input_modes(&self) -> InputModes {
             InputModes {
@@ -8345,9 +9130,13 @@ mod tests {
             self.called();
             self.inner.bells()
         }
-        fn printed(&self) -> u64 {
+        fn drawn(&self) -> u64 {
             self.called();
-            self.inner.printed()
+            self.inner.drawn()
+        }
+        fn has_shown(&self) -> bool {
+            self.called();
+            self.inner.has_shown()
         }
         fn input_modes(&self) -> InputModes {
             self.called();
@@ -8400,7 +9189,10 @@ mod tests {
         terminal.send_str("go\r").expect("the child is reading");
         match terminal.wait_until_for(|s| s.contains("never"), Duration::from_secs(10)) {
             Err(Error::Emulator { detail, .. }) => {
-                assert_eq!(detail, "an injected emulator fault");
+                assert!(
+                    detail.starts_with(concat!("an injected emulator fault (", file!(), ":")),
+                    "{detail}"
+                );
             }
             other => panic!("expected Error::Emulator, got {other:?}"),
         }
@@ -8409,7 +9201,10 @@ mod tests {
         assert!(terminal.input_modes().bracketed_paste);
         match terminal.resize(40, 10) {
             Err(Error::Emulator { detail, screen }) => {
-                assert_eq!(detail, "an injected emulator fault");
+                assert!(
+                    detail.starts_with(concat!("an injected emulator fault (", file!(), ":")),
+                    "{detail}"
+                );
                 assert_eq!(screen.size(), (80, 24));
             }
             other => panic!("expected Error::Emulator, got {other:?}"),
@@ -8567,7 +9362,10 @@ mod tests {
             }
             match recorder.stop() {
                 Err(Error::Emulator { detail, .. }) => {
-                    assert_eq!(detail, "an injected emulator fault");
+                    assert!(
+                        detail.starts_with(concat!("an injected emulator fault (", file!(), ":")),
+                        "{detail}"
+                    );
                 }
                 other => {
                     panic!("frame first: {frame_first}: expected Error::Emulator, got {other:?}")
@@ -8640,8 +9438,11 @@ mod tests {
         fn bells(&self) -> (u64, u64) {
             self.inner.bells()
         }
-        fn printed(&self) -> u64 {
-            self.inner.printed()
+        fn drawn(&self) -> u64 {
+            self.inner.drawn()
+        }
+        fn has_shown(&self) -> bool {
+            self.inner.has_shown()
         }
         fn input_modes(&self) -> InputModes {
             self.inner.input_modes()
@@ -9280,6 +10081,7 @@ mod tests {
                 &tx,
                 &AtomicUsize::new(0),
                 &AtomicUsize::new(0),
+                &OutputEnd::default(),
             );
         });
         let mut state = shared.lock();
@@ -10083,44 +10885,274 @@ mod tests {
         );
     }
 
-    /// What a drop reads of `/proc/<pid>/stat`: the process's group, if it
-    /// is in the child's session, and whether it still runs. The command
-    /// name before those fields is the process's own to choose.
+    /// What a drop reads of `/proc/<pid>/stat`. The command name before the
+    /// fields is the process's own to choose.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_stat_line_tells_the_group_and_whether_the_process_runs() {
-        use super::group_in_session;
+    fn a_stat_line_tells_whether_the_process_runs_and_whose_it_is() {
+        use super::{read_stat, Stat};
 
-        for (stat, expected) in [
-            (
-                &b"77 (app) S 42 77 42 34816 77 4194304\n"[..],
-                Some((77, true)),
-            ),
-            (b"77 (app) R 42 42 42 34816 77 4194304\n", Some((42, true))),
+        let rest = "34816 77 4194304 490 0 1 0 5 3 0 0 20 0 1 0 631121 18214912 1923\n";
+        let line = |start: &[u8]| [start, b" ", rest.as_bytes()].concat();
+        for (start, running, group, session) in [
+            (&b"77 (app) S 42 77 42"[..], true, 77, 42),
+            (b"77 (app) R 42 42 42", true, 42, 42),
             // Stopped is not over: a stopped job goes on when continued.
-            (b"77 (app) T 42 77 42 34816 77 4194304\n", Some((77, true))),
-            (b"77 (app) Z 42 77 42 0 -1 4228108\n", Some((77, false))),
-            (b"77 (app) X 42 77 42 0 -1 4228108\n", Some((77, false))),
+            (b"77 (app) T 42 77 42", true, 77, 42),
+            (b"77 (app) Z 42 77 42", false, 77, 42),
+            (b"77 (app) X 42 77 42", false, 77, 42),
             // A name with spaces, parentheses, a line break, and a byte
             // that is not UTF-8.
-            (b"77 (a) Z 1 (b) S 42 77 42 0\n", Some((77, true))),
-            (b"77 (\xff\n)) S 42 77 42 0\n", Some((77, true))),
-            // Another session, and a kernel thread's.
-            (b"77 (app) S 42 77 43 34816 77 4194304\n", None),
-            (b"2 (kthreadd) S 0 0 0 0 -1 2129984\n", None),
-            // Cut short.
-            (b"77 (app) S 42 77\n", None),
-            (b"77 (app", None),
-            (b"", None),
+            (b"77 (a) Z 1 (b) S 42 77 42", true, 77, 42),
+            (b"77 (a) S 1 (b) Z 42 77 42", false, 77, 42),
+            (b"77 (\xff\n)) S 42 77 42", true, 77, 42),
+            (b"2 (kthreadd) S 0 0 0", true, 0, 0),
         ] {
-            assert_eq!(
-                group_in_session(stat, 42),
-                expected,
-                "{}",
-                stat.escape_ascii()
-            );
+            let stat = Stat {
+                running,
+                group,
+                session,
+                started: 631_121,
+            };
+            let line = line(start);
+            assert_eq!(read_stat(&line), Some(stat), "{}", line.escape_ascii());
         }
-        assert_eq!(group_in_session(b"2 (kthreadd) S 0 0 0 0 -1\n", 0), None);
+        for cut in [
+            &b"77 (app) S 42 77 42 34816 77 4194304\n"[..],
+            b"77 (app",
+            b"",
+        ] {
+            assert_eq!(read_stat(cut), None, "{}", cut.escape_ascii());
+        }
+    }
+
+    /// A program that has ended is not one that may not be signalled (#1000).
+    /// On macOS its group says so: there is nothing but a zombie in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_has_ended_may_be_signalled() {
+        use super::{ChildState, Session};
+
+        let t = TerminalBuilder::default()
+            .args(["-c", "exit 0"])
+            .spawn("sh")
+            .expect("sh starts");
+        let child = t.child_id.expect("a pid");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.state() != ChildState::Exited {
+            assert!(Instant::now() < deadline, "sh did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let session = Session::of(child).expect("a pid");
+        assert!(
+            !session.hang_up(),
+            "the drop would close the terminal first"
+        );
+    }
+
+    /// A program with a job in a process group of its own, and the job's pid.
+    #[cfg(target_os = "linux")]
+    fn program_with_a_job() -> (crate::Terminal, libc::pid_t) {
+        let mut t = TerminalBuilder::default()
+            .args(["-c", "set -m; sleep 60 & echo job=$!.; read _"])
+            .spawn("bash")
+            .expect("bash starts");
+        t.wait_until(|s| s.contains(".")).expect("bash says it");
+        let screen = t.screen().text();
+        let job = screen.split(['=', '.']).nth(1).expect("the job's pid");
+        let job = job.parse().expect("a number");
+        (t, job)
+    }
+
+    /// A drop finds the same processes either way, whether the kernel tells it
+    /// whose they are or the files under `/proc` do: the job in a group of its
+    /// own, and neither the program that leads the session nor a process of
+    /// another one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kernel_and_the_files_tell_the_same_members_of_a_session() {
+        use super::Session;
+
+        let (t, job) = program_with_a_job();
+        let mut session = Session::of(t.child_id.expect("a pid")).expect("a pid");
+        let leader = session.leader;
+        assert!(!session.by_files, "nothing refuses to tell here");
+        assert!(session.own_files, "this is the system outside");
+        for by_files in [false, true] {
+            session.by_files = by_files;
+            session.look();
+            let found: Vec<_> = session
+                .members
+                .iter()
+                .map(|m| (m.pid, m.group, m.running))
+                .collect();
+            assert_eq!(found, [(job, job, true)], "by files: {by_files}");
+            assert_eq!(session.other_groups(), [job]);
+            assert_eq!(session.still(&session.members[0]), session.member(job));
+            assert!(session.member(job).is_some_and(|m| m.started.is_some()));
+            assert_eq!(session.member(leader), None);
+            assert_eq!(session.member(1), None);
+        }
+
+        // Where the files are about other processes, none is believed: a
+        // member is what the kernel says, and no more is known of it.
+        session.own_files = false;
+        session.look();
+        assert_eq!(session.members, [], "by the files alone");
+        session.by_files = false;
+        session.look();
+        let job = [super::Member {
+            pid: job,
+            group: job,
+            running: true,
+            started: None,
+        }];
+        assert_eq!(session.members, job);
+        assert!(!session.runs(), "not known to be the same one later");
+    }
+
+    /// Once the program has been reaped, its number may be another's. Then a
+    /// look at the session counts only while a process that was known before
+    /// is there, and a later process with the same pid is not that one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_whose_leader_was_reaped_is_known_by_its_members() {
+        use super::Session;
+
+        let (mut t, job) = program_with_a_job();
+        let mut session = Session::of(t.child_id.expect("a pid")).expect("a pid");
+        session.look();
+        t.signal(crate::Signal::Kill).expect("bash takes it");
+        t.wait_exit().expect("bash is reaped, and the job lives on");
+
+        session.look();
+        assert_eq!(session.other_groups(), [job], "the job was known before");
+        let known = session.members[0];
+        session.members[0].started = known.started.map(|started| started + 1);
+        assert!(!session.is_the_childs(), "the job's pid, started later");
+        session.look();
+        assert_eq!(session.members, [], "so that look found another's job");
+        session.look();
+        assert_eq!(session.members, [], "and nothing was known before this one");
+
+        // And the job, which nothing else ends, goes now.
+        session.members = vec![known];
+        super::kill_session_groups(&mut session);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while session.still(&known).is_some_and(|now| now.running) {
+            assert!(Instant::now() < deadline, "the job is still there");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A later child of the test process can get the number of a program that
+    /// the kernel has reaped. It is not the terminal's, and neither `signal`
+    /// nor the drop signals it or its session. Here the terminal is made to
+    /// believe that its program was started earlier, so the one that runs
+    /// passes for such a later child.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_later_child_with_the_same_number_is_not_the_terminals() {
+        use super::{ChildId, ChildState, Ending, Fate, Session};
+
+        let (mut t, job) = program_with_a_job();
+        let child = t.child_id.expect("a pid");
+        let earlier = ChildId {
+            started: Some(child.started.expect("its stat can be read") - 1),
+            ..child
+        };
+        assert_eq!(child.state(), ChildState::Running);
+        assert_eq!(earlier.state(), ChildState::Gone);
+        let mut session = Session::of(earlier).expect("a pid");
+        session.look();
+        assert_eq!(session.members, [], "the job {job} is another terminal's");
+
+        t.child_id = Some(earlier);
+        assert!(t.program_ended(), "a wait would take it for its own");
+        assert!(Ending::begin(&mut t).is_none(), "the drop would signal it");
+        let error = t.signal(crate::Signal::Kill).expect_err("it is another's");
+        assert!(error.to_string().contains("has ended"), "{error}");
+        assert_eq!(child.state(), ChildState::Running, "it was signalled");
+
+        // Nor is the other one's exit status this one's, once it has ended.
+        let own = |t: &mut crate::Terminal, child| {
+            t.child_id = Some(child);
+            t.reaped_elsewhere = false;
+        };
+        own(&mut t, child);
+        t.signal(crate::Signal::Kill).expect("it is the terminal's");
+        let limit = Instant::now() + Duration::from_secs(20);
+        assert!(matches!(t.fate_by(limit), Fate::Ended(_)), "it was killed");
+        own(&mut t, earlier);
+        assert!(matches!(t.fate_by(limit), Fate::Lost), "another's status");
+
+        // And the drop ends its job, as the terminal's own again.
+        own(&mut t, child);
+    }
+
+    /// Whoever waits for the program's exit is woken when its output ends
+    /// (#1008), and does not sleep to the end of its step.
+    #[test]
+    fn the_end_of_the_output_ends_a_wait_for_the_exit() {
+        let ended = Arc::new(OutputEnd {
+            wakes: true,
+            ..OutputEnd::default()
+        });
+        let far = Instant::now() + Duration::from_secs(600);
+        let mut poll = ended.poll();
+        poll.step = Duration::from_secs(60);
+        let before = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| ended.announce());
+            assert!(poll.sleep(far));
+        });
+        // The exit is near then, and the next look comes soon, in a wait that
+        // begins only now as well.
+        assert!(poll.sleep(far));
+        let mut late = ended.poll();
+        late.step = Duration::from_secs(60);
+        assert!(late.sleep(far));
+        assert!(before.elapsed() < Duration::from_secs(50));
+        assert!(!late.sleep(Instant::now()), "the deadline has passed");
+    }
+
+    /// The end of the output changes nothing where a program closed its
+    /// terminal long before it ends, and where being woken would cost more
+    /// than it gains: the looks are as far apart as in any other wait.
+    #[test]
+    fn a_wait_that_is_not_hurried_keeps_its_steps() {
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(1));
+        let long_ago = OutputEnd {
+            met: std::sync::Mutex::new(Some(long_ago.expect("the clock is further on"))),
+            wakes: true,
+            ..OutputEnd::default()
+        };
+        let far = Instant::now() + Duration::from_secs(600);
+        for ended in [long_ago, OutputEnd::default()] {
+            if !ended.wakes {
+                ended.announce(); // just now
+            }
+            let mut poll = ended.poll();
+            for step in [1, 2, 4, 8, 16, 20, 20] {
+                let before = Instant::now();
+                assert!(poll.sleep(far));
+                assert!(before.elapsed() >= Duration::from_millis(step));
+            }
+        }
+    }
+
+    /// The reader thread is who tells them, and it wakes them wherever a start
+    /// is no `fork`.
+    #[cfg(unix)]
+    #[test]
+    fn the_reader_announces_the_end_of_the_output() {
+        let mut t = TerminalBuilder::default()
+            .args(["-c", "echo done"])
+            .spawn("sh")
+            .expect("sh starts");
+        t.wait_exit().expect("sh exits");
+        assert!(t.output_end.met.lock().unwrap().is_some());
+        assert_eq!(t.output_end.wakes, crate::spawn::starts_without_fork());
     }
 
     /// A reply to a cursor or size query costs the same on any grid. Each
@@ -10241,7 +11273,7 @@ mod tests {
         use std::time::Instant;
 
         use super::super::{
-            on_its_way, reader_loop, EmuState, ExitWatch, Graphics, Monitor, Output,
+            on_its_way, reader_loop, EmuState, ExitWatch, Graphics, Monitor, Output, OutputEnd,
             RecordingState, Responder, Vt100Emulator, WriteRequest, DRAWN, READ_AT_ONCE,
         };
         use super::CountingEmulator;
@@ -10352,6 +11384,7 @@ mod tests {
                 &replies,
                 &AtomicUsize::new(0),
                 &AtomicUsize::new(0),
+                &OutputEnd::default(),
             );
         }
 
@@ -10992,6 +12025,7 @@ mod tests {
             &replies,
             &pending,
             &queued,
+            &OutputEnd::default(),
         );
 
         let guard = shared.lock();
@@ -11237,7 +12271,7 @@ mod tests {
 
         use portable_pty::{CommandBuilder, MasterPty, PtyPair, PtySize, SlavePty};
 
-        use super::super::{pty_lifecycle_guard, MasterDup, Opening, HOLDS_LIFECYCLE};
+        use super::super::{pty_lifecycle_guard, MasterDup, Opening, OutputEnd, HOLDS_LIFECYCLE};
 
         type Log = Arc<Mutex<Vec<(&'static str, bool)>>>;
 
@@ -11415,6 +12449,7 @@ mod tests {
                 &replies,
                 &AtomicUsize::new(0),
                 &AtomicUsize::new(0),
+                &OutputEnd::default(),
             );
             assert_eq!(
                 *log.lock().unwrap(),

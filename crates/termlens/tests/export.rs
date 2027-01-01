@@ -122,7 +122,7 @@ fn the_three_renderings_are_pure_functions_of_the_screen() -> termlens::Result<(
     );
     let svg = s.to_svg();
     assert!(
-        svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"270\" height=\"72\""),
+        svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"270\" height=\"64\""),
         "{svg}"
     );
     // The accessible name (#316): the root is a single image, and its first
@@ -423,6 +423,20 @@ fn svg_texts(svg: &str, cols: u32) -> Vec<(u32, u32, u32, String)> {
     texts
 }
 
+/// The sides of a box are one line from top to bottom. A line character is 16
+/// px high at 14 px in the fonts of the stack, 1.14 of the font's size, and
+/// the rows were 18 px and 1.2 of it: each side was a dashed line.
+#[test]
+fn a_row_of_a_picture_is_no_higher_than_a_line_character() -> termlens::Result<()> {
+    let side = Screen::parse("size: 2x3  cursor: hidden\n\u{2502}\n\u{2502}\n\u{2502}")?;
+    let svg = side.to_svg();
+    assert!(svg.contains(" font-size=\"14\" "), "{svg}");
+    let ys: Vec<u32> = svg_texts(&svg, 2).iter().map(|text| text.1).collect();
+    assert_eq!(ys, [13, 29, 45], "{svg}");
+    assert!(side.to_html().contains(";line-height:1.14;"));
+    Ok(())
+}
+
 /// A viewer lays a `<text>` out at its font's own advance, and no font in
 /// the stack advances 9 px at 14 px: they advance 8.4 or less, and a CJK
 /// fallback 14 where two cells are 18. With nothing in the element saying
@@ -456,11 +470,11 @@ fn the_svg_fits_every_run_of_text_to_the_cell_grid() -> termlens::Result<()> {
     assert_eq!(
         svg_texts(&svg, 80),
         owned(&[
-            (0, 14, 720, &top),
-            (0, 32, 9, "\u{2502}"),
-            (702, 32, 9, "x"),
-            (711, 32, 9, "\u{2502}"),
-            (0, 50, 720, &bottom),
+            (0, 13, 720, &top),
+            (0, 29, 9, "\u{2502}"),
+            (702, 29, 9, "x"),
+            (711, 29, 9, "\u{2502}"),
+            (0, 45, 720, &bottom),
         ]),
         "{svg}"
     );
@@ -481,12 +495,12 @@ fn the_svg_fits_every_run_of_text_to_the_cell_grid() -> termlens::Result<()> {
     assert_eq!(
         svg_texts(&svg, 80),
         owned(&[
-            (0, 14, 540, &dots),
-            (540, 14, 36, "HERE"),
-            (0, 32, 180, &wide),
-            (180, 32, 45, "|col2"),
-            (225, 32, 9, "0"),
-            (0, 50, 720, &ruler),
+            (0, 13, 540, &dots),
+            (540, 13, 36, "HERE"),
+            (0, 29, 180, &wide),
+            (180, 29, 45, "|col2"),
+            (225, 29, 9, "0"),
+            (0, 45, 720, &ruler),
         ]),
         "{svg}"
     );
@@ -500,31 +514,31 @@ fn the_svg_fits_every_run_of_text_to_the_cell_grid() -> termlens::Result<()> {
             "10x1",
             "ab\u{6771}\u{4eac}cd",
             vec![
-                (0, 14, 18, "ab"),
-                (18, 14, 36, "\u{6771}\u{4eac}"),
-                (54, 14, 18, "cd"),
+                (0, 13, 18, "ab"),
+                (18, 13, 36, "\u{6771}\u{4eac}"),
+                (54, 13, 18, "cd"),
             ],
         ),
         (
             "10x1",
             "\u{6771} \u{4eac}",
-            vec![(0, 14, 18, "\u{6771}"), (27, 14, 18, "\u{4eac}")],
+            vec![(0, 13, 18, "\u{6771}"), (27, 13, 18, "\u{4eac}")],
         ),
-        ("10x1", "  ab  cd", vec![(0, 14, 72, "  ab  cd")]),
+        ("10x1", "  ab  cd", vec![(0, 13, 72, "  ab  cd")]),
         // A mark is in its character's cell, and a selector makes its
         // emoji two cells.
-        ("10x1", "e\u{301}x", vec![(0, 14, 18, "e\u{301}x")]),
+        ("10x1", "e\u{301}x", vec![(0, 13, 18, "e\u{301}x")]),
         (
             "10x1",
             "\u{26a0}\u{fe0f}X",
-            vec![(0, 14, 18, "\u{26a0}\u{fe0f}"), (18, 14, 9, "X")],
+            vec![(0, 13, 18, "\u{26a0}\u{fe0f}"), (18, 13, 9, "X")],
         ),
         // A wide character a resize left in the last column has one cell,
         // and is fitted to it rather than drawn past the edge.
         (
             "3x1",
             "ab\u{6771}",
-            vec![(0, 14, 18, "ab"), (18, 14, 9, "\u{6771}")],
+            vec![(0, 13, 18, "ab"), (18, 13, 9, "\u{6771}")],
         ),
     ] {
         let screen = Screen::parse(&format!("size: {size}  cursor: hidden\n{row}"))?;
@@ -541,11 +555,11 @@ fn the_svg_fits_every_run_of_text_to_the_cell_grid() -> termlens::Result<()> {
     assert_eq!(
         svg_texts(&svg, 12),
         owned(&[
-            (0, 14, 45, "Name:"),
-            (45, 14, 27, "   "),
-            (72, 14, 9, "|"),
-            (81, 14, 18, "  "),
-            (99, 14, 9, "|"),
+            (0, 13, 45, "Name:"),
+            (45, 13, 27, "   "),
+            (72, 13, 9, "|"),
+            (81, 13, 18, "  "),
+            (99, 13, 9, "|"),
         ]),
         "{svg}"
     );
@@ -776,7 +790,8 @@ mod json {
         );
     }
 
-    /// DESIGN §3 fixes the eight style booleans to SGR order (#381), and
+    /// `docs/SNAPSHOT-FORMAT.md` fixes the eight style booleans to SGR order
+    /// (#381), and
     /// serde emits a struct's fields in declaration order — so the two
     /// agree only as long as `Style` declares them that way. Blink is
     /// SGR 5, reverse SGR 7; they were one declaration apart the wrong way,

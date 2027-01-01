@@ -49,9 +49,9 @@ pub enum Color {
 }
 
 impl fmt::Display for Color {
-    /// The token the `styles:` block of the snapshot format writes
-    /// (`docs/DESIGN.md` §3): a palette index as decimal (`4`), an RGB
-    /// colour as `#rrggbb` (`#1e1e2e`). [`Color::Default`] renders as
+    /// The word for it in a [saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md):
+    /// a palette index as decimal (`4`), an RGB colour as `#rrggbb`
+    /// (`#1e1e2e`). [`Color::Default`] renders as
     /// `default`, which the block itself never writes — a default-styled
     /// span is omitted, so absence means default — but a message that
     /// prints a cell's colour needs a word for it.
@@ -78,8 +78,8 @@ impl fmt::Display for Color {
 #[non_exhaustive]
 // An attribute that this build does not know is an error and not skipped, in
 // the JSON as in the text format: two screens that differ in nothing else
-// would be the same picture (#991). `docs/DESIGN.md` §3 has the rule for a
-// new one.
+// would be the same picture (#991). `docs/SNAPSHOT-FORMAT.md` has the rule for
+// a new one.
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -91,7 +91,7 @@ pub struct Style {
     /// Background color.
     pub bg: Color,
     // Serde emits fields in declaration order, so this is the JSON key
-    // order, and `docs/DESIGN.md` §3 fixes it to SGR order — `blink`
+    // order, and `docs/SNAPSHOT-FORMAT.md` fixes it to SGR order — `blink`
     // before `reverse` is the pair that drifted (#381).
     /// Bold / increased intensity (`SGR 1`).
     ///
@@ -852,8 +852,9 @@ pub struct Run {
 /// convention of *columns × rows* instead — the same order as
 /// [`TerminalBuilder::size`](crate::TerminalBuilder::size).
 ///
-/// The [`Display`](fmt::Display) rendering is the snapshot format documented
-/// in `docs/DESIGN.md`: a header line, then the grid with trailing
+/// The [`Display`](fmt::Display) rendering is the text format of a
+/// [saved screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md):
+/// a header line, then the grid with trailing
 /// whitespace stripped per line. Trailing blanks are *preserved* inside the
 /// grid itself, so coordinate queries like [`Screen::cell`] and
 /// [`Screen::find`] are unaffected by the trimming.
@@ -923,6 +924,18 @@ impl Screen {
         self.cols == other.cols
             && self.rows == other.rows
             && (Arc::ptr_eq(&self.cells, &other.cells) || self.cells == other.cells)
+    }
+
+    /// Whether nothing is to be seen on it but what a new terminal shows: no
+    /// text, no colour or attribute, and the cursor at the top left or
+    /// hidden, wherever it is then.
+    pub(crate) fn is_untouched(&self) -> bool {
+        let blank = Style::default();
+        (!self.cursor_visible || (self.cursor_row, self.cursor_col) == (0, 0))
+            && self
+                .cells
+                .iter()
+                .all(|cell| cell.contents.trim().is_empty() && cell.style == blank)
     }
 
     /// Stamp the repaint count onto a freshly built snapshot.
@@ -1314,6 +1327,9 @@ impl Screen {
     /// # t.send(termlens::Key::Enter)?; t.wait_exit()?; Ok(())
     /// # }
     /// ```
+    ///
+    /// A wait that runs out of time names the sequence the output ends in, if
+    /// it is one of these: the application may be waiting for an answer.
     ///
     /// On Windows the record is the console's: ConPTY drops such a sequence
     /// before termlens sees it.
@@ -2249,8 +2265,8 @@ impl Screen {
     /// with no second column after it. vt100 0.16, behind every release up
     /// to 0.11.6, narrowed a row by cutting it, so files those releases
     /// wrote can hold one at the edge or, redrawn after, before other text
-    /// (DESIGN §3). It is one column on the grid and two in any font that
-    /// draws its glyph.
+    /// (`docs/SNAPSHOT-FORMAT.md`, "Files of older versions"). It is one
+    /// column on the grid and two in any font that draws its glyph.
     fn stranded(&self, row: u16, col: u16) -> bool {
         self.cell(row, col).is_some_and(Cell::is_wide)
             && !self
@@ -2270,7 +2286,7 @@ impl Screen {
         // A masked wide character masks both of its columns, whichever of
         // the two was hit, so the row keeps its width. One a resize left
         // without its second column — a stranded cell, which files 0.11.6
-        // and earlier wrote (DESIGN §3) — has one column, and the cell
+        // and earlier wrote — has one column, and the cell
         // after it is a character of its own, never masked for it (#780).
         let width = usize::from(self.cols);
         for i in 0..hits.len() {
@@ -2459,8 +2475,9 @@ impl Screen {
 
     /// This screen rendered **with its styles**: the normal
     /// [`Display`](fmt::Display) output followed by a `styles:` block
-    /// listing every non-default span (format specified in
-    /// `docs/DESIGN.md` §3). Style-only regressions — a highlight moving
+    /// listing every non-default span ([the format of a saved
+    /// screen](https://github.com/vyncint/termlens/blob/main/docs/SNAPSHOT-FORMAT.md)).
+    /// Style-only regressions — a highlight moving
     /// to another row, a color changing — become visible snapshot diffs:
     ///
     /// ```no_run
@@ -2870,7 +2887,8 @@ impl Style {
         *self == Style::default()
     }
 
-    /// Fixed-order tokens for the `styles:` block (see `docs/DESIGN.md` §3).
+    /// Fixed-order tokens for the `styles:` block (see
+    /// `docs/SNAPSHOT-FORMAT.md`).
     pub(crate) fn tokens(&self) -> String {
         // `Display for Color` is the token; the block only ever writes a
         // non-default one, since absence means default.
@@ -3052,6 +3070,29 @@ mod tests {
             cells.extend(row_cells);
         }
         Screen::from_parts(cols, rows, 1, 2, true, cells, TermState::default())
+    }
+
+    /// A new terminal's screen, and one thing at a time on it: text, a colour,
+    /// an attribute, a cursor elsewhere. A hidden cursor is nothing to see,
+    /// wherever it is (#988).
+    #[test]
+    fn only_a_screen_with_nothing_on_it_is_untouched() {
+        let untouched = |text: &str| Screen::parse(text).unwrap().is_untouched();
+        assert!(untouched("size: 4x2  cursor: 0,0\n\n"));
+        assert!(untouched("size: 4x2  cursor: hidden\n\n"));
+        let mut hidden = Screen::parse("size: 4x2  cursor: 1,2\n\n").unwrap();
+        assert!(!hidden.is_untouched());
+        hidden.cursor_visible = false;
+        assert!(hidden.is_untouched());
+        for touched in [
+            "size: 4x2  cursor: 0,0\n\n   E",
+            "size: 4x2  cursor: 0,1\n\n",
+            "size: 4x2  cursor: 1,0\n\n",
+            "size: 4x2  cursor: 0,0\n\n\nstyles:\n1: 3 bg=1",
+            "size: 4x2  cursor: 0,0\n\n\nstyles:\n0: 0 underline",
+        ] {
+            assert!(!untouched(touched), "{touched}");
+        }
     }
 
     #[test]

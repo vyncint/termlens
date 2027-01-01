@@ -7,12 +7,12 @@ is the full contributor document and wins wherever the two disagree.
 
 ## Layout
 
-- `crates/termlens/` — the published library. `terminal.rs` is the runtime,
-  with `wait.rs` and `stillness.rs` under its waits and `intake.rs` and
-  `output.rs` under its reader thread,
-  `spawn.rs` starts the child (on Unix by itself, see DESIGN §1),
-  `screen.rs` the snapshot types, `emu/` the VT emulation behind a small
-  internal trait, `graphics.rs` the inline-image capture and decoder.
+- `crates/termlens/` — the published library.
+  - `terminal.rs` is the runtime. `wait.rs` and `stillness.rs` are under its
+    waits, `intake.rs` and `output.rs` under its reader thread.
+  - `spawn.rs` starts the child, on Unix by itself (DESIGN §1).
+  - `screen.rs` has the snapshot types, `emu/` the VT emulation behind a small
+    internal trait, `graphics.rs` the inline-image capture and decoder.
 - `crates/termlens-cli/` — the `termlens` command (`inspect`, `diff`,
   `render`), published as `termlens-cli`. `crates/termlens/examples/inspect.rs`
   mirrors `termlens inspect` but for its `--wait`, `--press` and `--type`, and
@@ -20,9 +20,10 @@ is the full contributor document and wins wherever the two disagree.
   to one needs the other.
 - `fixtures/` — deterministic terminal programs the integration suite spawns
   in real PTYs. Never published; `publish = false`.
-- `docs/DESIGN.md` — four layers, the wait-semantics contract, the snapshot
-  format. **Read it before touching any of the runtime files above or
-  `emu/`.**
+- `docs/DESIGN.md` — four layers and the wait-semantics contract. **Read it
+  before touching any of the runtime files above or `emu/`.**
+- `docs/SNAPSHOT-FORMAT.md` — the format of a saved screen, which files of users
+  depend on.
 
 ## Build and test
 
@@ -119,6 +120,9 @@ These repositories share a house style, and it is stricter than most:
 - **Documentation is checked, not maintained.** Where a README states a fact
   the code owns, there is usually a test asserting the two agree. Do not
   break that pattern by hand-editing the doc.
+- **Documents for users are plain.** One thought per sentence, 25 words or
+  fewer, and a special word explained where it appears first. The seven rules
+  are in `CONTRIBUTING.md` §9, and `.github/scripts/check-prose.sh` counts.
 
 ## Pull requests
 
@@ -126,7 +130,8 @@ Branch from `main` (`feat/…`, `fix/…`, `docs/…`, `ci/…`). PRs are
 **squash-merged**. A PR of one commit lands on `main` under that commit's
 subject, and a PR of several under the PR title, unless the maintainer sets
 another at merge — so write both as Conventional Commits. Update
-`CHANGELOG.md` under `[Unreleased]` for anything user-facing.
+`CHANGELOG.md` under `[Unreleased]` for anything user-facing, and its part
+"In short" where a user's test or snapshot can turn red.
 
 Direct pushes to `main` are blocked by a ruleset; everything goes through a
 pull request, including releases.
