@@ -108,7 +108,7 @@ jobs:
       # So is every other markdown file: the command's README is a crates.io
       # page too, and was not given to the gate (#947). The link selftest
       # fails when a file is missing here.
-      - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md
+      - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md skills/*/references/*.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md
       # What the README tells a new user to do, on this system too (#1017);
       # `skill` has the Linux run and the gate's selftest.
       - run: .github/scripts/check-quick-start.sh
@@ -537,8 +537,8 @@ jobs:
             audit
           }
 
-  # The skill for coding agents (skills/termlens/SKILL.md) is what an agent
-  # copies from, so a recipe that no longer compiles teaches the wrong API to
+  # The skill for coding agents (skills/termlens) is what an agent copies
+  # from, so a recipe that no longer compiles teaches the wrong API to
   # everyone who installed it. Every Rust block in it is compiled against the
   # crate in this checkout, inside a consumer that owns a `myapp` binary.
   # README.md's blocks are compiled too, fragments inside a function, since
@@ -554,6 +554,10 @@ jobs:
         with:
           toolchain: stable
       - run: .github/scripts/check-skill-snippets.sh
+      # Four of its pages are copies of pages for people, and the one that is
+      # read for every task has to stay short (#1029).
+      - run: tools/skill-selftest/run.sh
+      - run: tools/skill.sh --check
       # The Quick start is the first thing anybody does with termlens, and it
       # named no file for its test and did not say that the first run is red
       # (#1017). So it is followed as written, from an empty folder; on macOS

@@ -1,0 +1,174 @@
+# When a test fails
+
+<!-- A copy of docs/WHEN-A-TEST-FAILS.md, made by tools/skill.sh: change it there. -->
+
+A wait that fails says what it waited for, and shows the screen that was there
+instead:
+
+```text
+Error: timed out after 5s: the condition of `wait_until` never became true (tests/tasks.rs:9)
+--- screen at timeout ---
+size: 50x8  cursor: hidden
+Tasks                                       3 open
+┌────────────────────────────────────────────────┐
+│  Buy milk                                      │
+│> Call Ada (done)                               │
+│  Water the plants                              │
+│                                                │
+└────────────────────────────────────────────────┘
+Up/Down move   a add   d done   q quit
+```
+
+Read it in this order:
+
+1. **The first line** says what happened, and in which line of your test. The
+   tables below say what it means.
+2. **The screen** shows what was there. Here the test waited for `2 open`, and
+   the program still shows `3 open`.
+3. **A note** at the end of the first line, where there is one, names the most
+   likely reason.
+
+On this page:
+[what the first line means](#what-the-first-line-means) ·
+[how to read a saved screen](#how-to-read-a-saved-screen) ·
+[a test that fails now and then](#a-test-that-fails-now-and-then) ·
+[which failures leave a file](#which-failures-leave-a-file)
+
+## What the first line means
+
+`…` stands for a part that is left out here.
+
+### The time ran out
+
+| You see | What happened | What to do |
+| --- | --- | --- |
+| ``timed out after 5s: the condition of `wait_until` never became true`` | What the test waited for did not come. | Compare your text with the screen, letter by letter. Is it cut off at the edge, or does it go on in the next row? `logical_text()` joins such rows. |
+| `… — note: 12 rows have scrolled off the top …` | The text may have been there, and has moved out of the window. | Look for it with `full_text()`. That has the rows above the window too. |
+| `… — note: the application queried the terminal (^[[?u) and received no answer …` | The program asked the terminal something, and may be waiting for the answer. | See [the questions that termlens leaves unanswered](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md#waits-frames-and-queries). |
+| ``… — note: the last thing the application wrote was `^[[?4m`, which termlens does not carry out …`` | This may be a question that termlens does not know. Often it is a harmless setting. | Look at the condition first. If the program does stand still there, it needs a way on without an answer. |
+| `… — note: the application left 3 bytes of input unread` | Your key has not been read. The program is busy with something else, or waits for something else. | Find out what keeps it busy. A longer timeout helps only if it does come back. |
+| `… — the program has drawn nothing since it was started` | The program has not begun to draw. | Does it wait for input before it draws anything? Then send that first. |
+| `timed out after … while waiting for the screen to hold still for 100ms` | The text came, but the screen never stood still. A spinner or a fast clock moves on it. | Use `wait_until`, and hide what moves: [the recipe](cookbook.md#8-a-screen-with-a-clock-or-a-spinner). |
+| `… — no output has been read since the resize …` | The program did not draw after the resize. Mostly it was not listening yet. | Press a key and wait for its effect, and resize then: [the recipe](cookbook.md#6-another-size-of-the-window). |
+| `… but the application never emitted a DEC 2026 synchronized update …` | `wait_frame` needs a program that marks where each of its pictures begins and ends. Most do not. | Use `wait_until` or `snapshot_after`. |
+
+### The program had ended
+
+| You see | What happened | What to do |
+| --- | --- | --- |
+| ``terminal closed (EOF) before the condition of `wait_until` became true — the program has ended: exit code 1`` | The program ended before the text came. | The last screen often says why, for example with a panic message. Did an earlier key quit the program? |
+| `… — the program has ended: killed by signal: Segmentation fault` | It crashed. On Windows this is an exit code such as `0xc0000005`. | Look for the crash in the program, not in the test. |
+| ``failed to send Char('x') to `myapp`: the program has ended: exit code 7`` | The test pressed a key after the program had ended. | Was it meant to end there? Then write `wait_exit()` and not another key. |
+
+### A key or a click did not arrive
+
+| You see | What happened | What to do |
+| --- | --- | --- |
+| `input not receivable: the application has not enabled mouse tracking …` | The click came before the program had asked for the mouse, or it never asks. | Wait for it first: `t.wait_until(\|s\| s.mouse_mode() != MouseMode::None)?` |
+| `input not receivable: mouse at (50, 2) is outside the 40x5 grid …` | Mostly, column and row are the wrong way round. | The mouse takes the column first: `click(col, row)`. |
+| ``failed to send literal text to `myapp`: the application is not reading its input …`` | The program stopped reading, and the terminal holds no more of your input. | Wait for what the program shows when it is ready for input, and send then. |
+
+### The program did not start
+
+| You see | What happened | What to do |
+| --- | --- | --- |
+| `failed to spawn …: Unable to spawn … because it does not exist` | There is no such file. A test runs in the folder of its package. | For a program of your own package, use `termlens::bin!("myapp")`. |
+| ``failed to spawn `git status`: …`` | The name holds the arguments too. | They are separate: `.arg("status").spawn("git")` |
+| ``failed to spawn `python3`: `python3` is a bare program name and env_clear() removed PATH …`` | Without `PATH`, nothing finds a program by its name alone. | Leave `env_clear()` out, or give the full path. |
+
+### The screen is not the saved one
+
+| You see | What happened | What to do |
+| --- | --- | --- |
+| `snapshot assertion for '…' failed …` | There is no saved screen yet, or it looks different now. | `cargo insta review` shows both and asks which is right. If the program is wrong, repair it and keep the saved one. |
+
+`cargo insta review` needs a terminal to ask in. Elsewhere, look at the files
+that end in `.snap.new`, and `cargo insta accept` takes all of them.
+
+### Rarer messages
+
+| You see | What happened | What to do |
+| --- | --- | --- |
+| `… — the program has ended: exit code 3, and something it started still has the terminal open` | The program is over, but a helper that it started goes on. So the wait could not know that nothing more comes. | Find out why the program ended, and let it stop its helpers. |
+| `… — the application is inside an unfinished DEC 2026 synchronized update …` | The program stopped in the middle of a picture. | Find out what it waits for there. |
+| `… — the application has not completed a repaint since the frame this terminal last returned …` | `wait_frame` waits for the next picture, and none came. | Is the text there already? Then use `wait_until`. |
+| ``failed to send literal text to `myapp`: the application is reading its input more slowly than the deadline allows …`` | It does read, but not so much in so little time. The rest still arrives, so do not send it again. | Give the terminal a longer `timeout`, or send less at once. |
+| `…; this write of 200000 bytes had not finished …` | The program ended while it still had text to read. | Look at the last screen: why did it end? |
+| `input not receivable: the application enabled button-event mouse tracking …` | The program hears of a moving mouse only while a button is held. | Use `mouse_down` and then `mouse_move`, or `drag`. |
+| `input not receivable: the application has not enabled focus reporting …` | The program did not ask to hear when its window is selected. | Wait for that first: `t.wait_until(\|s\| s.focus_events())?` |
+| ``input not receivable: cannot deliver Term to `myapp`: the program has ended: exit code 0`` | The signal came after the program had ended. | Wait for something it shows while it runs, and send the signal then. |
+| `failed to spawn …: cannot execute …: its #! interpreter "/bin/zsh" does not exist` | The first line of the script names a program that is not there. | Install it, or correct the line. A name that ends in `\r` means Windows line ends: save the script with those of Linux. |
+| `failed to spawn …: … is not executable …` | The file may not be run. | `chmod +x` on the file. |
+| `failed to spawn …: current_dir(…) is not an existing directory` | There is no such folder. | A path without `/` in front starts in the folder of the package. |
+| `invalid terminal size: …` | A size below 2 or above 1,000. | Columns come first: `size(80, 24)`. |
+| `could not parse a saved screen: line 2: …` | What was given to `Screen::parse` or to the `termlens` command is not a saved screen. | Copy it again, from `size:` to the last line. |
+| `the terminal emulator failed and the screen stopped advancing: …` | This is a fault of termlens, and not of your program. | Please [report it](https://github.com/vyncint/termlens/issues), with the message. |
+
+## How to read a saved screen
+
+```text
+size: 50x8  cursor: hidden                           ← 50 columns, 8 rows, and no cursor to be seen
+Tasks                                       3 open   ← row 0: rows and columns count from 0
+┌────────────────────────────────────────────────┐
+│  Buy milk                                      │
+│> Call Ada                                      │   ← row 3
+│  Water the plants                              │
+│                                                │
+└────────────────────────────────────────────────┘
+Up/Down move   a add   d done   q quit
+
+styles:                                              ← what is not plain text
+0: 0-49 fg=6 bold                                    ← row 0, columns 0 to 49: colour 6 and bold
+3: 1-48 reverse                                      ← row 3, columns 1 to 48: swapped colours
+```
+
+Swapped colours are usually the selected entry. `fg` is the colour of the text
+and `bg` the one behind it. The
+[cheat sheet](cheatsheet.md#colours-in-a-saved-screen) says which number is
+which colour.
+
+To see such a screen in colour, copy it from `size:` on into a file:
+
+```sh
+cargo install termlens-cli --locked
+termlens render --ansi screen.txt              # here in the terminal
+termlens render --svg --out screen.svg screen.txt
+termlens diff saved.txt now.txt                # what differs between two
+```
+
+## A test that fails now and then
+
+It looks at a moment when the program was not ready. A longer timeout hides
+that and does not remove it. Look for one of these:
+
+1. **The picture from before the key.** The test waited for something that was
+   already there, so the wait was over at once. Wait for what only the key
+   brings.
+2. **Half a picture.** The test waited for something that is not drawn last.
+   Wait for the last thing, mostly the line at the bottom. Or use
+   `snapshot_after`, which also waits until the screen stands still.
+3. **A wait, and then an `assert!` on `t.screen()`.** These are two moments.
+   Use the screen that the wait returns, or put both into one wait.
+4. **A resize right after the start.** The program may not be listening yet.
+   Press a key and wait for its effect first.
+5. **Something outside the test:** a port or a folder that two tests use at
+   the same time, or the time of day.
+
+To make it happen more often, run it again and again beside others:
+
+```sh
+for i in $(seq 50); do cargo test --test tasks -- --test-threads=16 || break; done
+```
+
+## Which failures leave a file
+
+In CI you want to see the screen, and not only read about it. Set
+`TERMLENS_ARTIFACT_DIR` to a folder, and the
+[report action](https://github.com/vyncint/termlens/blob/main/.github/actions/report/README.md) shows what was written
+there:
+
+| | Prints the screen | Leaves a file |
+| --- | --- | --- |
+| a wait that fails, or a key that cannot be sent | yes | yes, in `TERMLENS_ARTIFACT_DIR` |
+| a screen that is not the saved one | yes, as a comparison | yes, the `.snap.new` beside the saved one. In CI only with `INSTA_UPDATE=new` |
+| a plain `assert!` | only if you ask for it: `assert!(…, "{screen}")` | no |

@@ -50,7 +50,7 @@ expect 9.9.9 zero "an action that installs its own version passes" matching.yml
 expect 9.9.9 nonzero "an action that installs an older version fails" stale.yml
 expect 9.9.9 nonzero "an action that installs the newest version fails" newest.yml
 expect - zero "this repository's own four files pass" "$root/README.md" \
-  "$root/.github/actions/report/README.md" "$root/skills/termlens/SKILL.md" \
+  "$root/.github/actions/report/README.md" "$root/skills/termlens/references/snapshots-and-ci.md" \
   "$root/.github/actions/report/action.yml"
 
 rm -f out.log

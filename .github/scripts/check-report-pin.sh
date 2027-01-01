@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The `report` action is pinned by tag in three hand-maintained files, and
-# the workspace version is a fourth copy of the same number. Three releases
+# The `report` action is pinned by tag in three hand-maintained files: the
+# README, the action's own, and the skill's page about CI. The workspace
+# version is a fourth copy of the same number. Three releases
 # bumped two of the three and missed the action's own README (#386); this
 # makes the pin checked rather than maintained, in the shape
 # `check-candidate-statement.sh` already uses for the other promise made in
@@ -32,8 +33,8 @@ fi
 
 files=("$@")
 if [ "${#files[@]}" -eq 0 ]; then
-  files=(README.md .github/actions/report/README.md skills/termlens/SKILL.md
-    .github/actions/report/action.yml)
+  files=(README.md .github/actions/report/README.md
+    skills/termlens/references/snapshots-and-ci.md .github/actions/report/action.yml)
 fi
 
 status=0

@@ -56,7 +56,7 @@ cargo test -p termlens --no-default-features --features serde
 cargo test --workspace                                   # default features
 cargo build -p termlens-cli                              # then the CLI's documented exit codes:
 .github/scripts/check-cli-contract.sh target/debug/termlens
-.github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md   # every in-repo link target exists, resolved against the linking file's directory; the packaged READMEs and the pull-request template may not use relative ones
+.github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md skills/*/references/*.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md   # every in-repo link target exists, resolved against the linking file's directory; the packaged READMEs and the pull-request template may not use relative ones
 .github/scripts/check-emit-steps.sh                      # the emit fixture documents exactly the steps it implements
 .github/scripts/check-grep-pipes.sh                      # no script pipes into `grep -q` under pipefail, which can read a match as no match
 .github/scripts/check-prose.sh                           # the documents for users have no sentence above 45 words and no paragraph above 120 (§9)
@@ -67,10 +67,11 @@ RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 .github/scripts/check-package-contents.sh                 # neither published crate ships its tests/, which cannot pass outside the workspace, and both ship LICENSE-MIT and LICENSE-APACHE, the library the licence of `vt100` too
 cargo package -p termlens -p termlens-cli --locked --allow-dirty   # both crates build from what crates.io gets, the command against the library beside it
 .github/scripts/check-unsafe-blocks.sh                    # SECURITY.md's audited unsafe block count matches the codebase, and there is no other unsafe code
-.github/scripts/check-skill-snippets.sh                   # every Rust block in SKILL.md, README.md and the pages for users still compiles
+.github/scripts/check-skill-snippets.sh                   # every Rust block in the agent skill, README.md and the pages for users still compiles
 .github/scripts/check-quick-start.sh                      # the README's Quick start, followed from an empty folder: red, accepted, green, red again
 .github/scripts/check-any-language.sh                     # docs/ANY-LANGUAGE.md, followed: its steps pass, then see a change
 tools/pictures.sh --check                                 # the pictures in docs/images are what the programs draw; without --check it draws them again
+tools/skill.sh --check                                    # the agent skill: its copies of docs/ are up to date, SKILL.md is short, api.md names every method; without --check it makes the copies again
 cargo deny check                          # cargo install cargo-deny
 pipx run zizmor==1.29.0 --persona=pedantic .github/   # workflow and action audit; needs GH_TOKEN for the online checks
 cargo +1.85 check --workspace --exclude ratatui-app --exclude cookbook --locked --all-targets    # the MSRV: `rust-version` in Cargo.toml (the two ratatui fixtures need 1.88)
@@ -94,6 +95,7 @@ tools/minimal-versions-selftest/run.sh                  # …and the minimal-ver
 tools/beside-ratatui-selftest/run.sh                    # …and the beside-ratatui gate fails a library that ratatui 0.29 does not fit beside
 tools/grep-pipes-gate-selftest/run.sh                   # …and the grep-pipes gate finds such a pipe, broken over two lines too
 tools/prose-gate-selftest/run.sh                        # …and the prose gate counts as a reader does, and fails one word past each limit
+tools/skill-selftest/run.sh                             # …and the check of the agent skill fails an old copy, a long SKILL.md and a method left out
 .github/scripts/check-semver.sh 0.11.16                 # …and the public API is compatible with the last published release
 ```
 
@@ -147,13 +149,17 @@ cargo insta review            # inspect and accept/reject each diff
   styled history) with their measurements, and what the promise covers.
   `docs/BACKENDS.md` is the emulator comparison behind the second.
 - `skills/termlens/` — the skill for AI coding agents that write tests
-  *with* termlens (`AGENTS.md` briefs agents working *on* it). Every Rust
-  block in `SKILL.md` is compiled against the crate by
-  `.github/scripts/check-skill-snippets.sh`, and so is every one in
-  `README.md` and `docs/UPGRADING.md`; run it after editing one of them. The
-  README's Quick start is
-  followed for real, by `.github/scripts/check-quick-start.sh`.
-  `.claude/skills/termlens` links to it so Claude Code finds it here.
+  *with* termlens (`AGENTS.md` briefs agents working *on* it).
+  - An agent reads `SKILL.md` for every task, so it stays short. What only
+    some tasks need is in `references/`.
+  - Four pages there are copies from `docs/`. Change the page in `docs/`, then
+    run `tools/skill.sh`.
+  - `.claude/skills/termlens` links to the folder, so Claude Code finds it
+    here.
+- Every Rust block in the skill, in `README.md` and in `docs/UPGRADING.md` is
+  compiled by `.github/scripts/check-skill-snippets.sh`. Run it after you have
+  changed one. The README's Quick start is followed for real, by
+  `.github/scripts/check-quick-start.sh`.
 - `tools/` — contributor tooling. `preflight.sh` runs §1's gate list in
   order, one line per gate (`--fast` for fmt, clippy and the tests), and
   each `*-selftest/run.sh` proves that a gate — or the runner itself — goes
