@@ -14,9 +14,10 @@
 #            neither line names makes it another difference.
 #   shows:   what the comparison says of it, where that tells it from another
 #            difference with the same pieces. ` | ` stands between two sentences.
-#            <last> is the number of the last column, and <last-1> that of the
-#            one before it. <last-n> is further left by the number in the
-#            sequence that the first of `needs` finds, so by 2 for `\033[2P`.
+#            <last> is the number of the last column, <last-1> that of the one
+#            before it, and <last-2> the next. <last-n> is further left by the
+#            number in the sequence that the first of `needs` finds, so by 2
+#            for `\033[2P`.
 #   why:     a sentence. A line that begins with a blank goes on with it.
 #
 # A piece is one character, one control or one sequence. In a pattern `*` is
@@ -24,7 +25,8 @@
 # ASCII character, <wide> one of two columns, <mark> one without a column.
 # <move> is whatever puts the cursor somewhere or says where it can go: also a
 # saved cursor, a tab stop, the margins and origin mode. <edit> is what erases,
-# inserts, deletes or scrolls, and <switch> goes from one screen to the other.
+# inserts, deletes, scrolls or fills the screen, and <switch> goes from one
+# screen to the other.
 #
 # The shortest stream has no piece too many. So an entry hides less the more it
 # needs: a colour and two characters are a wrap, and a colour and one character
@@ -174,6 +176,19 @@ with: *
 why: While G2 holds the line drawing set xterm reads no UTF-8, and takes every
   byte of a character above ASCII for one of that set.
 
+[wide-characters-that-are-read-together]
+size: 8x3
+stream: \033[?7la漢漢漢字
+parts: text history
+needs: \033[?7l|\033[?7;*l|\033[?*;7l|\033[?*;7;*l <wide> <wide>
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
+shows: row * reads "*" in xterm, "*" in termlens (from column <last-1>) |
+  row * reads "*" in xterm, "*" in termlens (from column <last-2>) |
+  the history prints as *
+why: Without line wrap xterm puts the last of the wide characters that it reads
+  together in the place of the last one that fits. termlens takes each for
+  itself, so that the screen does not depend on how much is read at once.
+
 [a-control-in-a-title]
 size: 20x6
 stream: \033]0;a\001b\007
@@ -194,7 +209,7 @@ why: termlens gives a title as the program wrote it, and xterm puts a question
 size: 20x6
 stream: \033[20G漢\033[6H\n
 parts: history
-needs: <wide> \n|\013|\014|\033D|\033E|\033[*S|\033[*b|<letter>|<wide>
+needs: <wide> \n|\013|\014|\033D|\033E|\033[*M|\033[*S|\033[*b|<letter>|<wide>
 with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
 shows: the history has other row ends: *
 why: A wide character that does not fit into the last column goes to the next
@@ -284,11 +299,34 @@ why: xterm answers that the cursor is in row 0 or 65535, which is no row, when
 size: 20x6
 stream: \033[40m\0338\033[27ma
 parts: look
-needs: \0338|\033[u|\033[?*1049*l \033[*m \033[*m
-with: <letter> <wide> <move> <edit>
+needs: \0338|\033[u|\033[?*1048*l|\033[?*1049*l \033[*m \033[*m
+with: <letter> <wide> <move> <edit> <switch>
 shows: * is *bg=* in xterm, * in termlens
 why: ESC 8 without a save ends the colours, and the next SGR brings the
   background back in xterm, which has no place for it in a save.
+
+[a-direct-colour-after-the-alignment-test]
+size: 20x6
+stream: \033[38;2;1;1;1m\033#8a
+parts: look
+needs: \033#8 \033[*m <letter>|<wide>|<edit>
+with: <letter> <wide> <move> <edit> <switch> \033[*m
+shows: * is *fg=* in xterm, *fg=#* in termlens |
+  * is *bg=* in xterm, *bg=#* in termlens
+why: ESC # 8 leaves the colours in force, and xterm forgets that such a one was
+  given by its red, green and blue. It takes it for a number of the palette.
+
+[a-selective-erase-row-by-row]
+size: 8x3
+stream: abcdefghi\033["q\033[?2J
+parts: wrap history
+needs: \033[*"q \033[?J|\033[?0J|\033[?1J|\033[?2J <letter>|<wide>
+with: <letter> <wide> <move> <edit> <switch> \033[*m
+shows: row * goes on in the next row in xterm, and ends there in termlens |
+  the history has other row ends: *
+why: An erase of the screen ends the line of each row that it clears. Once
+  protection has been named, xterm looks in every row for what is protected,
+  and then it leaves the lines as they are.
 
 [half-a-character-cut-at-the-margin]
 size: 8x3
@@ -306,7 +344,7 @@ size: 8x3
 stream: abcd漢\033[41m漢\033[m\033[8Ge
 parts: look
 needs: <wide> \033[*m <letter>
-with: <letter> <wide> <move> <edit> <switch> \033[*m
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[?7l
 shows: row *, column <last-1> is * in xterm, * in termlens
 why: For the same reason the first half keeps its old colour there when the
   second one is overwritten.

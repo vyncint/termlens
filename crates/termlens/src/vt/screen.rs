@@ -292,8 +292,7 @@ impl Screen {
     /// That depends on where a read ends, so it is left out here.
     fn stay_in_row(&mut self, width: u16) -> bool {
         let grid = self.grid_mut();
-        // Nothing wraps, so the cursor is where it is from now on.
-        grid.col_set(grid.pos().col);
+        grid.stay_in_row();
         width <= grid.room()
     }
 

@@ -486,6 +486,15 @@ fn without_line_wrap_a_wide_character_needs_its_two_columns() {
         ("123456789a\x1b[?7l\u{6771}\x1b[?7hx", "123456789x"),
         // A mark has no column and joins the last character.
         ("\x1b[?7l123456789abe\u{301}", "123456789e\u{301}"),
+        // So does one that belongs to a character without room, as in xterm.
+        ("\x1b[?7l123456789a\u{6771}\u{301}", "123456789a\u{301}"),
+        ("\x1b[?7l123456789\u{6771}\u{301}", "123456789\u{301}"),
+        (
+            "\x1b[?7l123456789a\u{1f469}\u{200d}\u{1f4bb}",
+            "123456789a\u{200d}",
+        ),
+        ("\x1b[?7l123456789a\u{6771}\u{301}x", "123456789x"),
+        ("123456789a\x1b[?7l\u{6771}\u{301}\x1b[?7hx", "123456789x"),
         // U+FE0F asks for an emoji of two columns. In the last one there is
         // no room for it, so the character stays as it was.
         (
