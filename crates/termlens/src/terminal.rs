@@ -194,7 +194,7 @@ impl ExitWatch {
         let caught_up = match left {
             Some(left) => !left && !held,
             None => {
-                let idle = !held && state.last_activity.elapsed() >= DRAWN;
+                let idle = !held && state.last_output.elapsed() >= DRAWN;
                 let seen_before = std::mem::replace(&mut self.idle, idle);
                 let sure = seen_before || state.console.kind() != Kind::PassesOn;
                 let twice = |(first, last): (Instant, Instant)| last.duration_since(first) >= DRAWN;
@@ -1778,6 +1778,10 @@ struct EmuState {
     console: Console,
     /// When the last byte arrived (or the terminal was spawned/resized).
     last_activity: Instant,
+    /// When the last byte arrived (or the terminal was spawned). Not when it
+    /// was resized: that is the test's doing, and a program that has ended
+    /// says nothing to it.
+    last_output: Instant,
     /// Set once the PTY read side reaches EOF; nothing more can arrive.
     eof: bool,
     /// The emulator panicked while processing output, with its message.
@@ -1986,6 +1990,7 @@ impl EmuState {
             shown,
             untouched_in: None,
             last_activity: Instant::now(),
+            last_output: Instant::now(),
             eof: false,
             utf8_pending: false,
             emu_panic: None,
@@ -2307,7 +2312,7 @@ impl EmuState {
             Some(true) => return Check::Wait,
             Some(false) => began,
             None => match self.console.kind().silence_before_a_resize() {
-                Some(silence) => began.max(self.last_activity) + silence,
+                Some(silence) => began.max(self.last_output) + silence,
                 None => return Check::Done(()),
             },
         };
@@ -2324,6 +2329,12 @@ impl EmuState {
     fn touch(&mut self) {
         self.last_activity = Instant::now();
         self.generation += 1;
+    }
+
+    /// Record a change that output made.
+    fn touch_by_output(&mut self) {
+        self.touch();
+        self.last_output = self.last_activity;
     }
 
     /// Snapshot the screen and remember it, rebuilding only if the state
@@ -4525,7 +4536,7 @@ fn reader_loop(
                 }
             });
             state.utf8_pending = utf8_pending;
-            state.touch();
+            state.touch_by_output();
             // Queued before the lock is released: a waiter that sees
             // this read's screen — woken by the release, or by its own
             // tick — and types in response must find the replies ahead
@@ -4538,7 +4549,7 @@ fn reader_loop(
     ended.announce();
     shared.mutate(|state| {
         state.eof = true;
-        state.touch();
+        state.touch_by_output();
     });
 }
 
@@ -11927,7 +11938,7 @@ mod tests {
                 (Some((start, start + DRAWN)), busy, true),
                 (None, start, true),
             ] {
-                (state.emptied, state.last_activity) = (emptied, last);
+                (state.emptied, state.last_output) = (emptied, last);
                 if last == start {
                     thread::sleep(DRAWN);
                 }
@@ -11948,15 +11959,83 @@ mod tests {
             let mut state = shared.lock();
             state.console = passes_on();
             let long_ago = Instant::now() - DRAWN;
-            state.last_activity = long_ago;
+            state.last_output = long_ago;
             watch.reaped(&mut state, Instant::now());
             assert!(!watch.output_is_in(&state, None));
             // The reader was about to take some in after all.
-            state.touch();
+            state.touch_by_output();
             assert!(!watch.output_is_in(&state, None));
-            state.last_activity = long_ago;
+            state.last_output = long_ago;
             assert!(!watch.output_is_in(&state, None));
             assert!(watch.output_is_in(&state, None));
+        }
+
+        /// A resize is no output. Behind the newer Windows console nothing
+        /// comes in answer to one once the program has ended. A test that
+        /// resized again and again put the end off each time, and no resize
+        /// was ever refused.
+        #[test]
+        fn a_resize_does_not_put_the_end_of_the_output_off() {
+            for (console, looks) in [(Console::starting(), 1), (passes_on(), 2)] {
+                let shared = Arc::new(showing(""));
+                let mut watch = ExitWatch::new(Arc::clone(&shared));
+                let mut state = shared.lock();
+                state.console = console;
+                state.last_output = Instant::now() - DRAWN;
+                watch.reaped(&mut state, Instant::now());
+                let found = (0..looks).map(|_| {
+                    // As a resize does.
+                    state.touch();
+                    watch.output_is_in(&state, None)
+                });
+                let found: Vec<bool> = found.collect();
+                assert_eq!(found.last(), Some(&true), "{found:?}");
+            }
+        }
+
+        /// Each read that is applied is output that came, also while more of
+        /// it is to come: the end is put off from there.
+        #[test]
+        fn what_the_reader_applies_puts_the_end_of_the_output_off() {
+            struct Notes {
+                shared: Arc<Monitor<EmuState>>,
+                reads: VecDeque<&'static str>,
+                came: Arc<Mutex<Vec<Instant>>>,
+            }
+
+            impl Output for Notes {
+                fn wait(&mut self) -> Waited {
+                    Waited::Unsaid
+                }
+
+                fn more(&mut self) -> Option<bool> {
+                    None
+                }
+
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    let came = self.shared.lock().last_output;
+                    self.came.lock().unwrap().push(came);
+                    thread::sleep(Duration::from_millis(1));
+                    let read = self.reads.pop_front().unwrap_or_default();
+                    buf[..read.len()].copy_from_slice(read.as_bytes());
+                    Ok(read.len())
+                }
+            }
+
+            let shared = Arc::new(showing(""));
+            let came = Arc::default();
+            let output = Notes {
+                shared: Arc::clone(&shared),
+                reads: VecDeque::from(["one", "two"]),
+                came: Arc::clone(&came),
+            };
+            read_out(output, &shared);
+            // Before each of them, and before the end.
+            let came = came.lock().unwrap();
+            assert!(
+                came.len() == 3 && came.is_sorted_by(|a, b| a < b),
+                "{came:?}"
+            );
         }
 
         /// A resize waits for what was written before it. Where nothing says
@@ -11994,7 +12073,7 @@ mod tests {
                 (Console::starting(), soon, soon, None, true, Ok(())),
             ] {
                 state.console = console;
-                state.last_activity = last;
+                state.last_output = last;
                 let says = format!("{:?} {left:?} {held}", state.console.kind());
                 assert_eq!(next(state.has_taken_in(began, left, held)), found, "{says}");
             }
