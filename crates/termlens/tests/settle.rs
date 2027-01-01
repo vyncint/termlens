@@ -47,12 +47,22 @@ const NOTHING_DRAWN: &str = "the program has drawn nothing since it was started"
 
 /// Runs the cases side by side, as each spends its time waiting, and fails
 /// with the first that did.
+///
+/// On Windows a few at a time. There each has a `conhost.exe` besides its
+/// program, and with sixty of them, next to the other tests, a runner had no
+/// more room: `CreateProcessW` failed with "Not enough memory resources are
+/// available to process this command".
 fn all_at_once(cases: Vec<Box<dyn FnOnce() -> termlens::Result<()> + Send>>) {
-    let running: Vec<_> = cases.into_iter().map(std::thread::spawn).collect();
-    for case in running {
-        match case.join() {
-            Ok(result) => result.expect("a case failed"),
-            Err(panicked) => std::panic::resume_unwind(panicked),
+    const AT_ONCE: usize = if cfg!(windows) { 8 } else { 64 };
+    let mut cases = cases.into_iter().peekable();
+    while cases.peek().is_some() {
+        let some = cases.by_ref().take(AT_ONCE);
+        let running: Vec<_> = some.map(std::thread::spawn).collect();
+        for case in running {
+            match case.join() {
+                Ok(result) => result.expect("a case failed"),
+                Err(panicked) => std::panic::resume_unwind(panicked),
+            }
         }
     }
 }

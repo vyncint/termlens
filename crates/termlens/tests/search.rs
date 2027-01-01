@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use termlens::{Color, Key, Screen, Terminal};
+use termlens::{Cell, Color, Key, Screen, Terminal};
 
 mod common;
 
@@ -662,17 +662,19 @@ fn a_styled_search_spans_rows_as_find_all_does() -> termlens::Result<()> {
     Ok(())
 }
 
-/// The fastest of `runs` timings of `search`: a transient stall on a loaded
-/// machine has to hit every run to count.
-fn fastest<T>(runs: usize, search: impl Fn() -> T) -> Duration {
-    (0..runs)
+/// The fastest of three timings of `work`, each on a screen that `screen`
+/// makes for it: a transient stall on a loaded machine has to hit every run
+/// to count.
+fn fastest(screen: impl Fn() -> Screen, work: impl Fn(&Screen)) -> Duration {
+    (0..3)
         .map(|_| {
+            let screen = screen();
             let start = Instant::now();
-            std::hint::black_box(search());
+            work(&screen);
             start.elapsed()
         })
         .min()
-        .expect("at least one run")
+        .expect("three runs")
 }
 
 /// Every search costs a small multiple of the work it cannot avoid. Each
@@ -681,12 +683,11 @@ fn fastest<T>(runs: usize, search: impl Fn() -> T) -> Duration {
 /// `contains` took six milliseconds — and `contains` too, once the first
 /// non-ASCII cell came late (#584).
 ///
-/// Timed against a reference on the same screen rather than against a
-/// clock, so a slow or loaded machine slows both sides: one pass over the
-/// grid (`contains` on an ASCII screen) for a search, and building the
-/// masked screen (a mask that matches nothing) for a mask, which clones
-/// every cell. The rows are what multiplied the cost, so the screen is as
-/// tall as a terminal may be.
+/// Timed against one read of every cell of the same screen rather than
+/// against a clock, so a slow or loaded machine slows both sides. The rows
+/// are what multiplied the cost, so the screen is as tall as a terminal may
+/// be. A search of a screen that was searched before is no measure: a row
+/// keeps the text that the first one made of it (#1006).
 #[test]
 fn every_search_costs_a_small_multiple_of_the_work_it_cannot_avoid() {
     const COLS: usize = 200;
@@ -713,11 +714,12 @@ fn every_search_costs_a_small_multiple_of_the_work_it_cannot_avoid() {
     let late = grid(Some('\u{e9}'));
     assert!(ascii.find("zzz").is_none() && !late.contains("zzz"));
 
-    let pass = || {
-        std::hint::black_box(ascii.contains("zzz"));
-    };
-    let build = || {
-        std::hint::black_box(ascii.mask_cells(|_| false));
+    let every_cell = |screen: &Screen| {
+        for row in 0..ROWS as u16 {
+            for col in 0..COLS as u16 {
+                std::hint::black_box(screen.cell(row, col).map(Cell::contents));
+            }
+        }
     };
     // A search and its reference are timed side by side, and the pair is
     // timed again, up to three times, before the bound is called broken. A
@@ -725,11 +727,14 @@ fn every_search_costs_a_small_multiple_of_the_work_it_cannot_avoid() {
     // runs of one side and none of the other (a Windows stress shard at 16
     // threads saw `find_all` at 10.2 times), while the regression this test
     // exists for (#584) was hundreds of times, every time.
-    let within = |name: &str, search: &dyn Fn(), reference: &dyn Fn()| {
+    let within = |name: &str, screen: &Screen, search: &dyn Fn(&Screen)| {
+        // A mask makes a row that it changes anew, here each of them, so no
+        // search has read these.
+        let unread = || screen.mask_rect(0..1, ..);
         let mut worst = (Duration::ZERO, Duration::ZERO);
         for _ in 0..3 {
-            let base = fastest(3, reference);
-            let took = fastest(3, search);
+            let base = fastest(unread, every_cell);
+            let took = fastest(unread, search);
             if took < base * BOUND {
                 return;
             }
@@ -741,100 +746,54 @@ fn every_search_costs_a_small_multiple_of_the_work_it_cannot_avoid() {
             took.as_secs_f64() / base.as_secs_f64()
         );
     };
-    within(
-        "find",
-        &|| {
-            std::hint::black_box(ascii.find("zzz"));
-        },
-        &pass,
-    );
-    within(
-        "find_all",
-        &|| {
-            std::hint::black_box(ascii.find_all("zzz"));
-        },
-        &pass,
-    );
-    within(
-        "find across rows",
-        &|| {
-            std::hint::black_box(ascii.find("a\nzzz"));
-        },
-        &pass,
-    );
-    within(
-        "locate",
-        &|| {
-            std::hint::black_box(ascii.locate("zzz"));
-        },
-        &pass,
-    );
-    within(
-        "contains, a non-ASCII needle",
-        &|| {
-            std::hint::black_box(ascii.contains("z\u{e9}"));
-        },
-        &pass,
-    );
-    within(
-        "contains, the last cell non-ASCII",
-        &|| {
-            std::hint::black_box(late.contains("zzz"));
-        },
-        &pass,
-    );
-    within(
-        "find, the last cell non-ASCII",
-        &|| {
-            std::hint::black_box(late.find("zzz"));
-        },
-        &pass,
-    );
-    within(
-        "find_all_styled",
-        &|| {
-            std::hint::black_box(ascii.find_all_styled("zzz", |c| c.style().bold));
-        },
-        &pass,
-    );
-    within(
-        "mask_matching",
-        &|| {
-            std::hint::black_box(ascii.mask_matching("zzz", '#'));
-        },
-        &build,
-    );
+    within("contains", &ascii, &|s| {
+        std::hint::black_box(s.contains("zzz"));
+    });
+    within("find", &ascii, &|s| {
+        std::hint::black_box(s.find("zzz"));
+    });
+    within("find_all", &ascii, &|s| {
+        std::hint::black_box(s.find_all("zzz"));
+    });
+    within("find across rows", &ascii, &|s| {
+        std::hint::black_box(s.find("a\nzzz"));
+    });
+    within("locate", &ascii, &|s| {
+        std::hint::black_box(s.locate("zzz"));
+    });
+    within("contains, a non-ASCII needle", &ascii, &|s| {
+        std::hint::black_box(s.contains("z\u{e9}"));
+    });
+    within("contains, the last cell non-ASCII", &late, &|s| {
+        std::hint::black_box(s.contains("zzz"));
+    });
+    within("find, the last cell non-ASCII", &late, &|s| {
+        std::hint::black_box(s.find("zzz"));
+    });
+    within("find_all_styled", &ascii, &|s| {
+        std::hint::black_box(s.find_all_styled("zzz", |c| c.style().bold));
+    });
+    within("mask_matching", &ascii, &|s| {
+        std::hint::black_box(s.mask_matching("zzz", '#'));
+    });
+    within("mask_cells", &ascii, &|s| {
+        std::hint::black_box(s.mask_cells(|_| false));
+    });
     #[cfg(feature = "regex")]
     {
         let re = regex::Regex::new("zzz").unwrap();
-        within(
-            "matches",
-            &|| {
-                std::hint::black_box(ascii.matches(&re));
-            },
-            &pass,
-        );
-        within(
-            "find_match",
-            &|| {
-                std::hint::black_box(ascii.find_match(&re));
-            },
-            &pass,
-        );
-        within(
-            "find_all_matches",
-            &|| {
-                std::hint::black_box(ascii.find_all_matches(&re));
-            },
-            &pass,
-        );
-        within(
-            "mask_matches",
-            &|| {
-                std::hint::black_box(ascii.mask_matches(&re, '#'));
-            },
-            &build,
-        );
+        within("matches", &ascii, &|s| {
+            std::hint::black_box(s.matches(&re));
+        });
+        within("find_match", &ascii, &|s| {
+            std::hint::black_box(s.find_match(&re));
+        });
+        within("find_all_matches", &ascii, &|s| {
+            std::hint::black_box(s.find_all_matches(&re));
+        });
+        within("mask_matches", &ascii, &|s| {
+            std::hint::black_box(s.mask_matches(&re, '#'));
+        });
     }
 }
 

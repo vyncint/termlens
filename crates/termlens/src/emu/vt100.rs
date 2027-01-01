@@ -16,7 +16,9 @@ use crate::graphics::{
     kitty_cells, GraphicsAction, GraphicsPayload, GraphicsProtocol, GraphicsSeen, Placement,
     SixelExtent, HISTORY,
 };
-use crate::screen::{cursor_blinks, Cell, Color, MouseMode, RowLog, Screen, Style, TermState};
+use crate::screen::{
+    cursor_blinks, lent, Cell, Color, MouseMode, Row, RowLog, Screen, Style, TermState,
+};
 use crate::Graphics;
 
 pub(crate) struct Vt100Emulator {
@@ -459,8 +461,14 @@ impl Vt100Emulator {
         let rest = &normalized[from..];
         if !rest.is_empty() {
             // The last byte ends a sequence, but for ST, whose ESC ends the
-            // string. The rewriters hand both on together.
-            let end = if rest.ends_with(b"\x1b\\") { 2 } else { 1 };
+            // string. The rewriters hand both on together. A C1 control is
+            // a character of two bytes, and vte reports it only whole.
+            let end = if rest.ends_with(b"\x1b\\") {
+                2
+            } else {
+                let tail = rest[1..].iter().rev().take(3);
+                1 + tail.take_while(|&&b| b & 0xc0 == 0x80).count()
+            };
             let (before, end) = rest.split_at(rest.len() - end);
             self.parser.process(before);
             self.feed_end(end);
@@ -2042,16 +2050,30 @@ impl Emulator for Vt100Emulator {
         let mut unsettled = self.tracker.mid_sequence();
         // Nothing outside a read is tracked, so a read starts unsettled.
         self.wrap_settled = false;
-        for (i, &byte) in bytes.iter().enumerate() {
-            if byte == 0x1b {
-                unsettled = true;
-            }
+        let mut next = 0;
+        while next < bytes.len() {
+            let i = next;
             // A resize inside a sequence ended origin mode in the tracker
             // and owes it to vt100, where the sequence has ended (#826).
             if self.origin_owed != [false; 2] && !self.tracker.mid_sequence() {
                 self.feed_staged(&bytes[fed..i]);
                 fed = i;
                 self.end_origin_mode();
+            }
+            // Text in plain ASCII and the parameters of a CSI are nothing to
+            // what follows, which looks at one byte: they are for the
+            // tracker, which takes a run of either at once, and for the
+            // grid, with all that has yet to be fed.
+            let run = self.tracker.step_run(&bytes[i..]);
+            if run > 0 {
+                self.wrap_settled = false;
+                next += run;
+                continue;
+            }
+            next += 1;
+            let byte = bytes[i];
+            if byte == 0x1b {
+                unsettled = true;
             }
             // A line feed at the bottom margin scrolls a row in, which xterm
             // fills with the colours in force and vt100 leaves default
@@ -2517,11 +2539,8 @@ impl Emulator for Vt100Emulator {
         let unsupported_overflow = self.parser.callbacks().overflow();
         let (bells, visual_bells) = self.bells();
         let screen = self.parser.screen();
-        let (rows, cols) = size(screen);
-        let mut cells: Vec<Cell> = Vec::with_capacity(usize::from(rows) * usize::from(cols));
-        for row in screen.rows() {
-            convert_row(row, &mut cells);
-        }
+        let (_, cols) = size(screen);
+        let cells = screen.rows().map(|row| Arc::clone(shown(row))).collect();
         let (cursor_row, cursor_col) = self.cursor_position();
         let state = TermState {
             title: self.tracker.title(),
@@ -2547,13 +2566,10 @@ impl Emulator for Vt100Emulator {
             unsupported_overflow,
             visual_bells,
         };
-        Screen::from_parts(
+        Screen::from_rows(
             cols,
-            rows,
-            cursor_row,
-            cursor_col,
-            !screen.hide_cursor(),
             cells,
+            (cursor_row, cursor_col, !screen.hide_cursor()),
             state,
         )
     }
@@ -2617,6 +2633,7 @@ impl Emulator for Vt100Emulator {
             size(self.parser.screen()),
             self.picture_cursor(),
             &self.hot_rows,
+            self.kept.take(),
         ));
     }
 
@@ -2892,15 +2909,12 @@ impl History {
     /// Each row is read whole, as wide as it was on the screen, and never
     /// again: a row a narrower screen later shows is not cut to fit it.
     fn extend<'a>(&mut self, rows: impl Iterator<Item = &'a crate::vt::Row>) {
-        let mut text = String::new();
         for row in rows {
-            text.clear();
-            row.write_contents(&mut text);
+            let text = row.contents();
             self.text
                 .push_back(restore_replacement(text.trim_end()).into());
             if let Some(cells) = &mut self.cells {
-                let mut converted = Vec::with_capacity(row.width());
-                convert_row(row, &mut converted);
+                let mut converted = convert_row(row.cells());
                 // The parser keeps a row without the blanks at its end.
                 converted.resize_with(row.width(), || {
                     Cell::new(String::new(), Style::default(), false, false)
@@ -2925,22 +2939,39 @@ impl History {
     }
 }
 
-/// Append a row's cells to `into`, which holds whole rows.
+/// `row` as a snapshot has it: converted once, and the same one until a cell
+/// of it is written.
+fn shown(row: &crate::vt::Row) -> &Arc<Row> {
+    let shown = row.shown(|cells| Row::new(convert_row(cells)));
+    // In termlens's own tests every snapshot reads the whole grid again: a
+    // change that went unnoticed would be an old line in a new screen.
+    #[cfg(test)]
+    assert_eq!(
+        **shown,
+        Row::new(convert_row(row.cells())),
+        "a row was written and the next snapshot has it as it was before"
+    );
+    shown
+}
+
+/// The cells of a row.
 ///
 /// A wide character's second column is painted in the leading cell's colours,
 /// so it carries the leading cell's style. vt100 leaves the placeholder
 /// unstyled, which split every highlight over CJK or emoji into two spans with
 /// a hole (#218).
-fn convert_row(row: &crate::vt::Row, into: &mut Vec<Cell>) {
-    for (col, cell) in row.cells().iter().enumerate() {
-        let converted = match into.last() {
-            Some(lead) if col > 0 && cell.is_wide_continuation() => {
+fn convert_row(row: &[crate::vt::Cell]) -> Vec<Cell> {
+    let mut cells: Vec<Cell> = Vec::with_capacity(row.len());
+    for cell in row {
+        let converted = match cells.last() {
+            Some(lead) if cell.is_wide_continuation() => {
                 Cell::new(String::new(), *lead.style(), false, true)
             }
             _ => convert_cell(cell),
         };
-        into.push(converted);
+        cells.push(converted);
     }
+    cells
 }
 
 /// Build a [`Cell`] from one of the emulator's.
@@ -2957,12 +2988,12 @@ fn convert_cell(cell: &crate::vt::Cell) -> Cell {
         conceal: cell.conceal(),
         strikethrough: cell.strikethrough(),
     };
-    Cell::new(
-        restore_replacement(cell.contents()).into_owned(),
-        style,
-        cell.is_wide(),
-        cell.is_wide_continuation(),
-    )
+    let text = cell.contents();
+    let contents = match lent(text) {
+        Some(lent) => Cow::Borrowed(lent),
+        None => Cow::Owned(restore_replacement(text).into_owned()),
+    };
+    Cell::with_text(contents, style, cell.is_wide(), cell.is_wide_continuation())
 }
 
 /// A byte that draws: not a C0 control, not DEL, not ESC. Continuation
@@ -2986,7 +3017,9 @@ const STAND_IN: &str = "\u{FDD0}";
 /// so the three bytes always arrive in one feed.
 fn stand_in_for_replacement(bytes: &[u8]) -> Cow<'_, [u8]> {
     let from = REPLACEMENT.as_bytes();
-    if !bytes.windows(from.len()).any(|window| window == from) {
+    // The first byte is looked for by itself, which is quick and finds none
+    // in most of what an application writes.
+    if !bytes.contains(&from[0]) || !bytes.windows(from.len()).any(|window| window == from) {
         return Cow::Borrowed(bytes);
     }
     let to = STAND_IN.as_bytes();
@@ -4113,6 +4146,7 @@ mod tests {
             ("\x1b[1$w", Some("^[[1$w")),
             ("\x1b[&u", Some("^[[&u")),
             ("\x05", Some("^E")),
+            ("\u{85}", Some("\\x85")),
             ("\x1b]21;foreground=?\x07", Some("^[]21;foreground=?")),
             ("\x1b]21;foreground=?\x1b\\", Some("^[]21;foreground=?")),
             (
@@ -8087,6 +8121,60 @@ mod tests {
         (whole, bytewise)
     }
 
+    /// Text and parameters are taken in runs (#1007), and a read may end
+    /// inside one: whole, cut anywhere and a character at a time, a stream
+    /// leaves the same screen.
+    #[test]
+    fn a_read_may_end_inside_a_run() {
+        const LONG: &[&str] = &[
+            "a line of text that is longer than any of these screens are wide, twice or more",
+            "\u{2500}\u{2500}\u{2500}\u{2510} and \u{e9}\u{2502}\u{2580}\u{6f22}\u{2502}",
+            "\x1b[38;2;10;20;30;48;2;40;50;60m",
+            "\x1b[38:2::10:20:30;1m",
+            "\x1b[58;5;1;7m",
+            "\x1b[4h",
+            "\x1b[4l",
+            "\x1b(0lqqk",
+            "\x1b(B",
+            "\x1b]8;;http://x/\x1b\\a link",
+            "\x1b]8;;\x1b\\",
+        ];
+        // Past what the rewriter holds of a sequence, and what vte reads.
+        let endless = format!("\x1b[1{}m", ";3;04".repeat(80));
+        for stream in 0..400 {
+            let mut numbers = upstream::Numbers(stream);
+            let (rows, cols) = numbers.size();
+            let pieces = (0..20).flat_map(|_| match numbers.below(40) {
+                0 => endless.clone().into_bytes(),
+                1..=15 => LONG[numbers.below(LONG.len())].into(),
+                _ => numbers.piece(),
+            });
+            let bytes: Vec<u8> = pieces.collect();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let new = || Vt100Emulator::new(rows, cols, 20, 50, true);
+            let mut whole = new();
+            feed_all(&mut whole, &bytes);
+
+            // The reader hands over whole characters.
+            let mut cut = new();
+            let mut rest = text;
+            while !rest.is_empty() {
+                let most = rest.chars().count().min(60);
+                let chars = 1 + numbers.below(most);
+                let at = rest
+                    .char_indices()
+                    .nth(chars)
+                    .map_or(rest.len(), |(at, _)| at);
+                feed_all(&mut cut, &rest.as_bytes()[..at]);
+                rest = &rest[at..];
+            }
+            assert_eq!(whole.snapshot(), cut.snapshot(), "{stream}: {text:?}");
+
+            let (_, bytewise) = whole_and_bytewise(rows, cols, 20, &bytes);
+            assert_eq!(observed(&whole), observed(&bytewise), "{stream}: {text:?}");
+        }
+    }
+
     #[test]
     fn a_selector_widened_emoji_at_the_bottom_right_moves_to_the_new_bottom_row() {
         // `⚠` lands in the last column of the bottom row, and its selector
@@ -8236,6 +8324,7 @@ mod tests {
         const PIECES: &[&str] = &[
             "a",
             "bc",
+            "over several rows at once",
             "\u{6f22}",
             "\u{26a0}",
             "\u{fe0f}",
@@ -8265,6 +8354,7 @@ mod tests {
             "\x1b[99;99H",
             "\x1b[5m",
             "\x1b[31;1m",
+            "\x1b[38;2;10;20;30;48;2;40;50;60m",
             "\x1b[0m",
             "\x1b[2b",
             "\x1b[?1049h",
@@ -9525,6 +9615,9 @@ mod tests {
             // A carriage return first leaves nothing pending.
             ("abcde\r\nX", "abcde\nX\n"),
             ("abcde\r\x08X", "Xbcde\n\n"),
+            // But the row drawn behind one does, in the same read.
+            ("\rabcde\nX", "abcde\n    X\n"),
+            ("\rabcde\x08X", "abcXe\n\n"),
         ] {
             let (whole, bytewise) = whole_and_bytewise(3, 5, 0, stream.as_bytes());
             assert_eq!(observed(&whole), observed(&bytewise), "{stream:?}");
@@ -9852,11 +9945,13 @@ mod tests {
         const PIECES: &[&str] = &[
             "abcde",
             "x",
+            "over several rows at once",
             "\u{6f22}",
             "\r",
             "\n",
             "\r\n",
             "\x1b[41m",
+            "\x1b[38;2;10;20;30;48;2;40;50;60m",
             "\x1b[0m",
             "\x1b[2G",
             "\x1b[5G",

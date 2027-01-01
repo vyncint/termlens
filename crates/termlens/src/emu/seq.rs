@@ -445,6 +445,15 @@ struct ScreenFrame {
     saved_charsets: Option<SavedCharsets>,
 }
 
+/// How many bytes at the start of `bytes` are from `first` to `last`.
+pub(super) fn run_within(bytes: &[u8], first: u8, last: u8) -> usize {
+    let mut run = 0;
+    while run < bytes.len() && first <= bytes[run] && bytes[run] <= last {
+        run += 1;
+    }
+    run
+}
+
 /// The glyph `b` draws in `set`, when the set redefines it.
 fn glyph_in(set: Charset, b: u8) -> Option<&'static str> {
     match set {
@@ -1822,6 +1831,52 @@ impl SeqTracker {
         }
     }
 
+    /// Steps as many bytes of `bytes`, from its start, as are alike and do
+    /// nothing one by one that is not done here for all of them, and returns
+    /// how many that was. They are characters of plain ASCII that draw as
+    /// themselves, or the digits and separators of a CSI's parameters: most
+    /// of what an application writes. The byte after them, which may be the
+    /// first, is for [`step`](Self::step).
+    pub(crate) fn step_run(&mut self, bytes: &[u8]) -> usize {
+        match self.state {
+            State::Ground => {
+                // Asked before the run is measured: where the answer is no,
+                // it is asked again at every byte.
+                if !matches!(bytes.first(), Some(b' '..=b'~')) || !self.draws_plain_ascii() {
+                    return 0;
+                }
+                let run = run_within(bytes, b' ', b'~');
+                let drawn = u32::try_from(run).unwrap_or(u32::MAX);
+                self.frame_printable = self.frame_printable.saturating_add(drawn);
+                self.printed_count = self.printed_count.saturating_add(run as u64);
+                self.printed_text = self.printed_text || run_within(bytes, b' ', b' ') < run;
+                self.rep = Some(char::from(bytes[run - 1]));
+                run
+            }
+            State::Csi => {
+                let run = run_within(bytes, b'0', b';');
+                if run > 0 {
+                    self.push_seq(&bytes[..run]);
+                    self.scan_csi_params(&bytes[..run]);
+                }
+                run
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether a character of plain ASCII that came now would be drawn as it
+    /// is, with nothing to look at first and nothing to record but that it
+    /// was. None of them changes that for the next.
+    fn draws_plain_ascii(&mut self) -> bool {
+        self.utf8_remaining == 0
+            && !self.link_open
+            && !self.insert_mode
+            && self.single_shift.is_none()
+            && self.invoked_charset() == Charset::Ascii
+            && !self.split_check_due()
+    }
+
     pub(crate) fn mid_sequence(&self) -> bool {
         self.state != State::Ground || self.utf8_remaining > 0
     }
@@ -2304,11 +2359,12 @@ impl SeqTracker {
         self.csi_last_encoding = None;
     }
 
-    fn push_seq(&mut self, b: u8) {
-        if usize::from(self.seq_len) < self.seq_buf.len() {
-            self.seq_buf[usize::from(self.seq_len)] = b;
-            self.seq_len += 1;
-        }
+    fn push_seq(&mut self, bytes: &[u8]) {
+        let free = &mut self.seq_buf[usize::from(self.seq_len)..];
+        let kept = bytes.len().min(free.len());
+        free[..kept].copy_from_slice(&bytes[..kept]);
+        // No more than there was room for.
+        self.seq_len += kept as u8;
     }
 
     fn push_osc(&mut self, b: u8) {
@@ -2374,8 +2430,8 @@ impl SeqTracker {
         self.csi_in_subparam = false;
     }
 
-    /// Track one CSI parameter/intermediate byte.
-    fn scan_csi_byte(&mut self, b: u8) {
+    /// Track digits and separators of a CSI's parameters.
+    fn scan_csi_params(&mut self, run: &[u8]) {
         // A parameter byte after an intermediate makes the sequence one
         // nobody carries out: vte goes from its intermediate state to
         // `CsiIgnore` and dispatches nothing, and xterm's tables after `!`,
@@ -2383,45 +2439,53 @@ impl SeqTracker {
         // 3137, 4437). Read on as a parameter, it made `CSI ! 1 p` a soft
         // reset once DECSTR took parameters (#801), `CSI SP 2 q` a cursor
         // shape, and `CSI ? $ 2026 p` a mode request.
-        if (0x30..=0x3f).contains(&b)
-            && self.csi_collected.iter().any(|c| (0x20..=0x2f).contains(c))
-        {
+        if self.csi_collected.iter().any(|c| (0x20..=0x2f).contains(c)) {
             self.csi_invalid = true;
         }
-        if (0x20..=0x2f).contains(&b) || ((0x3c..=0x3f).contains(&b) && self.csi_first) {
+        for &b in run {
+            match b {
+                b';' => self.end_csi_param(),
+                // A sub-parameter (`3:1`). vt100 reads the first value of
+                // the first parameter for ED and ignores the rest, so
+                // `CSI 3:1 J` erases the saved lines there — and a tracker
+                // that refused the shape let the erase through unseen, which
+                // cost the rows termlens had already kept (#621). Kept to
+                // the parameter it belongs to; `csi_final` decides which
+                // sequences may carry one.
+                b':' => {
+                    self.csi_colon = true;
+                    self.csi_in_subparam = true;
+                }
+                // A sub-parameter's digits are not the parameter's.
+                _ if self.csi_in_subparam => {}
+                _ => {
+                    self.csi_param = self
+                        .csi_param
+                        .saturating_mul(10)
+                        .saturating_add(u32::from(b - b'0'));
+                    self.csi_has_digits = true;
+                }
+            }
+        }
+        self.csi_first = false;
+    }
+
+    /// Track one private marker or intermediate of a CSI.
+    fn scan_csi_byte(&mut self, b: u8) {
+        if (0x20..=0x2f).contains(&b) || self.csi_first {
             if let Some(slot) = self.csi_collected.iter_mut().find(|slot| **slot == 0) {
                 *slot = b;
             }
         }
         match b {
             b'?' | b'>' | b'=' if self.csi_first => self.csi_prefix = b,
-            // A sub-parameter's digits are not the parameter's.
-            b'0'..=b'9' if self.csi_in_subparam => {}
-            b'0'..=b'9' => {
-                self.csi_param = self
-                    .csi_param
-                    .saturating_mul(10)
-                    .saturating_add(u32::from(b - b'0'));
-                self.csi_has_digits = true;
-            }
-            b';' => self.end_csi_param(),
-            // A sub-parameter (`3:1`). vt100 reads the first value of the
-            // first parameter for ED and ignores the rest, so `CSI 3:1 J`
-            // erases the saved lines there — and a tracker that refused the
-            // shape let the erase through unseen, which cost the rows
-            // termlens had already kept (#621). Kept to the parameter it
-            // belongs to; `csi_final` decides which sequences may carry one.
-            b':' => {
-                self.csi_colon = true;
-                self.csi_in_subparam = true;
-            }
             // `$` is the intermediate of the DECRQM request (`CSI ? n $ p`),
             // `SP` of DECSCUSR (`CSI Ps SP q`) and `!` of DECSTR
             // (`CSI ! p`); recording them keeps those sequences
             // classifiable instead of discarding them as unrecognized.
             b'$' | b' ' | b'!' => self.csi_intermediate = b,
-            // Sub-parameters or other intermediates: none of the sequences
-            // we recognize use them.
+            // None of the sequences we recognize use any other, and a marker
+            // is one in the first place only.
             _ => self.csi_invalid = true,
         }
         self.csi_first = false;
@@ -3411,10 +3475,10 @@ impl SeqTracker {
         if in_ground {
             if b == 0x1b {
                 self.seq_len = 0;
-                self.push_seq(b);
+                self.push_seq(&[b]);
             }
         } else if !self.passes_through(b) {
-            self.push_seq(b);
+            self.push_seq(&[b]);
         }
         let event = self.transition(b);
         // xterm's rule for the character `REP` repeats (charproc.c: set at
@@ -3826,8 +3890,11 @@ impl SeqTracker {
                         State::Ground
                     }
                 }
-                // Parameter/intermediate bytes (and embedded C0 controls).
-                _ => {
+                0x30..=0x3b => {
+                    self.scan_csi_params(&[b]);
+                    State::Csi
+                }
+                0x20..=0x2f | 0x3c..=0x3f => {
                     self.scan_csi_byte(b);
                     State::Csi
                 }
@@ -5405,6 +5472,11 @@ mod tests {
         for reset in [&b"\x1b[!p"[..], b"\x1b[1!p", b"\x1b[1;2!p"] {
             assert_eq!(resets(reset), 1, "{reset:?}");
         }
+        // Nor is a marker that comes after a parameter one.
+        assert!(fed(b"\x1b[?1004h").focus_events());
+        for ignored in [&b"\x1b[1?1004h"[..], b"\x1b[;?1004h", b"\x1b[!?1004h"] {
+            assert!(!fed(ignored).focus_events(), "{ignored:?}");
+        }
     }
 
     /// `SP` is the intermediate of DECSCUSR *and* of SL/SR (`CSI Ps SP @`
@@ -5570,6 +5642,83 @@ mod tests {
         assert!(links.iter().all(|l| l.closed() && l.label().is_some()));
         assert_eq!(links[LINK_HISTORY - 1].uri(), "http://example.invalid/4999");
         assert_eq!(links[LINK_HISTORY - 1].label(), Some("label4999"));
+    }
+
+    /// A run of bytes leaves everything here as its bytes do when they are
+    /// stepped one by one, and is none that the emulator has anything to do
+    /// for (#1007).
+    #[test]
+    fn a_run_does_what_its_bytes_do_one_by_one() {
+        const PIECES: &[&[u8]] = &[
+            b"a longer line of text than a terminal this narrow has room for",
+            b"text\x7fwith\rcontrols\nin it",
+            b"  ",
+            b"\x1b[38;2;10;20;30;48;2;40;50;60m",
+            b"\x1b[1:2;;3:4:5;6m",
+            b"\x1b[?25;2004;1006h",
+            b"\x1b[1;2?1004h",
+            b"\x1b[!1;2p",
+            b"\x1b[2 1;5q",
+            // Bytes that are no part of the sequence, and one it ends at.
+            b"\x1b[3\r1;2\x7f4\x185;6m",
+            b"\x1b[3\xe2\x94\x801;2m",
+            b"\x1b[4h",
+            b"\x1b[4l",
+            b"\x1b(0lqqk",
+            b"\x1b(B",
+            b"\x1b)0\x0eqqq\x0f",
+            b"\x1b*0\x1bNqqq",
+            b"\x1b*B\x1bNqqq",
+            b"\x1b]8;;http://x/\x1b\\label",
+            b"\x1b]8;;\x1b\\",
+            b"\xe6\xbc\xa2abc",
+            // Cut short, as no reader hands it over.
+            b"\xe6\xbcabc",
+            b"\x1b[3b",
+        ];
+        let (mut in_runs, mut alone) = (0, 0);
+        for stream in 0..200 {
+            let mut numbers = crate::vt::upstream::Numbers(stream);
+            let new = || SeqTracker::new(1000, TEST_ROWS, TEST_COLS);
+            let (mut runs, mut one_by_one) = (new(), new());
+            for _ in 0..25 {
+                let piece = match numbers.below(2) {
+                    0 => numbers.piece(),
+                    _ => PIECES[numbers.below(PIECES.len())].into(),
+                };
+                let mut rest = &piece[..];
+                while let Some(&b) = rest.first() {
+                    let run = runs.step_run(rest);
+                    for &b in &rest[..run] {
+                        let drawn = !one_by_one.mid_sequence();
+                        assert!(!drawn || !one_by_one.split_check_due());
+                        assert!(!drawn || !one_by_one.insert_mode());
+                        assert!(!one_by_one.asks_before(b));
+                        assert_eq!(one_by_one.charset_glyph(b), None);
+                        assert!(matches!(one_by_one.step(b), SeqEvent::None));
+                    }
+                    if run == 0 {
+                        for tracker in [&mut runs, &mut one_by_one] {
+                            if !tracker.mid_sequence() && b >= 0x20 && b != 0x7f {
+                                // As the emulator asks before a character.
+                                tracker.split_check_due();
+                            }
+                            tracker.step(b);
+                        }
+                    }
+                    in_runs += run;
+                    alone += usize::from(run == 0);
+                    rest = &rest[run.max(1)..];
+                }
+                assert_eq!(
+                    format!("{runs:?}"),
+                    format!("{one_by_one:?}"),
+                    "stream {stream}, after {:?}",
+                    String::from_utf8_lossy(&piece)
+                );
+            }
+        }
+        assert!(in_runs > 10_000 && alone > 10_000, "{in_runs}, {alone}");
     }
 
     /// The glyphs a fed tracker would hand the grid for `text`, byte by

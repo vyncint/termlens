@@ -77,7 +77,7 @@ RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 tools/version.sh --check                                  # the version is the same wherever a reader copies it, and the published texts link the documents of their own release; without --check it puts them right
 .github/scripts/check-contents.sh                         # every page is in docs/README.md, a long one begins with its contents, and a link to a heading leads to one
 .github/scripts/check-package-contents.sh                 # neither published crate ships its tests/, which cannot pass outside the workspace, and both ship LICENSE-MIT and LICENSE-APACHE, the library the licence of `vt100` too
-cargo package -p termlens -p termlens-cli --locked --allow-dirty   # both crates build from what crates.io gets, the command against the library beside it
+.github/scripts/check-packages-build.sh                   # both crates build from what crates.io gets, the command against the library beside it
 .github/scripts/check-unsafe-blocks.sh                    # SECURITY.md's audited unsafe block count matches the codebase, and there is no other unsafe code
 .github/scripts/check-skill-snippets.sh                   # every Rust block in the agent skill, README.md and the pages for users still compiles
 .github/scripts/check-quick-start.sh                      # the README's Quick start, followed from an empty folder: red, accepted, green, red again
@@ -107,6 +107,7 @@ tools/release-notes-selftest/run.sh                     # …and the release not
 tools/unsafe-gate-selftest/run.sh                       # …and the unsafe gate counts two blocks on one line, and fails an `unsafe impl`
 tools/minimal-versions-selftest/run.sh                  # …and the minimal-versions gate fails a requirement that is too low
 tools/beside-ratatui-selftest/run.sh                    # …and the beside-ratatui gate fails a library that ratatui 0.29 does not fit beside
+tools/packages-build-selftest/run.sh                    # …and the check that both packages build takes the archives of this run, and fails one that lacks a file
 tools/grep-pipes-gate-selftest/run.sh                   # …and the grep-pipes gate finds such a pipe, broken over two lines too
 tools/prose-gate-selftest/run.sh                        # …and the prose gate counts as a reader does, and fails one word past each limit
 tools/skill-selftest/run.sh                             # …and the check of the agent skill fails an old copy, a long SKILL.md and a method left out

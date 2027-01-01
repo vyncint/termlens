@@ -1,6 +1,6 @@
 # What crates.io actually serves, used the way a consumer uses it.
 #
-# CI tests the working tree and `cargo publish` checks that the archive builds.
+# CI tests the working tree and checks that the two archives build.
 # Neither answers the question this one asks: does `cargo add termlens` work
 # for somebody who has only cargo and an empty project? Three failures live in
 # that gap and nowhere else.

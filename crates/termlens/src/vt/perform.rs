@@ -1,5 +1,12 @@
+// Each of these begins with the characters that came before it, which `print`
+// has only put by.
 impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
     fn print(&mut self, c: char) {
+        if super::screen::is_narrow(c) {
+            self.run.push(c);
+            return;
+        }
+        self.draw_run();
         // Nothing is drawn for U+FFFD or a C1 control.
         if c != '\u{fffd}' && !('\u{80}'..'\u{a0}').contains(&c) {
             self.text(c);
@@ -7,6 +14,7 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
     }
 
     fn execute(&mut self, b: u8) {
+        self.draw_run();
         match b {
             // the tracker counts the bells
             7 => {}
@@ -24,6 +32,7 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, b: u8) {
+        self.draw_run();
         if let Some(i) = intermediates.first() {
             self.callbacks.unhandled_escape(
                 &mut self.screen,
@@ -49,6 +58,7 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
     }
 
     fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], _ignore: bool, c: char) {
+        self.draw_run();
         let unhandled = |screen: &mut Self| {
             screen.callbacks.unhandled_csi(
                 &mut screen.screen,
@@ -163,6 +173,7 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bel_terminated: bool) {
+        self.draw_run();
         match params {
             [b"0" | b"1", s] => {
                 self.callbacks.set_window_icon_name(&mut self.screen, s);
