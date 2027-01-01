@@ -164,9 +164,10 @@ is still found, by the second comparison with the commit it lands on.
 
 Pushing the tag runs `release.yml`. It does this, in this order:
 
-1. It stops unless the tag is the version in `crates/termlens`, and `CHANGELOG.md` has a
-   section for it (`.github/scripts/extract-changelog.sh`). So release notes that cannot
-   be made stop everything before anything is published (#857).
+1. It stops unless the tagged commit is on `main`, the tag is the version in
+   `crates/termlens`, and `CHANGELOG.md` has a section for it
+   (`.github/scripts/extract-changelog.sh`). So release notes that cannot be made stop
+   everything before anything is published (#857).
 2. It runs all of CI again, the semver gate with the last release included. The second
    comparison is left out: a tag lands on no commit, and the tagged one passed it on its
    way to `main`.

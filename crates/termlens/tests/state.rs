@@ -132,11 +132,10 @@ fn focus_reports_are_on_only_while_the_program_has_them_on() -> termlens::Result
 
 /// A program puts the title aside before it sets its own, and gives it back
 /// at its end, as every curses program does. A test can see that it does.
+///
+/// It waits for each title, because Windows' own console passes a title and a
+/// text on in its own time.
 #[test]
-#[cfg_attr(
-    all(windows, not(newer_conpty)),
-    ignore = "Windows' own console keeps a title of its own and passes on only its text (#149)"
-)]
 fn the_title_from_before_a_program_comes_back() -> termlens::Result<()> {
     let mut t = emit(&[
         "--raw",
@@ -150,8 +149,7 @@ fn the_title_from_before_a_program_comes_back() -> termlens::Result<()> {
     ])?;
     t.wait_until(|s| s.contains("open") && s.title() == "editor")?;
     t.send(Key::Enter)?;
-    let s = t.wait_until(|s| s.contains("closed"))?;
-    assert_eq!(s.title(), "shell");
+    let s = t.wait_until(|s| s.contains("closed") && s.title() == "shell")?;
     assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());

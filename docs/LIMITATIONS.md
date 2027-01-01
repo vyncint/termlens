@@ -82,7 +82,8 @@ shows how to get it.
 - **Three answers never change:** `line_wrap()` and `focus_events()` are always
   true, and `insert_mode()` is always false. The console keeps these requests to
   itself and draws what they ask for, so the screen is right. But a test cannot
-  see whether a program gives these modes back.
+  see whether a program gives these modes back. On Windows Server 2022 that is so
+  for `line_wrap()` alone.
 - **`unsupported()` has only a part.** The console carries out some sequences
   itself and drops others, without a word. So an empty list proves nothing.
 - **A link gets its text late,** once the program has written something behind it.
@@ -100,7 +101,7 @@ shows how to get it.
 - **A program that asks for a window of another size** (`CSI 8 ; 10 ; 60 t`) gets
   it from the console, and not from termlens. Then the two draw two screens.
 - **The console of Windows Server 2022 has more differences.** That of Server 2025
-  has none of these.
+  has none of these, but for one form of a colour.
   - *The mouse and the focus*, if the program uses crossterm. It asks Windows for
     them then, and this console does not tell termlens. So `mouse_mode()` stays
     `None`, `click`, `drag` and `scroll` refuse to send, and the program does not
@@ -113,7 +114,8 @@ shows how to get it.
     not, since the text behind the cursor does not move.
   - *The history* lacks rows that leave a scroll region too.
   - *Colours and underlines that are written with colons* (`38:2::10:20:30`,
-    `4:3`) are lost.
+    `4:3`) are lost. Server 2025 loses one form too: `38:2:10:20:30`, without the
+    empty place.
   - *Ctrl+Space* does not arrive at a program that reads escape sequences.
   - *A link* has no text: `label()` is empty.
 - **Output right after a resize can have the old layout,** with the old tab stops

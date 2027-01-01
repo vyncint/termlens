@@ -235,3 +235,8 @@ there:
 | a wait that fails, or a key that cannot be sent | yes | yes, in `TERMLENS_ARTIFACT_DIR` |
 | a screen that is not the saved one | yes, as a comparison | yes, the `.snap.new` beside the saved one. In CI only with `INSTA_UPDATE=new` |
 | a plain `assert!` | only if you ask for it: `assert!(…, "{screen}")` | no |
+
+Each of these files has the last screen. To see how the program got there, record
+the run: [`record`](https://docs.rs/termlens/latest/termlens/struct.Terminal.html#method.record)
+has an example for a test that fails. It needs a program that
+[marks its frames](LIMITATIONS.md#waiting).
