@@ -467,9 +467,12 @@ fresh random token for each run.
   holds that save at the end of the top row rather than its start, so a
   cursor motion, an erase, a position report or a `?1049h` made before
   that character starts from there.
-- **Two SGR style attributes are not modelled.** Overline (`SGR 53`) and
-  double underline (`SGR 21`) do not reach [`Style`](https://docs.rs/termlens/latest/termlens/struct.Style.html),
-  so `with_styles()` cannot distinguish those attributes from a plain cell.
+- **A line above the text is not modelled, and the kind of an underline is
+  not kept.** An overline (`SGR 53`) does not reach
+  [`Style`](https://docs.rs/termlens/latest/termlens/struct.Style.html), so
+  `with_styles()` cannot distinguish it from a plain cell. An underline does,
+  whether it is one line, two (`SGR 21`), or a curly, dotted or dashed one
+  (`SGR 4:3` to `4:5`), and every picture shows one line.
   Blink reaches the ANSI, HTML and SVG renderings. The HTML one stops
   animating under `prefers-reduced-motion`; the SVG one cannot, since SMIL
   is not reachable from CSS — take the HTML rendering if the motion has to

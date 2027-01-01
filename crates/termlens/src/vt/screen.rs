@@ -809,14 +809,17 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
                 [1] => screen.attrs.set_bold(),
                 [2] => screen.attrs.set_dim(),
                 [3] => screen.attrs.set_italic(true),
-                [4] => screen.attrs.set_underline(true),
+                // One line, or two (21, and 4:2), a curly, dotted or dashed one
+                // (4:3 to 4:5). Which of them it is, is not kept. xterm has 4
+                // and 21 alone, and most other terminals have all.
+                [4 | 21] | [4, 1..=5] => screen.attrs.set_underline(true),
                 [5 | 6] => screen.attrs.set_blink(true),
                 [7] => screen.attrs.set_inverse(true),
                 [8] => screen.attrs.set_conceal(true),
                 [9] => screen.attrs.set_strikethrough(true),
                 [22] => screen.attrs.set_normal_intensity(),
                 [23] => screen.attrs.set_italic(false),
-                [24] => screen.attrs.set_underline(false),
+                [24] | [4, 0] => screen.attrs.set_underline(false),
                 [25] => screen.attrs.set_blink(false),
                 [27] => screen.attrs.set_inverse(false),
                 [28] => screen.attrs.set_conceal(false),

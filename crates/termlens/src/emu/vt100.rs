@@ -5660,7 +5660,7 @@ mod tests {
             "\x1b[;58;5;1mG\x1b[38;3:1;4mH\x1b[58;5\x07;7mI",
             "\x1b[053:01mJ\x1b[058;05;3mK\x1b[38;7;053mL",
             // By their numbers.
-            "\x1b[021mM\x1b[65536mN\x1b[38;05;01;053mO\x1b[;053mP\x1b[020hQ",
+            "\x1b[060mM\x1b[65536mN\x1b[38;05;01;053mO\x1b[;053mP\x1b[020hQ",
         );
         let (whole, bytewise) = whole_and_bytewise(2, 20, 0, stream.as_bytes());
         for emu in [whole, bytewise] {
@@ -5679,7 +5679,7 @@ mod tests {
                     "^[[053:01m",
                     "^[[058;05;3m",
                     "^[[38;7;053m",
-                    "^[[21m",
+                    "^[[60m",
                     "^[[65535m",
                     "^[[38;5;1;53m",
                     "^[[;53m",

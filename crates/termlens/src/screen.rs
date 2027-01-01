@@ -111,7 +111,9 @@ pub struct Style {
     pub dim: bool,
     /// Italic.
     pub italic: bool,
-    /// Underline.
+    /// Underlined, with any kind of line: one (`SGR 4`), two (`SGR 21`), or a
+    /// curly, dotted or dashed one (`SGR 4:3`, `4:4`, `4:5`). Which kind it
+    /// is, is not kept.
     pub underline: bool,
     /// Blinking (`SGR 5`/`6`; the two rates are not distinguished).
     pub blink: bool,
@@ -1322,7 +1324,7 @@ impl Screen {
     /// [`Unsupported`] view: distinct shapes, first seen first, in the form
     /// the timeout messages use (`^[[20h` for `CSI 20 h`), at most 32
     /// retained, with [`overflow`](Unsupported::overflow) counting the rest.
-    /// A sequence is listed by the numbers in it: `CSI 021 m` is `^[[21m`,
+    /// A sequence is listed by the numbers in it: `CSI 053 m` is `^[[53m`,
     /// and one past 65535 is 65535. An SGR that has a `:` in it, or a colour
     /// termlens writes in another form for its backend, such as `58;5;3`, is
     /// listed with its parameters as the application wrote them, empty

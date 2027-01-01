@@ -22,6 +22,8 @@ section 4 says why termlens carries a copy.
   escape sequences.
 - Blink, conceal and strikethrough are attributes of a cell, where the crate
   hands them to `unhandled_csi`.
+- Every kind of underline is one: `CSI 21 m`, and `CSI 4:1 m` to `4:5`, which
+  `CSI 4:0 m` ends. The crate knows `CSI 4 m` alone.
 - Line wrap can be switched off (`CSI ? 7 l`). A character that comes when the
   row is full then takes the place of the last one there. The crate has no such
   mode and hands the sequence to `unhandled_csi`.

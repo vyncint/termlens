@@ -1574,7 +1574,8 @@ In the copy they are three more bits of `Attrs`, set and ended in `sgr` like
 the others. Before, a second parser read the same bytes with every SGR
 rewritten, and its bold, italic and underline stood for the three. A parameter
 written with a sub-parameter (`9:1`) sets nothing: xterm reads sub-parameters
-only on `38` and `48` (#688).
+only on `38` and `48` (#688). An underline is the exception: `4:3` is a curly
+one in most other terminals, and programs write it (#997).
 
 `sgr` hands a sequence to `unhandled_csi` when something in it was not carried
 out, a colour cut short included. So `Screen::unsupported` needs no list of

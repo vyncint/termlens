@@ -259,6 +259,13 @@ impl Pair {
             // the cursor goes to the left margin with both.
             Some(b'M') if plain_csi && row == 0 => return None,
             Some(b'L' | b'M') if plain_csi => piece.insert(0, b'\r'),
+            // The kinds of an underline, which the crate does not know.
+            Some(b'm') if plain_csi => {
+                let mut params = piece[2..].split(|&b| b == b';');
+                if params.any(|param| param.starts_with(b"4:")) {
+                    return None;
+                }
+            }
             // Two ways to move that the crate does not have.
             Some(b'a' | b'e') if plain_csi => return None,
             // Insert mode, which the crate does not have.
@@ -463,7 +470,7 @@ const RENDITIONS: &[&str] = &[
     "48;2;1",
     "48;5;300",
     "58;5;1",
-    "4:3",
+    "9:1",
 ];
 const PARAMETERS: &[&str] = &[
     "", "0", "1", "2", "3", "4", "5", "8", "9", "17", "25", "47", "1049", "65535",
@@ -564,6 +571,11 @@ fn the_copy_differs_where_it_means_to() {
     };
     // Blink, conceal and strikethrough are attributes of a cell here.
     for sgr in ["5", "6", "8", "9", "25", "28", "29"] {
+        let seen = handed_over(format!("\x1b[{sgr}m").as_bytes());
+        assert_eq!(seen, (0, 1), "SGR {sgr}");
+    }
+    // Every kind of underline is one here.
+    for sgr in ["21", "4:0", "4:1", "4:2", "4:3", "4:4", "4:5"] {
         let seen = handed_over(format!("\x1b[{sgr}m").as_bytes());
         assert_eq!(seen, (0, 1), "SGR {sgr}");
     }

@@ -384,6 +384,12 @@ error of `spawn`. Before, a test could pass with it.
   one, the other half is a blank in the colours in force, where it kept bold,
   reverse and the other attributes too. A snapshot with a `styles:` block can
   change: look at the difference, then accept the new one. (#818, #822, #997)
+- Text with two lines below it (`CSI 21 m`), or with a curly, dotted or dashed
+  one (`CSI 4:3 m` to `4:5`), has `underline` in its `Style`, and `CSI 4:0 m`
+  ends it. Neovim writes the curly one, and so does crossterm's `Undercurled`.
+  `Screen::unsupported()` listed these, and nothing else was left of them. Which
+  kind of line it is, is not kept. A snapshot with styles can change: look at the
+  difference, then accept the new one. (#997)
 - Three sequences that `Screen::unsupported()` listed are carried out as in
   xterm: `CSI a` and `CSI e` move the cursor to the right and down from where it
   is, and `ESC # 8` fills the screen with an `E` in every cell.

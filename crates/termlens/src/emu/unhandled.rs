@@ -1059,14 +1059,15 @@ mod tests {
         assert!(shapes(b"\x1b[?1;1;0S\x1b[?2;1;0S").is_empty());
     }
 
-    /// An SGR parameter with a sub-parameter is read by nobody, so the
-    /// sequence is on record even when every value in it is one that the
-    /// emulator carries out as a plain parameter (#688).
+    /// An SGR parameter with a sub-parameter is read by nobody, but for a
+    /// colour and the kinds of an underline. So the sequence is on record
+    /// even when every value in it is one that the emulator carries out as a
+    /// plain parameter (#688).
     #[test]
     fn an_sgr_sub_parameter_is_recorded_whatever_its_values() {
         assert_eq!(
-            shapes(b"\x1b[5:6m\x1b[9:9:9m\x1b[5;8:8m"),
-            ["^[[5:6m", "^[[9:9:9m", "^[[5;8:8m"]
+            shapes(b"\x1b[5:6m\x1b[9:9:9m\x1b[5;8:8m\x1b[4:6m\x1b[4:3:1m"),
+            ["^[[5:6m", "^[[9:9:9m", "^[[5;8:8m", "^[[4:6m", "^[[4:3:1m"]
         );
         // The plain forms are carried out (#320).
         assert!(shapes(b"\x1b[5m\x1b[5;6;8;9;25;28;29m").is_empty());

@@ -234,6 +234,31 @@ fn few_resets_of_xterms_private_modes_are_listed() {
     assert_eq!(left, [2, 1036, 1039, 1046, 1047, 1048]);
 }
 
+/// Text is underlined with one line, with two, or with a curly, dotted or
+/// dashed one, and `Style` says that it is. Neovim sends `CSI 4:3 m`, and so
+/// does crossterm for `Undercurled`. A form that no terminal knows does
+/// nothing, and is listed.
+#[test]
+fn every_kind_of_underline_is_one() {
+    for on in ["4", "21", "4:1", "4:2", "4:3", "4:4", "4:5", "1;4:3;31"] {
+        for off in ["24", "4:0", "0", "", "1;4:0;3"] {
+            let s = screen(10, 1, &format!("a\x1b[{on}mb\x1b[{off}mc"));
+            let style = |col| s.cell(0, col).unwrap().style();
+            let underlined = [0, 1, 2].map(|col| style(col).underline);
+            assert_eq!(underlined, [false, true, false], "{on:?}, {off:?}");
+            assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+        }
+    }
+    // The last of them counts, as in every terminal.
+    let s = screen(10, 1, "\x1b[4;24;21;4:0;4:2mx");
+    assert!(s.cell(0, 0).unwrap().style().underline);
+    for other in ["4:6", "4:3:1", "21:1", "3:1", "24:1"] {
+        let s = screen(10, 1, &format!("\x1b[{other}mx"));
+        assert_eq!(*s.cell(0, 0).unwrap().style(), Style::default(), "{other}");
+        assert_eq!(s.unsupported(), [format!("^[[{other}m").as_str()]);
+    }
+}
+
 /// `CSI a` moves the cursor to the right from where it is, and `CSI e` down.
 /// Nothing scrolls, and the margins stop them in origin mode alone, as in
 /// xterm (`CASE_HPR` and `CASE_VPR`, charproc.c 3958-3975).
