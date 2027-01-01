@@ -89,6 +89,9 @@ pub(crate) struct Vt100Emulator {
     /// Whether what the grid was fed last ends in a sequence that nobody
     /// carried out — see [`feed_end`](Self::feed_end).
     ends_unheeded: bool,
+    /// Whether a Windows console draws what comes, and its erases are to be
+    /// taken as it means them: see `SeqEvent::Erased`.
+    drawn_by_a_console: bool,
     /// The cursor save of each screen, main then alternate, as xterm keeps
     /// one per screen (`screen->sc[screen->whichBuf]`, cursor.c 419):
     /// vt100 keeps the position per grid but the rendition in one slot for
@@ -230,6 +233,7 @@ impl Vt100Emulator {
             pending_saves: [None, None],
             wrap_settled: false,
             ends_unheeded: false,
+            drawn_by_a_console: false,
         }
     }
 
@@ -2353,6 +2357,12 @@ impl Emulator for Vt100Emulator {
                     //
                     // The wide characters it splits are read before it too,
                     // and erased whole after it.
+                    //
+                    // Windows' own console does not draw for xterm. On
+                    // Windows Server 2022 it ends a row that it drew to the
+                    // edge with `CSI K`, and the next character starts the
+                    // next row: nothing is left to erase, and the wrap stays
+                    // (#978). vt100 does just that.
                     self.feed_staged(&bytes[fed..i]);
                     let erase = self.tracker.erase_written(byte);
                     let screen = self.parser.screen();
@@ -2366,10 +2376,10 @@ impl Emulator for Vt100Emulator {
                     };
                     self.feed_staged(&bytes[i..=i]);
                     fed = i + 1;
-                    if col >= cols {
+                    if col >= cols && !self.drawn_by_a_console {
                         self.feed(format!("\x1b[{cols}G\x1b[X").as_bytes());
                     }
-                    if let Some(ps) = erase {
+                    if let Some(ps) = erase.filter(|_| !self.drawn_by_a_console) {
                         self.erase_in_colours(&format!("\x1b[{ps}{}", char::from(byte)));
                     }
                     if split != [None; 2] {
@@ -2780,6 +2790,10 @@ impl Emulator for Vt100Emulator {
 
     fn console_asks_for_focus(&mut self) {
         self.tracker.console_asks_for_focus();
+    }
+
+    fn drawn_by_a_console(&mut self, drawn: bool) {
+        self.drawn_by_a_console = drawn;
     }
 
     fn set_size(&mut self, rows: u16, cols: u16) {

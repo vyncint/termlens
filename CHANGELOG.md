@@ -294,6 +294,10 @@ error of `spawn`. Before, a test could pass with it.
   `drag` and `scroll` reach the program. `docs/LIMITATIONS.md` says what
   remains on Windows: Server 2022, the cells that a `drag` crosses, and the
   set that `mouse_modes` returns. (#978)
+- On Windows Server 2022, with the console that ships with Windows, a row that
+  the program filled to the right edge with spaces lost its last cell. The row
+  below began there, and so stood one column too far to the left. A highlighted
+  row of a list showed it. It has been so since 0.11.12. (#978)
 - The sides of a box are unbroken lines in a screen drawn as SVG or HTML. Each
   row was higher than a line character, so every side was a dashed line. An
   SVG row is 16 px high now, and was 18. (#1019)

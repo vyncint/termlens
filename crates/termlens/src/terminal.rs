@@ -4428,7 +4428,9 @@ fn reader_loop(
                     replies.extend(state.answer_the_console(question));
                     asked = chunk.is_empty();
                 }
-                if !questions.is_empty() && state.console.kind() == Kind::PassesOn {
+                let console = state.console.kind();
+                state.emu.drawn_by_a_console(console == Kind::Draws);
+                if !questions.is_empty() && console == Kind::PassesOn {
                     state.emu.console_asks_for_focus();
                 }
                 while offset < chunk.len() {
@@ -10318,6 +10320,44 @@ mod tests {
             assert_eq!(replies, b"\x1b[1;1R", "respond: {respond}");
             assert_eq!(note, "", "respond: {respond}");
             assert_eq!(screen.title(), "");
+        }
+    }
+
+    /// Windows' own console on Windows Server 2022 ends a row that it drew
+    /// to the edge with an erase, and goes on with the next row. termlens
+    /// took the erase as xterm does, which has the cursor on the last column
+    /// still: the row lost its last cell, and the next one began there
+    /// (#978). What a program writes itself is for a terminal like xterm,
+    /// and means what it does there.
+    #[test]
+    fn an_erase_from_a_console_that_draws_is_not_xterm_s() {
+        // As the console sends it, on a screen of 20 columns: the first row
+        // is highlighted to the edge, and then the second one is.
+        let drawn = "\x1b[7m> one               \x1b[K\x1b[27m  two               \x1b[K";
+        let moved = "\x1b[1;1H  one               \x1b[K\x1b[7m> two               \x1b[K\x1b[27m";
+        let title = "\x1b[m\x1b]0;C:\\Windows\\system32\\cmd.exe\x07\x1b[?25h";
+        let styles = |screen: &Screen| {
+            let styled = screen.with_styles().to_string();
+            styled.split_once("styles:\n").expect("styles").1.to_owned()
+        };
+
+        let first = format!("{title}{drawn}");
+        let own: [&[u8]; 2] = [b"\x1b[6n", first.as_bytes()];
+        let (screen, ..) = through_a_console(true, &own);
+        assert_eq!(screen.text(), "> one\n  two\n\n");
+        assert_eq!(styles(&screen), "0: 0-19 reverse");
+        let (screen, ..) = through_a_console(true, &[own[0], own[1], moved.as_bytes()]);
+        assert_eq!(screen.text(), "  one\n> two\n\n");
+        assert_eq!(styles(&screen), "1: 0-19 reverse");
+
+        // The same from a program, behind the console that passes it on and
+        // with none in between.
+        let (passed_on, ..) = through_a_console(true, &[b"\x1b[6n\x1b[c", drawn.as_bytes()]);
+        let mut state = kitty_responder();
+        state.emu.process(drawn.as_bytes());
+        for screen in [passed_on, state.build_snapshot()] {
+            assert_eq!(screen.text(), "> one\n two\n\n");
+            assert_eq!(styles(&screen), "0: 0-18 reverse");
         }
     }
 
