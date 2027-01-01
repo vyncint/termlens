@@ -6502,7 +6502,17 @@ mod tests {
                 "  cde\nfg",
                 "  cdefg",
             ),
-            (2, 5, "abcdefg\x1b[1;2H\x1b[2K", "+-", "\nfg", "fg"),
+            (2, 5, "abcdefg\x1b[1;2H\x1b[2K", "--", "\nfg", "\nfg"),
+            // A question that takes two rows, and the two lines that a prompt
+            // writes in its place.
+            (
+                2,
+                5,
+                "abcdefg\x1b[2K\x1b[A\r\x1b[2Kok\r\nnext",
+                "--",
+                "ok\nnext",
+                "ok\nnext",
+            ),
             // White space at the end is cut from the whole line.
             (2, 5, "ab      ", "+-", "ab\n", "ab"),
             // The last row goes on in itself below a region, and there is no

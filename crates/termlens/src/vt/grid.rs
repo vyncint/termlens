@@ -344,20 +344,21 @@ impl Grid {
         }
     }
 
-    /// The line still goes on in the next row if it did: xterm ends it only
-    /// where it erases to the right (`ClearLine` and `ClearRight`, util.c).
+    /// The line ends in the row that is erased. In xterm it does not: only an
+    /// erase to the right ends it there (`ClearLine` and `ClearRight`,
+    /// util.c). But what a program writes next in a row that it has erased is
+    /// a line of its own, like the one that replaces a question in a prompt.
     pub fn erase_row(&mut self, blank: super::Cell) {
         self.filled = Filled::No;
-        let cols = self.size.cols();
-        self.current_row_mut().erase(0..cols, blank);
+        self.current_row_mut().clear(blank);
     }
 
     pub fn erase_row_forward(&mut self, blank: super::Cell) {
         self.erase_cells(self.size.cols(), blank);
     }
 
-    /// The line goes on in the next row if it did, as after
-    /// [`erase_row`](Self::erase_row).
+    /// The line goes on in the next row if it did, as in xterm (`ClearLeft`,
+    /// util.c).
     pub fn erase_row_backward(&mut self, blank: super::Cell) {
         self.filled = Filled::No;
         let end = self.pos.col + 1;

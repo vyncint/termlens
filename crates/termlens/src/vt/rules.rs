@@ -838,8 +838,9 @@ fn a_character_that_does_not_fit_marks_the_row_it_leaves() {
 /// The mark goes with an erase from the cursor to the right, which `ECH` is as
 /// well, with a deletion, and with the clearing of whole rows (`ClearRight`,
 /// util.c, `ScrnDeleteChar` and `ClearBufRows`, screen.c). Nothing else takes it
-/// away, so a row keeps it that is cleared from the left, or as a whole by
-/// `EL 2`.
+/// away, so a row keeps it that is cleared from the left. `EL 2` takes it away
+/// here alone: xterm keeps it (`ClearLine`, util.c), and then a program that
+/// draws a shorter line over a long one seems to have written one long line.
 #[test]
 fn a_row_is_marked_until_it_is_cleared_to_the_right() {
     const LONG: &str = "abcdefghijklmnopq";
@@ -861,7 +862,9 @@ fn a_row_is_marked_until_it_is_cleared_to_the_right() {
         ("\x1b[?K", "abcde|fg|klmno|pq", "+-+-"),
         ("\x1b[1K", "abcde|   ij|klmno|pq", "+++-"),
         ("\x1b[2;5H\x1b[1K", "abcde||klmno|pq", "+++-"),
-        ("\x1b[2K", "abcde||klmno|pq", "+++-"),
+        ("\x1b[2K", "abcde||klmno|pq", "+-+-"),
+        ("\x1b[?2K", "abcde||klmno|pq", "+-+-"),
+        ("\x1b[2;5H\x1b[2K", "abcde||klmno|pq", "+-+-"),
         ("\x1b[J", "abcde|fg||", "+---"),
         ("\x1b[1J", "|   ij|klmno|pq", "-++-"),
         ("\x1b[2J", "|||", "----"),

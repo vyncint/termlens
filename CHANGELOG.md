@@ -498,7 +498,8 @@ error of `spawn`. Before, a test could pass with it.
   of modes such as `CSI ? 6 ; 1049 h` is carried out one by one. A saved screen
   can change by this: look at the difference, then accept the new one. (#997)
 - A line that goes on in the next row stays one line for
-  `Screen::row_wrapped` and `Screen::logical_text` as long as it does in xterm.
+  `Screen::row_wrapped` and `Screen::logical_text` as long as it does in xterm,
+  but for a row that is erased as a whole (`CSI 2 K`), which still ends its line.
   They took it for two after a character was inserted into it, and after
   `Terminal::resize` to another width. They also did where a wide character,
   such as 漢, had to go to the next row because only one column was left. And

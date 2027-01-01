@@ -63,6 +63,17 @@ why: The table of widths that termlens draws by gives U+00AD no column, and
 
 # ---- What nobody has to change ----------------------------------------------
 
+[a-row-erased-as-a-whole]
+size: 20x6
+stream: abcdefghijklmnopqrstu\033[A\033[2K
+parts: wrap history
+needs: \033[2K|\033[?2K <letter>|<wide> <letter>|<wide>
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
+shows: row * goes on in the next row in xterm, and ends there in termlens |
+  the history has other row ends: *
+why: A program that erases a row and writes a shorter line there has not written
+  one long line, so the line ends here. In xterm it goes on in the next row.
+
 [the-history-outlives-a-reset]
 size: 20x6
 stream: \033[S\033c
@@ -217,14 +228,14 @@ why: A wide character that does not fit into the last column goes to the next
 
 [an-erased-row-that-goes-on]
 size: 20x6
-stream: abcdefghijklmnopqrstu\033[H\033[2K\033[S
+stream: abcdefghijklmnopqrstu\033[1;20H\033[1K\033[S
 parts: history
-needs: \033[1K|\033[2K|\033[?1K|\033[?2K|\033[1J|\033[?1J <letter>|<wide>
+needs: \033[1K|\033[?1K|\033[1J|\033[?1J <letter>|<wide>
   <letter>|<wide>
 with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
 shows: the history has other row ends: *
-why: An erase of the whole row, or of its beginning, does not end the line, so a
-  blank row can go on in the next one.
+why: An erase of the beginning of a row does not end the line, so a blank row
+  can go on in the next one.
 
 [a-blank-row-that-a-wrap-leaves]
 size: 20x6
