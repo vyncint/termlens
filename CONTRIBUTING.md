@@ -394,6 +394,7 @@ say:
 
 A pull request that can change a snapshot or break a test adds its line there. A
 change that needs an edit in a test is a row in
-[docs/UPGRADING.md](docs/UPGRADING.md) as well, before and now. What concerns
-only this project's own scripts and workflows goes into the commit, or under
-`### For contributors` at the end of the section.
+[docs/UPGRADING.md](docs/UPGRADING.md) as well, before and now, with its check in
+`crates/termlens/tests/upgrading.rs`. What concerns only this project's own
+scripts and workflows goes into the commit, or under `### For contributors` at
+the end of the section.
