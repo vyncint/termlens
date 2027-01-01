@@ -587,7 +587,7 @@ fn cheatsheet_limits_and_defaults_table() -> termlens::Result<()> {
             Terminal::builder()
                 .size(cols, rows)
                 .spawn(util::fixture_bin("emit")),
-            Err(Error::Size(_))
+            Err(Error::Size { .. })
         ));
     }
     for (cols, rows) in [(2, 2), (1000, 2), (2, 1000)] {
@@ -613,11 +613,15 @@ fn cheatsheet_limits_and_defaults_table() -> termlens::Result<()> {
     // `snapshot_after` and `wait_stable` return a settled `Screen`.
     page.row(&[
         "rest that `snapshot_after` and `assert_screen_snapshot!` ask for",
-        "100 ms",
+        "100 ms after the last change or the last input",
         "fixed; `wait_stable(time)` lets you choose",
     ]);
     let settled = t.snapshot_after(|s| s.contains("ready"))?;
     assert!(settled.contains("ready"));
+    let input = Instant::now();
+    t.send(Key::Char('x'))?;
+    t.snapshot_after(|s| s.contains("ready"))?;
+    assert!(input.elapsed() >= Duration::from_millis(100));
     let stable = t.wait_stable(Duration::from_millis(30))?;
     assert!(stable.contains("ready"));
     t.send(Key::Enter)?;

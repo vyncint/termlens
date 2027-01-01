@@ -87,6 +87,11 @@ a 0.x with a bigger number.
 gh workflow run stress.yml --ref main
 gh run watch                                  # ubuntu, macos, windows with each console × 5 shards
 
+# 0b. Compare the speed with that of the last release, PREV, on a quiet
+#     machine. A figure that got worse is fixed, or has its reason in the
+#     CHANGELOG (#1006).
+tools/speed/run.sh PREV . && tools/speed/run.sh --release PREV .
+
 # 1. Bump the version (workspace.package.version in root Cargo.toml), and
 #    the same number in crates/termlens-cli/Cargo.toml's `termlens = { version
 #    = … }` — a path dependency publishes by its version. The `report@vX.Y.Z`

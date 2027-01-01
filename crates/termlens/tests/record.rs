@@ -96,7 +96,7 @@ fn an_application_without_synchronized_updates_is_refused() -> termlens::Result<
     let rec = t.record();
     t.wait_until(|s| s.contains("DONE"))?;
     let err = rec.stop().expect_err("nothing bracketed, nothing recorded");
-    assert!(matches!(err, termlens::Error::Input(_)), "{err}");
+    assert!(matches!(err, termlens::Error::Input { .. }), "{err}");
     assert!(
         err.to_string()
             .contains("never emitted a DEC 2026 synchronized update"),
@@ -108,7 +108,7 @@ fn an_application_without_synchronized_updates_is_refused() -> termlens::Result<
 }
 
 /// A wait, given the predicate to run.
-type Wait = fn(&mut Terminal, &mut dyn FnMut(&Screen) -> bool) -> termlens::Result<()>;
+type Wait = fn(&mut Terminal, &mut dyn FnMut(&Screen) -> bool) -> termlens::Result<Screen>;
 
 /// End a recording in the predicate of `wait`, by a `stop` and by a drop.
 ///
@@ -182,7 +182,7 @@ fn a_recording_can_end_in_the_predicate_of_wait_until() -> termlens::Result<()> 
     ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
 )]
 fn a_recording_can_end_in_the_predicate_of_wait_frame() -> termlens::Result<()> {
-    end_a_recording_in_the_predicate_of(|t, predicate| t.wait_frame(predicate).map(drop))
+    end_a_recording_in_the_predicate_of(|t, predicate| t.wait_frame(predicate))
 }
 
 #[test]
@@ -191,9 +191,7 @@ fn a_recording_can_end_in_the_predicate_of_wait_frame() -> termlens::Result<()> 
     ignore = "Windows' own console closes a DEC 2026 bracket before the content it wrapped, so a recorded frame never holds what was drawn (#149)"
 )]
 fn a_recording_can_end_in_the_predicate_of_resize_and_wait() -> termlens::Result<()> {
-    end_a_recording_in_the_predicate_of(|t, predicate| {
-        t.resize_and_wait(50, 8, predicate).map(drop)
-    })
+    end_a_recording_in_the_predicate_of(|t, predicate| t.resize_and_wait(50, 8, predicate))
 }
 
 #[test]
@@ -414,7 +412,7 @@ fn stop_names_an_update_left_open() -> termlens::Result<()> {
     t.wait_until(|s| s.contains("half a frame"))?;
     let rec = t.record();
     let err = rec.stop().expect_err("no frame has completed");
-    assert!(matches!(err, termlens::Error::Input(_)), "{err}");
+    assert!(matches!(err, termlens::Error::Input { .. }), "{err}");
     let msg = err.to_string();
     assert!(!msg.contains("never emitted"), "it emitted one: {msg}");
     assert!(
@@ -447,7 +445,7 @@ fn stop_names_an_update_begun_since_the_recording() -> termlens::Result<()> {
     t.wait_until(|s| s.contains("READY"))?;
     let [before, during, after] = [t.record(), t.record(), t.record()];
     let why = |recorder: Recorder| match recorder.stop() {
-        Err(termlens::Error::Input(why)) => why,
+        Err(termlens::Error::Input { message: why, .. }) => why,
         other => panic!("no frame has completed: {other:?}"),
     };
     assert!(why(before).contains("never emitted a DEC 2026"));

@@ -2,10 +2,12 @@
 #
 # `crates/` holds publishable members; `fixtures/` holds deterministic test
 # programs that the integration suite spawns inside real PTYs (publish = false).
+# `tools/speed` measures releases beside each other and is a member so that it
+# keeps compiling (publish = false).
 
 [workspace]
 resolver = "2"
-members = ["crates/termlens", "crates/termlens-cli", "fixtures/*"]
+members = ["crates/termlens", "crates/termlens-cli", "fixtures/*", "tools/speed"]
 
 [workspace.package]
 version = "0.11.16"
@@ -13,8 +15,7 @@ edition = "2021"
 # Minimum supported Rust version. Checked by the `msrv` CI job, which reads
 # this field; bumping it is a minor (not patch) change per our SemVer policy.
 #
-# The core library needs 1.85, since its backend, vt100 0.18.1, declares it.
-# So does the default `insta` feature's tree (insta -> tempfile -> getrandom
+# The default `insta` feature's tree needs it (insta -> tempfile -> getrandom
 # 0.4). We declare what CI can actually verify with the lockfile.
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -27,10 +28,14 @@ authors = ["Vyncint Ng <vyncint@icloud.com>"]
 [workspace.dependencies]
 
 portable-pty = "0.9"
-vt100 = "0.18.1"
+# Splits a terminal's output into text, controls and sequences for the module
+# `vt`, the source of vt100.
+vte = "0.15"
 thiserror = "2"
-# The version is what vt100 asks for.
-unicode-width = "0.2.2"
+# Any 0.2: ratatui 0.29 pins 0.2.0, and a lock file holds one 0.2.x only, so a
+# higher version here keeps termlens out of every project on it (#987).
+# .github/scripts/check-beside-ratatui.sh adds termlens to such a project.
+unicode-width = "0.2"
 # Needle matching folds both sides to NFC. Terminals draw NFC and NFD
 # identically, so without this a test author's needle silently misses text
 # the application happened to normalize the other way — a false negative
@@ -63,6 +68,10 @@ serde = { version = "1.0.117", features = ["derive", "rc"] }
 serde_json = "1"
 
 # Dev / fixture dependencies.
+#
+# The crate that the module `vt` is a copy of, for the tests alone: they feed
+# both the same bytes, so a new release of it shows here what it changed.
+vt100 = "0.18.1"
 insta = { version = "1.48", features = ["json"] }
 anyhow = "1"
 crossterm = "0.29"

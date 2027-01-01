@@ -176,8 +176,9 @@ when the wait ends is killed.
 **Keys and waits.** Put a `--wait` with a text of the next screen before a key
 that belongs to it. Without one, the first key waits until the program has drawn
 its screen, as above, and the others follow at once. After the last key,
-`inspect` gives the program `--idle` milliseconds to answer, and then waits as
-above. Each of these waits has its own `--timeout`.
+`inspect` waits as above, and its quiet time begins with that key, so the
+program has `--idle` milliseconds to begin its answer. Each of these waits has
+its own `--timeout`.
 
 - `--wait` looks for the text as `Screen::contains` does, within one row and
   without the blanks at the row's end, so `"> "` at an empty prompt is never

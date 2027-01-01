@@ -57,40 +57,9 @@ cargo install cargo-insta
 
 The last line is needed once: `cargo insta` shows snapshots and accepts them.
 
-> **Using `ratatui = "0.29"`?** `ratatui 0.29.0` pins `unicode-width = "=0.2.0"`,
-> while `termlens` (via `vt100`) needs `^0.2.2`, so `cargo add --dev termlens`
-> fails with:
->
-> ```text
-> error: failed to select a version for `unicode-width`.
->     ... required by package `termlens`
-> versions that meet the requirements `^0.2.2` are: 0.2.3, 0.2.2
-> all possible versions conflict with previously selected packages
->   previously selected package `unicode-width v0.2.0`
->     ... which satisfies dependency `unicode-width = "=0.2.0"` of package `ratatui v0.29.0`
-> ```
->
-> The line stays in `Cargo.toml`, so take it out again. `ratatui` 0.28 and 0.30
-> are unaffected. On 0.29, keep the tests in a separate package beside the
-> application with an empty `[workspace]` so it gets its own lockfile
-> ([#987](https://github.com/vyncint/termlens/issues/987)):
->
-> ```toml
-> # e2e/Cargo.toml
-> [package]
-> name = "e2e"
-> version = "0.0.0"
-> edition = "2021"
->
-> [dev-dependencies]
-> termlens = "0.11"
->
-> [workspace]
-> ```
->
-> Build the app first and run `cargo test --manifest-path e2e/Cargo.toml`,
-> spawning the built binary with `Terminal::builder().size(80, 24).env_clear().spawn(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug/myapp"))?`
-> (`bin!` only works in the package that owns the binary).
+> **Using `ratatui = "0.29"`?** You need termlens 0.12 or newer. With an older
+> one, Cargo fails to select a version for `unicode-width`
+> ([#987](https://github.com/vyncint/termlens/issues/987)).
 
 `src/main.rs`, the program:
 
@@ -239,9 +208,10 @@ capability-probing applications run instead of hanging; anything left
 unanswered is named inside the next timeout. Every **`Screen`** is an
 immutable snapshot taken under the same lock the reader writes through, so
 an assertion sees one consistent instant. The emulator sits behind a small
-internal trait; `vt100` is the backend, with a second parser recovering the
-three style attributes it drops (blink, conceal, strikethrough). The
-mechanics, and the reasoning behind each decision, are in
+internal trait. It is the source of the crate
+[`vt100`](https://crates.io/crates/vt100) by Jesse Luehrs, carried inside
+termlens, where blink, conceal and strikethrough were added. The mechanics, and
+the reasoning behind each decision, are in
 [docs/DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md).
 
 ## Waiting without flakes
@@ -278,13 +248,20 @@ program   draws title   draws list    draws status             (nothing more)
 
 | Call | Resolves when | Reach for it when |
 | --- | --- | --- |
-| `wait_until(pred)` | `pred(&screen)` is true — re-checked on every chunk of output | content appears; the default |
+| `wait_until(pred)` | `pred(&screen)` is true — re-checked on every chunk of output; returns that screen | content appears; the default |
 | `wait_frame(pred)` | a **complete** DEC 2026 frame satisfies `pred`; returns that frame, and each call sees a frame no earlier call did | the application brackets repaints in synchronized updates (crossterm's `BeginSynchronizedUpdate`) |
 | `snapshot_after(pred)` | `pred` holds and the picture has then held still; returns that screen | a whole-screen snapshot — what `assert_screen_snapshot!` uses |
 | `wait_stable(quiet)` | no cell, cursor or size change for `quiet`; returns the screen | settling after a resize, or without a predicate |
-| `resize_and_wait(cols, rows, pred)` | after the resize, the application has drawn (a printable character, or a changed cell) and `pred` holds; returns that screen | a resize: on Linux and macOS the old screen, still on the grid at the new size, cannot satisfy it, and output that draws nothing (a cursor hide, a query) does not count; on Windows ConPTY repaints the old screen after the resize, so name what only the new layout has |
-| `wait_idle(quiet)` | no **bytes** for `quiet`, not mid-sequence, no update open | output silence is itself the fact; a heuristic, and documented as one |
+| `resize_and_wait(cols, rows, pred)` | after the resize, the application has drawn (a printable character, an image, or a changed cell) and `pred` holds; returns that screen | a resize: the old screen, still on the grid at the new size, cannot satisfy it, and output that draws nothing (a cursor hide, a query) does not count. Windows' own console repaints the old screen after the resize, so name there what only the new layout has |
+| `wait_idle(quiet)` | no **bytes** for `quiet`, not mid-sequence, no update open; returns the screen | output silence is itself the fact; a heuristic, and documented as one |
 | `wait_exit()` | the process ended; returns its `ExitStatus` | the end of a test in which the program quits |
+
+The quiet time of `snapshot_after`, `wait_stable`, `wait_idle` and
+`assert_screen_snapshot!` counts from the last change or the last input,
+whichever came later, and it does not begin before the program has drawn
+something. So a snapshot right after a key shows what the key did, if the
+program answers within that time, and a program that is slow to start is not
+recorded as a blank screen.
 
 **To test a resize**, first show that the application is listening: press a
 key and wait for its effect. With crossterm, an application hears of a new
@@ -306,8 +283,9 @@ line discipline's read buffer holds, it says "at least" that many.
 **Three rules keep a test from being flaky:**
 
 1. **Ask for everything about one moment in one wait.**
-   `wait_until(|s| s.contains("NORMAL") && s.contains("1/10"))`, and not a
-   wait followed by an `assert!`.
+   `wait_until(|s| s.contains("NORMAL") && s.contains("1/10"))`, and not one
+   wait for each. Then `assert!` on the screen that the wait returns:
+   `t.screen()` can be a later one already.
 2. **Wait for what is drawn last,** usually the status line at the bottom.
 3. **Let the screen come to rest before you compare all of it.**
    `snapshot_after(pred)` and `assert_screen_snapshot!` do that for you: they
@@ -319,13 +297,11 @@ build that a release build does not — a repaint that keeps the reader
 busy may not settle, and a picture shown briefly between longer showings
 of another may be missed ([docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md)
 has the figures). A project need not run its tests with `--release` to
-lift them: Cargo can optimize single dependencies, in the `Cargo.toml`
+lift them: Cargo can optimize a single dependency, in the `Cargo.toml`
 of the workspace root —
 
 ```toml
 [profile.dev.package.termlens]
-opt-level = 3
-[profile.dev.package.vt100]
 opt-level = 3
 ```
 
@@ -336,18 +312,10 @@ the project's own code stays unoptimized.
 
 **A spinner or a fast clock,** one that moves more often than every 100 ms,
 never comes to rest, so `snapshot_after` ends in a timeout. Wait for what you
-need, keep the screen on which the condition was true, and mask what moves:
+need, take the screen that the wait returns, and mask what moves:
 
 ```rust
-let mut seen = None;
-t.wait_until(|s| {
-    let ready = s.contains("tick ") && s.contains("q quits");
-    if ready {
-        seen = Some(s.clone());
-    }
-    ready
-})?;
-let screen = seen.expect("the wait returned");
+let screen = t.wait_until(|s| s.contains("tick ") && s.contains("q quits"))?;
 let (row, col) = screen.find("tick ").expect("the clock");
 // Columns first, then rows. Masked cells become blanks.
 let screen = screen.mask_rect(col + 5..col + 11, row..row + 1);
@@ -355,29 +323,18 @@ termlens::assert_screen_snapshot!(&screen);
 ```
 
 **Something that is visible only for a short time,** like "Saving…":
-`wait_until` sees it as long as the program pauses after drawing it. A text
-that is overwritten at once can be missed.
+`wait_until` sees it as long as the program pauses after drawing it, and
+returns the picture of that moment. A text that is overwritten at once can be
+missed.
 
 ```rust
-t.wait_until(|s| s.contains("Saving"))?;
+let saving = t.wait_until(|s| s.contains("Saving"))?;
+termlens::assert_screen_snapshot!(&saving);
 ```
 
-**A picture of such a moment:** `snapshot_after`, and the macro built on it,
-ask for 100 ms of rest. Where the moment has a spinner, or is shorter than
-that, they return a later screen, without a hint. Keep the screen that the
-condition saw:
-
-```rust
-let mut saving = None;
-t.wait_until(|s| {
-    let shown = s.contains("Saving");
-    if shown {
-        saving = Some(s.clone());
-    }
-    shown
-})?;
-termlens::assert_screen_snapshot!(&saving.expect("the wait returned"));
-```
+Here `snapshot_after`, and the macro when you give it the terminal, would be
+the wrong tools: they ask for 100 ms of rest. Where the moment has a spinner,
+or is shorter than that, they return a later screen, without a hint.
 
 ## Snapshots that survive volatile content
 
@@ -587,9 +544,9 @@ checks each part, what follows a dependency's versioning instead, and what
 is deliberately not promised; and the three decisions, with their
 measurements, that 1.0 rests on.
 
-**MSRV is Rust 1.85**. The `vt100` backend needs it, and so do the
-dependencies of the default `insta` feature. CI checks it against the
-committed lockfile, and a bump is a minor release. The `ratatui-app`
+**MSRV is Rust 1.85**. The dependencies of the default `insta` feature
+need it. CI checks it against the committed lockfile, and a bump is a
+minor release. The `ratatui-app`
 fixture alone needs 1.88 and is not part of the published crate.
 
 ## Limitations
@@ -660,6 +617,11 @@ Licensed under either of [Apache License, Version 2.0](https://github.com/vyncin
 otherwise, any contribution intentionally submitted for inclusion in the
 work by you, as defined in the Apache-2.0 license, shall be dual licensed as
 above, without any additional terms or conditions.
+
+The library also contains the source of the crate `vt100`, copyright Jesse
+Luehrs, under the
+[MIT license](https://github.com/vyncint/termlens/blob/main/crates/termlens/src/vt/LICENSE)
+alone.
 
 [rexpect]: https://crates.io/crates/rexpect
 [expectrl]: https://crates.io/crates/expectrl

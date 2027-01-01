@@ -112,22 +112,13 @@ fn the_readmes_way_with_a_moving_screen_masks_the_clock() -> termlens::Result<()
 
     let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"))?;
     for line in [
-        r#"let ready = s.contains("tick ") && s.contains("q quits");"#,
-        "seen = Some(s.clone());",
+        r#"let screen = t.wait_until(|s| s.contains("tick ") && s.contains("q quits"))?;"#,
         "let screen = screen.mask_rect(col + 5..col + 11, row..row + 1);",
     ] {
         assert!(readme.contains(line), "the README no longer has {line}");
     }
 
-    let mut seen = None;
-    t.wait_until(|s| {
-        let ready = s.contains("tick ") && s.contains("q quits");
-        if ready {
-            seen = Some(s.clone());
-        }
-        ready
-    })?;
-    let screen = seen.expect("the wait returned");
+    let screen = t.wait_until(|s| s.contains("tick ") && s.contains("q quits"))?;
     let (row, col) = screen.find("tick ").expect("the clock");
     let screen = screen.mask_rect(col + 5..col + 11, row..row + 1);
     assert_eq!(screen.row_text(row).trim_end(), "tick", "{screen}");
@@ -144,8 +135,8 @@ fn the_readmes_way_with_a_moving_screen_masks_the_clock() -> termlens::Result<()
     Ok(())
 }
 
-/// The README's picture of a short moment: the screen that the condition saw
-/// is kept, also where the program has moved on since (#1020).
+/// The README's picture of a short moment: the wait returns it, and the
+/// program moves on behind it (#1020, #982).
 #[test]
 fn the_readmes_way_to_picture_a_moment_keeps_that_screen() -> termlens::Result<()> {
     let mut t = util::spawn_emit(
@@ -158,24 +149,12 @@ fn the_readmes_way_to_picture_a_moment_keeps_that_screen() -> termlens::Result<(
     )?;
 
     let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"))?;
-    for line in [
-        r#"let shown = s.contains("Saving");"#,
-        "saving = Some(s.clone());",
-    ] {
-        assert!(readme.contains(line), "the README no longer has {line}");
-    }
+    let line = r#"let saving = t.wait_until(|s| s.contains("Saving"))?;"#;
+    assert!(readme.contains(line), "the README no longer has {line}");
 
-    let mut saving = None;
-    t.wait_until(|s| {
-        let shown = s.contains("Saving");
-        if shown {
-            saving = Some(s.clone());
-        }
-        shown
-    })?;
+    let saving = t.wait_until(|s| s.contains("Saving"))?;
     t.send(Key::Enter)?;
     t.wait_until(|s| s.contains("Saved"))?;
-    let saving = saving.expect("the wait returned");
     assert!(
         saving.contains("Saving") && !saving.contains("Saved"),
         "{saving}"

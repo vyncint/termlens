@@ -65,10 +65,7 @@ fn shift_out_and_shift_in_select_the_designated_set() -> termlens::Result<()> {
     Ok(())
 }
 
-/// A colour set inside the graphics set travels with the glyph. The
-/// attribute shadow follows the same translated stream, so its
-/// correspondence check — run on every snapshot — is what proves the two
-/// grids stayed the same shape through the rewrite.
+/// A colour set inside the graphics set travels with the glyph.
 #[test]
 #[cfg_attr(
     all(windows, not(newer_conpty)),

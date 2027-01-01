@@ -79,12 +79,11 @@
 //! so a suite can hold a performance line as well as a correctness one.
 //!
 //! Needles are matched by what the terminal draws rather than by how it is
-//! spelled: [`contains`](Screen::contains) and [`find`](Screen::find) fold
-//! both sides to NFC, so a needle typed in an editor finds text an
-//! application normalized the other way. The fold is NFC's and no more: a
-//! mark with no precomposed form stays a character of its own, and a
-//! needle can match the base under it, as [`contains`](Screen::contains)
-//! shows. The grid keeps exactly the codepoints the application sent.
+//! spelled: [`contains`](Screen::contains) and [`find`](Screen::find) compare
+//! whole characters, both sides folded to NFC, so a needle typed in an
+//! editor finds text an application normalized the other way, and no `e` is
+//! found where the screen shows `é`. The grid keeps exactly the codepoints
+//! the application sent.
 //!
 //! With the default `insta` feature, snapshot-test whole screens — after
 //! waiting for what the application paints and for the picture to hold
@@ -125,6 +124,9 @@ mod spawn;
 mod stillness;
 mod terminal;
 mod utf8;
+// `pub` as upstream wrote it, so that the two are easy to compare.
+#[allow(unreachable_pub)]
+mod vt;
 mod wait;
 mod width;
 
@@ -174,7 +176,7 @@ impl SnapshotSource for &mut Terminal {
 impl SnapshotSource for &Screen {
     fn screen_for_snapshot(self, after: Option<&mut dyn FnMut(&Screen) -> bool>) -> Result<Screen> {
         if after.is_some() {
-            return Err(Error::Input(
+            return Err(Error::input(
                 "assert_screen_snapshot!(screen, after = …): a Screen is already one instant, \
                  so there is nothing to wait for — pass the Terminal instead"
                     .to_owned(),
@@ -220,7 +222,10 @@ pub use insta;
 ///    ([`wait_stable`](Terminal::wait_stable)); with `after = pred` it waits
 ///    for the predicate first and then for the stillness
 ///    ([`snapshot_after`](Terminal::snapshot_after)). Name the *last* thing
-///    the application paints; `docs/DESIGN.md` §2 says why.
+///    the application paints; `docs/DESIGN.md` §2 says why. The 100 ms count
+///    from the last change or the last input, whichever came later, and not
+///    before the program has drawn something: a snapshot right after a key
+///    shows what the key did, if the program answers within that time.
 /// 2. **Snapshot the styles, not only the text.** A TUI regression is as often
 ///    a colour as a character — a highlight on the wrong row, a masked field
 ///    printed in clear — and the text rendering cannot see either. Styles are

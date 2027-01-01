@@ -220,7 +220,7 @@ fn a_builder_timeout_of_duration_max_reaches_every_wait() -> termlens::Result<()
 fn a_failed_wait_names_the_line_that_called_it() -> termlens::Result<()> {
     /// Fails in a helper, which `#[track_caller]` leaves out of the message.
     #[track_caller]
-    fn helper(t: &mut Terminal) -> termlens::Result<()> {
+    fn helper(t: &mut Terminal) -> termlens::Result<termlens::Screen> {
         t.wait_until(|_| false)
     }
 

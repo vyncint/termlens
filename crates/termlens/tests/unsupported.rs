@@ -270,8 +270,8 @@ fn the_record_is_bounded() -> termlens::Result<()> {
     Ok(())
 }
 
-/// #320: an SGR the attribute shadow recovers is *implemented*, and naming
-/// it here contradicted the cell on the same `Screen` — `Style::blink` said
+/// #320: blink, conceal and strikethrough are *implemented*, and naming
+/// their SGR contradicted the cell on the same `Screen` — `Style::blink` said
 /// the cell blinks while `unsupported()` said `^[[5m` was dropped. It also
 /// made the natural check impossible: `assert!(s.unsupported().is_empty())`
 /// could never pass for an application that blinks or strikes through.
@@ -279,15 +279,15 @@ fn the_record_is_bounded() -> termlens::Result<()> {
 /// Measured against 0.10.1 by `termlens-demo` driving a real ratatui
 /// application, which is where the defect was found.
 #[test]
-fn the_sgrs_the_shadow_recovers_are_not_named_as_unimplemented() -> termlens::Result<()> {
-    // Every parameter `shadow::sgr_substitute` carries, on and off.
+fn blink_conceal_and_strikethrough_are_not_named_as_unimplemented() -> termlens::Result<()> {
+    // On and off.
     for param in [5u16, 6, 8, 9, 25, 28, 29] {
         let mut t = emit(&["--csi", &format!("{param}m"), "text", "--wait"])?;
         t.wait_until(|s| s.contains("text"))?;
         assert_eq!(
             shapes(&t),
             Vec::<String>::new(),
-            "^[[{param}m is recovered by the shadow, so nothing is unimplemented"
+            "^[[{param}m is carried out, so nothing is unimplemented"
         );
         t.send(Key::Enter)?;
         assert!(t.wait_exit()?.success());
@@ -342,9 +342,9 @@ fn a_colour_set_is_named_but_its_query_is_not() -> termlens::Result<()> {
     Ok(())
 }
 
-/// The other half of #320: an SGR nobody models is still named. `59` is
-/// underline colour — the shadow does not carry it and neither does vt100 —
-/// and it appeared in the original report alongside the four false ones.
+/// The other half of #320: an SGR nobody models is still named. `59` resets
+/// the underline colour, and it appeared in the original report alongside the
+/// four false ones.
 #[test]
 #[cfg_attr(
     all(windows, not(newer_conpty)),
@@ -362,16 +362,14 @@ fn an_sgr_nobody_models_is_still_named() -> termlens::Result<()> {
 /// A mixed SGR is reported whole, and this test says which parameter keeps
 /// it in the record.
 ///
-/// `^[[5;59m` carries one parameter the shadow recovers (`5`, blink) and one
-/// nobody models (`59`). Dropping the sequence because *some* of it is
+/// `^[[5;59m` holds one parameter that is carried out (`5`, blink) and one
+/// that is not (`59`). Dropping the sequence because *some* of it is
 /// implemented would hide the gap, so the rule is all-or-nothing per
 /// sequence: one parameter nobody honours keeps the whole shape.
 ///
-/// `^[[1;5;31m` is not named: bold, red *and* blink all reach the cell, `1`
-/// and `31` drawn by vt100 and `5` recovered by the shadow. It was named
-/// while the record knew only what the shadow recovers, and ncurses writes
-/// that shape (`ESC[0;5m`, `ESC[0;8m`) for every blinking or hidden field;
-/// the record now knows vt100's own SGR surface too (#754).
+/// `^[[1;5;31m` is not named: bold, red *and* blink all reach the cell. It
+/// was named once, and ncurses writes that shape (`ESC[0;5m`, `ESC[0;8m`)
+/// for every blinking or hidden field (#754).
 #[test]
 #[cfg_attr(
     all(windows, not(newer_conpty)),
@@ -389,8 +387,7 @@ fn a_mixed_sgr_is_named_by_the_parameter_nobody_models() -> termlens::Result<()>
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
 
-    // Everything here was applied, two parameters by vt100 and one by the
-    // shadow, so nothing is named.
+    // Everything here was applied, so nothing is named.
     let mut t = emit(&["--csi", "1;5;31m", "text", "--wait"])?;
     t.wait_until(|s| s.contains("text"))?;
     let s = t.screen();

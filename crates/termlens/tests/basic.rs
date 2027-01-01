@@ -334,13 +334,39 @@ fn waits_fail_fast_on_eof_instead_of_burning_the_timeout() {
     );
 }
 
+/// `wait_until` hands back the screen that its predicate accepted, and not
+/// the one of a moment later (#982): this program never stops repainting.
+#[test]
+fn wait_until_returns_the_screen_its_predicate_accepted() -> termlens::Result<()> {
+    let steps = [
+        "--loop", "--raw", r"\rthis", "--sleep", "1ms", "--raw", r"\rthat", "--sleep", "1ms",
+    ];
+    let mut t = emit(&steps)?;
+    for _ in 0..25 {
+        // The reader waits while a predicate runs and has more to apply once
+        // it returns: looked at again, a third of these screens had changed.
+        let accepts = |word: &'static str| {
+            move |s: &termlens::Screen| {
+                let accepted = s.contains(word);
+                if accepted {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                accepted
+            }
+        };
+        let screen = t.wait_until(accepts("this"))?;
+        assert!(screen.contains("this"), "{screen}");
+        let screen = t.wait_until_for(accepts("that"), Duration::from_secs(5))?;
+        assert!(screen.contains("that"), "{screen}");
+    }
+    Ok(())
+}
+
 #[test]
 fn wait_idle_resolves_in_output_gaps() -> termlens::Result<()> {
     let mut t = emit(&["a", "--sleep", "1.5s", "b", "--wait"])?;
     t.wait_until(|s| s.contains("a"))?;
-    t.wait_idle(Duration::from_millis(200))?;
-
-    let screen = t.screen();
+    let screen = t.wait_idle(Duration::from_millis(200))?;
     assert!(screen.contains("a"));
     assert!(
         !screen.contains("b"),

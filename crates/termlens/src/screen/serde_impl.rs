@@ -34,6 +34,7 @@ use serde::de::{
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::parse::NEWER;
 use super::{parse, Cell, HistoryRows, Link, MouseModes, Screen, TermState};
 use crate::terminal::MAX_DIMENSION;
 
@@ -331,31 +332,48 @@ impl Serialize for Screen {
     }
 }
 
-/// `error` with the control characters in its text written out. serde quotes
-/// the name of an unknown colour or mouse mode as the file has it, and an
-/// escape in there drives the terminal the message is printed on (#582).
+/// `error` with the control characters in its text written out, and with a
+/// word on where a name that this build does not know can come from (#991).
+/// serde quotes the name of a colour, a mouse mode or a key as the file has
+/// it, and an escape in there drives the terminal the message is printed on
+/// (#582).
 ///
-/// An error with nothing to write out is handed on as it is, with the place
-/// that it knows. A format such as TOML shows that place in lines of its own,
-/// so a line break is written out only inside the name, where it could make
-/// up a line of output.
+/// An error with nothing to write out or to add is handed on as it is, with
+/// the place that it knows. serde_json has that place at the end of its one
+/// line and finds it there again. A format such as TOML shows it in lines of
+/// its own, which an error made anew would have twice: such a message gets no
+/// word added, and a line break in it is written out only inside the name,
+/// where it could make up a line of output.
 fn printable<E: serde::de::Error>(error: E) -> E {
     let text = error.to_string();
-    // The last `expected` is serde's own, whatever the name holds.
-    let name = text.find("unknown variant `").unwrap_or(text.len())
-        ..text.rfind("`, expected ").unwrap_or(0);
+    // The first `unknown` and the last `expected` are serde's own, whatever
+    // the name holds.
+    let start = ["unknown variant `", "unknown field `"]
+        .iter()
+        .filter_map(|what| text.find(what))
+        .min();
+    let name = match (start, text.rfind("`, expected ")) {
+        (Some(start), Some(end)) if start < end => start..end,
+        _ => 0..0,
+    };
     let written_out = |at: usize, ch: char| {
         ch.is_control() && (name.contains(&at) || !matches!(ch, '\n' | '\r' | '\t'))
     };
-    if !text.char_indices().any(|(at, ch)| written_out(at, ch)) {
+    let one_line = |text: &str| !text.contains('\n');
+    let newer = !name.is_empty() && one_line(&text[..name.start]) && one_line(&text[name.end..]);
+    if !newer && !text.char_indices().any(|(at, ch)| written_out(at, ch)) {
         return error;
     }
-    let mut shown = String::with_capacity(text.len());
+    let mut shown = String::with_capacity(text.len() + NEWER.len());
     for (at, ch) in text.char_indices() {
         if written_out(at, ch) {
             shown.extend(ch.escape_default());
         } else {
             shown.push(ch);
+        }
+        // Behind the backtick that ends the name.
+        if newer && at == name.end {
+            shown.push_str(NEWER);
         }
     }
     E::custom(shown)
@@ -1058,6 +1076,61 @@ mod tests {
 
         let elsewhere = printable(Placed("one\n\u{1b}[2J two".into(), true));
         assert_eq!(elsewhere.0, "one\n\\u{1b}[2J two");
+    }
+
+    /// serde_json finds the place in a message that it made anew, and so does
+    /// the message: the word about a newer termlens stands before it.
+    #[test]
+    fn an_unknown_name_says_where_it_can_come_from_and_keeps_its_place() {
+        let json = format!(
+            r#"{{"cols":1,"rows":1,{CURSOR},"cells":[[{}]],"state":{{}}}}"#,
+            cell().replacen(r#""fg":"default""#, "\n  \"fg\":\"gold\"", 1)
+        );
+        let error = serde_json::from_str::<Screen>(&json).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unknown variant `gold` (a newer termlens may have written this file), \
+             expected one of `default`, `indexed`, `rgb` at line 2 column 13"
+        );
+        assert_eq!((error.line(), error.column()), (2, 13));
+    }
+
+    /// An attribute that this build does not know is refused with its name,
+    /// in a style and in a cell (#991). Skipped, it would be a difference that
+    /// `diff` does not see. In `state` and at the top level nothing is part of
+    /// the picture, and a key that is new there is skipped.
+    #[test]
+    fn a_new_key_is_refused_in_a_cell_and_skipped_outside_the_picture() {
+        let screen = Screen::parse("size: 2x1  cursor: 0,0\nab\n").unwrap();
+        let json = serde_json::to_string(&screen).unwrap();
+        let with = |at: &str, key: &str| {
+            let (before, after) = json.split_once(at).unwrap();
+            let json = format!("{before}{at}{key}:true,{after}");
+            serde_json::from_str::<Screen>(&json)
+        };
+        for at in [r#""style":{"#, r#"{"contents":"a","#] {
+            for (key, name) in [
+                (r#""overline""#, "overline"),
+                // Names that the reader writes out.
+                (r#""\u001b[2J\n`, expected x""#, r"\u{1b}[2J\n`, expected x"),
+                (r#""a\nunknown variant `""#, r"a\nunknown variant `"),
+            ] {
+                let error = with(at, key).unwrap_err();
+                let message = error.to_string();
+                assert!(
+                    message.starts_with(&format!(
+                        "unknown field `{name}` (a newer termlens may have written this file), \
+                         expected one of `"
+                    )),
+                    "{at} {key}: {message}"
+                );
+                assert_eq!(error.line(), 1, "{message}");
+                assert!(error.column() > 1, "{message}");
+            }
+        }
+        for at in [r#""state":{"#, "{"] {
+            assert_eq!(with(at, r#""overline""#).unwrap(), screen, "{at}");
+        }
     }
 
     fn cell() -> String {

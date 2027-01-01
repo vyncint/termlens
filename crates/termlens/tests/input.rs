@@ -639,7 +639,7 @@ fn the_legacy_limit_names_the_encodings_that_would_reach_past_it() -> termlens::
     t.wait_until(|s| s.contains("READY"))?;
     let err = t.click(229, 2).expect_err("the legacy form stops at 222");
     let message = err.to_string();
-    assert!(matches!(err, Error::Input(_)), "got: {err}");
+    assert!(matches!(err, Error::Input { .. }), "got: {err}");
     assert!(!message.contains("selected"), "{message}");
     assert!(message.contains("?1015"), "{message}");
     assert!(message.contains("?1006"), "{message}");
@@ -671,12 +671,12 @@ fn x10_reports_the_button_alone_and_never_the_wheel() -> termlens::Result<()> {
     let err = t
         .scroll(4, 2, termlens::Scroll::Up)
         .expect_err("X10 reports no wheel");
-    assert!(matches!(err, Error::Input(_)), "got: {err}");
+    assert!(matches!(err, Error::Input { .. }), "got: {err}");
     assert!(err.to_string().contains("X10"), "unhelpful: {err}");
     let err = t
         .scroll_with(termlens::Scroll::Down.ctrl(), 4, 2)
         .expect_err("nor a modified one");
-    assert!(matches!(err, Error::Input(_)), "got: {err}");
+    assert!(matches!(err, Error::Input { .. }), "got: {err}");
 
     // Ctrl is dropped: the button byte is 32 + 0, not 32 + 16.
     t.click_with(termlens::MouseButton::Left.ctrl(), 4, 2)?;
@@ -704,7 +704,7 @@ fn drag_is_refused_when_the_mode_cannot_express_it() -> termlens::Result<()> {
     let err = t
         .drag(termlens::MouseButton::Left, 1, 1, 4, 4)
         .expect_err("X10 reports presses only");
-    assert!(matches!(err, Error::Input(_)), "got: {err}");
+    assert!(matches!(err, Error::Input { .. }), "got: {err}");
     assert!(err.to_string().contains("X10"), "unhelpful: {err}");
 
     t.send(Key::Enter)?;
@@ -813,7 +813,7 @@ fn each_tracking_mode_carries_only_the_mouse_events_it_reports() -> termlens::Re
     use termlens::MouseButton;
 
     let refused = |result: termlens::Result<()>, mentions: &str| match result {
-        Err(Error::Input(message)) => {
+        Err(Error::Input { message, .. }) => {
             assert!(
                 message.contains(mentions),
                 "not naming {mentions}: {message}"
@@ -1064,7 +1064,7 @@ fn mouse_moves_presses_and_releases_need_mouse_tracking() -> termlens::Result<()
         t.mouse_up(MouseButton::Left, 1, 1),
     ] {
         match result {
-            Err(Error::Input(message)) => {
+            Err(Error::Input { message, .. }) => {
                 assert!(message.contains("not enabled mouse tracking"), "{message}");
             }
             other => panic!("expected Error::Input, got {other:?}"),
@@ -1152,7 +1152,7 @@ fn clicking_without_mouse_tracking_is_a_typed_error() -> termlens::Result<()> {
     t.wait_until(|s| s.contains("╯"))?;
 
     let err = t.click(1, 1).unwrap_err();
-    assert!(matches!(err, Error::Input(_)), "got: {err}");
+    assert!(matches!(err, Error::Input { .. }), "got: {err}");
     assert!(err.to_string().contains("mouse tracking"), "{err}");
 
     t.send(Key::Char('q'))?;
@@ -1198,7 +1198,10 @@ fn a_reset_of_another_tracking_mode_turns_reporting_off() -> termlens::Result<()
         let err = t
             .click(1, 1)
             .expect_err("a terminal with reporting off sends nothing");
-        assert!(matches!(err, Error::Input(_)), "after {set} {reset}: {err}");
+        assert!(
+            matches!(err, Error::Input { .. }),
+            "after {set} {reset}: {err}"
+        );
         // The refusal does not say no `h` was seen: one was.
         let message = err.to_string();
         assert!(message.contains("mouse tracking"), "{message}");
@@ -1233,20 +1236,20 @@ fn mouse_events_outside_the_grid_are_refused() -> termlens::Result<()> {
 
     for (col, row) in [(20u16, 0), (0, 5), (20, 5), (9999, 9999)] {
         let err = t.click(col, row).expect_err("off-grid click");
-        assert!(matches!(err, Error::Input(_)), "got: {err}");
+        assert!(matches!(err, Error::Input { .. }), "got: {err}");
         let msg = err.to_string();
         assert!(msg.contains(&format!("({col}, {row})")), "{msg}");
         assert!(msg.contains("20x5"), "size at call time: {msg}");
     }
 
     let err = t.scroll(20, 0, Scroll::Up).expect_err("off-grid scroll");
-    assert!(matches!(err, Error::Input(_)), "got: {err}");
+    assert!(matches!(err, Error::Input { .. }), "got: {err}");
     assert!(err.to_string().contains("20x5"), "{err}");
 
     let err = t
         .drag(termlens::MouseButton::Left, 0, 0, 20, 0)
         .expect_err("off-grid drag endpoint");
-    assert!(matches!(err, Error::Input(_)), "got: {err}");
+    assert!(matches!(err, Error::Input { .. }), "got: {err}");
     assert!(err.to_string().contains("(20, 0)"), "{err}");
     assert!(err.to_string().contains("20x5"), "{err}");
 
@@ -1264,7 +1267,7 @@ fn mouse_events_outside_the_grid_are_refused() -> termlens::Result<()> {
     // it can satisfy this.
     t.wait_frame(|s| s.contains("last: resize:18x4"))?;
     let err = t.click(19, 4).expect_err("pre-resize coordinate");
-    assert!(matches!(err, Error::Input(_)), "got: {err}");
+    assert!(matches!(err, Error::Input { .. }), "got: {err}");
     let msg = err.to_string();
     assert!(msg.contains("(19, 4)"), "{msg}");
     assert!(msg.contains("18x4"), "post-resize size: {msg}");
@@ -1326,7 +1329,7 @@ fn focus_events_are_refused_without_mode_1004() -> termlens::Result<()> {
     assert!(!t.screen().focus_events());
 
     for err in [t.focus_in().unwrap_err(), t.focus_out().unwrap_err()] {
-        assert!(matches!(err, Error::Input(_)), "got: {err}");
+        assert!(matches!(err, Error::Input { .. }), "got: {err}");
         assert!(err.to_string().contains("focus reporting"), "{err}");
         assert!(err.to_string().contains("1004"), "{err}");
     }
