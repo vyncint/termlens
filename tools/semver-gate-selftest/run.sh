@@ -33,6 +33,10 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 root="$(cd ../.. && pwd)"
 status=0
+# Not in this folder, where an interrupted run would leave them.
+scratch="$(mktemp -d)"
+log="$scratch.log"
+trap 'rm -rf "$scratch" "$log"' EXIT
 
 # `report <label> <expected: zero|nonzero> <got> [pattern]`: one line per
 # expectation, and the log of any miss — an exit status, or a pattern the
@@ -44,7 +48,7 @@ report() {
   pattern=${4:-}
   case "$want:$got" in
     zero:0 | nonzero:[1-9]*)
-      if [ -z "$pattern" ] || grep -Fq -- "$pattern" out.log; then
+      if [ -z "$pattern" ] || grep -Fq -- "$pattern" "$log"; then
         printf '  ok    %-58s exit %s\n' "$label" "$got"
         return
       fi
@@ -52,7 +56,7 @@ report() {
     *)
       printf '  FAIL  %-58s exit %s, expected %s\n' "$label" "$got" "$want" >&2 ;;
   esac
-  sed 's/^/        /' out.log >&2
+  sed 's/^/        /' "$log" >&2
   status=1
 }
 
@@ -64,7 +68,7 @@ expect() {
   shift 3
   got=0
   cargo semver-checks --manifest-path "$crate/Cargo.toml" --baseline-root baseline "$@" \
-    > out.log 2>&1 || got=$?
+    > "$log" 2>&1 || got=$?
   report "$label" "$want" "$got"
 }
 
@@ -97,8 +101,6 @@ expect "moved, forced patch, regex alone" nonzero moved --release-type patch --o
 
 echo "semver gate self-test, the gate itself: .github/scripts/check-semver.sh"
 
-scratch="$(mktemp -d)"
-trap 'rm -rf "$scratch"' EXIT
 git init -q -b main "$scratch"
 git -C "$scratch" config user.name "Selftest"
 git -C "$scratch" config user.email "selftest@example.com"
@@ -172,7 +174,7 @@ gate() {
   got=0
   env BREAKING_LABEL= BASE_REV= GITHUB_STEP_SUMMARY= \
     SEMVER_GATE_BASELINE_ROOT="$PWD/baseline" SEMVER_GATE_PACKAGE=gate-model "$@" \
-    "$scratch/.github/scripts/check-semver.sh" 0.10.1 > out.log 2>&1 || got=$?
+    "$scratch/.github/scripts/check-semver.sh" 0.10.1 > "$log" 2>&1 || got=$?
   report "$label" "$want" "$got" "$pattern"
 }
 
@@ -193,7 +195,6 @@ gate "the release, its bullet moved under [0.11.0]" zero release \
 gate "find moved from regex to regex and serde" nonzero moved \
   "the regex view of" BASE_REV="$published"
 
-rm -f out.log
 if [ "$status" -eq 0 ]; then
   echo "semver gate self-test: PASS — the gate fails where it must and passes where it must"
 fi

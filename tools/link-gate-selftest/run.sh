@@ -49,6 +49,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 root="$(cd ../.. && pwd)"
 gate="$root/.github/scripts/check-readme-links.sh"
 status=0
+# Not in this folder, where an interrupted run would leave it.
+log="$(mktemp)"
+trap 'rm -f "$log"' EXIT
 
 # `<label> <expected: zero, nonzero or a text the log must hold> <file ...>`
 expect() {
@@ -56,20 +59,20 @@ expect() {
   want=$2
   shift 2
   got=0
-  "$gate" "$@" > out.log 2>&1 || got=$?
+  "$gate" "$@" > "$log" 2>&1 || got=$?
   case "$want:$got" in
     zero:0 | nonzero:[1-9]*)
       printf '  ok    %-58s exit %s\n' "$label" "$got"
       return ;;
     zero:* | nonzero:* | *:0) ;;
     *)
-      if grep -Fq -- "$want" out.log; then
+      if grep -Fq -- "$want" "$log"; then
         printf '  ok    %-58s exit %s\n' "$label" "$got"
         return
       fi ;;
   esac
   printf '  FAIL  %-58s exit %s, expected %s\n' "$label" "$got" "$want" >&2
-  sed 's/^/        /' out.log >&2
+  sed 's/^/        /' "$log" >&2
   status=1
 }
 
@@ -111,7 +114,6 @@ own=()
 while IFS= read -r file; do own+=("$root/$file"); done <<<"$given"
 expect "this repository's own files pass" zero "${own[@]}"
 
-rm -f out.log
 if [ "$status" -eq 0 ]; then
   echo "link gate selftest: 23 expectation(s), the gate fails when it should"
 fi

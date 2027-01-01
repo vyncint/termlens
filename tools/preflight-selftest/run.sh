@@ -30,6 +30,11 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 root="$(cd ../.. && pwd)"
 runner="$root/tools/preflight.sh"
 status=0
+# Not in this folder, where an interrupted run would leave them.
+logs="$(mktemp -d)"
+trap 'rm -rf "$logs"' EXIT
+out="$logs/out"
+err="$logs/err"
 
 # `<doc> <expected: zero|nonzero> <label> [grep pattern ...]`
 # The patterns are what make "reports each gate" and "keeps going after a
@@ -40,20 +45,20 @@ expect() {
   label=$3
   shift 3
   got=0
-  PREFLIGHT_DOC="$PWD/$doc" "$runner" > out.log 2>&1 || got=$?
+  PREFLIGHT_DOC="$PWD/$doc" "$runner" > "$out" 2>&1 || got=$?
   case "$want:$got" in
     zero:0 | nonzero:[1-9]*) ;;
     *)
       printf '  FAIL  %-58s exit %s, expected %s\n' "$label" "$got" "$want" >&2
-      sed 's/^/        /' out.log >&2
+      sed 's/^/        /' "$out" >&2
       status=1
       return
       ;;
   esac
   for pattern in "$@"; do
-    if ! grep -Eq -- "$pattern" out.log; then
+    if ! grep -Eq -- "$pattern" "$out"; then
       printf '  FAIL  %-58s missing %s\n' "$label" "$pattern" >&2
-      sed 's/^/        /' out.log >&2
+      sed 's/^/        /' "$out" >&2
       status=1
       return
     fi
@@ -68,18 +73,18 @@ expect_help() {
   # The passing fixture, not the repository's CONTRIBUTING.md: a help flag
   # that stopped exiting early would otherwise run every real gate — this
   # self-test among them — instead of failing here in a second.
-  PREFLIGHT_DOC="$PWD/passing/CONTRIBUTING.md" "$runner" "$flag" > out.log 2> err.log || got=$?
+  PREFLIGHT_DOC="$PWD/passing/CONTRIBUTING.md" "$runner" "$flag" > "$out" 2> "$err" || got=$?
   if [ "$got" -ne 0 ]; then
     printf '  FAIL  %-58s exit %s, expected 0\n' "$label" "$got" >&2
-    sed 's/^/        /' out.log err.log >&2
+    sed 's/^/        /' "$out" "$err" >&2
     status=1
     return
   fi
-  if [ -s err.log ] || [ "$(wc -l < out.log | tr -d ' ')" -ne 2 ] || \
-    ! grep -Fqx 'usage: tools/preflight.sh [--fast] [-h|--help]' out.log || \
-    ! grep -Fqx -- '--fast runs only formatting, clippy and tests.' out.log; then
+  if [ -s "$err" ] || [ "$(wc -l < "$out" | tr -d ' ')" -ne 2 ] || \
+    ! grep -Fqx 'usage: tools/preflight.sh [--fast] [-h|--help]' "$out" || \
+    ! grep -Fqx -- '--fast runs only formatting, clippy and tests.' "$out"; then
     printf '  FAIL  %-58s unexpected help output\n' "$label" >&2
-    sed 's/^/        /' out.log err.log >&2
+    sed 's/^/        /' "$out" "$err" >&2
     status=1
     return
   fi
@@ -99,7 +104,6 @@ expect skipped/CONTRIBUTING.md zero "a gate without its tooling is skipped by na
 expect_help -h "-h prints usage to stdout and exits zero"
 expect_help --help "--help prints usage to stdout and exits zero"
 
-rm -f out.log err.log
 if [ "$status" -eq 0 ]; then
   echo "preflight selftest: 6 expectation(s), the runner accounts for failures, a gate that reads stdin, a skipped gate, and help"
 fi
