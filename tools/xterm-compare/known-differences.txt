@@ -256,6 +256,16 @@ with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
 why: Between a wide character and a narrow one, xterm prints the first character
   of its last text once more, since it has not yet forgotten that.
 
+[the-first-request-for-utf-8]
+size: 20x6
+stream: \033(0\033%%Gq
+parts: text history
+needs: \033%%G \033(0|\033(A|\033)0|\033)A <letter>
+with: \016 <letter> <move> <edit>
+shows: row * reads "*" in xterm, "*" in termlens* | the history prints as *
+why: In a terminal that reads UTF-8 already this asks for nothing. xterm goes
+  back to ASCII the first time it is asked, and not the second.
+
 [a-soft-reset-leaves-dim-on]
 size: 20x6
 stream: \033[2m\033[!pa
@@ -310,8 +320,8 @@ why: ESC 8 without a save ends the colours, and the next SGR brings the
 size: 20x6
 stream: \033[38;2;1;1;1m\033#8a
 parts: look
-needs: \033#8 \033[*m <letter>|<wide>|<edit>
-with: <letter> <wide> <move> <edit> <switch> \033[*m
+needs: \033#8 \033[*m <letter>|<wide>|<edit>|\n|\013|\014|\033D|\033E|\033M
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
 shows: * is *fg=* in xterm, *fg=#* in termlens |
   * is *bg=* in xterm, *bg=#* in termlens
 why: ESC # 8 leaves the colours in force, and xterm forgets that such a one was
@@ -334,7 +344,7 @@ size: 8x3
 stream: 漢漢漢漢\033[4h\033[Ha
 parts: text look history
 needs: \033[4h|\033[*@ <wide>
-with: <letter> <wide> <move> <edit> <switch> \033[*m
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b
 shows: row * reads "*" in xterm, "*" in termlens (from column <last>)
   | row *, column <last> is * in xterm, * in termlens | the history prints as *
 why: xterm looks for the second half of a wide character everywhere but in the
@@ -345,7 +355,7 @@ size: 8x3
 stream: abcd漢\033[41m漢\033[m\033[8Ge
 parts: look
 needs: <wide> \033[*m <letter>
-with: <letter> <wide> <move> <edit> <switch> \033[*m \033[?7l
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[*b \033[?7l
 shows: row *, column <last-1> is * in xterm, * in termlens
 why: For the same reason the first half keeps its old colour there when the
   second one is overwritten.
