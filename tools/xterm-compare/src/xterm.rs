@@ -16,7 +16,10 @@ use crate::stream::Stream;
 /// How long a program may take to start and to report.
 const START: Duration = Duration::from_secs(30);
 
-/// Between two printed rows. A control that no row can hold.
+/// Before the first printed row: a stream can have printed something of its
+/// own. A control that no row can hold, and so is the next one.
+const PRINT_START: char = '\x1d';
+/// After each printed row.
 const ROW_END: char = '\x1e';
 /// After everything a stream has printed. xterm hands its printer what it
 /// has only at a line end or at this one.
@@ -179,6 +182,7 @@ impl Xterm {
         }
         // Each row on the printer, and then all pages: the history and the
         // screen. What is between `CSI 5 i` and `CSI 4 i` goes there as it is.
+        out.extend_from_slice(format!("\x1b[5i{PRINT_START}\x1b[4i").as_bytes());
         for row in 1..=self.size.rows {
             out.extend_from_slice(format!("\x1b[{row}H\x1b[?1i\x1b[5i{ROW_END}\x1b[4i").as_bytes());
         }
@@ -222,6 +226,9 @@ impl Xterm {
             .collect::<Option<Vec<Cell>>>()
             .ok_or("a cell without its sum")?;
 
+        let (_, printed) = printed
+            .rsplit_once(PRINT_START)
+            .ok_or("nothing was printed")?;
         let mut parts = printed.split(ROW_END);
         let mut lines = Vec::new();
         let mut wrapped = Vec::new();
