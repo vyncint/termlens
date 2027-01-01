@@ -9,11 +9,11 @@ cargo install termlens-cli --locked
 ```
 
 On this page:
-[Three examples](#three-examples) · [All options](#all-options) ·
+[Four examples](#four-examples) · [All options](#all-options) ·
 [How to read the output](#how-to-read-the-output) · [In CI](#in-ci) ·
 [Details](#details)
 
-## Three examples
+## Four examples
 
 `todo.sh` is a small full-screen program. It shows a list with one selected
 entry and waits for a key.

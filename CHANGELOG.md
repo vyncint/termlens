@@ -308,7 +308,7 @@ error of `spawn`. Before, a test could pass with it.
   and five lines of a test. The README also explains its first saved screen
   part by part, and shows a failed test as two pictures. termlens draws them
   itself, and CI compares them with what the program shows. (#1019)
-- A cookbook (`docs/COOKBOOK.md`): ten everyday jobs, such as a form, the
+- A cookbook (`docs/COOKBOOK.md`): eleven everyday jobs, such as a form, the
   mouse, a clock or a crash, each with its screen, a complete test to copy and
   what goes wrong most often. CI runs the tests on the page against a small
   program, `fixtures/cookbook`, and compares the page's screens with what it

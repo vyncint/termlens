@@ -234,7 +234,7 @@ cargo insta review            # inspect and accept/reject each diff
   fails, the log says only that time passed. Wait on what you mean —
   `wait_until`, `wait_frame`, `wait_stable`, `wait_exit` — so a failure says
   what never happened. `skills/termlens/SKILL.md` has the same rule for its
-  readers: "Never `thread::sleep`".
+  readers: "Never sleep."
 
   Two sleeps are allowed here, and each says so where it sits. One is a sleep
   that is the *subject* of the assertion: in `stable.rs` stillness has to

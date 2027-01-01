@@ -179,8 +179,8 @@ flowchart LR
 ```
 
 **[The cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md)
-has ten more tests to copy:** keys, a form, a password, colours, another size,
-the mouse, a clock, a crash, and a program in another language.
+has eleven more tests to copy:** keys, a form, a password, colours, another size,
+the mouse, a clock, a crash, kept settings, a program in another language.
 
 What you will need next:
 
@@ -658,7 +658,7 @@ An agent without help writes terminal tests with the same mistakes each time:
 it sleeps instead of waiting, it saves a screen that is half drawn, and it
 gives the row where the column belongs. The folder
 [`skills/termlens`](https://github.com/vyncint/termlens/tree/v0.11.16/skills/termlens)
-teaches it better. It has the rules with their reasons, ten complete tests,
+teaches it better. It has the rules with their reasons, eleven complete tests,
 every message with its remedy, and all methods. CI compiles each example.
 
 This installs it for Claude Code, in the version of this release:

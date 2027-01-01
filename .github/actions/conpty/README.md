@@ -4,7 +4,8 @@ On Windows a console stands between a program and its terminal. The one that
 ships with Windows does not pass on what the program writes: it draws the
 output on a screen of its own, and sends its drawing. A
 [termlens](https://crates.io/crates/termlens) test there sees text, colours
-and the cursor, and little else.
+and the cursor, but no finished frames, no pictures, and none of the questions
+that the program asks its terminal.
 
 Microsoft also publishes a newer console that sends the output as the program
 wrote it. This action puts it on PATH, and termlens uses it from then on.
