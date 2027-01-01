@@ -1847,8 +1847,9 @@ enum Press {
 }
 
 /// How long an Esc is left alone. A terminal writes Alt with a key as Esc and
-/// the key, so one that follows at once is read as that.
-const AFTER_ESC: Duration = Duration::from_millis(50);
+/// the key, and some programs wait for the key: vim for 100 ms, those made with
+/// Node.js for 500. A test has `send_after` for them, and who calls this has not.
+const AFTER_ESC: Duration = Duration::from_millis(600);
 
 /// The key that `spec` names: a character, or a name in capitals or not, with
 /// `Ctrl-`, `Alt-` and `Shift-` before it. What a terminal cannot send is

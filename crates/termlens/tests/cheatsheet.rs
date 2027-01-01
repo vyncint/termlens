@@ -57,6 +57,14 @@ fn cheatsheet_doc_and_links_exist() {
     );
 }
 
+/// A program that reads a line and gives it back, once it is at that. A key
+/// typed before its first row had ended would be echoed beside `ready`.
+fn line_reader() -> termlens::Result<termlens::Terminal> {
+    let mut t = util::emit(&["ready", "NL", "--echo-line", "NL", "--wait"])?;
+    t.wait_until(|s| s.contains("ready") && s.cursor().0 == 1)?;
+    Ok(t)
+}
+
 #[test]
 fn cheatsheet_keys_table() -> termlens::Result<()> {
     let mut page = table("## Keys");
@@ -72,8 +80,7 @@ fn cheatsheet_keys_table() -> termlens::Result<()> {
         "`t.send_str(\"Ada\")?`, and Enter as a key of its own: \
          `\\n` in the text is not the Enter key",
     ]);
-    let mut t = util::emit(&["ready", "NL", "--echo-line", "NL", "--wait"])?;
-    t.wait_until(|s| s.contains("ready"))?;
+    let mut t = line_reader()?;
     t.send(Key::Char('j'))?;
     t.wait_until(|s| s.contains("j"))?;
     t.send_str("Ada")?;
@@ -162,16 +169,15 @@ fn cheatsheet_keys_table() -> termlens::Result<()> {
     page.row(&[
         "a key right after Esc",
         "`t.send(Key::Esc)?`, then the key. termlens lets the program read the \
-         Esc first, so the two are not Alt+key. A program made with Node.js \
-         waits half a second for more: \
+         Esc first, so the two are not Alt+key. Some programs wait for more after \
+         an Esc, vim for 0.1 s and those made with Node.js for 0.5: \
          `t.send_after(Duration::from_millis(600), Key::Char('j'))?`",
     ]);
     assert_eq!(
         [Key::Esc.encode(), Key::Char('j').encode()].concat(),
         Key::Alt('j').encode()
     );
-    let mut t = util::emit(&["ready", "NL", "--echo-line", "NL", "--wait"])?;
-    t.wait_until(|s| s.contains("ready"))?;
+    let mut t = line_reader()?;
     let asked = Instant::now();
     t.send_after(Duration::from_millis(600), Key::Char('j'))?;
     assert!(asked.elapsed() >= Duration::from_millis(600));
@@ -182,8 +188,7 @@ fn cheatsheet_keys_table() -> termlens::Result<()> {
     assert!(t.wait_exit()?.success());
 
     page.row(&["pasted text", "`t.paste(\"…\")?`"]);
-    let mut t = util::emit(&["ready", "NL", "--echo-line", "NL", "--wait"])?;
-    t.wait_until(|s| s.contains("ready"))?;
+    let mut t = line_reader()?;
     t.paste("pasted")?;
     t.wait_until(|s| s.contains("pasted"))?;
     t.send(Key::Enter)?;
