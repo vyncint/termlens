@@ -4,6 +4,7 @@
 //! moment. It is a cheap-to-clone value type (the grid is behind an [`Arc`]),
 //! so errors and assertions can carry whole screens around freely.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::{Bound, Range, RangeBounds};
 use std::sync::Arc;
@@ -13,13 +14,18 @@ pub(crate) use history::{HistoryRows, RowLog};
 
 mod diff;
 mod history;
+mod lent;
 mod parse;
 mod render;
+mod row;
 mod search;
 #[cfg(feature = "serde")]
 mod serde_impl;
 
 pub use diff::ScreenDiff;
+pub(crate) use lent::lent;
+use row::in_rows;
+pub(crate) use row::Row;
 use search::Line;
 
 /// A terminal color, as reported by the emulator.
@@ -707,8 +713,9 @@ impl Default for TermState {
     serde(deny_unknown_fields)
 )]
 pub struct Cell {
+    // Nearly always lent (`lent`): a snapshot has one for every cell.
     #[cfg_attr(feature = "serde", serde(deserialize_with = "serde_impl::contents"))]
-    contents: String,
+    contents: Cow<'static, str>,
     style: Style,
     wide: bool,
     wide_continuation: bool,
@@ -716,6 +723,15 @@ pub struct Cell {
 
 impl Cell {
     pub(crate) fn new(contents: String, style: Style, wide: bool, wide_continuation: bool) -> Self {
+        Self::with_text(Cow::Owned(contents), style, wide, wide_continuation)
+    }
+
+    pub(crate) fn with_text(
+        contents: Cow<'static, str>,
+        style: Style,
+        wide: bool,
+        wide_continuation: bool,
+    ) -> Self {
         Self {
             contents,
             style,
@@ -847,9 +863,12 @@ pub struct Run {
 /// An immutable snapshot of the terminal screen.
 ///
 /// Cheap to clone (the grid is shared behind an [`Arc`]); every clone
-/// observes the same instant. Coordinates are `(row, col)`, zero-based,
-/// with `(0, 0)` at the top left. [`Screen::size`] follows the terminal
-/// convention of *columns × rows* instead — the same order as
+/// observes the same instant. Cheap to keep as well: two screens share each
+/// row that nothing was written to between them.
+///
+/// Coordinates are `(row, col)`, zero-based, with `(0, 0)` at the top left.
+/// [`Screen::size`] follows the terminal convention of *columns × rows*
+/// instead — the same order as
 /// [`TerminalBuilder::size`](crate::TerminalBuilder::size).
 ///
 /// The [`Display`](fmt::Display) rendering is the text format of a
@@ -881,7 +900,9 @@ pub struct Screen {
     cursor_row: u16,
     cursor_col: u16,
     cursor_visible: bool,
-    cells: Arc<[Cell]>,
+    /// The cells, a row at a time, each shared with every other screen that
+    /// has it unchanged.
+    cells: Arc<[Arc<Row>]>,
     state: Arc<TermState>,
 }
 
@@ -896,13 +917,25 @@ impl Screen {
         state: TermState,
     ) -> Self {
         debug_assert_eq!(cells.len(), usize::from(cols) * usize::from(rows));
+        let cells = in_rows(cells, cols);
+        Self::from_rows(cols, cells, (cursor_row, cursor_col, cursor_visible), state)
+    }
+
+    /// The same of rows, each `cols` wide, that other screens may share.
+    pub(crate) fn from_rows(
+        cols: u16,
+        cells: Arc<[Arc<Row>]>,
+        (cursor_row, cursor_col, cursor_visible): (u16, u16, bool),
+        state: TermState,
+    ) -> Self {
+        debug_assert!(cells.iter().all(|row| row.len() == usize::from(cols)));
         Self {
             cols,
-            rows,
+            rows: u16::try_from(cells.len()).unwrap_or(u16::MAX),
             cursor_row,
             cursor_col,
             cursor_visible,
-            cells: cells.into(),
+            cells,
             state: Arc::new(state),
         }
     }
@@ -935,6 +968,7 @@ impl Screen {
             && self
                 .cells
                 .iter()
+                .flat_map(|row| row.iter())
                 .all(|cell| cell.contents.trim().is_empty() && cell.style == blank)
     }
 
@@ -1441,11 +1475,7 @@ impl Screen {
     /// ```
     #[must_use]
     pub fn cell(&self, row: u16, col: u16) -> Option<&Cell> {
-        if row >= self.rows || col >= self.cols {
-            return None;
-        }
-        self.cells
-            .get(usize::from(row) * usize::from(self.cols) + usize::from(col))
+        self.cells.get(usize::from(row))?.get(usize::from(col))
     }
 
     /// The text of one row, blank cells rendered as spaces, trailing
@@ -1471,17 +1501,7 @@ impl Screen {
             self.rows
         );
         let mut out = String::with_capacity(usize::from(self.cols));
-        for col in 0..self.cols {
-            let cell = self.cell(row, col).expect("row and column are in bounds");
-            if cell.is_wide_continuation() {
-                continue;
-            }
-            if cell.contents().is_empty() {
-                out.push(' ');
-            } else {
-                out.push_str(cell.contents());
-            }
-        }
+        self.cells[usize::from(row)].push_text(&mut out);
         out
     }
 
@@ -1491,12 +1511,11 @@ impl Screen {
     #[must_use]
     pub fn text(&self) -> String {
         let mut out = String::new();
-        for row in 0..self.rows {
-            if row > 0 {
+        for (at, row) in self.cells.iter().enumerate() {
+            if at > 0 {
                 out.push('\n');
             }
-            let line = self.row_text(row);
-            out.push_str(line.trim_end());
+            row.push_trimmed(&mut out);
         }
         out
     }
@@ -1506,6 +1525,12 @@ impl Screen {
     #[cfg(test)]
     pub(crate) fn history_slot(&self, row: usize) -> *const Arc<str> {
         &self.state.scrollback[row]
+    }
+
+    /// The rows, for a test to tell those that screens share from equal ones.
+    #[cfg(test)]
+    pub(crate) fn shared_rows(&self) -> &[Arc<Row>] {
+        &self.cells
     }
 
     /// The retained history's text, for a test to tell its rows apart by
@@ -1751,9 +1776,6 @@ impl Screen {
     /// never disagree; [`cell`](Self::cell) still reports the character.
     #[must_use]
     pub fn contains(&self, needle: &str) -> bool {
-        if self.is_ascii() && needle.is_ascii() {
-            return self.text().contains(needle);
-        }
         self.find(needle).is_some()
     }
 
@@ -2019,8 +2041,7 @@ impl Screen {
             return;
         };
         if !needle.contains('\n') {
-            for row in 0..self.rows {
-                let line = self.searchable_row(row, search::push_literal);
+            for (row, line) in (0..self.rows).zip(self.lines()) {
                 let mut from = 0;
                 while let Some(found) = line.find(&needle, from) {
                     let cols = line.cols(found.clone());
@@ -2044,9 +2065,7 @@ impl Screen {
         let Ok(extra) = u16::try_from(segments.len() - 1) else {
             return;
         };
-        let rows: Vec<Line> = (0..self.rows)
-            .map(|row| self.searchable_row(row, search::push_literal))
-            .collect();
+        let rows: Vec<&Line> = self.lines().collect();
         let accepts = |row: u16| {
             multirow_cells(&rows, &segments, row)
                 .iter()
@@ -2089,7 +2108,7 @@ impl Screen {
     /// per candidate.
     fn for_each_multirow_match(
         &self,
-        rows: &[Line],
+        rows: &[&Line],
         segments: &[&str],
         mut accept: impl FnMut(u16) -> bool,
         mut visit: impl FnMut(u16) -> bool,
@@ -2105,12 +2124,12 @@ impl Screen {
             // callers never pass one, and `row += extra` would not advance.
             return;
         }
-        let lines: Vec<&str> = rows.iter().map(Line::text).collect();
+        let lines: Vec<&str> = rows.iter().map(|row| row.text()).collect();
         let (first, last) = (segments[0], segments[usize::from(extra)]);
         let middle = whole_rows_at(&lines, &segments[1..usize::from(extra)]);
         // The row the previous match ended on, and the column of the last
         // cell its last segment used there. Columns come from the row's own
-        // map (`searchable_row`), where every byte of a cell — a wide
+        // map (`Row::line`), where every byte of a cell — a wide
         // character's, a mark's — maps to the cell's column, so "the same
         // cell" is a comparison of two columns and never of bytes or chars.
         let mut spent: Option<(u16, u16)> = None;
@@ -2220,7 +2239,7 @@ impl Screen {
         // nothing of a needle that spans rows, which `find_all` reported
         // (#300).
         let width = usize::from(self.cols);
-        let mut hits = vec![false; self.cells.len()];
+        let mut hits = vec![false; width * self.cells.len()];
         self.for_each_match(
             pattern,
             |_, _| true,
@@ -2248,16 +2267,12 @@ impl Screen {
     /// replacement (`None` for a blank cell).
     fn masked(&self, mut hit: impl FnMut(u16, u16, &Cell) -> bool, fill: Option<char>) -> Screen {
         let width = usize::from(self.cols);
-        let hits: Vec<bool> = self
-            .cells
-            .iter()
-            .enumerate()
-            .map(|(i, cell)| {
-                let row = u16::try_from(i / width).unwrap_or(u16::MAX);
-                let col = u16::try_from(i % width).unwrap_or(u16::MAX);
-                hit(row, col, cell)
-            })
-            .collect();
+        let mut hits = Vec::with_capacity(width * self.cells.len());
+        for (row, cells) in (0..).zip(self.cells.iter()) {
+            for (col, cell) in (0..).zip(cells.iter()) {
+                hits.push(hit(row, col, cell));
+            }
+        }
         self.apply_mask(hits, fill)
     }
 
@@ -2288,45 +2303,35 @@ impl Screen {
         // without its second column — a stranded cell, which files 0.11.6
         // and earlier wrote — has one column, and the cell
         // after it is a character of its own, never masked for it (#780).
-        let width = usize::from(self.cols);
-        for i in 0..hits.len() {
-            if !hits[i] {
-                continue;
-            }
-            if self.cells[i].is_wide()
-                && (i + 1) % width != 0
-                && self
-                    .cells
-                    .get(i + 1)
-                    .is_some_and(Cell::is_wide_continuation)
-            {
-                hits[i + 1] = true;
-            }
-            if self.cells[i].is_wide_continuation() && i % width != 0 {
-                hits[i - 1] = true;
-            }
-        }
         let contents = fill.map_or_else(String::new, String::from);
-        let cells: Vec<Cell> = self
-            .cells
-            .iter()
-            .zip(&hits)
-            .map(|(cell, &hit)| {
-                if hit {
+        let masked = |(row, hits): (&Arc<Row>, &mut [bool])| {
+            if !hits.contains(&true) {
+                return Arc::clone(row);
+            }
+            for i in 0..hits.len() {
+                if !hits[i] {
+                    continue;
+                }
+                if row[i].is_wide() && row.get(i + 1).is_some_and(Cell::is_wide_continuation) {
+                    hits[i + 1] = true;
+                }
+                if row[i].is_wide_continuation() && i > 0 {
+                    hits[i - 1] = true;
+                }
+            }
+            let cells = row.iter().zip(hits).map(|(cell, hit)| {
+                if *hit {
                     Cell::new(contents.clone(), *cell.style(), false, false)
                 } else {
                     cell.clone()
                 }
-            })
-            .collect();
+            });
+            Arc::new(Row::new(cells.collect()))
+        };
+        let rows = self.cells.iter().zip(hits.chunks_mut(self.cols.into()));
         Screen {
-            cols: self.cols,
-            rows: self.rows,
-            cursor_row: self.cursor_row,
-            cursor_col: self.cursor_col,
-            cursor_visible: self.cursor_visible,
-            cells: cells.into(),
-            state: Arc::clone(&self.state),
+            cells: rows.map(masked).collect(),
+            ..self.clone()
         }
     }
 
@@ -2437,40 +2442,9 @@ impl Screen {
         None
     }
 
-    /// True when every cell holds only ASCII, so normalization is the
-    /// identity and `contains` can search [`text`](Self::text) as it is.
-    /// This is the shape of virtually every screen, which is what keeps
-    /// `contains` — evaluated on every wait wake-up — as cheap as it was.
-    ///
-    /// A pass over every cell, so it is asked once per query and never per
-    /// row: asked per row it made every search quadratic in the size of the
-    /// screen, three seconds for one `find` on 1000x1000 (#584).
-    fn is_ascii(&self) -> bool {
-        self.cells.iter().all(|c| c.contents().is_ascii())
-    }
-
-    /// One row in searchable form: each cell folded by `fold`, and the
-    /// column that produced each byte.
-    ///
-    /// Folding is **per cell**, not over the joined string, and that is the
-    /// load-bearing detail: a cell holds a base character together with its
-    /// combining marks (vt100 appends them to the cell being written), so
-    /// folding cell by cell composes exactly what the terminal draws in one
-    /// cell and can never compose across a cell boundary. It also keeps the
-    /// byte-to-column map exact, which is what [`find`](Self::find) reports.
-    ///
-    /// Whether to normalize at all is decided per cell for the same reason
-    /// it is cheap there: an ASCII cell is NFC already. Deciding it for the
-    /// whole screen, a pass over every cell, on each row visited is what
-    /// made every search quadratic (#584).
-    fn searchable_row(&self, row: u16, fold: fn(&mut String, &str)) -> Line {
-        #[cfg(test)]
-        search_work::tick();
-        let cells = (0..self.cols)
-            .filter_map(|col| Some((col, self.cell(row, col)?)))
-            .filter(|(_, cell)| !cell.is_wide_continuation())
-            .map(|(col, cell)| (col, cell.contents()));
-        Line::of_cells(cells, self.cols, fold)
+    /// The rows as a literal needle is looked for in them, from the top.
+    fn lines(&self) -> impl Iterator<Item = &Line> {
+        self.cells.iter().map(|row| row.line())
     }
 
     /// This screen rendered **with its styles**: the normal
@@ -2585,12 +2559,12 @@ impl Screen {
     pub fn mask_matches(&self, re: &regex::Regex, fill: char) -> Screen {
         let re = nfc_regex(re);
         let width = usize::from(self.cols);
-        let mut hits = vec![false; self.cells.len()];
-        for row in 0..self.rows {
-            let line = self.searchable_row(row, search::push_nfc);
+        let mut hits = vec![false; width * self.cells.len()];
+        for (row, hits) in self.cells.iter().zip(hits.chunks_mut(width)) {
+            let line = row.pattern_line();
             for m in re.find_iter(line.text()) {
                 for &col in line.cols(m.start()..m.end()) {
-                    hits[usize::from(row) * width + usize::from(col)] = true;
+                    hits[usize::from(col)] = true;
                 }
             }
         }
@@ -2603,8 +2577,8 @@ impl Screen {
         mut visit: impl FnMut((u16, u16, String)) -> bool,
     ) {
         let re = nfc_regex(re);
-        for row in 0..self.rows {
-            let line = self.searchable_row(row, search::push_nfc);
+        for (row, cells) in (0..).zip(self.cells.iter()) {
+            let line = cells.pattern_line();
             for m in re.find_iter(line.text()) {
                 let Some(col) = line.col(m.start()) else {
                     return;
@@ -2788,7 +2762,7 @@ fn clamp_range(range: &impl RangeBounds<u16>, len: u16, axis: &str, caller: &str
 /// rows with the column of each byte matched there, top to bottom:
 /// the shape [`Screen::for_each_multirow_match`] matches, where the first
 /// segment ends its row, the last starts one and the rest are whole rows.
-fn multirow_cells<'a>(rows: &'a [Line], segments: &[&str], row: u16) -> Vec<(u16, &'a [u16])> {
+fn multirow_cells<'a>(rows: &[&'a Line], segments: &[&str], row: u16) -> Vec<(u16, &'a [u16])> {
     let last = segments.len().saturating_sub(1);
     segments
         .iter()
@@ -2797,7 +2771,7 @@ fn multirow_cells<'a>(rows: &'a [Line], segments: &[&str], row: u16) -> Vec<(u16
             // The matcher took this match only where all its rows exist,
             // so `row + index` is a row of the screen.
             let at = row + index as u16;
-            let line = &rows[usize::from(at)];
+            let line = rows[usize::from(at)];
             let len = line.text().len();
             let bytes = if index == 0 {
                 len.saturating_sub(segment.len())..len
@@ -3418,6 +3392,24 @@ mod tests {
             assert_eq!(none, None, "k = {k}");
             assert!(work <= bound, "find, absent, k = {k}: {work} > {bound}");
         }
+    }
+
+    /// A row is read for the first search and no other, whether that is of
+    /// the same screen or of another one that shares the row (#1006). Counted,
+    /// not timed.
+    #[test]
+    fn a_row_is_read_once_for_every_search_and_screen_that_has_it() {
+        let s = screen(6, 3, &["one", "zwei", "h\u{e9}l\u{e0}"]);
+        let (found, read) = search_work::of(|| s.find("h\u{e9}"));
+        assert_eq!((found, read), (Some((2, 0)), 3));
+        let (found, read) = search_work::of(|| (s.contains("two"), s.find_all("e")));
+        assert_eq!((found, read), ((false, vec![(0, 2), (1, 2)]), 0));
+
+        let masked = s.mask_rect(0..1, 1..2);
+        let (found, read) = search_work::of(|| masked.find_all("ei"));
+        assert_eq!((found, read), (vec![(1, 2)], 1));
+        assert!(Arc::ptr_eq(&s.cells[0], &masked.cells[0]));
+        assert!(!Arc::ptr_eq(&s.cells[1], &masked.cells[1]));
     }
 
     /// The middle rows of a needle are matched as a sequence of whole rows,

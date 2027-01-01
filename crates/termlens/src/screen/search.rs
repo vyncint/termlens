@@ -4,13 +4,16 @@
 //! rules. They are made here, once, for the screen and for the history: a
 //! line is found before and after it scrolls off, or not at all (#983).
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use unicode_normalization::UnicodeNormalization;
 
+use crate::terminal::MAX_DIMENSION;
 use crate::width::{char_columns, columns};
 
 /// One row: its text, and the column that each byte of it came from.
+#[derive(Clone)]
 pub(super) struct Line {
     /// The row's cells one after another, each folded by itself, one with
     /// nothing in it as a space, and the white space at the end trimmed.
@@ -19,10 +22,39 @@ pub(super) struct Line {
     /// and of what was trimmed, and the column after the last cell. So an
     /// empty match at the end of the text has a column too: the one a
     /// character printed next would start at.
-    cols: Vec<u16>,
+    ///
+    /// Borrowed where every cell gave one byte: byte `n` is from column `n`
+    /// in every such row.
+    cols: Cow<'static, [u16]>,
 }
 
+/// The columns of a row where every cell gave one byte.
+static ONE_BYTE_EACH: [u16; MAX_DIMENSION as usize + 1] = {
+    let mut cols = [0; MAX_DIMENSION as usize + 1];
+    let mut col = 0;
+    while col <= MAX_DIMENSION {
+        cols[col as usize] = col;
+        col += 1;
+    }
+    cols
+};
+
 impl Line {
+    /// The row whose cells hold `text`, one ASCII character each.
+    pub(super) fn of_ascii_cells(text: String) -> Self {
+        let cols = match ONE_BYTE_EACH.get(..=text.len()) {
+            Some(cols) => Cow::Borrowed(cols),
+            None => (0..=text.len()).map(column).collect(),
+        };
+        Self { text, cols }.trimmed()
+    }
+
+    /// Whether the row was made [of ASCII cells](Self::of_ascii_cells), so
+    /// that its text is what the application sent, and no fold changes it.
+    pub(super) fn is_ascii_cells(&self) -> bool {
+        matches!(self.cols, Cow::Borrowed(_))
+    }
+
     /// The row made of `cells`, as `(column, contents)`, each of them folded
     /// by `fold`. `end` is the column after the last.
     pub(super) fn of_cells<'a>(
@@ -54,7 +86,7 @@ impl Line {
     fn with_room(bytes: usize) -> Self {
         Self {
             text: String::with_capacity(bytes),
-            cols: Vec::with_capacity(bytes + 1),
+            cols: Cow::Owned(Vec::with_capacity(bytes + 1)),
         }
     }
 
@@ -64,11 +96,15 @@ impl Line {
         if self.text.len() == before {
             self.text.push(' ');
         }
-        self.cols.resize(self.text.len(), col);
+        self.cols.to_mut().resize(self.text.len(), col);
     }
 
     fn ended(mut self, end: u16) -> Self {
-        self.cols.push(end);
+        self.cols.to_mut().push(end);
+        self.trimmed()
+    }
+
+    fn trimmed(mut self) -> Self {
         self.text.truncate(self.text.trim_end().len());
         self
     }
