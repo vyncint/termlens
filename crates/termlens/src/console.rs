@@ -88,6 +88,23 @@ impl Kind {
         })
     }
 
+    /// How long a silence says, ahead of a resize, that what the program has
+    /// written is on the grid, where nothing says what is left to read.
+    /// `None` where a resize has nothing to wait for.
+    ///
+    /// Windows' own console draws the old screen again after a resize, so
+    /// that comes behind it in any case. With the newer one all of it is in
+    /// the pipe once the program's own write has returned, and the reader
+    /// only needs its turn: where a program made a file behind its output, all
+    /// of that had been read when the file was seen, in 840 of 840 cases, 240
+    /// of them on a busy machine (run 53095842781).
+    pub(crate) fn silence_before_a_resize(self) -> Option<Duration> {
+        match self {
+            Kind::Nothing | Kind::Draws => None,
+            Kind::PassesOn => Some(self.pause()),
+        }
+    }
+
     /// More output than can be on its way to the reader at any one time on a
     /// terminal of this size: in the PTY, and in a read that is just
     /// returning. Windows' own console keeps a picture of the screen, and may

@@ -1017,10 +1017,15 @@ at 300x100, and up to 360 ms on a busy machine. Beside an application that
 draws frame after frame without a pause it would take 1.7 seconds there, and a
 fifth of one at 80x24. Then the resize goes ahead, and an old frame can follow
 it.
-On Windows a resize does not wait at all: nothing says there whether output is
-left, and ConPTY draws the old screen again in any case. (To ask the PTY how
-many bytes it holds, with `FIONREAD`, is no help: Linux leaves out those that
-are still in its own buffers.)
+(To ask the PTY how many bytes it holds, with `FIONREAD`, is no help: Linux
+leaves out those that are still in its own buffers.)
+
+On Windows nothing says whether output is left. With the newer console a
+silence has to: a resize waits until the reader holds nothing and 2 ms have
+passed without output, from the call on. By then all is in, as the console has
+handed on what the application wrote before the write returns. With Windows'
+own console a resize does not wait at all, as that draws the old screen again
+in any case.
 
 With Windows' own console the stale frame comes back as output that draws. It
 repaints the screen itself after a resize, with the text from before it, so

@@ -2278,6 +2278,28 @@ impl EmuState {
         reply
     }
 
+    /// Whether all that the application had written at `began` is on the
+    /// grid. `left` says whether the PTY has output nobody has read yet,
+    /// `None` where nothing says, and `held` whether the reader has some that
+    /// it has not applied.
+    fn has_taken_in(&self, began: Instant, left: Option<bool>, held: bool) -> Check<()> {
+        let quiet = match left {
+            Some(true) => return Check::Wait,
+            Some(false) => began,
+            None => match self.console.kind().silence_before_a_resize() {
+                Some(silence) => began.max(self.last_activity) + silence,
+                None => return Check::Done(()),
+            },
+        };
+        if held {
+            Check::Wait
+        } else if Instant::now() < quiet {
+            Check::WaitUntil(quiet)
+        } else {
+            Check::Done(())
+        }
+    }
+
     /// Record a state change: waiters must re-evaluate, snapshots rebuild.
     fn touch(&mut self) {
         self.last_activity = Instant::now();
@@ -7289,9 +7311,9 @@ impl Terminal {
     /// - one that writes more than termlens can take in: the resize waits for
     ///   its output for a second at most, and goes ahead then.
     ///
-    /// With these, wait for something that only the new layout shows. On
-    /// Windows that is always the way: ConPTY draws the old screen again after
-    /// a resize, so there is nothing to wait for before it.
+    /// With these, wait for something that only the new layout shows. With
+    /// Windows' own console that is always the way: it draws the old screen
+    /// again after a resize, so there is nothing to wait for before it.
     ///
     /// # Wait before typing
     ///
@@ -7372,28 +7394,27 @@ impl Terminal {
     /// The end is that of the wait for the output of a child that has exited
     /// ([`ExitWatch::output_is_in`]): nothing is left in the PTY and nothing
     /// is held, or as much is applied as can have been written by now, which
-    /// an application that goes on writing reaches as well. Nothing is done
-    /// where nothing says what is left: on Windows, where ConPTY draws the old
-    /// screen again after a resize anyway.
+    /// an application that goes on writing reaches as well. Where nothing says
+    /// what is left, as on Windows, a silence has to
+    /// ([`EmuState::has_taken_in`]).
     fn catch_up(&self, timeout: Duration) {
         let Some(master) = &self.master else { return };
-        if left_to_read(master.as_ref()).is_none() {
-            return;
-        }
+        let began = Instant::now();
         let mut written = None;
         // At the deadline the resize goes on all the same.
         let _ = self
             .shared
-            .wait_until(deadline_after(CATCH_UP.min(timeout)), |state| {
+            .wait_paced(deadline_after(CATCH_UP.min(timeout)), |state| {
                 let written = *written.get_or_insert_with(|| {
                     state.bytes_taken.load(Ordering::SeqCst)
                         + state.console.kind().on_its_way(state.size())
                 });
-                let over = state.eof || state.emu_panic.is_some();
+                if state.eof || state.emu_panic.is_some() || state.bytes_read >= written {
+                    return Check::Done(());
+                }
                 // In this order, as output is held before it has left the PTY.
-                let caught_up =
-                    left_to_read(master.as_ref()) != Some(true) && !self.shared.input_held();
-                (over || caught_up || state.bytes_read >= written).then_some(())
+                let left = left_to_read(master.as_ref());
+                state.has_taken_in(began, left, self.shared.input_held())
             });
     }
 
@@ -10825,11 +10846,11 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{mpsc, Arc, Mutex};
         use std::thread;
-        use std::time::Instant;
+        use std::time::{Duration, Instant};
 
         use super::super::{
-            reader_loop, EmuState, ExitWatch, Graphics, Monitor, Output, RecordingState, Responder,
-            Vt100Emulator, WriteRequest, DRAWN,
+            reader_loop, Check, EmuState, ExitWatch, Graphics, Monitor, Output, RecordingState,
+            Responder, Vt100Emulator, WriteRequest, DRAWN,
         };
         use super::CountingEmulator;
         use crate::console::{Console, Kind};
@@ -11098,6 +11119,47 @@ mod tests {
             state.last_activity = long_ago;
             assert!(!watch.output_is_in(&state, None));
             assert!(watch.output_is_in(&state, None));
+        }
+
+        /// A resize waits for what was written before it. Where nothing says
+        /// what is left of that, it goes by a silence from its own beginning
+        /// on, or from the last output if that came later. Behind the console
+        /// that draws it does not wait, as the old screen comes after it
+        /// anyway.
+        #[test]
+        fn a_resize_goes_by_a_silence_where_nothing_says_what_is_left() {
+            let shared = Arc::new(showing(""));
+            let mut state = shared.lock();
+            let now = Instant::now();
+            let long_ago = now - Duration::from_secs(10);
+            let soon = now + Duration::from_secs(10);
+            let silence = Kind::PassesOn.silence_before_a_resize().unwrap();
+            let until = |at: Instant| Some(at + silence);
+            /// When to look again: `None` on the next change.
+            fn next(check: Check<()>) -> Result<(), Option<Instant>> {
+                match check {
+                    Check::Done(()) => Ok(()),
+                    Check::Wait => Err(None),
+                    Check::WaitUntil(at) => Err(Some(at)),
+                }
+            }
+            for (console, began, last, left, held, found) in [
+                // The PTY says what it has, whatever the console.
+                (passes_on(), soon, soon, Some(true), false, Err(None)),
+                (passes_on(), long_ago, soon, Some(false), true, Err(None)),
+                (passes_on(), long_ago, soon, Some(false), false, Ok(())),
+                // It does not.
+                (passes_on(), soon, long_ago, None, false, Err(until(soon))),
+                (passes_on(), long_ago, soon, None, false, Err(until(soon))),
+                (passes_on(), long_ago, long_ago, None, true, Err(None)),
+                (passes_on(), long_ago, long_ago, None, false, Ok(())),
+                (Console::starting(), soon, soon, None, true, Ok(())),
+            ] {
+                state.console = console;
+                state.last_activity = last;
+                let says = format!("{:?} {left:?} {held}", state.console.kind());
+                assert_eq!(next(state.has_taken_in(began, left, held)), found, "{says}");
+            }
         }
 
         /// How long a pause is depends on the console, which the reader knows

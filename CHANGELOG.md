@@ -211,8 +211,9 @@ reads that marker.
   written, and termlens had not read yet, counted as drawn after it: at 80x24
   that went wrong in 12 to 20 of 20 runs, and on larger screens in nearly all.
   A resize now takes that output in first. Mostly there is none, and it costs
-  nothing; it waits for a second at most. On Windows, where the console draws
-  the old screen again after a resize, nothing changes. (#989)
+  nothing, or 2 ms with Microsoft's newer console on Windows; it waits for a
+  second at most. With Windows' own console nothing changes, as it draws the
+  old screen again after a resize. (#989)
 - `resize_and_wait` takes an image for the answer to a resize. It timed out
   on a program that draws its new layout as one sixel or kitty image, without
   a character. (#988)
