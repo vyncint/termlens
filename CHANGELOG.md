@@ -120,6 +120,11 @@ reads that marker.
   is only looked at: `wait_exit` returns it afterwards, and the drop stops
   helpers that were left behind, as before. An exit code of Windows with the
   first bit set, its way to report a crash, is written as `0xc0000005`. (#996)
+- A wait that runs out of time names the last thing the application wrote,
+  where that is a sequence that termlens does not carry out: the application
+  may be waiting for an answer to it. Only the questions that termlens knows
+  were named, and a program blocked on any other looked as if it hung by
+  itself. (#993)
 - All errors of a `Terminal` but `Error::Io` name the file and line of the
   call, as the failed waits do: a key, a paste, the mouse, the focus, a signal
   and a resize, and so does `Recorder::stop`. In the message of a failed send

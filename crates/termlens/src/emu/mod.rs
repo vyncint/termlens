@@ -163,6 +163,13 @@ pub(crate) trait Emulator: Send {
     /// silent terminal idle names as the reason (#772).
     fn open_sequence(&self) -> Option<String>;
 
+    /// The sequence the stream ends in, as `Screen::unsupported` lists it,
+    /// if nothing carried it out, and nothing has come after it: an
+    /// application that waits for an answer to it gets none (#993).
+    fn ends_unheeded(&self) -> Option<&str> {
+        None
+    }
+
     /// True while the stream is inside a DEC 2026 synchronized update —
     /// the app has begun a repaint and not finished it.
     fn in_sync_update(&self) -> bool;

@@ -348,6 +348,18 @@ arrived in a later read than that query. `answer_queries(false)` mutes the
 responder for tests that need a silent terminal; the diagnosis still
 works.
 
+A question that is in none of those tables stood in `Screen::unsupported()`
+and not in the timeout, so the application looked as if it hung by itself
+(#993). A longer table would only move the edge, and nothing in a sequence
+tells whether it is a question. But an application that waits for an answer
+writes nothing after it. So where the output *ends* in a sequence that
+nobody carried out, a timeout names it: "the last thing the application
+wrote was `^[[?4m`, which termlens does not carry out; if it waits for an
+answer to that, none will come". It stays an "if", and a mode or a
+notification that comes last is named too: of 19 installed programs,
+`vim -u NONE` ends its first picture with that question and goes on without
+the answer.
+
 ### On Unix termlens starts the child itself
 
 portable-pty opens the PTY, but on Unix it no longer starts the child. Its

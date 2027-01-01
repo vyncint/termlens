@@ -2626,6 +2626,33 @@ impl EmuState {
         }
     }
 
+    /// The note of a wait that ran out of time on what the application asked
+    /// the terminal: [`query_note`](Self::query_note) names the questions
+    /// termlens knows, and this one any other it can have asked (#993).
+    ///
+    /// Whether a sequence that nobody carried out is a question cannot be
+    /// told from it. But an application that waits for the answer writes
+    /// nothing after it, so the last one is named, and only while it is the
+    /// last thing the application wrote. That it waits is not claimed: of 19
+    /// installed programs, `vim -u NONE` ends its first picture with
+    /// `CSI ? 4 m`, a question, and goes on without the answer.
+    fn asked_note(&self) -> String {
+        let note = self.query_note();
+        // A panicked emulator is never asked again (#211).
+        let last = match self.emu_panic {
+            None => self.emu.ends_unheeded(),
+            Some(_) => None,
+        };
+        match last {
+            None => note,
+            Some(last) => format!(
+                "{note} — note: the last thing the application wrote was `{last}`, which \
+                 termlens does not carry out; if it waits for an answer to that, none \
+                 will come"
+            ),
+        }
+    }
+
     /// One-line diagnosis when a query went unanswered, appended to every
     /// wait's error — a probing app blocked on a reply is otherwise
     /// indistinguishable from a hung one.
@@ -5941,7 +5968,7 @@ impl Terminal {
                     let unheard = self
                         .last_resize
                         .filter(|last| resized.is_none() && state.reads == last.reads);
-                    (state.query_note(), undrawn, unheard)
+                    (state.asked_note(), undrawn, unheard)
                 };
                 // Nothing at all since the resize, or nothing that drew, is a
                 // different failure from a predicate that held on none of it,
@@ -6255,7 +6282,7 @@ impl Terminal {
                     (
                         guard.frames_seen,
                         screen,
-                        guard.query_note(),
+                        guard.asked_note(),
                         open,
                         open_at_resize,
                     )
@@ -6515,7 +6542,7 @@ impl Terminal {
                 };
                 let undrawn = !guard.has_drawn();
                 let screen = guard.snapshot();
-                let query = guard.query_note();
+                let query = guard.asked_note();
                 drop(guard);
                 let note = format!("{}{query}{}", self.ended_note(), self.unread_note());
                 let waiting_for = if stuck_mid_frame {
@@ -6934,7 +6961,7 @@ impl Terminal {
                 // The half-painted frame only where the message says so.
                 let shown = guard.on_display().filter(|_| !stuck_mid_frame);
                 let screen = shown.unwrap_or_else(|| guard.snapshot());
-                let query = guard.query_note();
+                let query = guard.asked_note();
                 watch.end(&mut guard);
                 drop(guard);
                 let note = format!(
@@ -7170,7 +7197,7 @@ impl Terminal {
             }
             let now = Instant::now();
             if now >= deadline {
-                let query = self.shared.lock().query_note();
+                let query = self.shared.lock().asked_note();
                 return Err(Error::Timeout {
                     waiting_for: format!(
                         "`{}` to exit{query}{}",
