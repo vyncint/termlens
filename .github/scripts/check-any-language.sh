@@ -43,7 +43,10 @@ for part in ask.py keys.sh save.sh compare.sh project.sh ask.rs; do
 done
 
 cargo build --quiet --manifest-path "$root/Cargo.toml" -p termlens-cli
-target="${CARGO_TARGET_DIR:-$root/target}"
+# Where that is: a variable or a configuration of Cargo can name another folder,
+# and an installed `termlens` would be taken instead.
+target="$(cargo metadata --no-deps --format-version 1 --manifest-path "$root/Cargo.toml" |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
 export PATH="$target/debug:$PATH"
 export CARGO_TERM_COLOR=never
 

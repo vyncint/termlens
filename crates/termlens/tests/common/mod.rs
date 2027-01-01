@@ -219,11 +219,12 @@ pub(crate) fn built_executable(messages: &str, name: &str) -> Option<PathBuf> {
         .next_back()
 }
 
-/// Fixture names already rebuilt by this test process.
-static BUILT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The fixtures that this test process has built already, by name.
+static BUILT: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 
-/// Set on a run of this test binary that [`rerun_self`] started: the
-/// process that started it has built every fixture already.
+/// The folder of the fixtures, on a run of this test binary that
+/// [`rerun_self`] started: the process that started it has built every one
+/// already.
 const FIXTURES_BUILT: &str = "TERMLENS_TEST_FIXTURES_BUILT";
 
 /// A command that runs this test binary again, for a test that needs a
@@ -235,11 +236,11 @@ const FIXTURES_BUILT: &str = "TERMLENS_TEST_FIXTURES_BUILT";
 /// macOS stress shards of the v0.11.9 release commit).
 #[allow(dead_code)]
 pub(crate) fn rerun_self(fixtures: &[&str]) -> std::io::Result<Command> {
-    for name in fixtures {
-        fixture_bin(name);
-    }
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.env(FIXTURES_BUILT, "1");
+    for name in fixtures {
+        let bin = fixture_bin(name);
+        cmd.env(FIXTURES_BUILT, bin.parent().expect("a file is in a folder"));
+    }
     Ok(cmd)
 }
 
@@ -249,42 +250,23 @@ pub(crate) fn rerun_self(fixtures: &[&str]) -> std::io::Result<Command> {
 /// harnesses into `deps/` but does not refresh the plain bin artifact,
 /// so an existing `target/<profile>/<name>` can be stale and would
 /// silently test old fixture code. The build no-ops in milliseconds
-/// when everything is fresh (and stress.yml prebuilds --all-targets). A
-/// run started by [`rerun_self`] builds nothing: its parent has.
+/// when everything is fresh (and stress.yml prebuilds --all-targets).
+/// Cargo says where the program is: the target folder can be another one,
+/// by a variable or by the caller's own Cargo configuration.
+///
+/// A run started by [`rerun_self`] builds nothing: its parent has.
 pub(crate) fn fixture_bin(name: &str) -> PathBuf {
-    let profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
-        || {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .join("target")
-        },
-        PathBuf::from,
-    );
-    // `.exe` on Windows, nothing elsewhere — the same rule Cargo used to
-    // name the artifact this path has to find.
-    let bin = target_dir
-        .join(profile)
-        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-
-    let mut built = BUILT.lock().unwrap();
-    if !built.iter().any(|b| b == name) && std::env::var_os(FIXTURES_BUILT).is_none() {
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let mut cmd = Command::new(cargo);
-        cmd.args(["build", "-p", name]);
-        if profile == "release" {
-            cmd.arg("--release");
-        }
-        let status = cmd.status().expect("failed to run cargo build");
-        assert!(status.success(), "cargo build -p {name} failed");
-        built.push(name.to_owned());
+    if let Some(folder) = std::env::var_os(FIXTURES_BUILT) {
+        // `.exe` on Windows, nothing elsewhere.
+        let bin = PathBuf::from(folder).join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        assert!(bin.exists(), "fixture binary missing at {}", bin.display());
+        return bin;
     }
-    drop(built);
-
-    assert!(bin.exists(), "fixture binary missing at {}", bin.display());
+    let mut built = BUILT.lock().unwrap();
+    if let Some((_, bin)) = built.iter().find(|(known, _)| known == name) {
+        return bin.clone();
+    }
+    let bin = cargo_built(&["-p", name], name);
+    built.push((name.to_owned(), bin.clone()));
     bin
 }

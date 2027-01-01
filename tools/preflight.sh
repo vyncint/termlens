@@ -27,6 +27,9 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+# As a hook this has git's own variables, which name a repository whatever
+# folder a gate goes to.
+unset $(git rev-parse --local-env-vars)
 
 doc="${PREFLIGHT_DOC:-CONTRIBUTING.md}"
 fast=0

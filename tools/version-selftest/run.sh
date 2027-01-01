@@ -6,6 +6,10 @@
 # Usage: tools/version-selftest/run.sh
 set -euo pipefail
 
+# Git gives a hook the folder of its repository, and the commits below would
+# land there.
+unset $(git rev-parse --local-env-vars)
+
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch" || true' EXIT
