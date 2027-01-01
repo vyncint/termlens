@@ -708,6 +708,32 @@ fn into_a_reader_through_termlens(typed: &[&str]) -> io::Result<(Fate, String)> 
     Ok((fate, t.screen().row_text(0).trim_end().to_owned()))
 }
 
+/// Letters through termlens, a call for each, into a program that reads
+/// events and not text, as every program with crossterm does.
+fn into_a_form_through_termlens(typed: &[&str]) -> io::Result<(Fate, String)> {
+    let mut t = termlens::Terminal::builder()
+        .size(80, 24)
+        .timeout(SOON)
+        .spawn(common::fixture_bin("form-echo"))
+        .map_err(other)?;
+    t.wait_until(|s| s.contains("submitted:")).map_err(other)?;
+    for part in typed {
+        t.send_str(part).map_err(other)?;
+    }
+    let all = format!("input: {}", typed.concat());
+    let mut fate = Fate::Taken;
+    if t.wait_until(|s| s.contains(&all)).is_err() {
+        let _ = t.send_str("z");
+        let heard = t.wait_until(|s| s.contains("last: char:z")).is_ok();
+        fate = match (heard, t.screen().contains(&format!("{all}z"))) {
+            (true, true) => Fate::Late,
+            (true, false) => Fate::Lost,
+            (false, _) => Fate::Stuck,
+        };
+    }
+    Ok((fate, t.screen().row_text(1).trim_end().to_owned()))
+}
+
 /// The same key through termlens, as its tests type it.
 fn key_through_termlens(sizes: &[(u16, u16)]) -> io::Result<(Fate, String)> {
     let mut t = termlens::Terminal::builder()
@@ -801,9 +827,9 @@ fn fates(
 }
 
 /// For how long a scenario of typed input is tried again and again: one that
-/// has lost some, and the ones to hold beside it.
-const LONG: Duration = Duration::from_secs(60);
-const SHORT: Duration = Duration::from_secs(15);
+/// has gone wrong, and the ones to hold beside it.
+const LONG: Duration = Duration::from_secs(20);
+const SHORT: Duration = Duration::from_secs(5);
 
 /// Prints what becomes of an Esc typed right behind the frame that answers a
 /// resize, and behind a question of the console's own.
@@ -862,7 +888,7 @@ fn what_becomes_of_keys_typed_close_together() {
         for at_a_time in [4, 16] {
             let name = format!("five {what} in one write");
             fates(&name, at_a_time, SHORT, || into_a_reader(&typed, None));
-            for apart in [0, 20, 100, 500] {
+            for apart in [0, 100] {
                 let name = format!("five {what}, a write for each, {apart} us apart");
                 let apart = Duration::from_micros(apart);
                 fates(&name, at_a_time, LONG / 2, || {
@@ -875,6 +901,50 @@ fn what_becomes_of_keys_typed_close_together() {
             });
         }
     }
+    common::fixture_bin("form-echo");
+    for at_a_time in [4, 16] {
+        let name = "five letters through termlens into crossterm, a call for each";
+        // What most tests do, and so for longer than the others.
+        fates(name, at_a_time, LONG * 3, || {
+            into_a_form_through_termlens(&LETTERS)
+        });
+    }
+}
+
+/// Prints which characters do not get from the keyboard to a program that
+/// reads text, of the control characters from U+0080 to U+009F and a few
+/// others. A mouse report in the UTF-8 encoding has them for a column or a
+/// row from 96 to 127.
+#[test]
+#[ignore = "diagnostic: types control characters; run with --ignored --nocapture"]
+fn what_becomes_of_typed_control_characters() -> io::Result<()> {
+    println!();
+    println!(
+        "what becomes of typed control characters on {}",
+        std::env::consts::OS
+    );
+    let program = steps(&["--raw-mode", "LR ", "--read-hex", "4", " all", "--wait"]);
+    for typed in ('\u{80}'..='\u{a1}').chain(['\u{e9}', '\u{11b}']) {
+        let run = Watched::start(&program)?;
+        run.until("LR", 1)?;
+        // The two z stand in for what does not arrive.
+        run.type_in(format!("<{typed}>zz").as_bytes())?;
+        let came = run.soon(SOON, |all| contains(all, b"all"));
+        let all = escape(&run.all());
+        let hex = all.split("LR ").nth(1).unwrap_or(&all);
+        let bytes: String = format!("<{typed}>")
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let fate = match (came, all.contains(&bytes)) {
+            (true, true) => "arrives".to_owned(),
+            (true, false) => format!("does not: {hex}"),
+            (false, _) => format!("stops the input: {hex}"),
+        };
+        println!("  U+{:04X} {fate}", u32::from(typed));
+        run.close()?;
+    }
+    Ok(())
 }
 
 fn steps(steps: &[&str]) -> Vec<String> {

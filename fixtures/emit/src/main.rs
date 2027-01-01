@@ -72,6 +72,7 @@ enum Step {
     ReadQuiet(usize),
     ReadCount(usize, u8),
     Winsize,
+    Resized(String),
     KillSelf,
     OnTerm(Vec<u8>, i32),
     Idle,
@@ -226,6 +227,7 @@ fn parse(args: impl Iterator<Item = String>) -> (Vec<Step>, Option<usize>) {
                 }
             }
             "--winsize" => Step::Winsize,
+            "--resized" => Step::Resized(tty::winsize().unwrap_or_default()),
             "--kill-self" => Step::KillSelf,
             "--on-term" => {
                 let text = next("--on-term").into_bytes();
@@ -365,6 +367,11 @@ fn run(
                 write!(out, "{}", got.iter().filter(|b| *b == which).count())?;
             }
             Step::Winsize => out.write_all(tty::winsize()?.as_bytes())?,
+            Step::Resized(at_start) => {
+                while tty::winsize()? == *at_start {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
             Step::KillSelf => {
                 out.flush()?;
                 tty::kill_self();
