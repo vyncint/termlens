@@ -126,10 +126,11 @@ reads that marker.
 - On Linux, dropping a `Terminal` no longer signals a program that has nothing
   to do with it. That could happen in two cases. One is a sandbox with process
   numbers of its own that shows the `/proc` of the system outside. The other is
-  a test process that ignores `SIGCHLD`, once the number of the program that
-  had just ended belonged to another. For that reason a helper that the program
-  starts only as it is hung up is left alone in such a test process. (#1009,
-  #1008)
+  a test process that ignores `SIGCHLD`, once the number of a program that had
+  ended belonged to another, even to the program of another terminal.
+  `Terminal::signal` could reach that one too. For the same reason a helper
+  that the program starts only as it is hung up is left alone in such a test
+  process. (#1009, #1008)
 - Dropping a `Terminal` runs the `SIGHUP` handler of a program that is stopped
   at that moment. A stopped program handles a signal only once it goes on, and
   nothing continued it. So it was killed 200 ms later, its state unsaved. The

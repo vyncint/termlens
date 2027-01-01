@@ -822,6 +822,13 @@ to a program that made a session of its own, started two helpers and ended,
 and 5 of 720 drops killed such helpers (#1008). So a helper that the program
 starts only as it is hung up is left alone in this one case.
 
+The number can also go to a later child of the test process itself, such as
+the program of another terminal. `waitid` answers for that one then. So the
+child too is known by its start time, which is read right after the start
+(`ChildId`). In the same sandbox, dropping a terminal whose program had ended
+killed the other terminal's program, 7 of 7 times, and `signal` reached it as
+well. Only Linux has this check.
+
 The grace is for a program's SIGHUP handler, which may save its state, so
 it lasts until nothing in the group is left running, not until the child
 has exited (#920). Where a shell started the program (`sh -c 'app; true'`,
