@@ -136,7 +136,7 @@ jobs:
 
 | Question | Answer |
 |---|---|
-| How long does it take? | 16 to 26 seconds in termlens's own workflow on Linux and macOS, compiling the command included. It runs only when a test has failed |
+| How long does it take? | About half a minute on Linux and up to a minute on macOS, in termlens's own workflow. Most of it is the command, which it compiles. It runs only when a test has failed |
 | Do I have to install Rust? | Not on GitHub's own runners, `cargo` is there. On your own runners and in containers: yes |
 | Which permissions does it need? | Nothing beyond `contents: read`, which the checkout needs |
 | What happens when no test left a screen? | It says so in the summary, and the step doesn't fail |

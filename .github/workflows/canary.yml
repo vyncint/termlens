@@ -47,6 +47,8 @@ jobs:
       - run: rustc --version --verbose
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      # On nightly as docs.rs builds the page, with the notes that say which
+      # feature an item needs. Nothing else here turns those on.
       - run: cargo doc --no-deps --all-features
         env:
-          RUSTDOCFLAGS: -D warnings
+          RUSTDOCFLAGS: -D warnings ${{ matrix.toolchain == 'nightly' && '--cfg docsrs' || '' }}
