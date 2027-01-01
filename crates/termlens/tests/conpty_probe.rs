@@ -573,7 +573,7 @@ fn key_into_a_form(key: &str, sizes: &[(u16, u16)], pause: Duration) -> io::Resu
     }
     let typed = run.all().len();
     run.type_in(key.as_bytes())?;
-    let quits = key == "\x1b";
+    let quits = key.starts_with('\x1b');
     let gone = |run: &mut Watched, limit| -> io::Result<bool> {
         let asked = Instant::now();
         while asked.elapsed() < limit {
@@ -615,18 +615,19 @@ fn key_into_a_form(key: &str, sizes: &[(u16, u16)], pause: Duration) -> io::Resu
     Ok((fate, wire))
 }
 
-/// Type five mouse reports, each by itself or all at once, into a program
-/// that reads all their bytes.
-fn reports_into_a_reader(at_once: bool) -> io::Result<(Fate, String)> {
-    const REPORTS: [&str; 5] = [
-        "\x1b[<0;5;3M",
-        "\x1b[<2;6;3M",
-        "\x1b[<32;7;3M",
-        "\x1b[<2;7;3m",
-        "\x1b[<0;7;3m",
-    ];
+/// The left button down, the right one too, a step to the side, and both up.
+const REPORTS: [&str; 5] = [
+    "\x1b[<0;5;3M",
+    "\x1b[<2;6;3M",
+    "\x1b[<32;7;3M",
+    "\x1b[<2;7;3m",
+    "\x1b[<0;7;3m",
+];
+
+/// A program that reads as many bytes as [`REPORTS`] have, and prints them.
+fn reader() -> Vec<String> {
     let bytes = REPORTS.concat().len().to_string();
-    let program = steps(&[
+    steps(&[
         "--raw-mode",
         "--raw",
         r"\e[?1002h\e[?1006h",
@@ -635,8 +636,13 @@ fn reports_into_a_reader(at_once: bool) -> io::Result<(Fate, String)> {
         &bytes,
         " all",
         "--wait",
-    ]);
-    let run = Watched::start(&program)?;
+    ])
+}
+
+/// Type five mouse reports, each by itself or all at once, into a program
+/// that reads all their bytes.
+fn reports_into_a_reader(at_once: bool) -> io::Result<(Fate, String)> {
+    let run = Watched::start(&reader())?;
     run.until("LR", 1)?;
     if at_once {
         run.type_in(REPORTS.concat().as_bytes())?;
@@ -654,6 +660,32 @@ fn reports_into_a_reader(at_once: bool) -> io::Result<(Fate, String)> {
     let wire = escape(&run.all());
     run.close()?;
     Ok((fate, wire))
+}
+
+/// The same reports through termlens, a call for each.
+fn reports_through_termlens() -> io::Result<(Fate, String)> {
+    use termlens::MouseButton::{Left, Right};
+
+    let mut t = termlens::Terminal::builder()
+        .size(80, 24)
+        .timeout(SOON)
+        .args(reader())
+        .spawn(common::fixture_bin("emit"))
+        .map_err(other)?;
+    t.wait_until(|s| s.contains("LR")).map_err(other)?;
+    t.mouse_down(Left, 4, 2).map_err(other)?;
+    t.mouse_down(Right, 5, 2).map_err(other)?;
+    t.mouse_move(6, 2).map_err(other)?;
+    t.mouse_up(Right, 6, 2).map_err(other)?;
+    t.mouse_up(Left, 6, 2).map_err(other)?;
+    let mut fate = Fate::Taken;
+    if t.wait_until(|s| s.contains("all")).is_err() {
+        // What the program lacks it now gets, and it prints what it has.
+        let _ = t.send_str(&"z".repeat(REPORTS.concat().len()));
+        let heard = t.wait_until(|s| s.contains("all")).is_ok();
+        fate = if heard { Fate::Lost } else { Fate::Stuck };
+    }
+    Ok((fate, t.screen().row_text(0).trim_end().to_owned()))
 }
 
 /// The same key through termlens, as its tests type it.
@@ -700,8 +732,8 @@ fn key_through_termlens(sizes: &[(u16, u16)]) -> io::Result<(Fate, String)> {
 }
 
 /// Run `one` again and again for `time`, `at_a_time` of them together, and
-/// print what became of what was typed, with the output of the first that
-/// were not taken.
+/// print what became of what was typed, with the output of one that was taken
+/// and of the first that were not.
 fn fates(
     name: &str,
     at_a_time: usize,
@@ -733,6 +765,10 @@ fn fates(
     }
     println!();
     println!("{name}, {at_a_time} at a time: {counts:?}");
+    let taken = all.iter().flatten().find(|(fate, _)| *fate == Fate::Taken);
+    if let Some((_, seen)) = taken.filter(|(_, seen)| !seen.is_empty()) {
+        println!("  a good one: {seen}");
+    }
     let missed = all
         .iter()
         .filter(|fate| !matches!(fate, Ok((Fate::Taken, _))));
@@ -774,6 +810,12 @@ fn what_becomes_of_what_is_typed() {
         fates("Esc, no resize", at_a_time, SHORT, || {
             key_into_a_form("\x1b", &[], none)
         });
+        fates(
+            "Esc and a cursor report in one write",
+            at_a_time,
+            SHORT,
+            || key_into_a_form("\x1b\x1b[1;1R", &[], none),
+        );
         fates("x behind three resizes", at_a_time, SHORT, || {
             key_into_a_form("x", SIZES, none)
         });
@@ -785,6 +827,13 @@ fn what_becomes_of_what_is_typed() {
         fates("five mouse reports in one write", at_a_time, SHORT, || {
             reports_into_a_reader(true)
         });
+        let calls = "five mouse reports through termlens";
+        fates(calls, at_a_time, SHORT, reports_through_termlens);
+    }
+    let _busy = Busy::with(8);
+    for at_a_time in [4, 16] {
+        let calls = "five mouse reports through termlens, busy";
+        fates(calls, at_a_time, LONG, reports_through_termlens);
     }
 }
 
