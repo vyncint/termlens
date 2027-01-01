@@ -5,7 +5,7 @@ use std::io;
 use crate::generate::Size;
 use crate::known::{self, Known};
 use crate::picture::{Difference, Part, Picture};
-use crate::shrink::shrink;
+use crate::shrink::{shorten, shrink};
 use crate::stream::Stream;
 
 /// A real xterm and termlens, or two stand-ins in a test.
@@ -30,14 +30,24 @@ pub(crate) struct Finding {
     pub(crate) differences: Vec<Difference>,
 }
 
+/// A difference that the list knows.
+#[derive(Debug, Clone)]
+pub(crate) struct Explained {
+    /// The entry that says why.
+    pub(crate) entry: usize,
+    /// What it was asked about.
+    pub(crate) stream: Stream,
+    pub(crate) differences: Vec<Difference>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Verdict {
     /// Both show the same.
     Same,
     /// termlens does not claim to carry it out.
     LeftOut,
-    /// They differ, and the list says why: by these entries.
-    Known(Vec<usize>),
+    /// They differ, and the list says why.
+    Known(Vec<Explained>),
     New(Box<Finding>),
     /// They differed, and do not in an xterm that has shown nothing else.
     /// What is in here is from the one that had.
@@ -65,20 +75,25 @@ pub(crate) fn still_there(terminals: &mut impl Terminals, entry: &Known) -> io::
         .is_some_and(|differences| entry.is_shown_by(&differences)))
 }
 
-/// Compares `stream`. If it differs, it is made shorter until only what
-/// brings the difference about is left, and the list is asked for that. What
+/// Compares `stream`. If it differs, pieces are left out until only what
+/// brings the difference about is there, and the list is asked for that. What
 /// the list knows is then taken out of the stream, and the rest is compared
 /// again: a known difference must not hide a new one.
 ///
+/// So the list is asked before a number is made smaller, which is for whoever
+/// reads the message, and a smaller one may not lead to a known difference:
+/// `SGR 22` that leaves dim on would become `SGR 1` after `SGR 2`, and bold
+/// with dim is known.
+///
 /// What can be in any stream, by the list, is taken out at once. That finds
-/// the same, and making a stream shorter takes some fifty comparisons.
+/// the same, and making a stream shorter takes many comparisons.
 pub(crate) fn examine(
     terminals: &mut impl Terminals,
     known: &[Known],
     stream: &Stream,
     size: Size,
 ) -> io::Result<Verdict> {
-    let mut causes = Vec::new();
+    let mut causes: Vec<Explained> = Vec::new();
     let mut stream = stream.clone();
     loop {
         let Some(found) = differences(terminals, &stream, size)? else {
@@ -96,27 +111,40 @@ pub(crate) fn examine(
             });
         };
         let at_once = known.iter().position(|k| k.explains_all(&stream, &found));
-        let cause = if let Some(cause) = at_once {
-            cause
+        let cause = if let Some(entry) = at_once {
+            Explained {
+                entry,
+                stream: stream.clone(),
+                differences: found,
+            }
         } else {
-            let shortest = shrink(&stream, size.cols, |shorter| {
-                Ok::<_, io::Error>(
-                    differences(terminals, shorter, size)?
-                        .is_some_and(|all| all.iter().any(|d| d.part == part)),
-                )
+            let in_part = |all: &[Difference]| all.iter().any(|d| d.part == part);
+            let shorter = shorten(&stream, size.cols, |shorter| {
+                let all = differences(terminals, shorter, size)?;
+                Ok::<_, io::Error>(all.is_some_and(|all| in_part(&all)))
             })?;
-            let found = differences(terminals, &shortest, size)?.unwrap_or_default();
-            let cause = known::cause(known, &shortest, part, &found);
+            let found = differences(terminals, &shorter, size)?.unwrap_or_default();
+            let why = |stream: &Stream, all: &[Difference]| known::cause(known, stream, part, all);
             // One that differed only once has nothing more to say.
-            let Some(cause) = cause.filter(|_| found.iter().any(|d| d.part == part)) else {
+            let Some(entry) = why(&shorter, &found).filter(|_| in_part(&found)) else {
+                let shortest = shrink(&shorter, size.cols, |smaller| {
+                    let all = differences(terminals, smaller, size)?;
+                    Ok::<_, io::Error>(
+                        all.is_some_and(|all| in_part(&all) && why(smaller, &all).is_none()),
+                    )
+                })?;
                 return confirmed(terminals, shortest, size, part);
             };
-            cause
+            Explained {
+                entry,
+                stream: shorter,
+                differences: found,
+            }
         };
-        if !causes.contains(&cause) {
+        let rest = known[cause.entry].taken_out_of(&stream);
+        if causes.iter().all(|c| c.entry != cause.entry) {
             causes.push(cause);
         }
-        let rest = known[cause].taken_out_of(&stream);
         if rest == stream {
             return Ok(Verdict::Known(causes));
         }
@@ -283,7 +311,11 @@ mod tests {
         let Verdict::Known(causes) = examined(r"abc\033[1m\033cd") else {
             panic!("not the known difference");
         };
-        assert_eq!(causes, [0]);
+        assert_eq!(causes.len(), 1);
+        assert_eq!(
+            (causes[0].entry, causes[0].stream.bytes()),
+            (0, b"\x1bc".to_vec())
+        );
         let Verdict::New(found) = examined(r"abc\033[1m\033cd\033[2m") else {
             panic!("the known difference hid the new one");
         };
@@ -308,13 +340,40 @@ mod tests {
             (verdict, pair.shown)
         };
         let (verdict, shown) = examined("cursor", r"abc\033[1m\033cd");
-        assert!(matches!(verdict, Verdict::Known(causes) if causes == [0]));
+        assert!(matches!(verdict, Verdict::Known(causes) if causes[0].entry == 0));
         assert_eq!(shown, 2);
         let (verdict, _) = examined("cursor", r"abc\033[1m\033cd\033[2m");
         assert!(matches!(verdict, Verdict::New(found) if found.stream.quoted() == r"a\033[2m"));
         // The cursor is not what this entry speaks of.
         let (verdict, _) = examined("history", r"abc\033[1m\033cd");
         assert!(matches!(verdict, Verdict::New(found) if found.stream.quoted() == r"\033c"));
+    }
+
+    /// Here every SGR from 5 on makes a letter bold in termlens, and only
+    /// that of `SGR 5` is known.
+    #[test]
+    fn a_smaller_number_does_not_make_a_new_difference_a_known_one() {
+        let list = crate::known::read(
+            "[five]\nsize: 4x2\nstream: \\033[5ma\nparts: look\nneeds: \\033[5m <letter>\n\
+             why: What blinks is drawn as bold here.\n",
+        )
+        .unwrap();
+        let mut pair = pair();
+        pair.faults = |stream, picture| {
+            let high = |p: &Vec<u8>| matches!(p.as_slice(), [0x1b, b'[', b'5'..=b'9', b'm']);
+            if stream.0.iter().any(high) && !picture.lines[0].is_empty() {
+                picture.cells[0].look.set("bold", true);
+            }
+        };
+        let mut shortest = |stream: &str| {
+            let stream = Stream::read(stream).unwrap();
+            match examine(&mut pair, &list, &stream, SIZE).unwrap() {
+                Verdict::New(found) => found.stream.quoted(),
+                verdict => format!("{verdict:?}"),
+            }
+        };
+        assert!(shortest(r"abc\033[5md").starts_with("Known"));
+        assert_eq!(shortest(r"abc\033[8md"), r"\033[6ma");
     }
 
     #[test]

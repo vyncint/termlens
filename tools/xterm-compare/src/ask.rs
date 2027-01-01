@@ -134,7 +134,7 @@ fn look(parameters: &str) -> Option<Look> {
             21 => "double-underline",
             38 | 48 => {
                 let colour = match numbers.get(1).copied() {
-                    Some("5") => Colour::Indexed(number(2)?),
+                    Some("5") => Colour::Indexed(numbers.get(2)?.parse().ok()?),
                     // After the 2 comes the number of a colour space, empty.
                     Some("2") => Colour::Rgb(number(3)?, number(4)?, number(5)?),
                     _ => return None,
@@ -148,7 +148,7 @@ fn look(parameters: &str) -> Option<Look> {
             }
             30..=37 | 90..=97 | 40..=47 | 100..=107 => {
                 let bright = if first >= 90 { 8 } else { 0 };
-                let colour = Colour::Indexed(u8::try_from(first % 10).ok()? + bright);
+                let colour = Colour::Indexed(u32::from(first % 10) + bright);
                 if matches!(first, 30..=37 | 90..=97) {
                     out.fg = colour;
                 } else {
@@ -188,6 +188,20 @@ pub(crate) fn position(answers: &[Answer]) -> Result<(u16, u16), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// So a background of red, green and blue comes back after a restored
+    /// cursor: as the number 0x090807 in a palette of 256.
+    #[test]
+    fn a_colour_past_the_end_of_the_palette_reads() {
+        let all = answers(b"\x1b[?31337;0$y\x1b[0;31;48:5:591879m").unwrap();
+        let want = Look {
+            fg: Colour::Indexed(1),
+            bg: Colour::Indexed(591_879),
+            ..Look::default()
+        };
+        assert_eq!(all, [Answer::Look(want)]);
+        assert_eq!(want.to_string(), "fg=1 bg=591879");
+    }
 
     /// What xterm 407 answered on a runner, a stream's own answer first.
     #[test]

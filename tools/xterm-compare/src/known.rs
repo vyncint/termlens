@@ -26,7 +26,7 @@ pub(crate) struct Known {
     pub(crate) why: String,
 }
 
-/// Something written with `*` for anything.
+/// Something written with `*` for anything. A star itself is `\052` there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Like(Vec<Vec<u8>>);
 
@@ -443,6 +443,10 @@ mod tests {
             (r"\033[4h", r"\033[4h", true),
             (r"\033[4h", r"\033[44h", false),
             (r"\n", r"\n", true),
+            // A star itself, as in the sequence that gives G2 a set.
+            (r"\033\0520", r"\033*0", true),
+            (r"\033\0520", r"\033(0", false),
+            (r"\033*0", r"\033(0", true),
             ("<wide>", "漢", true),
             ("<wide>", "😀", true),
             ("<wide>", "é", false),
@@ -499,6 +503,56 @@ mod tests {
         ] {
             let error = read(list).unwrap_err();
             assert!(error.contains(says), "{error}");
+        }
+    }
+
+    /// An entry that goes with any piece takes its first need out of a stream
+    /// unseen. So that must be something rare, and nothing that a stream is
+    /// likely to hold for another reason.
+    #[test]
+    fn what_goes_with_anything_needs_something_rare() {
+        let list = read(crate::KNOWN_DIFFERENCES).unwrap();
+        let anything = Pattern::read("*").unwrap();
+        let wide: Vec<&Known> = list.iter().filter(|k| k.with.contains(&anything)).collect();
+        assert!(!wide.is_empty());
+        for entry in wide {
+            for ordinary in [
+                "a",
+                "é",
+                "漢",
+                r"\314\201",
+                r"\n",
+                r"\t",
+                r"\010",
+                r"\016",
+                r"\0337",
+                r"\0338",
+                r"\033M",
+                r"\033H",
+                r"\033(0",
+                r"\033(B",
+                r"\033)0",
+                r"\033[H",
+                r"\033[2J",
+                r"\033[K",
+                r"\033[P",
+                r"\033[m",
+                r"\033[31m",
+                r"\033[4h",
+                r"\033[2;3r",
+                r"\033[?6h",
+                r"\033[?1049h",
+                r"\033[!p",
+                r"\033[3b",
+                r"\033]2;a\007",
+            ] {
+                let piece = stream(ordinary).bytes();
+                assert!(
+                    !entry.needs[0].matches(&piece),
+                    "[{}]: {ordinary}",
+                    entry.name
+                );
+            }
         }
     }
 

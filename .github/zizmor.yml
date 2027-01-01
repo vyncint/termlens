@@ -15,6 +15,7 @@ rules:
       - install.yml
       - windows.yml
       - canary.yml
+      - xterm-search.yml
 
   # The wider `.github/` scope reaches dependabot.yml, which the workflow-only
   # glob never parsed. No cooldown is configured there (GitHub's built-in

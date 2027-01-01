@@ -146,6 +146,43 @@ MISTAKES = [
     ("repeats: REP draws as many as it says", EMU + "vt100.rs",
      "self.draw_repeated(glyph, count);",
      "self.draw_repeated(glyph, count.min(3));"),
+    # These are next to something that the list of known differences has.
+    ("wide characters: ICH clears one that it cuts in two", EMU + "vt100.rs",
+     "                if splits || pending || pushed.is_some() {",
+     "                if pending || pushed.is_some() {"),
+    ("wide characters: DCH clears one that it cuts in two", EMU + "vt100.rs",
+     "let leaves = wide_continuation(end);",
+     "let leaves = false && wide_continuation(end);"),
+    ("wide characters: ECH clears both halves", VT + "row.rs",
+     """        self.clear_wide(i);
+        self.cells[usize::from(i)].clear(attrs);""",
+     "        self.cells[usize::from(i)].clear(attrs);"),
+    ("scrolls: a line feed fills with the colour in force", EMU + "vt100.rs",
+     """            Motion::LineFeed if scrolls => {
+                let bottom = self.tracker.bottom_margin();
+                self.fill_rows(bottom, bottom);
+            }""",
+     "            Motion::LineFeed if scrolls => {}"),
+    ("wraps: CUB at a pending wrap counts from the last column", EMU + "vt100.rs",
+     "self.move_to(row, at.saturating_sub(n));",
+     "self.move_to(row, col.saturating_sub(n));"),
+    ("insert mode: a character pushes the row right", EMU + "vt100.rs",
+     "if drawn && self.tracker.insert_mode() {",
+     "if drawn && self.tracker.insert_mode() && i == 0 {"),
+    ("saved cursor: ESC 8 brings a pending wrap back", VT + "grid.rs",
+     "        self.pos = self.saved_pos;\n",
+     "        self.pos = self.saved_pos;\n        self.col_clamp();\n"),
+    ("margins: DECSTBM puts the cursor in the corner", VT + "grid.rs",
+     """        self.pos.row = self.scroll_top;
+        self.pos.col = 0;
+    }""",
+     "    }"),
+    ("marks: a second accent stays on its letter", VT + "cell.rs",
+     "if len >= CONTENT_BYTES - 4 {",
+     "if len >= 3 {"),
+    ("attributes: SGR 24 ends an underline", VT + "screen.rs",
+     "[24] => screen.attrs.set_underline(false),",
+     "[24] => {}"),
 ]
 
 
@@ -203,7 +240,7 @@ def run(part, parts):
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             return done.returncode, time.time() - began, done.stdout
         status, took, said = with_mistake(path, old, new, compared)
-        red = status == 1 and "A NEW DIFFERENCE" in said
+        red = status == 1 and ("A NEW DIFFERENCE" in said or "no longer true" in said)
         missed += not red
         first = re.search(r"A NEW DIFFERENCE, from (.*)\n(.*)\n", said)
         stream = re.search(r"printf '(.*)'\n", said)
@@ -216,6 +253,8 @@ def run(part, parts):
                 print(said[said.index("A NEW DIFFERENCE"):], flush=True)
         else:
             print(said[-3000:], flush=True)
+        if status not in (0, 1):
+            print(said[-1500:], flush=True)
         if gone:
             print(f"         {gone} entries of the list no longer true", flush=True)
     print(f"{missed} not noticed")

@@ -36,8 +36,8 @@ pushing and nothing in CI should surprise you.
 [`tools/preflight.sh`](tools/preflight.sh) runs the whole list below in order
 and prints one line per gate; `--fast` narrows it to fmt, clippy and the test
 suite. A gate whose optional tooling is not installed — `cargo-deny`,
-`cargo-semver-checks`, `pipx`, the 1.85 toolchain, the Windows or illumos target — is
-skipped by name rather than failed.
+`cargo-semver-checks`, `pipx`, `xterm` with `Xvfb`, the 1.85 toolchain, the
+Windows or illumos target — is skipped by name rather than failed.
 
 ```sh
 cargo fmt --all --check
@@ -56,7 +56,7 @@ cargo test -p termlens --no-default-features --features serde
 cargo test --workspace                                   # default features
 cargo build -p termlens-cli                              # then the CLI's documented exit codes:
 .github/scripts/check-cli-contract.sh target/debug/termlens
-.github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md   # every in-repo link target exists, resolved against the linking file's directory; the packaged READMEs and the pull-request template may not use relative ones
+.github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md tools/*/README.md   # every in-repo link target exists, resolved against the linking file's directory; the packaged READMEs and the pull-request template may not use relative ones
 .github/scripts/check-emit-steps.sh                      # the emit fixture documents exactly the steps it implements
 .github/scripts/check-grep-pipes.sh                      # no script pipes into `grep -q` under pipefail, which can read a match as no match
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
@@ -91,6 +91,8 @@ tools/unsafe-gate-selftest/run.sh                       # …and the unsafe gate
 tools/minimal-versions-selftest/run.sh                  # …and the minimal-versions gate fails a requirement that is too low
 tools/beside-ratatui-selftest/run.sh                    # …and the beside-ratatui gate fails a library that ratatui 0.29 does not fit beside
 tools/grep-pipes-gate-selftest/run.sh                   # …and the grep-pipes gate finds such a pipe, broken over two lines too
+tools/xterm-compare-selftest/run.sh                     # …and the comparison with xterm fails a difference, an entry that is not true, and a missing xterm
+tools/xterm-compare/run.sh                              # a real xterm shows what termlens shows, but for the differences that are known (apt-get install xterm xvfb xauth)
 .github/scripts/check-semver.sh 0.11.16                 # …and the public API is compatible with the last published release
 ```
 
@@ -150,7 +152,7 @@ cargo insta review            # inspect and accept/reject each diff
   each `*-selftest/run.sh` proves that a gate — or the runner itself — goes
   red when it should, before a green run of it is trusted. `speed/run.sh`
   measures what a test waits for in termlens, for several versions side by
-  side.
+  side. `xterm-compare/` holds termlens's screen against a real xterm's.
 - `.github/` — CI, commit policy enforcement, release automation.
 
 ## 3. Testing policy
@@ -173,6 +175,20 @@ cargo insta review            # inspect and accept/reject each diff
   and for your checkout, and prints them side by side. No gate does that: a
   shared runner's clock says too little. Put the table into the pull request
   if a figure moved.
+- **The screen is held against a real xterm's.** The job `xterm` writes the
+  same output to xterm and to termlens and compares the two screens.
+  `tools/xterm-compare/run.sh` does it here, on Linux, and opens no window.
+  For a new difference it prints the shortest output that shows it, both
+  screens, and the command that shows them again. One of the two is wrong
+  then, and xterm's source and the DEC manuals say which. If it is termlens,
+  repair it with a test. If it is xterm, or the difference is meant, add an
+  entry with its reason to `known-differences.txt`. When your change repairs a
+  known difference, the job fails too, until its entry is taken out. "No
+  comparison" is about the runner and not about termlens.
+  [`tools/xterm-compare/README.md`](tools/xterm-compare/README.md) has the
+  rest. `xterm-search.yml` looks for half an hour with new seeds, every
+  Wednesday and on demand from the Actions tab. It is not required; look at
+  its latest run before a release.
 - **No `sleep` as a wait.** A sleep is either too short and flaky under
   load, or too long and slow on every run, and it names nothing: when it
   fails, the log says only that time passed. Wait on what you mean —
@@ -316,8 +332,9 @@ allowlist is a list on purpose, so that widening it is a visible decision.
 - Required checks: `required-green`, which needs every CI job — `fmt`,
   `clippy`, `test` (Ubuntu + macOS), `features`, `features-regex-serde`,
   `features-default`, `package`, `windows-check`, `illumos-check`,
-  `windows`, `msrv`, `semver`, `docs`, `deny`, `zizmor`, `gates-listed` and
-  `skill` — plus `commit-policy` (DCO + attribution). All must pass before merge; direct pushes to `main` are blocked by a ruleset.
+  `windows`, `msrv`, `semver`, `docs`, `deny`, `zizmor`, `gates-listed`,
+  `skill` and `xterm` — plus `commit-policy` (DCO + attribution). All must
+  pass before merge; direct pushes to `main` are blocked by a ruleset.
 - **Every change lands with a test, and the test must be able to fail.** If
   you add a guard, break it once and watch it go red before you commit.
 - **Say what you did not do.** A PR that lists what it left out and why is

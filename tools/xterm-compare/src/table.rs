@@ -103,8 +103,8 @@ const RESETS: [&str; 7] = [
 ];
 
 /// Shows a state that is not asked for by itself: text at the cursor, a tab
-/// stop, the last row and a scroll, and the saved cursor.
-const SHOWN: &str = "q\r\tq\x1b[99Hq\nq\x1b8q";
+/// stop, a scroll at the last row and one at the first, and the saved cursor.
+const SHOWN: &str = "q\r\tq\x1b[99Hq\nq\x1b[Hq\x1bMq\x1b8q";
 
 /// All of them.
 pub(crate) fn tables() -> Vec<Collected> {
@@ -205,6 +205,8 @@ mod tests {
             "mnopqrstuvw",
             r"\033)0\016\0337",
             r"\033[3;6H\033[99PZ",
+            // The margins that DECSTR ends, and a scroll at the first row.
+            r"\033[2;4r\033[!pq\r\tq\033[99Hq\nq\033[Hq\033M",
         ] {
             assert!(holds(what), "{what}");
         }

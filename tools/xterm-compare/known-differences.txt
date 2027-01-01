@@ -17,8 +17,8 @@
 #   why:     a sentence. A line that begins with a blank goes on with it.
 #
 # A piece is one character, one control or one sequence. In a pattern `*` is
-# anything, and `a|b` is one of the two. <letter> is a printable ASCII
-# character, <wide> one of two columns, <mark> one without a column of its own.
+# anything, `\052` a star, and `a|b` one of the two. <letter> is a printable
+# ASCII character, <wide> one of two columns, <mark> one without a column.
 # <move> is whatever puts the cursor somewhere or says where it can go: also a
 # saved cursor, a tab stop, the margins and origin mode. <edit> is what erases,
 # inserts, deletes or scrolls, and <switch> goes from one screen to the other.
@@ -77,8 +77,8 @@ why: The backend forgets that a row wrapped when a character or a blank is
 size: 20x6
 stream: \033[40m\033[6;20Hab
 parts: look
-needs: \033[*m <letter>|<wide> <letter>|<wide>
-with: <letter> <wide> <move> \033[4h
+needs: \033[*m <letter>|<wide> <letter>|<wide>|\033[*b
+with: <letter> <wide> <move> \033[4h \033[*b
 shows: * is *=* in xterm, plain in termlens
 why: The backend fills a row that a character's wrap scrolls in with the
   default colours, and xterm with the ones in force.
@@ -159,9 +159,9 @@ why: A soft reset saves the cursor in the corner together with its pending
 [a-list-with-origin-mode-and-a-switch]
 size: 20x6
 stream: \033[?1049ha\033[?47;6l
-parts: text cursor
+parts: text look cursor
 needs: \033[?6;47*|\033[?47;6*|\033[?6;1049*|\033[?1049;6*
-with: <letter> <move> <switch>
+with: <letter> <wide> <move> <edit> <switch> \033[*m
 why: In one list with a switch of screens, origin mode does not home the cursor
   here (issue 820).
 
@@ -257,6 +257,17 @@ shows: row * goes on in the next row in termlens, and ends there in xterm |
 why: xterm ends the wrap of a row with any ECH in it, as with an erase to the
   right, even where the end of the row is left as it was.
 
+[a-wrap-below-the-margins]
+size: 20x6
+stream: \033[1;2r\033[6;20fab\033[r\033[6H\n
+parts: wrap history
+needs: \033[*;*r <letter>|<wide> <letter>|<wide>
+with: <letter> <wide> <move> <edit> <switch>
+shows: row * goes on in the next row in xterm, and ends there in termlens |
+  the history has other row ends: *
+why: In the last row below the margins a wrap starts over in the same row.
+  xterm notes that the row goes on, and here it goes on nowhere.
+
 [a-wrapped-row-loses-the-next-one]
 size: 11x5
 stream: \033[4;11Hab\033[H\033M\033[5H\n
@@ -329,7 +340,7 @@ why: A program that asks for the British set gets its pound sign here, and in
 size: 20x6
 stream: \033*0漢
 parts: text look cursor wrap history
-needs: \033*0
+needs: \033\0520
 with: *
 why: While G2 holds the line drawing set xterm reads no UTF-8, and takes every
   byte of a character above ASCII for one of that set.

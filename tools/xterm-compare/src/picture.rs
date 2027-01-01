@@ -13,7 +13,9 @@ use crate::generate::Size;
 pub(crate) enum Colour {
     #[default]
     Default,
-    Indexed(u8),
+    /// One of the palette. xterm can name one past its end: a restored
+    /// background of red, green and blue, which it no longer knows for one.
+    Indexed(u32),
     Rgb(u8, u8, u8),
 }
 
@@ -404,10 +406,10 @@ impl Picture {
         }
         match &self.history {
             History::Printed(text) if !text.is_empty() => {
-                let _ = writeln!(out, "    its history prints as {text:?}");
+                let _ = writeln!(out, "    its history prints as {}", first_of(text));
             }
             History::Rows(rows) if !rows.is_empty() => {
-                let _ = writeln!(out, "    its history has the rows {rows:?}");
+                let _ = writeln!(out, "    its history has the rows {}", first_of(rows));
             }
             _ => {}
         }
@@ -455,6 +457,18 @@ fn code(code: u16) -> String {
     }
 }
 
+/// A history as it is quoted, and no more of it than somebody reads: a
+/// thousand rows of 80 columns would bury the rest of the message.
+fn first_of(history: &(impl fmt::Debug + ?Sized)) -> String {
+    let quoted = format!("{history:?}");
+    match quoted.char_indices().nth(MOST_OF_A_HISTORY) {
+        Some((end, _)) => format!("{}…", &quoted[..end]),
+        None => quoted,
+    }
+}
+
+const MOST_OF_A_HISTORY: usize = 300;
+
 /// How the two histories differ: in where their rows end, or in what they
 /// say.
 fn history(xterm: &Picture, termlens: &Picture) -> Option<String> {
@@ -472,7 +486,9 @@ fn history(xterm: &Picture, termlens: &Picture) -> Option<String> {
         "the history prints"
     };
     Some(format!(
-        "{what} as {printed:?} in xterm, and has the rows {rows:?} in termlens"
+        "{what} as {} in xterm, and has the rows {} in termlens",
+        first_of(printed),
+        first_of(rows)
     ))
 }
 
@@ -639,6 +655,19 @@ mod tests {
             // A blank row more, and the text is the same.
             assert_eq!(found[0].says.contains("other row ends"), wrong.len() == 3);
         }
+    }
+
+    #[test]
+    fn a_long_history_does_not_bury_the_message() {
+        let mut xterm = plain(4, &["efgh"]);
+        xterm.history = History::Printed("漢漢\n".repeat(1000));
+        let mut termlens = plain(4, &["efgh"]);
+        termlens.history = History::Rows(rows(&["漢漢"; 999]));
+        let says = &xterm.differences(&termlens)[0].says;
+        assert!(says.chars().count() < 800, "{says}");
+        assert!(says.ends_with("… in termlens"), "{says}");
+        assert!(xterm.drawn("xterm").ends_with("…\n"));
+        assert_eq!(first_of(&rows(&["a", "b"])), r#"["a", "b"]"#);
     }
 
     fn prints(printed: &str, history: &[&str]) -> bool {

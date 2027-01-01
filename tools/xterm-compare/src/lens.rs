@@ -174,7 +174,7 @@ fn history(screen: &Screen) -> Vec<String> {
 fn look(style: &Style) -> Look {
     let colour = |colour: Color| match colour {
         Color::Default => Colour::Default,
-        Color::Indexed(i) => Colour::Indexed(i),
+        Color::Indexed(i) => Colour::Indexed(i.into()),
         Color::Rgb(r, g, b) => Colour::Rgb(r, g, b),
     };
     let mut out = Look {

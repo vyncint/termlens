@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::check::{examine, still_there, Finding, Terminals, Verdict};
+use crate::check::{examine, still_there, Explained, Finding, Terminals, Verdict};
 use crate::collect::collect;
 use crate::generate::{Generator, Size};
 use crate::known::{self, Known};
@@ -39,6 +39,7 @@ streams of fixed seeds.
   --at-most N      stop after so many new differences (25)
   --known-only     the known differences alone: whether each is still true
   --known FILE     another list of them than known-differences.txt
+  --show-known     print each stream that the list explains, and what differs
 
 It ends with 0 when nothing differs but what known-differences.txt lists, with
 1 when something else does or an entry there is no longer true, and with 2 when
@@ -59,6 +60,7 @@ struct Options {
     at_most: usize,
     known: Option<PathBuf>,
     known_only: bool,
+    show_known: bool,
 }
 
 impl Options {
@@ -76,6 +78,7 @@ impl Options {
             at_most: 25,
             known: None,
             known_only: false,
+            show_known: false,
         };
         while let Some(word) = words.next() {
             let mut value = || words.next().ok_or_else(|| format!("{word} needs a value"));
@@ -93,6 +96,7 @@ impl Options {
                 "--size" => out.size = Some(value()?.parse()?),
                 "--known" => out.known = Some(value()?.into()),
                 "--known-only" => out.known_only = true,
+                "--show-known" => out.show_known = true,
                 "--termlens-only" => out.termlens_only = true,
                 "--workers" => {
                     out.workers = usize::try_from(number(value()?)?)
@@ -320,7 +324,7 @@ fn command(options: &Options) -> io::Result<bool> {
         )
     };
 
-    let mut report = Report::new(&known, began);
+    let mut report = Report::new(&known, options.show_known, began);
     let next = Mutex::new(&mut jobs);
     let (sender, outcomes) = mpsc::channel();
     std::thread::scope(|scope| {
@@ -446,7 +450,8 @@ fn one(
         }
         Verdict::Known(causes) => {
             for cause in causes {
-                println!("known: [{}] {}", known[cause].name, known[cause].why);
+                let entry = &known[cause.entry];
+                println!("known: [{}] {}", entry.name, entry.why);
             }
             Ok(true)
         }
@@ -490,9 +495,23 @@ fn told(found: &Finding) -> String {
     out
 }
 
+/// One line for a difference that the list knows: an entry that is wider
+/// than it has to be hides a new one.
+fn explained(name: &str, cause: &Explained) -> String {
+    let says: Vec<String> = cause
+        .differences
+        .iter()
+        .take(MOST_LINES)
+        .map(|d| format!("{}: {}", d.part.name(), d.says))
+        .collect();
+    let stream = cause.stream.quoted();
+    format!("known [{name}] '{stream}' {}", says.join("; "))
+}
+
 /// Counts what came out, and prints what is to be seen at once.
 struct Report<'a> {
     known: &'a [Known],
+    show_known: bool,
     began: Instant,
     spoke: Instant,
     /// On GitHub a line in this form is shown with the pull request.
@@ -509,9 +528,10 @@ struct Report<'a> {
 }
 
 impl<'a> Report<'a> {
-    fn new(known: &'a [Known], began: Instant) -> Self {
+    fn new(known: &'a [Known], show_known: bool, began: Instant) -> Self {
         Self {
             known,
+            show_known,
             began,
             spoke: began,
             on_github: std::env::var_os("GITHUB_ACTIONS").is_some(),
@@ -570,7 +590,10 @@ impl<'a> Report<'a> {
             Verdict::LeftOut => self.left_out += 1,
             Verdict::Known(causes) => {
                 for cause in causes {
-                    self.causes[cause] += 1;
+                    self.causes[cause.entry] += 1;
+                    if self.show_known {
+                        println!("{}", explained(&self.known[cause.entry].name, &cause));
+                    }
                 }
             }
             Verdict::New(found) => {

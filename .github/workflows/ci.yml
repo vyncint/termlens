@@ -108,7 +108,7 @@ jobs:
       # So is every other markdown file: the command's README is a crates.io
       # page too, and was not given to the gate (#947). The link selftest
       # fails when a file is missing here.
-      - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md
+      - run: .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md crates/*/src/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md tools/*/README.md
       # What the README tells a new user to do, on this system too (#1017);
       # `skill` has the Linux run and the gate's selftest.
       - run: .github/scripts/check-quick-start.sh
@@ -559,12 +559,44 @@ jobs:
       # The page about programs in other languages, followed the same way (#1024).
       - run: .github/scripts/check-any-language.sh
 
+  # termlens's screen beside a real xterm's, for the same output (#980). Every
+  # other test says what termlens should draw in the words of whoever wrote it;
+  # this one asks a terminal.
+  #
+  # Required on every pull request. The random streams have fixed seeds, so the
+  # same commit gives the same answer, and it takes less than five minutes,
+  # which `test` does too. The search with new seeds is xterm-search.yml, once
+  # a week.
+  #
+  # The image is named, where the other jobs take `ubuntu-latest`: the list of
+  # known differences is about one version of xterm, and a new one should come
+  # with a pull request that looks at what it changes.
+  xterm:
+    name: xterm
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      # Tries three times, and says so when the package mirror is down: that
+      # is no difference between the two terminals.
+      - name: Install xterm
+        run: tools/xterm-compare/install-xterm.sh
+      # Proves that the comparison can fail: for a difference that the list
+      # does not have, for an entry that is not true, and without an xterm.
+      - run: tools/xterm-compare-selftest/run.sh
+      - run: tools/xterm-compare/run.sh
+
   # Single stable job name for branch protection: require this one check and
   # matrix/job changes never break the required-checks configuration.
   required-green:
     name: required-green
     if: always()
-    needs: [fmt, clippy, test, features, features-regex-serde, features-default, package, windows-check, illumos-check, windows, msrv, semver, docs, deny, zizmor, gates-listed, skill]
+    needs: [fmt, clippy, test, features, features-regex-serde, features-default, package, windows-check, illumos-check, windows, msrv, semver, docs, deny, zizmor, gates-listed, skill, xterm]
     runs-on: ubuntu-latest
     steps:
       - name: Verify every needed job succeeded
