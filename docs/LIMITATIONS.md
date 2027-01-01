@@ -95,9 +95,11 @@ shows how to get it.
 - **An underline in a colour of its own looks wrong.** The console takes the
   numbers of that colour for styles, so `CSI 4;58;5;3 m` makes the text blink and
   italic too. `ratatui` writes such a colour for `underline_color`.
-- **`cursor()` of a hidden cursor** is the place where it was last seen. `title()`
-  also takes the name that a program gives its icon. And `application_cursor()` is
-  true only for a program that reads its keys as escape sequences, as vim does.
+- **`cursor()` of a hidden cursor** is the place where it was last seen. And
+  `application_cursor()` is true only for a program that reads its keys as escape
+  sequences, as vim does.
+- **`title()` also takes the name that a program gives its icon,** and misses a
+  title that the program replaces at once.
 - **A program that asks for a window of another size** (`CSI 8 ; 10 ; 60 t`) gets
   it from the console, and not from termlens. Then the two draw two screens.
 - **The console of Windows Server 2022 has more differences.** That of Server 2025

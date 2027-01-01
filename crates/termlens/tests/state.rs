@@ -134,19 +134,23 @@ fn focus_reports_are_on_only_while_the_program_has_them_on() -> termlens::Result
 /// at its end, as every curses program does. A test can see that it does.
 ///
 /// It waits for each title, because Windows' own console passes a title and a
-/// text on in its own time.
+/// text on in its own time, and never one that is replaced at once.
 #[test]
 fn the_title_from_before_a_program_comes_back() -> termlens::Result<()> {
     let mut t = emit(&[
         "--raw",
-        r"\e]0;shell\x07\e[22;0;0t\e]0;editor\x07",
-        "open",
+        r"\e]0;shell\x07prompt",
+        "--wait",
+        "--raw",
+        r"\e[22;0;0t\e]0;editor\x07open",
         "--wait",
         "--csi",
         "23;0;0t",
         "closed",
         "--wait",
     ])?;
+    t.wait_until(|s| s.contains("prompt") && s.title() == "shell")?;
+    t.send(Key::Enter)?;
     t.wait_until(|s| s.contains("open") && s.title() == "editor")?;
     t.send(Key::Enter)?;
     let s = t.wait_until(|s| s.contains("closed") && s.title() == "shell")?;
