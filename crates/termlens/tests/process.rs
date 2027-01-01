@@ -278,6 +278,16 @@ fn a_file_that_is_no_program_for_this_machine_does_not_start() -> termlens::Resu
 fn a_program_that_cannot_be_reached_says_what_the_system_says() -> termlens::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
+    /// `cargo clean` cannot delete a directory that is locked, so it is opened
+    /// again however the test ends.
+    struct Unlock(std::path::PathBuf);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            let open = std::fs::Permissions::from_mode(0o755);
+            let _ = std::fs::set_permissions(&self.0, open);
+        }
+    }
+
     let dir = helper_dir("unreachable")?;
     let mode = |name: &str, mode| {
         std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(mode))
@@ -287,6 +297,7 @@ fn a_program_that_cannot_be_reached_says_what_the_system_says() -> termlens::Res
         common::write_script(&dir.join(name), "#!/bin/sh\necho unreachable\n");
     }
     mode("sub/plain", 0o644)?;
+    let locked = Unlock(dir.join("sub/locked"));
     mode("sub/locked", 0o600)?;
     std::os::unix::fs::symlink("loop", dir.join("sub/loop"))?;
     // Root may enter every directory.
@@ -323,7 +334,7 @@ fn a_program_that_cannot_be_reached_says_what_the_system_says() -> termlens::Res
             );
         }
     }
-    mode("sub/locked", 0o755)?;
+    drop(locked);
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
