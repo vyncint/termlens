@@ -3,6 +3,9 @@ pub struct Row {
     cells: super::cells::Cells,
     /// How many blank cells [`trim`](Self::trim) has cut off the end.
     trimmed: usize,
+    /// The line goes on in the next row. This is xterm's `LINEWRAPPED`. An
+    /// insertion, a resize and an erase from the left keep it, and so does
+    /// text that is drawn over the row.
     wrapped: bool,
 }
 
@@ -119,7 +122,6 @@ impl Row {
     pub fn insert(&mut self, col: u16, count: u16, blank: super::Cell) {
         let (from, cols) = (usize::from(col), self.cells.len());
         let count = usize::from(count).min(cols - from);
-        self.wrapped = false;
         if count == 0 {
             return;
         }
@@ -133,7 +135,7 @@ impl Row {
 
     /// Removes `count` cells from `col` on, and brings as many blank ones in
     /// at the end. A wide character that loses a half is cleared whole first.
-    /// The line ends here.
+    /// The line ends here, as in xterm (`ScrnDeleteChar`, screen.c).
     pub fn remove(&mut self, col: u16, count: u16, blank: super::Cell) {
         self.wrapped = false;
         let (from, cols) = (usize::from(col), self.cells.len());
@@ -147,22 +149,17 @@ impl Row {
     }
 
     /// Clears the columns of `range`, and the other half of each wide
-    /// character that has only one in them. Without its last column the line
-    /// ends here.
+    /// character that has only one in them.
     pub fn erase(&mut self, range: core::ops::Range<u16>, blank: super::Cell) {
         if range.is_empty() {
             return;
         }
         let whole = self.whole_characters(range.start.into(), range.end.into());
-        if whole.end == self.cells.len() {
-            self.wrapped = false;
-        }
         self.cells[whole].fill(blank);
     }
 
     pub fn truncate(&mut self, len: u16) {
         self.cells.truncate(usize::from(len));
-        self.wrapped = false;
         if let Some(last) = self.cells.last_mut().filter(|cell| cell.is_wide()) {
             last.clear_text();
         }
@@ -171,7 +168,6 @@ impl Row {
     fn grow_unchecked(&mut self, len: u16, cell: super::Cell) {
         debug_assert!(self.cells.len() < usize::from(len));
         self.cells.resize(len.into(), cell);
-        self.wrapped = false;
     }
 
     pub fn resize(&mut self, len: u16, cell: super::Cell) {
@@ -321,6 +317,42 @@ mod tests {
     fn outside(line: &Line, range: core::ops::Range<u16>) -> Line {
         let clear = |&&(col, c): &&(u16, char)| col + width(c) <= range.start || col >= range.end;
         line.iter().filter(clear).copied().collect()
+    }
+
+    /// Of all that changes a row only a deletion ends its line, and clearing
+    /// it. Where an erase does, the grid takes the mark away.
+    #[test]
+    fn a_row_keeps_its_mark_but_for_a_deletion() {
+        type Edit = fn(&mut Row, u16, u16);
+        let edits: [(Edit, bool); 7] = [
+            (|row, at, count| row.insert(at, count, blank()), true),
+            (|row, at, count| row.erase(at..at + count, blank()), true),
+            (|row, at, _| row.put(at, cell('x'), blank()), true),
+            (|row, _, count| row.resize(count, blank()), true),
+            (
+                |row, at, count| row.resize(COLS + at + count, blank()),
+                true,
+            ),
+            (|row, _, _| row.trim(), true),
+            (|row, at, count| row.remove(at, count, blank()), false),
+        ];
+        for before in lines() {
+            for (at, count) in (0..COLS).flat_map(|at| (1..=COLS - at).map(move |n| (at, n))) {
+                for (number, (edit, stays)) in edits.iter().enumerate() {
+                    for marked in [false, true] {
+                        let mut row = row(&before);
+                        row.wrap(marked);
+                        edit(&mut row, at, count);
+                        let whence = format!("{before:?}, edit {number} at {at}, {count}");
+                        assert_eq!(row.wrapped(), marked && *stays, "{whence}");
+                    }
+                }
+            }
+        }
+        let mut cleared = row(&lines()[0]);
+        cleared.wrap(true);
+        cleared.clear(blank());
+        assert!(!cleared.wrapped());
     }
 
     #[test]

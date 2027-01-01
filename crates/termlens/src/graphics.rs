@@ -305,6 +305,10 @@ impl fmt::Debug for GraphicsPayload {
             }
         )?;
         if let Some((cols, rows)) = self.cells {
+            let [cols, rows] = [cols, rows].map(|side| match side {
+                0 => "?".to_owned(),
+                _ => side.to_string(),
+            });
             write!(f, " {cols}x{rows}cells")?;
         }
         write!(f, " at {:?}", self.at)?;
@@ -383,7 +387,12 @@ impl GraphicsPayload {
     }
 
     /// The placement the application pinned, in character cells (kitty
-    /// `c=`/`r=`).
+    /// `c=`/`r=`), as `(cols, rows)`.
+    ///
+    /// A side is 0 when the application gave the other one alone: it leaves
+    /// that side to the terminal, which keeps the proportions of the image.
+    /// `None` when it gave neither, and for an escape about the frames of an
+    /// animation, where `c=` and `r=` are the numbers of two frames.
     ///
     /// This is the field that keeps an image in step with the text around it:
     /// an application that lays out a grid in cells and then transmits an
@@ -1260,14 +1269,12 @@ impl GraphicsBuilder {
                 (Some(width), Some(height)) => Some((width, height)),
                 _ => None,
             };
-            self.cells = match (control.number(b'c'), control.number(b'r')) {
-                (Some(cols), Some(rows)) => Some((
-                    cols.min(u32::from(u16::MAX)) as u16,
-                    rows.min(u32::from(u16::MAX)) as u16,
-                )),
-                _ => None,
-            };
             let value = |key: u8| control.number(key).unwrap_or(0);
+            // kitty reads a side that is missing as 0, too. In the escapes
+            // about an animation the two are numbers of frames.
+            let [cols, rows] = b"cr".map(|key| u16::try_from(value(key)).unwrap_or(u16::MAX));
+            let sized = (cols, rows) != (0, 0) && self.action != GraphicsAction::Other;
+            self.cells = sized.then_some((cols, rows));
             self.placement = Placement {
                 cols: value(b'c'),
                 rows: value(b'r'),
@@ -1966,6 +1973,34 @@ pub(crate) mod tests {
         assert_eq!(payload.size(), Some((954, 133)));
         assert_eq!(payload.cells(), Some((106, 7)));
         assert_eq!(payload.data(), Some(&b"AAAA"[..]));
+    }
+
+    /// kitty reads a `c=` or an `r=` that is missing as 0, and works that side
+    /// out from the other. An image that named one side alone had no size in
+    /// cells here, unless the other was written as 0 (#997).
+    #[test]
+    fn one_side_of_a_placement_is_reported_without_the_other() {
+        for (control, cells, shown) in [
+            (&b"a=T,c=4"[..], Some((4, 0)), " 4x?cells "),
+            (b"a=p,i=1,c=4,r=0", Some((4, 0)), " 4x?cells "),
+            (b"a=T,r=2", Some((0, 2)), " ?x2cells "),
+            (b"a=t,i=1,c=0,r=2", Some((0, 2)), " ?x2cells "),
+            (b"a=T,c=4,r=2", Some((4, 2)), " 4x2cells "),
+            (b"a=T,c=70000", Some((u16::MAX, 0)), " 65535x?cells "),
+            (b"a=T,i=1", None, ""),
+            (b"a=T,c=0,r=0", None, ""),
+            // Two frames of an animation, and not a size.
+            (b"a=a,i=1,c=2", None, ""),
+            (b"a=f,i=1,c=1,r=2", None, ""),
+            (b"a=c,i=1,c=1,r=2", None, ""),
+        ] {
+            let payload = kitty_payload(control, b"");
+            let control = String::from_utf8_lossy(control);
+            assert_eq!(payload.cells(), cells, "{control}");
+            let rendered = format!("{payload:?}");
+            assert_eq!(rendered.contains("cells"), cells.is_some(), "{rendered}");
+            assert!(rendered.contains(shown), "{control}: {rendered}");
+        }
     }
 
     #[test]

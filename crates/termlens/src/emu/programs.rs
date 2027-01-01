@@ -446,6 +446,10 @@ fn without_line_wrap_the_last_column_is_written_again() {
         ("\x1b[?7l123456789ab\x1b[?7hc", "123456789b\nc", (1, 1)),
         // REP draws one after the other too.
         ("\x1b[?7l12345678a\x1b[9b", "12345678aa\n", (0, 9)),
+        // A back tab keeps the wrap that is to come. The next character ends
+        // it, and the row goes on from there.
+        ("123456789a\x1b[?7l\x1b[2Zxyz", "xyz456789a\n", (0, 3)),
+        ("123456789a\x1b[?7l\x1b[Zxyz", "12345678xz\n", (0, 9)),
         // In insert mode there is nothing behind the last column to move.
         (
             "abcdefghij\x1b[9G\x1b[4;20l\x1b[4h\x1b[?7lxyz",
@@ -584,7 +588,7 @@ fn line_wrap_on_and_off_draws_as_xterm_does() {
         };
         let mut sent = String::new();
         for _ in 0..30 {
-            match numbers.below(8) {
+            match numbers.below(9) {
                 0 => {
                     sent.push_str("\x1b[?7l");
                     xterm.wraparound = false;
@@ -601,6 +605,11 @@ fn line_wrap_on_and_off_draws_as_xterm_does() {
                     let col = numbers.below(cols.into());
                     sent.push_str(&format!("\x1b[{}G", col + 1));
                     (xterm.col, xterm.do_wrap) = (col, false);
+                }
+                4 => {
+                    // `TabToPrevStop`, tabs.c: the flag stays as it is.
+                    sent.push_str("\x1b[Z");
+                    xterm.col = xterm.col.saturating_sub(1) / 8 * 8;
                 }
                 _ => {
                     for _ in 0..1 + numbers.below(12) {

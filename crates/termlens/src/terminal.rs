@@ -7377,7 +7377,10 @@ impl Terminal {
     /// history on resize — the other honest option — would make a suite that
     /// exercises a responsive layout lose everything it had already asserted
     /// on. The visible grid is not reflowed either: the backend clips or pads
-    /// each row to the new width, which is the stale-frame trap above.
+    /// each row to the new width, which is the stale-frame trap above. A line
+    /// that goes on in the next row still does, so
+    /// [`logical_text`](Screen::logical_text) shows it whole, but for what a
+    /// narrower screen has clipped.
     ///
     /// A change of *height* moves the main screen's rows the way xterm
     /// does. A shorter screen drops the rows below the cursor first, then

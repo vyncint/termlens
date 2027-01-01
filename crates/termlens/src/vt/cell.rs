@@ -138,12 +138,6 @@ impl Cell {
         self.len == 0 && self.attrs.is_plain()
     }
 
-    /// Returns whether the cell contains any text data.
-    #[must_use]
-    pub fn has_contents(&self) -> bool {
-        self.len() > 0
-    }
-
     /// Returns whether the text data in the cell represents a wide character.
     #[must_use]
     pub fn is_wide(&self) -> bool {
@@ -167,6 +161,7 @@ impl Cell {
     }
 
     /// Returns the colors and the text attributes of the cell.
+    #[cfg(test)]
     pub(crate) fn attrs(&self) -> &super::attrs::Attrs {
         &self.attrs
     }

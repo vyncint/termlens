@@ -12,7 +12,6 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
-const TEXT_MODE_INTENSITY: u8 = 0b0000_0011;
 const TEXT_MODE_BOLD: u8 = 0b0000_0001;
 const TEXT_MODE_DIM: u8 = 0b0000_0010;
 const TEXT_MODE_ITALIC: u8 = 0b0000_0100;
@@ -65,17 +64,16 @@ impl Attrs {
     }
 
     pub fn set_bold(&mut self) {
-        self.mode &= !TEXT_MODE_INTENSITY;
         self.mode |= TEXT_MODE_BOLD;
     }
 
     pub fn set_dim(&mut self) {
-        self.mode &= !TEXT_MODE_INTENSITY;
         self.mode |= TEXT_MODE_DIM;
     }
 
+    /// Neither bold nor dim, which have no end of their own.
     pub fn set_normal_intensity(&mut self) {
-        self.mode &= !TEXT_MODE_INTENSITY;
+        self.mode &= !(TEXT_MODE_BOLD | TEXT_MODE_DIM);
     }
 
     pub fn italic(&self) -> bool {

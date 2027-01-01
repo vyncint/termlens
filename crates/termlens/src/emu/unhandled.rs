@@ -11,9 +11,9 @@
 //!
 //! Not everything vt100 declines is unsupported. The sequence tracker
 //! (`emu/seq.rs`) handles a set of them before or beside the backend — the
-//! character sets, tab stops, insert mode, DECSTR, DECSCUSR, the modes it
-//! tracks, every query the responder answers or names — and those still
-//! reach vt100's callbacks, because the bytes are fed through. They are
+//! character sets, tab stops, DECSCUSR, the modes it tracks, every query the
+//! responder answers or names — and those still reach vt100's callbacks,
+//! because the bytes are fed through. They are
 //! filtered here by shape, so the list means what its name says: sequences
 //! **termlens** did not honour. A query the responder answers or names is
 //! also filtered on the tracker's word, which the emulator passes on just
@@ -210,9 +210,8 @@ impl Unhandled {
     /// not at all, taken for DA1 (#764). The emulator says so just before
     /// it feeds the final byte, alone, and passes the one the application
     /// wrote: what vt100 would carry out with no callback, and xterm does
-    /// not, reaches vt100 with a final it reports instead. That is DECSCUSR
-    /// with a sub-parameter (#804), and a private mode or erase with an
-    /// intermediate, whose first is the `?` (#958).
+    /// not, reaches vt100 with a final it reports instead. That is a private
+    /// mode or erase with an intermediate, whose first is the `?` (#958).
     pub(super) fn expect_misread(&mut self, intermediates: [u8; 2], fin: u8) {
         self.misread = Some((intermediates, fin));
     }
@@ -322,8 +321,8 @@ fn csi_shape(collected: [Option<u8>; 2], params: &str, fin: char) -> String {
 }
 
 /// `params` as they were written: `;` between parameters, `:` between the
-/// sub-parameters of one, and nothing for a parameter in `omitted` (bits
-/// by position), which the application left empty and vte reads as 0.
+/// sub-parameters of one, and nothing for a value in `omitted` (bits by
+/// position), which the application left empty and vte reads as 0.
 fn params_text(params: &[&[u16]], omitted: u32) -> String {
     // vte exposes an omitted parameter as one zeroed accumulator. Omitted
     // and explicit zero have the same default meaning, so keep the recorded
@@ -333,20 +332,18 @@ fn params_text(params: &[&[u16]], omitted: u32) -> String {
         return String::new();
     }
 
+    let mut values = 0..;
+    let mut text = |value: &u16| {
+        let bits = values.next().and_then(|at| omitted.checked_shr(at));
+        if *value == 0 && bits.is_some_and(|bits| bits & 1 == 1) {
+            String::new()
+        } else {
+            value.to_string()
+        }
+    };
     params
         .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let empty = u32::try_from(i)
-                .ok()
-                .and_then(|i| omitted.checked_shr(i))
-                .is_some_and(|bits| bits & 1 == 1);
-            if empty && **p == [0] {
-                String::new()
-            } else {
-                p.iter().map(u16::to_string).collect::<Vec<_>>().join(":")
-            }
-        })
+        .map(|param| param.iter().map(&mut text).collect::<Vec<_>>().join(":"))
         .collect::<Vec<_>>()
         .join(";")
 }
@@ -582,12 +579,6 @@ impl Callbacks for Unhandled {
         }
     }
 
-    fn resize(&mut self, _: &mut crate::vt::Screen, (rows, cols): (u16, u16)) {
-        // The grid's size is the test's to set, so the request is not
-        // honoured — and that is exactly what makes it worth recording.
-        self.record(format!("^[[8;{rows};{cols}t"));
-    }
-
     fn unhandled_control(&mut self, _: &mut crate::vt::Screen, b: u8) {
         // SO and SI are the locking shifts the tracker handles.
         if matches!(b, 0x0e | 0x0f) {
@@ -660,9 +651,9 @@ impl Callbacks for Unhandled {
             return;
         }
         // None of these is the tracker's, which reads `SP` only for
-        // DECSCUSR and not with a sub-parameter, and `?` with an
-        // intermediate only for DECRQM, so each is on record, as vte
-        // collected it and with the final the application wrote.
+        // DECSCUSR, and `?` with an intermediate only for DECRQM, so each is
+        // on record, as vte collected it and with the final the application
+        // wrote.
         if let Some((intermediates, fin)) = misread {
             let collected = intermediates.map(|b| (b != 0).then_some(b));
             self.record(csi_shape(
@@ -686,11 +677,9 @@ impl Callbacks for Unhandled {
             // hands the sequence over for the others, so one that comes here
             // holds a parameter that took no effect.
             (None, None, 'm') => false,
-            // Nothing below is the tracker's with a sub-parameter: it reads
-            // one only for ED, DECSTBM, IL and DL, which vt100 carries out,
-            // and xterm ignores these forms. Read by their values alone,
-            // `CSI 6:1 n` and `CSI 4:4 h` were answered by nobody and named
-            // nowhere (#757).
+            // Nobody carries out any other control with a sub-parameter.
+            // Read by their values alone, `CSI 6:1 n` and `CSI 4:4 h` were
+            // answered by nobody and named nowhere (#757).
             _ if params.iter().any(|p| p.len() > 1) => false,
             // Tab motions, by their first parameter (#802), and the DSR
             // queries the responder answers or names.
@@ -713,8 +702,8 @@ impl Callbacks for Unhandled {
                 let [first, second] = [first.as_ref(), second].map(|p| p.map_or(0, |&p| p.into()));
                 super::seq::is_window_report(first) || super::seq::is_title_stack(first, second)
             }
-            // DECSTR, DECSCUSR, DECRQM and the mode reports.
-            (None, Some(b'!'), 'p') | (None, Some(b' '), 'q') => true,
+            // DECSCUSR, DECRQM and the mode reports.
+            (None, Some(b' '), 'q') => true,
             (_, Some(b'$'), 'p' | 'y') => true,
             // The kitty keyboard probe and XTSMGRAPHICS, which the
             // responder names in a timeout (#641).
@@ -1256,11 +1245,10 @@ mod tests {
         assert_eq!(shapes(ours), Vec::<String>::new());
     }
 
-    /// What the tracker handles, it handles without a sub-parameter: it
-    /// reads one only on ED, DECSTBM, IL and DL, and xterm ignores these
-    /// forms as well, so none is answered, named or set. The arms above
-    /// read the values alone and hid every one (#757); `CSI ? 996:1 n` was
-    /// listed until #691 hid it.
+    /// What the tracker handles, it handles without a sub-parameter, so none
+    /// of these is answered, named or set. The arms above read the values
+    /// alone and hid every one (#757); `CSI ? 996:1 n` was listed until #691
+    /// hid it.
     #[test]
     fn what_the_tracker_handles_with_a_sub_parameter_is_reported() {
         for shape in [

@@ -44,7 +44,7 @@ const CSI_HOLD_MAX: usize = 256;
 /// The parameter values vte stores for one CSI. It ignores every digit and
 /// separator after them, and vt100 dispatches the sequence on those it
 /// kept.
-const VTE_MAX_PARAMS: usize = 32;
+pub(super) const VTE_MAX_PARAMS: usize = 32;
 
 /// A byte of a plain SGR's parameters: a digit, or the separator of two
 /// parameters or of two sub-parameters. Anything else between `ESC [` and
