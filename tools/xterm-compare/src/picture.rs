@@ -160,10 +160,17 @@ pub(crate) struct Difference {
     pub(crate) says: String,
 }
 
-/// Text as xterm keeps it: a letter and an accent are one character where
-/// Unicode has one.
-pub(crate) fn composed(text: &str) -> String {
-    text.nfc().collect()
+/// Text as xterm keeps it. A letter and an accent are one character where
+/// Unicode has one. What draws nothing is left out: xterm drops the marks
+/// for a direction and the joiners, and a variation selector where it
+/// changes nothing. Whether a selector made a character wider is seen in the
+/// cells.
+pub(crate) fn as_drawn(text: &str) -> String {
+    let draws = |c: &char| {
+        !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}')
+    };
+    text.nfc().filter(draws).collect()
 }
 
 impl Picture {
@@ -177,38 +184,15 @@ impl Picture {
         let mut note = |part: Part, says: String| found.push(Difference { part, says });
         assert_eq!((self.cols, self.rows), (other.cols, other.rows));
         for row in 0..usize::from(self.rows) {
-            for col in 0..usize::from(self.cols) {
-                let (a, b) = (self.cell(row, col), other.cell(row, col));
-                let at = format!("row {}, column {}", row + 1, col + 1);
-                if a.code != b.code {
-                    note(
-                        Part::Text,
-                        format!(
-                            "{at} holds {} in xterm, {} in termlens",
-                            code(a.code),
-                            code(b.code)
-                        ),
-                    );
-                }
-                if a.look != b.look {
-                    note(
-                        Part::Look,
-                        format!("{at} is {} in xterm, {} in termlens", a.look, b.look),
-                    );
-                }
+            if let Some(says) = self.text_of_row(other, row) {
+                note(Part::Text, says);
             }
-            if self.lines[row] != other.lines[row] {
-                note(
-                    Part::Text,
-                    format!(
-                        "row {} reads {:?} in xterm, {:?} in termlens",
-                        row + 1,
-                        self.lines[row],
-                        other.lines[row]
-                    ),
-                );
+            for says in self.looks_of_row(other, row) {
+                note(Part::Look, says);
             }
-            if self.wrapped[row] != other.wrapped[row] {
+            // The last row has no next one to go on in. xterm notes a wrap
+            // there all the same, below a scroll region that ends above it.
+            if self.wrapped[row] != other.wrapped[row] && row + 1 < usize::from(self.rows) {
                 let (yes, no) = if self.wrapped[row] {
                     ("xterm", "termlens")
                 } else {
@@ -280,6 +264,53 @@ impl Picture {
         found
     }
 
+    /// How the characters of a row differ: what it reads, or the first cell
+    /// when both read the same.
+    fn text_of_row(&self, other: &Picture, row: usize) -> Option<String> {
+        let (a, b) = (&self.lines[row], &other.lines[row]);
+        if a != b {
+            return Some(format!(
+                "row {} reads {a:?} in xterm, {b:?} in termlens",
+                row + 1
+            ));
+        }
+        (0..usize::from(self.cols))
+            .map(|col| (col, self.cell(row, col).code, other.cell(row, col).code))
+            .find(|(_, a, b)| a != b)
+            .map(|(col, a, b)| {
+                format!(
+                    "row {}, column {} holds {} in xterm, {} in termlens",
+                    row + 1,
+                    col + 1,
+                    code(a),
+                    code(b)
+                )
+            })
+    }
+
+    /// The columns of a row that are drawn in another way, side by side ones
+    /// together.
+    fn looks_of_row(&self, other: &Picture, row: usize) -> Vec<String> {
+        let looks = |col: usize| (self.cell(row, col).look, other.cell(row, col).look);
+        let mut out = Vec::new();
+        let mut col = 0;
+        while col < usize::from(self.cols) {
+            let from = col;
+            let (a, b) = looks(col);
+            while col < usize::from(self.cols) && looks(col) == (a, b) {
+                col += 1;
+            }
+            if a != b {
+                out.push(format!(
+                    "row {}, {} is {a} in xterm, {b} in termlens",
+                    row + 1,
+                    columns(from, col)
+                ));
+            }
+        }
+        out
+    }
+
     /// The screen as rows between bars, for somebody to look at. A cell with
     /// a look of its own shows in the list under the rows.
     pub(crate) fn drawn(&self, name: &str) -> String {
@@ -295,23 +326,11 @@ impl Picture {
             .take_while(|row| *row > 0 && self.lines[*row].is_empty() && !self.wrapped[*row])
             .count();
         for row in 0..usize::from(self.rows) - blank {
-            out.push_str("    |");
-            // The character from the row's text, which has it in full.
-            let mut text = self.lines[row].chars().peekable();
-            for col in 0..usize::from(self.cols) {
-                match self.cell(row, col).code {
-                    0 => {}
-                    code => match text.next() {
-                        Some(c) => {
-                            out.push(c);
-                            while let Some(mark) = text.next_if(|c| crate::stream::joins(*c)) {
-                                out.push(mark);
-                            }
-                        }
-                        None => out.push(if code == 0x20 { ' ' } else { '?' }),
-                    },
-                }
-            }
+            let after = (0..usize::from(self.cols))
+                .rev()
+                .take_while(|col| self.cell(row, *col).code == 0x20)
+                .count();
+            let _ = write!(out, "    |{}{}", self.lines[row], " ".repeat(after));
             out.push_str(if self.wrapped[row] {
                 "| wraps\n"
             } else {
@@ -330,17 +349,20 @@ impl Picture {
                     col += 1;
                 }
                 if look != Look::default() {
-                    let _ = writeln!(
-                        out,
-                        "    row {}, columns {}-{}: {look}",
-                        row + 1,
-                        from + 1,
-                        col
-                    );
+                    let _ = writeln!(out, "    row {}, {}: {look}", row + 1, columns(from, col));
                 }
             }
         }
         out
+    }
+}
+
+/// The columns from `from` to the one before `end`, which count from 0.
+fn columns(from: usize, end: usize) -> String {
+    if from + 1 == end {
+        format!("column {end}")
+    } else {
+        format!("columns {}-{end}", from + 1)
     }
 }
 
@@ -362,56 +384,52 @@ fn history(xterm: &Picture, termlens: &Picture) -> Option<String> {
     else {
         return None;
     };
-    // xterm's print goes on with the screen, whose rows are compared on
-    // their own. So the screen's rows are its own here.
-    let all: Vec<&str> = rows
-        .iter()
-        .map(String::as_str)
-        .chain(xterm.lines.iter().map(String::as_str))
-        .collect();
-    if printed_as(printed, &all) {
-        return None;
-    }
-    Some(format!(
-        "with its history xterm prints {printed:?}, and termlens holds the history {rows:?}"
-    ))
+    (!printed_as(printed, rows, usize::from(xterm.cols))).then(|| {
+        format!("the history prints as {printed:?} in xterm, and has the rows {rows:?} in termlens")
+    })
 }
 
-/// Whether `printed` is `rows`, one after another, with the end of a row
-/// printed as a line end, or as nothing where it wrapped. xterm prints the
-/// blanks a program wrote at the end of a row and leaves out those it did
-/// not, and termlens does not tell the two apart.
-pub(crate) fn printed_as(printed: &str, rows: &[&str]) -> bool {
-    let Some((last, before)) = rows.split_last() else {
-        return printed.is_empty();
-    };
+/// Whether `printed` is `rows` of `cols` columns, one after another, with
+/// the end of a row printed as a line end, or as nothing where it wrapped.
+/// xterm prints the blanks a program wrote at the end of a row, and termlens
+/// leaves them out of its history.
+pub(crate) fn printed_as(printed: &str, rows: &[String], cols: usize) -> bool {
     // Where the next row can begin. Between two rows that are joined, a
     // blank can be the end of the one or the beginning of the other.
     let mut starts = vec![printed];
-    for row in before {
+    for row in rows {
+        let row = row.trim_end();
         let mut next = Vec::new();
         for start in starts {
-            let Some(after) = start.strip_prefix(row.trim_end_matches(' ')) else {
+            let Some(after) = start.strip_prefix(row) else {
                 continue;
             };
-            let past = after.trim_start_matches(' ');
-            if let Some(line) = past.strip_prefix('\n') {
+            let blanks = after.find(|c: char| c == '\n' || !c.is_whitespace());
+            let blanks = blanks.unwrap_or(after.len());
+            if let Some(line) = after[blanks..].strip_prefix('\n') {
                 next.push(line);
-            } else {
-                // A row that wrapped holds something, if only blanks.
-                let least = usize::from(after.len() == start.len());
-                next.extend((least..=after.len() - past.len()).map(|blanks| &after[blanks..]));
             }
+            // A row that wrapped was full, but for a last column that a wide
+            // character did not fit in.
+            let least = (cols - 1).saturating_sub(width(row));
+            next.extend((least..=blanks).filter_map(|at| after.get(at..)));
         }
         next.sort_by_key(|rest| rest.len());
         next.dedup_by_key(|rest| rest.len());
         starts = next;
     }
-    starts.iter().any(|start| {
-        start
-            .strip_prefix(last.trim_end_matches(' '))
-            .is_some_and(|rest| rest.trim_matches(' ').is_empty())
-    })
+    starts.iter().any(|rest| rest.is_empty())
+}
+
+/// How many columns `text` takes.
+fn width(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            c if crate::stream::joins(c) => 0,
+            c if crate::stream::is_wide(c.encode_utf8(&mut [0; 4]).as_bytes()) => 2,
+            _ => 1,
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -492,38 +510,91 @@ mod tests {
         assert_eq!(b.differences(&a), []);
     }
 
+    fn rows(rows: &[&str]) -> Vec<String> {
+        rows.iter().map(|r| (*r).to_owned()).collect()
+    }
+
     #[test]
-    fn a_history_is_compared_past_the_line_ends_a_wrap_leaves_out() {
+    fn a_history_is_compared_row_by_row() {
         let mut xterm = plain(4, &["efgh", "i"]);
-        xterm.history = History::Printed("one\nabcdefgh\ni".to_owned());
+        xterm.history = History::Printed("1\nabcd".to_owned());
         let mut termlens = plain(4, &["efgh", "i"]);
-        let rows = |rows: &[&str]| History::Rows(rows.iter().map(|r| (*r).to_owned()).collect());
-        termlens.history = rows(&["one", "abcd"]);
+        termlens.history = History::Rows(rows(&["1", "abcd"]));
         assert_eq!(xterm.differences(&termlens), []);
         for wrong in [
-            rows(&["abcd"]),
-            rows(&["one", "", "abcd"]),
-            rows(&["one", "abxd"]),
-            rows(&[]),
+            &["abcd"][..],
+            &["1", "", "abcd"],
+            &["1", "abxd"],
+            &["1"],
+            &[],
         ] {
-            termlens.history = wrong;
+            termlens.history = History::Rows(rows(wrong));
             let found = xterm.differences(&termlens);
             assert_eq!(found.len(), 1, "{found:?}");
             assert_eq!(found[0].part, Part::History);
         }
     }
 
+    fn prints(printed: &str, history: &[&str]) -> bool {
+        printed_as(printed, &rows(history), 4)
+    }
+
+    #[test]
+    fn a_wrapped_row_is_printed_without_its_line_end() {
+        assert!(prints("", &[]));
+        assert!(prints("\n", &[""]));
+        assert!(!prints("\n", &[]));
+        assert!(!prints("", &[""]));
+        assert!(prints("abcdefgh\n", &["abcd", "efgh"]));
+        assert!(prints("東a京\n", &["東a", "京"]));
+        // Wrapped, and the row it went on in is blank by now.
+        assert!(prints("abcd\n", &["abcd", ""]));
+        // Too short to have wrapped.
+        assert!(!prints("ab\ncd\n", &["ab", "", "cd"]));
+        assert!(!prints("abcd\n", &["ab", "cd"]));
+        assert!(!prints("ab\n\ncd\n", &["ab", "cd"]));
+    }
+
     #[test]
     fn blanks_at_the_end_of_a_row_do_not_count() {
-        assert!(printed_as("ab  \ncd\n\n", &["ab", "cd", "", ""]));
-        assert!(printed_as("ab\n\n\n  x  ", &["ab", "", "", "  x"]));
+        assert!(prints("ab  \ncd\n\n", &["ab", "cd", ""]));
+        assert!(prints("ab\u{a0}\n  x  \n", &["ab", "  x"]));
         // A wrapped row with blanks at its end, and one before the next.
-        assert!(printed_as("ab  cd", &["ab", "  cd"]));
-        assert!(printed_as("ab  cd", &["ab", "cd"]));
-        assert!(printed_as("ab  cd", &["ab", " cd"]));
-        assert!(!printed_as("ab\ncd", &["ab"]));
-        assert!(!printed_as("ab\ncd", &["ab", "", "cd"]));
-        assert!(!printed_as("ab\n\ncd", &["ab", "cd"]));
+        assert!(prints("ab   cd\n", &["ab", " cd"]));
+        assert!(prints("ab  cd\n", &["ab", "cd"]));
+        assert!(prints("    cd\n", &["", "cd"]));
+    }
+
+    #[test]
+    fn a_wrap_on_the_last_row_goes_nowhere() {
+        let a = plain(4, &["ab", "cd"]);
+        let mut b = a.clone();
+        b.wrapped[1] = true;
+        assert_eq!(a.differences(&b), []);
+        b.wrapped[0] = true;
+        assert_eq!(a.differences(&b).len(), 1);
+    }
+
+    #[test]
+    fn looks_side_by_side_are_one_difference() {
+        let a = plain(6, &["abcdef"]);
+        let mut b = a.clone();
+        for col in [1, 2, 3, 5] {
+            b.cells[col].look.set("italic", true);
+        }
+        let says: Vec<String> = a.differences(&b).into_iter().map(|d| d.says).collect();
+        assert_eq!(
+            says,
+            [
+                "row 1, columns 2-4 is plain in xterm, italic in termlens",
+                "row 1, column 6 is plain in xterm, italic in termlens"
+            ]
+        );
+    }
+
+    #[test]
+    fn what_draws_nothing_is_left_out_of_the_text() {
+        assert_eq!(as_drawn("e\u{301}a\u{200d}\u{fe0f}b\u{353}"), "éab\u{353}");
     }
 
     #[test]
@@ -537,7 +608,7 @@ mod tests {
             a.drawn("xterm"),
             "xterm: 5x4, cursor at row 1, column 1\n    \
              |a漢  | wraps\n    |b    |\n    and 2 blank below\n    \
-             row 2, columns 1-1: bold fg=1\n"
+             row 2, column 1: bold fg=1\n"
         );
     }
 }

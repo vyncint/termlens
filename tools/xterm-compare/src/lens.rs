@@ -10,7 +10,7 @@ use termlens::{Color, CursorShape, Screen, Style, Terminal};
 
 use crate::ask::{self, Answer, END, FIRST_QUESTION};
 use crate::generate::Size;
-use crate::picture::{composed, Cell, Colour, History, Look, Picture};
+use crate::picture::{as_drawn, Cell, Colour, History, Look, Picture};
 use crate::relay::{self, LAST_QUESTION};
 use crate::stream::Stream;
 
@@ -99,11 +99,11 @@ fn picture(screen: &Screen, answers: &[Answer]) -> Result<Picture, String> {
     for row in 0..rows {
         for col in 0..cols {
             let cell = screen.cell(row, col).ok_or("a cell outside the screen")?;
-            let code = if cell.is_wide_continuation() {
+            let code = if cell.is_wide_continuation() || cell.contents() == BAD_BYTE {
                 0
             } else {
                 // As much of the character as xterm can say.
-                composed(cell.contents())
+                as_drawn(cell.contents())
                     .chars()
                     .next()
                     .map_or(0x20, |c| u32::from(c) as u16)
@@ -121,9 +121,8 @@ fn picture(screen: &Screen, answers: &[Answer]) -> Result<Picture, String> {
         cells,
         lines: (0..rows)
             .map(|row| {
-                composed(&screen.row_text(row))
-                    .trim_end_matches(' ')
-                    .to_owned()
+                let text = printed(&screen.row_text(row));
+                text.trim_end_matches(' ').to_owned()
             })
             .collect(),
         wrapped: (0..rows).map(|row| screen.row_wrapped(row)).collect(),
@@ -136,10 +135,19 @@ fn picture(screen: &Screen, answers: &[Answer]) -> Result<Picture, String> {
     })
 }
 
+/// What both terminals show for bytes that are no character. In xterm it has
+/// no code that can be asked for.
+const BAD_BYTE: &str = "\u{fffd}";
+
+/// `text` as xterm prints it, which has a `#` for [`BAD_BYTE`].
+fn printed(text: &str) -> String {
+    as_drawn(&text.replace(BAD_BYTE, "#"))
+}
+
 fn history(screen: &Screen) -> Vec<String> {
     let text = screen.scrollback_text();
     // No row and one blank row are the same text.
-    let rows = text.split('\n').map(composed);
+    let rows = text.split('\n').map(printed);
     rows.take(screen.scrollback_rows()).collect()
 }
 

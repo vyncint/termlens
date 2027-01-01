@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::ask::{self, Answer, END, FIRST_QUESTION};
 use crate::generate::Size;
-use crate::picture::{composed, Cell, History, Picture};
+use crate::picture::{as_drawn, Cell, History, Picture};
 use crate::relay::{self, LAST_QUESTION};
 use crate::stream::Stream;
 
@@ -24,7 +24,7 @@ const PRINT_END: u8 = b'\x0c';
 
 /// What xterm calls its window when a program gave it no title, or an empty
 /// one.
-const NO_TITLE: &str = "no-title";
+const NO_TITLE: &str = "xterm";
 
 /// What makes xterm answer, and nothing else.
 const SETTINGS: [(&str, &str); 9] = [
@@ -77,11 +77,7 @@ impl Xterm {
         let log = dir.join(format!("{name}-{cols}x{rows}.log"));
 
         let mut command = Command::new("xterm");
-        command
-            .arg("-geometry")
-            .arg(format!("{cols}x{rows}"))
-            .arg("-name")
-            .arg(NO_TITLE);
+        command.arg("-geometry").arg(format!("{cols}x{rows}"));
         for (setting, value) in SETTINGS {
             command
                 .arg("-xrm")
@@ -229,22 +225,27 @@ impl Xterm {
         let mut parts = printed.split(ROW_END);
         let mut lines = Vec::new();
         let mut wrapped = Vec::new();
+        let mut screen = String::new();
         for _ in 0..rows {
             let row = parts.next().ok_or("a row that was not printed")?;
+            screen.push_str(row);
             let text = row.strip_suffix('\n');
             wrapped.push(text.is_none());
-            lines.push(
-                composed(text.unwrap_or(row))
-                    .trim_end_matches(' ')
-                    .to_owned(),
-            );
+            let text = as_drawn(text.unwrap_or(row));
+            lines.push(text.trim_end_matches(' ').to_owned());
         }
         let all = parts.next().ok_or("no pages were printed")?;
         let modes = ask::modes(&answers);
         let history = if modes.get("?1049").copied().unwrap_or(false) {
             History::Unknown
         } else {
-            History::Printed(composed(all))
+            // All pages end with the screen, and that without its last line
+            // end.
+            let screen = screen.strip_suffix('\n').unwrap_or(&screen);
+            let history = all
+                .strip_suffix(screen)
+                .ok_or("the pages do not end with the screen's rows")?;
+            History::Printed(as_drawn(history))
         };
         Ok(Picture {
             cols,

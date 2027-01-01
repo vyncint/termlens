@@ -139,6 +139,9 @@ impl Drop for Folder {
     }
 }
 
+/// What a stream is written to when nothing else is said.
+const SMALL: Size = Size { cols: 20, rows: 6 };
+
 /// How many xterms one worker keeps, each of another size. The streams take
 /// four sizes in turn, and a saved screen can have any.
 const KEPT: usize = 5;
@@ -221,16 +224,24 @@ fn command(options: &Options) -> io::Result<bool> {
     let known = known::read(crate::KNOWN_DIFFERENCES)
         .map_err(|says| io::Error::other(format!("known-differences.txt: {says}")))?;
     let folder = Folder::new()?;
+    if let Some(text) = &options.stream {
+        let stream = Stream::read(text).map_err(io::Error::other)?;
+        return one(
+            options,
+            &stream,
+            options.size.unwrap_or(SMALL),
+            &known,
+            &folder.0,
+        );
+    }
     let lens = Lens::new(&std::env::current_exe()?, &folder.0, "words")?;
     let generator = Generator::new(|word| {
-        // The size a word is written for.
-        let size = Size { cols: 20, rows: 6 };
-        lens.show(word, size)
+        lens.show(word, SMALL)
             .map(|seen| seen.unsupported.is_empty())
     })?;
-
-    if options.stream.is_some() || options.number.is_some() {
-        return one(options, &generator, &known, &folder.0);
+    if let Some(number) = options.number {
+        let (stream, size) = generator.stream(options.seed, number);
+        return one(options, &stream, size, &known, &folder.0);
     }
 
     let began = Instant::now();
@@ -347,29 +358,23 @@ fn twice<T>(real: &mut Real, run: impl Fn(&mut Real) -> io::Result<T>) -> io::Re
 /// One stream alone, with both screens.
 fn one(
     options: &Options,
-    generator: &Generator,
+    stream: &Stream,
+    size: Size,
     known: &[Known],
     folder: &Path,
 ) -> io::Result<bool> {
-    let (stream, size) = match (&options.stream, options.number) {
-        (Some(text), _) => (
-            Stream::read(text).map_err(io::Error::other)?,
-            options.size.unwrap_or(Size { cols: 20, rows: 6 }),
-        ),
-        (None, number) => generator.stream(options.seed, number.unwrap_or(0)),
-    };
     println!("{size}: '{}'", stream.quoted());
     let mut real = Real::new(folder, "one")?;
     if options.termlens_only {
-        let seen = real.lens.show(&stream, size)?;
+        let seen = real.lens.show(stream, size)?;
         print!("{}", seen.picture.drawn("termlens"));
         for sequence in seen.unsupported {
             println!("termlens does not carry out {sequence}");
         }
         return Ok(true);
     }
-    let Some((xterm, termlens)) = real.show(&stream, size)? else {
-        let seen = real.lens.show(&stream, size)?;
+    let Some((xterm, termlens)) = real.show(stream, size)? else {
+        let seen = real.lens.show(stream, size)?;
         println!("termlens does not carry out {}", seen.unsupported.join(" "));
         return Ok(true);
     };
@@ -377,7 +382,7 @@ fn one(
     for difference in xterm.differences(&termlens) {
         println!("{}: {}", difference.part.name(), difference.says);
     }
-    match examine(&mut real, known, &stream, size)? {
+    match examine(&mut real, known, stream, size)? {
         Verdict::New(found) => {
             print!("{}", new_difference(&found, "this stream"));
             Ok(false)
@@ -399,16 +404,23 @@ fn one(
     }
 }
 
+/// So many sentences say what one stream is about.
+const MOST_LINES: usize = 8;
+
 /// What is said of a new difference.
 fn new_difference(found: &Finding, from: &str) -> String {
     let quoted = found.stream.quoted();
     let mut out = format!("\nA NEW DIFFERENCE, from {from}\n");
-    for difference in &found.differences {
+    for difference in found.differences.iter().take(MOST_LINES) {
         out.push_str(&format!(
             "  {}: {}\n",
             difference.part.name(),
             difference.says
         ));
+    }
+    if found.differences.len() > MOST_LINES {
+        let more = found.differences.len() - MOST_LINES;
+        out.push_str(&format!("  and {more} more\n"));
     }
     out.push_str(&format!(
         "  the shortest stream that shows it, on {} cells:\n    printf '{quoted}'\n  \
