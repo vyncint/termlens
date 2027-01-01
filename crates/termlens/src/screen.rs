@@ -487,9 +487,10 @@ impl Clipboard {
     ///
     /// `None` means the application sent something termlens could not
     /// decode: base64 with invalid characters or a broken length, bytes
-    /// that are not valid UTF-8, or a payload past the capture bound. It is
-    /// deliberately distinct from `Some("")`, which is a real write of
-    /// nothing — the way an application clears the clipboard.
+    /// that are not valid UTF-8, or more than 64 KiB of base64, which
+    /// [`Screen::unsupported`] lists as well. It is deliberately distinct
+    /// from `Some("")`, which is a real write of nothing — the way an
+    /// application clears the clipboard.
     #[must_use]
     pub fn text(&self) -> Option<&str> {
         self.text.as_deref()
@@ -1110,7 +1111,9 @@ impl Screen {
     /// again each time. The log is bounded at the most recent 64 spans and
     /// evicts oldest-first, so the current frame's links are always present
     /// and an application that leaks links cannot grow this without limit.
-    /// Assert with `.iter().any(…)` rather than on the length.
+    /// Assert with `.iter().any(…)` rather than on the length. A link of more
+    /// than 64 KiB is left out, and [`unsupported`](Self::unsupported) lists
+    /// it.
     ///
     /// Like all out-of-band state, links are invisible in the
     /// [`Display`](fmt::Display) rendering.
@@ -1122,7 +1125,9 @@ impl Screen {
     /// The window title, as the application most recently set it (`OSC 0`
     /// or `OSC 2` — crossterm's `SetTitle`). Empty until the application
     /// sets one; `OSC 1` (icon name only) is ignored. termlens tracks the
-    /// title itself, so it works regardless of the emulator backend.
+    /// title itself, so it works regardless of the emulator backend. It keeps
+    /// the first 64 KiB of one, and [`unsupported`](Self::unsupported) lists a
+    /// title that is longer.
     ///
     /// Like all out-of-band state, the title is not part of the
     /// [`Display`](fmt::Display) rendering — assert on it directly:

@@ -365,6 +365,9 @@ error of `spawn`. Before, a test could pass with it.
   500 ms for 11.7 s in a debug build. Now it takes the emulator 0.1 s. The
   screen, the history and the number of rows that scrolled off are the same.
   (#997)
+- `Screen::unsupported()` lists a title, a link or a copied text of more than
+  64 KiB. termlens keeps the first 64 KiB of such a title and refuses the others,
+  as before. Only the copied text showed that something was missing. (#997)
 - A character set that xterm does not know, such as `ESC ( z`, leaves the one in
   force, and `Screen::unsupported()` lists it. It put ASCII there, so the lines
   that a program drew after it came out as letters. (#997)

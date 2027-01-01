@@ -52,7 +52,7 @@ the time of its own test, and every wait ends at its deadline.
 | lines that scroll away | the newest 1000, or what `scrollback` says |
 | frames | the newest 8, and the times of the newest 512 |
 | questions | 1 MiB of answers that it has not read. What comes after is thrown away, counted, and named in the next error |
-| a title, a link or a clipboard text, `OSC …` | 64 KiB each. A longer clipboard text or link is refused |
+| a title, a link or a clipboard text, `OSC …` | 64 KiB each. A longer title is cut, and a longer clipboard text or link is refused. `unsupported()` lists them |
 | links | the newest 64, with 4 KiB of text each |
 | a sequence that does not end | 256 bytes of a colour, 128 bytes of the head of a picture, and 256 KiB of the control data of a kitty picture, where kitty gives up as well |
 | pictures | the newest 512, and 4 MiB of their data, or what `capture_graphics` says |

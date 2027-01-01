@@ -62,7 +62,8 @@ use crate::screen::{with_cursor_blink, Clipboard, Link, MouseMode, MouseModes};
 
 /// OSC strings are captured whole (titles must not truncate), but bounded:
 /// a buggy or hostile stream must not grow memory without limit. No real
-/// title comes anywhere near this.
+/// title comes anywhere near this, and one that does is put on the record
+/// ([`SeqEvent::OscTooLong`]).
 pub(super) const OSC_CAPTURE_MAX: usize = 64 * 1024;
 
 /// How much of a kitty control block is kept: 256 KiB, the length past
@@ -502,6 +503,11 @@ pub(crate) enum SeqEvent {
     /// out (#934) — see [`string_opening`](SeqTracker::string_opening), and
     /// [`cuts_string`](SeqTracker::cuts_string) for one that never completes.
     StringIgnored,
+    /// A title, a link or a copied text completed that is longer than
+    /// [`OSC_CAPTURE_MAX`]: the title is cut, and the others are refused. The
+    /// emulator puts it on the record as well (#997) — see
+    /// [`osc_opening`](SeqTracker::osc_opening).
+    OscTooLong,
     /// A character above U+00FF arrived inside an escape and ended it,
     /// with no effect and nothing drawn (#931) — see [`PassingChar`]. vte
     /// ignores such a character there and goes on with the escape, so the
@@ -2346,6 +2352,7 @@ impl SeqTracker {
                     // title — state the vt100 backend does not track.
                     // OSC 1 (icon only) is deliberately not modelled, and
                     // `unhandled.rs` lists it (#760).
+                    let mut ours = true;
                     if let Some(title) = content
                         .strip_prefix(b"0;")
                         .or_else(|| content.strip_prefix(b"2;"))
@@ -2405,8 +2412,14 @@ impl SeqTracker {
                             };
                             self.clipboard = Some(Arc::new(Clipboard::new(&targets, text)));
                         }
+                    } else {
+                        ours = false;
                     }
-                    return SeqEvent::None;
+                    return if ours && self.osc_truncated {
+                        SeqEvent::OscTooLong
+                    } else {
+                        SeqEvent::None
+                    };
                 }
             }
         }
@@ -2616,6 +2629,13 @@ impl SeqTracker {
     pub(crate) fn string_opening(&self) -> (u8, &[u8], u64) {
         let head = &self.dcs_head[..usize::from(self.dcs_head_len)];
         (self.dcs_introducer, head, self.dcs_data_len)
+    }
+
+    /// The same of the `OSC` string that has completed: how it begins, and how
+    /// much of it was kept.
+    pub(crate) fn osc_opening(&self) -> (u8, &[u8], u64) {
+        let head = self.osc_buf.len().min(self.dcs_head.len());
+        (b']', &self.osc_buf[..head], self.osc_buf.len() as u64)
     }
 
     /// Whether `b` ends a DCS-class string that will never complete, so
