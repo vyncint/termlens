@@ -24,6 +24,7 @@
 //! long it is: the grid by its header (#713), the history one row at a time,
 //! and the lists a terminal keeps a fixed number of by that number (#778).
 
+use std::borrow::Cow;
 use std::collections::TryReserveError;
 use std::fmt;
 use std::marker::PhantomData;
@@ -35,7 +36,7 @@ use serde::de::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::parse::NEWER;
-use super::{parse, Cell, HistoryRows, Link, MouseModes, Screen, TermState};
+use super::{lent, parse, Cell, HistoryRows, Link, MouseModes, Screen, TermState};
 use crate::terminal::MAX_DIMENSION;
 
 /// The cursor as three named fields rather than a tuple, so the JSON reads.
@@ -746,12 +747,15 @@ impl fmt::Display for Count {
 /// history holds a cell for every column of every row it declares, so a
 /// refusal is an error to report rather than an abort, as it is for the
 /// rows. An owned string is taken as it comes, with nothing copied.
-pub(super) fn contents<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+pub(super) fn contents<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Cow<'static, str>, D::Error> {
     deserializer.deserialize_string(Contents)
 }
 
 /// [`contents`]'s visitor: what the derive's `String` takes, the strings
-/// and UTF-8 bytes, held to a fallible reservation.
+/// and UTF-8 bytes, held to a fallible reservation where they are not
+/// [`lent`].
 struct Contents;
 
 impl Contents {
@@ -773,26 +777,30 @@ impl Contents {
 }
 
 impl Visitor<'_> for Contents {
-    type Value = String;
+    type Value = Cow<'static, str>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a string")
     }
 
-    fn visit_str<E: serde::de::Error>(self, contents: &str) -> Result<String, E> {
-        self.owned(contents.as_bytes())
+    fn visit_str<E: serde::de::Error>(self, contents: &str) -> Result<Self::Value, E> {
+        match lent(contents) {
+            Some(lent) => Ok(lent.into()),
+            None => self.visit_bytes(contents.as_bytes()),
+        }
     }
 
-    fn visit_string<E: serde::de::Error>(self, contents: String) -> Result<String, E> {
-        Ok(contents)
+    fn visit_string<E: serde::de::Error>(self, contents: String) -> Result<Self::Value, E> {
+        Ok(lent(&contents).map_or(contents.into(), Cow::Borrowed))
     }
 
-    fn visit_bytes<E: serde::de::Error>(self, contents: &[u8]) -> Result<String, E> {
-        self.owned(contents)
+    fn visit_bytes<E: serde::de::Error>(self, contents: &[u8]) -> Result<Self::Value, E> {
+        self.owned(contents).map(Cow::Owned)
     }
 
-    fn visit_byte_buf<E: serde::de::Error>(self, contents: Vec<u8>) -> Result<String, E> {
+    fn visit_byte_buf<E: serde::de::Error>(self, contents: Vec<u8>) -> Result<Self::Value, E> {
         String::from_utf8(contents)
+            .map(Cow::Owned)
             .map_err(|e| E::invalid_value(Unexpected::Bytes(&e.into_bytes()), &self))
     }
 }

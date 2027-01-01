@@ -4,6 +4,7 @@
 //! moment. It is a cheap-to-clone value type (the grid is behind an [`Arc`]),
 //! so errors and assertions can carry whole screens around freely.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::{Bound, Range, RangeBounds};
 use std::sync::Arc;
@@ -13,6 +14,7 @@ pub(crate) use history::{HistoryRows, RowLog};
 
 mod diff;
 mod history;
+mod lent;
 mod parse;
 mod render;
 mod row;
@@ -21,6 +23,7 @@ mod search;
 mod serde_impl;
 
 pub use diff::ScreenDiff;
+pub(crate) use lent::lent;
 use row::in_rows;
 pub(crate) use row::Row;
 use search::Line;
@@ -710,8 +713,9 @@ impl Default for TermState {
     serde(deny_unknown_fields)
 )]
 pub struct Cell {
+    // Nearly always lent (`lent`): a snapshot has one for every cell.
     #[cfg_attr(feature = "serde", serde(deserialize_with = "serde_impl::contents"))]
-    contents: String,
+    contents: Cow<'static, str>,
     style: Style,
     wide: bool,
     wide_continuation: bool,
@@ -719,6 +723,15 @@ pub struct Cell {
 
 impl Cell {
     pub(crate) fn new(contents: String, style: Style, wide: bool, wide_continuation: bool) -> Self {
+        Self::with_text(Cow::Owned(contents), style, wide, wide_continuation)
+    }
+
+    pub(crate) fn with_text(
+        contents: Cow<'static, str>,
+        style: Style,
+        wide: bool,
+        wide_continuation: bool,
+    ) -> Self {
         Self {
             contents,
             style,

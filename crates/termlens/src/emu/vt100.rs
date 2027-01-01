@@ -16,7 +16,9 @@ use crate::graphics::{
     kitty_cells, GraphicsAction, GraphicsPayload, GraphicsProtocol, GraphicsSeen, Placement,
     SixelExtent, HISTORY,
 };
-use crate::screen::{cursor_blinks, Cell, Color, MouseMode, Row, RowLog, Screen, Style, TermState};
+use crate::screen::{
+    cursor_blinks, lent, Cell, Color, MouseMode, Row, RowLog, Screen, Style, TermState,
+};
 use crate::Graphics;
 
 pub(crate) struct Vt100Emulator {
@@ -2925,12 +2927,12 @@ fn convert_cell(cell: &crate::vt::Cell) -> Cell {
         conceal: cell.conceal(),
         strikethrough: cell.strikethrough(),
     };
-    Cell::new(
-        restore_replacement(cell.contents()).into_owned(),
-        style,
-        cell.is_wide(),
-        cell.is_wide_continuation(),
-    )
+    let text = cell.contents();
+    let contents = match lent(text) {
+        Some(lent) => Cow::Borrowed(lent),
+        None => Cow::Owned(restore_replacement(text).into_owned()),
+    };
+    Cell::with_text(contents, style, cell.is_wide(), cell.is_wide_continuation())
 }
 
 /// A byte that draws: not a C0 control, not DEL, not ESC. Continuation

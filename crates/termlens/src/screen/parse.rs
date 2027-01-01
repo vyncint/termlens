@@ -388,7 +388,7 @@ fn lay_out_row(
                     format!("{ch:?} has no character to combine with"),
                 ));
             };
-            row[owner].contents.push(ch);
+            row[owner].contents.to_mut().push(ch);
             // The selector widens the cell it joins when the cluster is
             // wide — only a narrow cell just written can be widened, since
             // the column after it is the one it grows into.
