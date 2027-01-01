@@ -1153,6 +1153,10 @@ pub(crate) struct Placement {
     /// both by value, so `P=0` and `U=0` name no parent and no placeholder.
     /// Nor does an `a=p` of an image kitty holds no data for (#940).
     pub(crate) moves: bool,
+    /// Whether it puts an image on the screen (#988): an upload alone does
+    /// not, nor an `a=p` of an image kitty holds no data for, nor a
+    /// Unicode-placeholder placement, which the characters show later.
+    pub(crate) shows: bool,
     /// sixel: how far down the image goes.
     pub(crate) sixel: SixelExtent,
     /// kitty's `a=d`: the image ids, first to last, whose images the delete
@@ -1274,6 +1278,11 @@ impl GraphicsBuilder {
                 cell_x: value(b'X'),
                 cell_y: value(b'Y'),
                 moves: value(b'C') != 1 && value(b'U') == 0 && value(b'P') == 0,
+                shows: value(b'U') == 0
+                    && matches!(
+                        self.action,
+                        GraphicsAction::Place | GraphicsAction::TransmitAndPlace
+                    ),
                 sixel: SixelExtent::default(),
                 forgets: None,
                 number: value(b'I'),
@@ -1305,6 +1314,7 @@ impl GraphicsBuilder {
         self.size = meter.declared();
         self.background_select = meter.background_select();
         self.placement.sixel = meter.extent;
+        self.placement.shows = meter.extent.height > 0;
     }
 
     /// [`sixel`](Self::sixel) and one [`chunk`](Self::chunk) of `data`,
@@ -1989,6 +1999,7 @@ mod tests {
                 cell_x: 4,
                 cell_y: 5,
                 moves: true,
+                shows: true,
                 sixel: SixelExtent::default(),
                 forgets: None,
                 number: 9,

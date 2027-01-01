@@ -391,7 +391,9 @@ fn every_call_returns_on_time_beside_a_reader_that_is_never_idle() -> termlens::
         time("send", Duration::ZERO, &mut |t| {
             t.send(termlens::Key::Enter).expect("the queue has room");
         });
-        time("resize", Duration::ZERO, &mut |t| {
+        // It waits for what was written before it, for a second at most
+        // (#989), and never gets to the end of that here.
+        time("resize", Duration::from_secs(1), &mut |t| {
             t.resize(299, 100).expect("the size is a valid one");
         });
         time("screen()", Duration::ZERO, &mut |t| drop(t.screen()));

@@ -252,9 +252,16 @@ program   draws title   draws list    draws status             (nothing more)
 | `wait_frame(pred)` | a **complete** DEC 2026 frame satisfies `pred`; returns that frame, and each call sees a frame no earlier call did | the application brackets repaints in synchronized updates (crossterm's `BeginSynchronizedUpdate`) |
 | `snapshot_after(pred)` | `pred` holds and the picture has then held still; returns that screen | a whole-screen snapshot — what `assert_screen_snapshot!` uses |
 | `wait_stable(quiet)` | no cell, cursor or size change for `quiet`; returns the screen | settling after a resize, or without a predicate |
-| `resize_and_wait(cols, rows, pred)` | after the resize, the application has drawn (a printable character, or a changed cell) and `pred` holds; returns that screen | a resize: on Linux and macOS the old screen, still on the grid at the new size, cannot satisfy it, and output that draws nothing (a cursor hide, a query) does not count; on Windows ConPTY repaints the old screen after the resize, so name what only the new layout has |
+| `resize_and_wait(cols, rows, pred)` | after the resize, the application has drawn (a printable character, an image, or a changed cell) and `pred` holds; returns that screen | a resize: on Linux and macOS the old screen, still on the grid at the new size, cannot satisfy it, and output that draws nothing (a cursor hide, a query) does not count; on Windows ConPTY repaints the old screen after the resize, so name what only the new layout has |
 | `wait_idle(quiet)` | no **bytes** for `quiet`, not mid-sequence, no update open; returns the screen | output silence is itself the fact; a heuristic, and documented as one |
 | `wait_exit()` | the process ended; returns its `ExitStatus` | the end of a test in which the program quits |
+
+The quiet time of `snapshot_after`, `wait_stable`, `wait_idle` and
+`assert_screen_snapshot!` counts from the last change or the last input,
+whichever came later, and it does not begin before the program has drawn
+something. So a snapshot right after a key shows what the key did, if the
+program answers within that time, and a program that is slow to start is not
+recorded as a blank screen.
 
 **To test a resize**, first show that the application is listening: press a
 key and wait for its effect. With crossterm, an application hears of a new

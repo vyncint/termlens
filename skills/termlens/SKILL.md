@@ -87,6 +87,10 @@ your test ── send(Key) · click · paste · resize ──▶ PTY     └─�
    including half a row. Either wait on the **last** thing the application
    paints, or use `snapshot_after`, which waits for the predicate and then
    for the picture to hold still for 100 ms before handing you the screen.
+   The 100 ms count from the last change or the last input, whichever came
+   later, and not before the app has drawn something. So a snapshot right
+   after a key shows what the key did, if the app begins its answer within
+   that time. For a slower one, name the change in the predicate.
 
 3. **One predicate per instant.** Everything you wait for about one moment
    goes into one closure: `wait_until(|s| s.contains("NORMAL") &&
@@ -474,6 +478,7 @@ to `termlens render`. (Before 0.11.16, a test that failed through `?` or
 | ``timed out after 5s: the condition of `wait_until` never became true`` (up to 0.11.16: `timed out after 5s while waiting for the screen predicate to hold`) | the predicate never became true | look at the embedded grid; the text is usually spelled differently, on another row, scrolled off (the note says how many rows scrolled), or ends in trailing spaces (e.g. `contains("> ")` at an empty prompt never matches, because `contains` does not search the blanks at the end of a row — match `">"` instead) |
 | `… note: N rows have scrolled off the top` | the text went into history | assert with `full_text()` / `scrollback_text()`; where the note says the history keeps only the newest of them, or none, raise `.scrollback(rows)` |
 | `… note: the application queried the terminal (^[[?u …) and received no answer` | the app is blocked on a probe termlens deliberately does not answer | the app needs a fallback; see [the questions termlens leaves unanswered](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md#waits-frames-and-queries) |
+| `… — the program has drawn nothing since it was started` | `wait_idle`, `wait_stable` or `snapshot_after`, which do not take the blank screen of a program that has yet to begin for its first picture | find out what it waits for. To a program that draws nothing before its first input, such as `cat`, send at once: the terminal keeps the input |
 | `… no output has been read since the resize …` | the app does not repaint when resized, or the resize came before it looked for events for the first time and is lost | press a key and wait for its effect, then resize; for an app that never repaints, `wait_until` on the screen as it is |
 | ``terminal closed (EOF) before the condition of `wait_until` became true``, `terminal closed (EOF) while waiting for …` | the app exited before the predicate held | check `wait_exit()` first, or the app crashed — the final screen shows why |
 | ``failed to send Char('x') to `…` (the child is gone (exit code 7) and the terminal is closed)`` | input was sent after the child exited | check `wait_exit()` first and inspect the screen embedded under `--- screen at the failed write ---` |
@@ -521,10 +526,10 @@ environment variables and defaults, see
 |---|---|---|
 | `wait_until(\|s\| bool)` | `Screen` | a fact about the screen; the one it holds on comes back |
 | `snapshot_after(\|s\| bool)` | `Screen` | a fact, then a settled whole-screen snapshot |
-| `wait_stable(quiet)` | `Screen` | the picture unchanged for `quiet`; bells and no-op repaints do not reset it |
-| `wait_idle(quiet)` | `Screen` | no *bytes* for `quiet` — a weaker, older sibling of `wait_stable` |
+| `wait_stable(quiet)` | `Screen` | the picture unchanged for `quiet`, counted from the last change or the last input; bells and no-op repaints do not reset it |
+| `wait_idle(quiet)` | `Screen` | no *bytes* for `quiet`, counted from the last output or the last input — a weaker, older sibling of `wait_stable` |
 | `wait_frame(\|s\| bool)` | `Screen` | complete DEC 2026 frames only (rule 8) |
-| `resize_and_wait(cols, rows, \|s\| bool)` | `Screen` | a resize: the predicate is asked only once the app has drawn after it (a printable character, or a changed cell; a cursor hide, a mode or a query alone does not count), so on Linux and macOS the old screen at the new size cannot pass it. The first screen it holds on comes back, and the rest may still be on its way: name the text drawn last. On Windows ConPTY repaints the old screen after a resize, so there, and where the app paints on its own, name what only the new layout has |
+| `resize_and_wait(cols, rows, \|s\| bool)` | `Screen` | a resize: the predicate is asked only once the app has drawn after it (a printable character, an image, or a changed cell; a cursor hide, a mode or a query alone does not count), so on Linux and macOS the old screen at the new size cannot pass it. The first screen it holds on comes back, and the rest may still be on its way: name the text drawn last. On Windows ConPTY repaints the old screen after a resize, so there, and where the app paints on its own, name what only the new layout has |
 | `wait_exit()` | `ExitStatus` | the child's exit; `success()`, `code() -> Option<u32>`, `signal() -> Option<&str>` |
 | `wait_until_matches(&Regex)` | `Screen` | feature `regex`: a pattern over a row of the screen — the expect-style wait, on the grid |
 | `record()` … `.stop()` | `Recording` | every complete DEC 2026 frame with its time; `frames()`, `duration()` (to the last frame), `write_asciicast(path)` for a file `asciinema` plays — its header carries when recording began, what was recorded and the child's `TERM` |

@@ -55,6 +55,9 @@ pub(crate) struct Vt100Emulator {
     /// in lockstep with `graphics`, one entry each, and so bounded by the
     /// same two bounds.
     graphics_named: VecDeque<Named>,
+    /// How many images the stream has put on the screen, ever: part of what
+    /// [`drawn`](Emulator::drawn) counts.
+    images_shown: u64,
     /// Payload bytes currently retained, so eviction is a subtraction
     /// rather than a walk.
     graphics_bytes: usize,
@@ -210,6 +213,7 @@ impl Vt100Emulator {
             history_reset: false,
             graphics: Arc::new(Vec::new()),
             graphics_named: VecDeque::new(),
+            images_shown: 0,
             graphics_bytes: 0,
             capture,
             image_support: Graphics::None,
@@ -559,6 +563,7 @@ impl Vt100Emulator {
     /// Carry out a completed payload: stamp it, file it, and move the cursor
     /// past it as the declared terminal does.
     fn place_graphics(&mut self, payload: GraphicsPayload, placement: &Placement) {
+        self.images_shown += u64::from(placement.shows);
         // Sized before the payload joins the log, so a placement finds the
         // earlier transmission and not itself; moved after it is stamped, so
         // `at` is the top-left corner.
@@ -2614,8 +2619,12 @@ impl Emulator for Vt100Emulator {
         (self.tracker.bells(), self.parser.callbacks().visual_bells())
     }
 
-    fn printed(&self) -> u64 {
-        self.tracker.printed_count()
+    fn drawn(&self) -> u64 {
+        self.tracker.printed_count() + self.images_shown
+    }
+
+    fn has_shown(&self) -> bool {
+        self.tracker.printed_text() || self.images_shown > 0
     }
 
     fn input_modes(&self) -> InputModes {
@@ -7348,6 +7357,52 @@ mod tests {
         let dropped = format!("{sent}{evict}\x1b_Ga=p,i=5");
         assert_eq!(x_after(&format!("{dropped}\x1b\\")), Some((0, 0)));
         assert_eq!(x_after(&format!("{dropped},c=2,r=3\x1b\\")), Some((2, 2)));
+    }
+
+    /// What counts as drawn (#988): a character printed and an image shown,
+    /// each once. An upload, a delete and an animation frame show nothing,
+    /// nor does a placement whose image has no data yet, or one that
+    /// Unicode placeholders show later: those are characters. The count only
+    /// grows, past an erase and a reset too.
+    #[test]
+    fn an_image_counts_as_drawn_where_it_is_shown() {
+        let drawn = |wire: &str| graphics_emu(Graphics::Kitty, 6, 10, wire.as_bytes()).drawn();
+        const SENT: &str = "\x1b_Ga=t,i=1,f=24,s=1,v=1;AAAA\x1b\\";
+        for (wire, count) in [
+            ("", 0),
+            ("\x1b[2J\x1b[H\x1b[?25l\x1b]0;title\x07\n", 0),
+            ("ab", 2),
+            ("\x1b_Ga=T,f=24,s=1,v=1,C=1;AAAA\x1b\\", 1),
+            ("\x1b_Ga=T,f=24,s=1,v=1,U=1;AAAA\x1b\\", 0),
+            // In two parts: one image.
+            (
+                "\x1b_Ga=T,f=24,s=2,v=1,m=1;AAAA\x1b\\\x1b_Gm=0;AAAA\x1b\\",
+                1,
+            ),
+            ("\x1b_Ga=T,f=24,s=2,v=1,m=1;AAAA\x1b\\", 0),
+            (SENT, 0),
+            (&format!("{SENT}\x1b_Ga=p,i=1\x1b\\\x1b_Ga=p,i=1\x1b\\"), 2),
+            (&format!("{SENT}\x1b_Ga=p,i=1,U=1\x1b\\"), 0),
+            (
+                &format!("{SENT}\x1b_Ga=d,d=a\x1b\\\x1b_Ga=f,i=1,s=1,v=1;AAAA\x1b\\"),
+                0,
+            ),
+            // Beside an upload that is not complete, which has no data.
+            (
+                "\x1b_Ga=t,i=1,f=24,s=2,v=1,m=1;AAAA\x1b\\\x1b_Ga=p,i=1\x1b\\",
+                0,
+            ),
+            // Refused for its size, so the placement after it finds nothing.
+            (
+                "\x1b_Ga=t,i=1,f=24,s=0,v=1;AAAA\x1b\\\x1b_Ga=p,i=1\x1b\\",
+                0,
+            ),
+            ("\x1bPq#0;2;0;0;0#0~\x1b\\", 1),
+            ("\x1bPq\x1b\\", 0),
+            ("\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\x\x1b[2J\x1bc", 2),
+        ] {
+            assert_eq!(drawn(wire), count, "{wire:?}");
+        }
     }
 
     /// A query that kitty took as an upload's last chunk completes the

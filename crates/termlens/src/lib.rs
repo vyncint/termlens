@@ -221,7 +221,10 @@ pub use insta;
 ///    ([`wait_stable`](Terminal::wait_stable)); with `after = pred` it waits
 ///    for the predicate first and then for the stillness
 ///    ([`snapshot_after`](Terminal::snapshot_after)). Name the *last* thing
-///    the application paints; `docs/DESIGN.md` §2 says why.
+///    the application paints; `docs/DESIGN.md` §2 says why. The 100 ms count
+///    from the last change or the last input, whichever came later, and not
+///    before the program has drawn something: a snapshot right after a key
+///    shows what the key did, if the program answers within that time.
 /// 2. **Snapshot the styles, not only the text.** A TUI regression is as often
 ///    a colour as a character — a highlight on the wrong row, a masked field
 ///    printed in clear — and the text rendering cannot see either. Styles are

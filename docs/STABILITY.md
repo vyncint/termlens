@@ -246,7 +246,9 @@ nothing else is delegated:
 - Internal representation: the `Emulator` trait and everything under
   `emu/`, the storage behind any accessor (which is why `unsupported()`
   returns a view), the fixtures.
-- The *timing* of the heuristics: `wait_idle`, `wait_stable` and
+- The *timing* of the heuristics, though not what their quiet time counts
+  from (the last change or the last input, and not before the program has
+  drawn something): `wait_idle`, `wait_stable` and
   `snapshot_after`'s settle are judgements about a quiet window; their
   shape is promised, their thresholds are not. The frame-history and
   record budgets keep their shape and their defaults may move.
