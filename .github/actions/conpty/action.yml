@@ -12,8 +12,8 @@
 # version and made for the runner's processor. Nothing is installed. On
 # Linux and macOS the step does nothing and says so.
 #
-# windows.yml runs the whole suite behind this action, and gives it a package
-# that is not the one named.
+# ci.yml runs the whole suite behind this action, and windows.yml gives it a
+# package that is not the one named.
 name: termlens conpty
 description: Put Microsoft's newer console host on PATH, so that termlens tests on Windows see what a program wrote.
 

@@ -36,8 +36,8 @@ pushing and nothing in CI should surprise you.
 [`tools/preflight.sh`](tools/preflight.sh) runs the whole list below in order
 and prints one line per gate; `--fast` narrows it to fmt, clippy and the test
 suite. A gate whose optional tooling is not installed — `cargo-deny`,
-`cargo-semver-checks`, `pipx`, the 1.85 toolchain, the Windows or illumos target — is
-skipped by name rather than failed.
+`cargo-semver-checks`, `pipx`, the 1.85 toolchain, the Windows or illumos target,
+Microsoft's newer console — is skipped by name rather than failed.
 
 ```sh
 cargo fmt --all --check
@@ -53,6 +53,7 @@ cargo test -p termlens --no-default-features --features decode
 cargo test -p termlens --no-default-features --features regex
 cargo test -p termlens --no-default-features --features serde
 cargo test --workspace                                   # default features
+RUSTFLAGS='--cfg newer_conpty' cargo test --workspace --all-features   # on Windows, with Microsoft's newer console on PATH (§3)
 cargo build -p termlens-cli                              # then the CLI's documented exit codes:
 .github/scripts/check-cli-contract.sh target/debug/termlens
 .github/scripts/check-readme-links.sh *.md docs/*.md crates/*/README.md skills/*/SKILL.md .github/PULL_REQUEST_TEMPLATE.md .github/actions/*/README.md   # every in-repo link target exists, resolved against the linking file's directory; the packaged READMEs and the pull-request template may not use relative ones
@@ -99,7 +100,7 @@ avoidable bad first experience. If it ever disagrees with
 source of truth and this list is the bug — and the `gates-listed` CI job
 (`.github/scripts/check-ci-gates-listed.sh`) fails when the two disagree,
 so the bug cannot sit here unnoticed again. It compares each line whole,
-with the toolchain and `RUSTDOCFLAGS` CI gives the step, and both ways: a
+with the toolchain and the flags CI gives the step, and both ways: a
 gate CI runs that is missing here fails it, and so does a gate listed here
 that CI no longer runs. The same job holds §7's list
 of required checks to the jobs `required-green` needs, and those to every
@@ -326,8 +327,8 @@ allowlist is a list on purpose, so that widening it is a visible decision.
 - Required checks: `required-green`, which needs every CI job — `fmt`,
   `clippy`, `test` (Ubuntu + macOS), `features`, `features-regex-serde`,
   `features-default`, `package`, `windows-check`, `illumos-check`,
-  `windows`, `msrv`, `semver`, `docs`, `deny`, `zizmor`, `gates-listed` and
-  `skill` — plus `commit-policy` (DCO + attribution). All must pass before merge; direct pushes to `main` are blocked by a ruleset.
+  `windows`, `windows-newer-console`, `msrv`, `semver`, `docs`, `deny`,
+  `zizmor`, `gates-listed` and `skill` — plus `commit-policy` (DCO + attribution). All must pass before merge; direct pushes to `main` are blocked by a ruleset.
 - **Every change lands with a test, and the test must be able to fail.** If
   you add a guard, break it once and watch it go red before you commit.
 - **Say what you did not do.** A PR that lists what it left out and why is

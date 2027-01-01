@@ -16,7 +16,7 @@
 #
 # A gate whose optional tooling is not installed is skipped by name, never
 # failed: cargo-deny, cargo-semver-checks, pipx, the MSRV toolchain, the
-# Windows and illumos targets. `--fast` runs only the fmt, clippy and test gates, by
+# Windows and illumos targets, the newer Windows console. `--fast` runs only the fmt, clippy and test gates, by
 # matching the documented command, so a fmt/clippy/test line added to §1 is
 # picked up without touching this script.
 #
@@ -96,6 +96,13 @@ skip_reason() {
     *"--target x86_64-unknown-illumos"*)
       rustup_target_has x86_64-unknown-illumos || {
         echo "target x86_64-unknown-illumos is not installed (rustup target add x86_64-unknown-illumos)"
+        return 0
+      }
+      ;;
+    # Tests built for the console that .github/actions/conpty puts on PATH.
+    *"--cfg newer_conpty"*)
+      have OpenConsole.exe || {
+        echo "Microsoft's newer Windows console is not on PATH (.github/actions/conpty/README.md)"
         return 0
       }
       ;;

@@ -3,8 +3,9 @@ name: windows
 # The Windows report (#149), on demand against any ref, with both consoles:
 # the one that ships with Windows, and Microsoft's newer one (#978).
 #
-# ci.yml's `windows` job is the gate: the whole suite on windows-latest,
-# required since #280. This workflow is for reading rather than gating:
+# ci.yml's `windows` and `windows-newer-console` jobs are the gate: the whole
+# suite on windows-latest with each of them, required since #280 and #978.
+# This workflow is for reading rather than gating:
 #
 # - the suite with nothing stopping early;
 # - the tests that are skipped there, each of which names what this console
@@ -75,7 +76,7 @@ jobs:
         run: cargo test --workspace --all-features --no-fail-fast 2>&1 | tee suite.log
       - name: Ask the console what it forwards, says for itself, and how long it takes
         continue-on-error: true
-        timeout-minutes: 20
+        timeout-minutes: 25
         run: cargo test -p termlens --all-features --test conpty_probe -- --ignored --nocapture --test-threads=1 2>&1 | tee probe.log
       - name: Try the tests that are skipped for what the console or Windows does
         continue-on-error: true
