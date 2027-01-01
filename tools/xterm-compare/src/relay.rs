@@ -101,17 +101,30 @@ pub(crate) fn run(socket: &Path) -> io::Result<()> {
         let until = Instant::now() + PATIENCE;
         // The first byte says whether the last answer came.
         let mut answer = vec![0];
-        while !answer.ends_with(LAST_ANSWER) {
+        loop {
             let left = until.saturating_duration_since(Instant::now());
             let Ok(more) = arrived.recv_timeout(left) else {
                 answer[0] = 1;
                 break;
             };
-            answer.extend_from_slice(&more);
+            if complete(&mut answer, &more) {
+                break;
+            }
         }
         send(&mut driver, &answer)?;
     }
     Ok(())
+}
+
+/// Adds `more` to `answer`, and says whether the last answer is in it now.
+/// That is not always its end. A terminal also sends what nobody asked for at
+/// that moment, such as a change of the focus.
+fn complete(answer: &mut Vec<u8>, more: &[u8]) -> bool {
+    let from = (answer.len() + 1).saturating_sub(LAST_ANSWER.len());
+    answer.extend_from_slice(more);
+    answer[from..]
+        .windows(LAST_ANSWER.len())
+        .any(|w| w == LAST_ANSWER)
 }
 
 /// xterm's printer: takes what xterm prints to `socket`.
@@ -123,4 +136,23 @@ pub(crate) fn printer(socket: &Path) -> io::Result<()> {
         driver.write_all(&buffer[..n])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_answer_is_found_wherever_a_read_ends_and_with_more_behind_it() {
+        let all = [b"\x1b[1;1R".as_slice(), LAST_ANSWER, b"\x1b[I"].concat();
+        let whole = all.len() - b"\x1b[I".len();
+        for cut in 0..=all.len() {
+            let mut answer = vec![0];
+            assert_eq!(complete(&mut answer, &all[..cut]), cut >= whole, "{cut}");
+            if cut < whole {
+                assert!(complete(&mut answer, &all[cut..]), "{cut}");
+                assert_eq!(answer[1..], all);
+            }
+        }
+    }
 }

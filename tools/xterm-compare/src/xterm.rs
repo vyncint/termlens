@@ -30,10 +30,13 @@ const PRINT_END: u8 = b'\x0c';
 const NO_TITLE: &str = "xterm";
 
 /// What makes xterm answer, and nothing else.
-const SETTINGS: [(&str, &str); 10] = [
-    // Reading the screen back is off unless this is set, since any program
-    // could do it.
-    ("allowWindowOps", "true"),
+const SETTINGS: [(&str, &str); 11] = [
+    // Reading the screen back is off by default, since any program could do
+    // it. So everything is on that the second line does not name. All xterms
+    // here share one clipboard, and a question about what another one has put
+    // there is answered late: after the last answer.
+    ("allowWindowOps", "false"),
+    ("disallowedWindowOps", "GetSelection,SetSelection"),
     // Colours as the program names them. Otherwise a bold red is stored as
     // the bright red, which is a choice of colours like a palette.
     ("boldColors", "false"),

@@ -66,7 +66,11 @@ pub(crate) fn answers(bytes: &[u8]) -> Result<Vec<Answer>, String> {
     let mut out = Vec::new();
     for piece in Stream::cut(&bytes[from + FIRST_ANSWER.len()..]).0 {
         let text = String::from_utf8_lossy(&piece).into_owned();
-        if text.starts_with("\x1b[?31338;") || unknown_mode(&text) {
+        if text.starts_with("\x1b[?31338;") {
+            // The last answer. What follows was sent for another reason.
+            break;
+        }
+        if unknown_mode(&text) {
             continue;
         }
         out.push(answer(&text).ok_or_else(|| format!("{} is no answer", quoted(&piece)))?);
@@ -238,6 +242,15 @@ mod tests {
                 Answer::Look(second),
             ]
         );
+    }
+
+    #[test]
+    fn what_comes_after_the_last_answer_does_not_count() {
+        for more in ["", "\x1b[I", "aGVsbG8=\x07"] {
+            let bytes = format!("\x1b[O\x1b[?31337;0$y\x1b[3;4R\x1b[?31338;0$y{more}");
+            let all = answers(bytes.as_bytes()).unwrap();
+            assert_eq!(all, [Answer::Position(3, 4)], "{more:?}");
+        }
     }
 
     #[test]
