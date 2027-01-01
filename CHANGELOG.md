@@ -23,7 +23,8 @@ reads that marker.
 in your test.
 
 **Look at your tests if they** match on `Error`, end a helper function with a
-wait, or look for a letter without the mark on it.
+wait, look for a letter without the mark on it, or pin what `unsupported()`
+lists.
 [docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md)
 shows what to write instead.
 
@@ -102,6 +103,18 @@ shows what to write instead.
   | --- | --- |
   | `t.send(key)?; t.wait_stable(q)?;` could return at once, with the screen from before the key | takes `q` at least, and returns the screen with the answer if that begins within `q`. A snapshot that was recorded too early fails: look at the difference, and accept the new one |
   | `t.wait_idle(q)?;` as a pause before the first input to a program that draws nothing, such as `cat` | times out. Send at once: the terminal keeps the input until the program reads it |
+
+- **Breaking:** `Screen::title()` is the title from before a program again,
+  once the program has given it back. Every curses program puts the title aside
+  before it sets its own (`CSI 22 ; 0 ; 0 t`) and brings it back at its end
+  (`CSI 23 ; 0 ; 0 t`). vim does the same in its own way. termlens carries
+  both out now, with ten places for titles, as xterm has them. So
+  `Screen::unsupported()` no longer lists the two.
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `assert_eq!(s.unsupported(), ["^[[22;0;0t", "^[[23;0;0t"]);` after a curses program | `assert!(s.unsupported().is_empty());` |
+  | `s.title()` after such a program is the title that it had set | the title from before it |
 
 - A saved screen in JSON is refused over a key that termlens does not know in
   a cell or a style. The message names the key and says that a newer termlens

@@ -61,6 +61,34 @@ fn screen_reports_title_alternate_screen_and_input_modes() -> termlens::Result<(
     Ok(())
 }
 
+/// A program puts the title aside before it sets its own, and gives it back
+/// at its end, as every curses program does. A test can see that it does.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY keeps a title of its own and passes on only its text (#149)"
+)]
+fn the_title_from_before_a_program_comes_back() -> termlens::Result<()> {
+    let mut t = emit(&[
+        "--raw",
+        r"\e]0;shell\x07\e[22;0;0t\e]0;editor\x07",
+        "open",
+        "--wait",
+        "--csi",
+        "23;0;0t",
+        "closed",
+        "--wait",
+    ])?;
+    t.wait_until(|s| s.contains("open") && s.title() == "editor")?;
+    t.send(Key::Enter)?;
+    let s = t.wait_until(|s| s.contains("closed"))?;
+    assert_eq!(s.title(), "shell");
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 /// The tracking mode the app enabled is reported by name, not collapsed.
 /// `DECSCUSR` leaves the grid identical, so without an accessor a screen
 /// where the application asked for a bar and one where it never asked are

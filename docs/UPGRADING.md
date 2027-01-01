@@ -46,6 +46,7 @@ shows, then those that only a run shows.
 | `s.contains("\u{353}")` looks for the mark alone | `s.text().contains('\u{353}')` |
 | `s.contains("⚠ Low")` is false where the screen shows `⚠️ Low` | It is true. |
 | the line number is cut out of the text of `Error::Parse` | `Error::Parse { line, .. }` has it, as an `Option<usize>`. |
+| `s.unsupported()` lists `^[[22;0;0t` and `^[[23;0;0t` after a curses program, such as `less` | They are not on the list, and `s.title()` is the title from before the program. |
 
 ### Better, and not needed
 

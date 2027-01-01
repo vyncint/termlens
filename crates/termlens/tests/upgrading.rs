@@ -165,6 +165,20 @@ fn what_a_run_shows() -> termlens::Result<()> {
     ]);
     let error = Screen::parse("size: 8x2  cursor: 0,0\na\n\nstyles:\n0: 0-3 pink\n").unwrap_err();
     assert_eq!(told(&error), "line Some(5)", "{error}");
+
+    page.row(&[
+        "`s.unsupported()` lists `^[[22;0;0t` and `^[[23;0;0t` after a curses program, such as \
+         `less`",
+        "They are not on the list, and `s.title()` is the title from before the program.",
+    ]);
+    let title = r"\e]0;shell\x07\e[22;0;0t\e]0;less\x07\e[23;0;0t";
+    let mut t = emit(&["--raw", title, "done", "--wait"])?;
+    let s = t.wait_until(|s| s.contains("done"))?;
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+    // ConPTY keeps a title of its own and passes on only its text.
+    if !cfg!(windows) {
+        assert_eq!(s.title(), "shell");
+    }
     page.end();
     Ok(())
 }

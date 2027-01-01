@@ -9,6 +9,8 @@
 mod colors;
 mod lookahead;
 mod picture;
+#[cfg(test)]
+mod programs;
 mod seq;
 #[cfg(test)]
 mod shared_rows;

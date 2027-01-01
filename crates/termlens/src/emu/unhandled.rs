@@ -213,7 +213,7 @@ impl Unhandled {
 
     /// Tell the record which parameters of the CSI vt100 reports next the
     /// application wrote nothing in, as bits by position. vte hands each
-    /// on as 0, and the entry listed `CSI 22 ; t` as `^[[22;0t`, with a 0
+    /// on as 0, and the entry listed `CSI 9 ; t` as `^[[9;0t`, with a 0
     /// nobody wrote (#827). The emulator says so just before it feeds the
     /// final byte, alone, as for [`expect_misread`](Self::expect_misread).
     pub(super) fn expect_omitted(&mut self, omitted: u32) {
@@ -604,10 +604,14 @@ impl Callbacks for Unhandled {
             (None | Some(b'>'), None, 'c') => matches!(first, None | Some(0)),
             (None, None, 'g') => matches!(first, Some(0 | 3)),
             // The window reports the responder answers (14, 16, 18) and the
-            // ones it names in a timeout — `seq.rs`'s own predicate.
-            // Everything else in the family, the title stack included,
-            // nobody honoured.
-            (None, None, 't') => super::seq::is_window_report(first.map_or(0, u32::from)),
+            // ones it names in a timeout, and a title put aside or brought
+            // back — `seq.rs`'s own predicates. Everything else in the
+            // family nobody honoured.
+            (None, None, 't') => {
+                let second = params.get(1).and_then(|p| p.first());
+                let [first, second] = [first.as_ref(), second].map(|p| p.map_or(0, |&p| p.into()));
+                super::seq::is_window_report(first) || super::seq::is_title_stack(first, second)
+            }
             // Insert mode is the one ANSI mode honoured, so a list is
             // handled only when it names nothing else: `CSI 4;20 h` sets
             // LNM too, which nobody models, and checking the first
@@ -816,14 +820,30 @@ mod tests {
         assert_eq!(shapes(b"\x1bZ\x1b#Z"), ["^[#Z"]);
     }
 
-    /// The `CSI … t` family splits three ways, and only one of them belongs
+    /// The `CSI … t` family splits four ways, and only one of them belongs
     /// in this record: the reports the responder answers and the ones it
     /// names in a timeout are already accounted for elsewhere, so listing
-    /// them here would report the same sequence twice. The title stack is
+    /// them here would report the same sequence twice, and the tracker puts
+    /// titles aside and brings them back. Moving the window, say, is
     /// honoured by nobody, which is what `Screen::unsupported()` is for.
     #[test]
-    fn title_stack_operations_are_reported_but_window_reports_are_not() {
-        assert_eq!(shapes(b"\x1b[22;0t\x1b[23;0t"), ["^[[22;0t", "^[[23;0t"]);
+    fn a_window_operation_is_reported_but_the_reports_and_the_titles_are_not() {
+        assert_eq!(shapes(b"\x1b[3;0;0t\x1b[9;1t"), ["^[[3;0;0t", "^[[9;1t"]);
+        for titles in [
+            "\x1b[22t\x1b[23t",
+            "\x1b[22;t\x1b[23;t",
+            "\x1b[22;0;0t\x1b[23;0;0t",
+            "\x1b[22;1t\x1b[23;1t",
+            "\x1b[22;2;3t\x1b[23;2;3t",
+        ] {
+            assert!(shapes(titles.as_bytes()).is_empty(), "{titles:?}");
+        }
+        // A name that no terminal knows, and a form that is not the
+        // tracker's.
+        for other in ["22;3t", "23;3t", "22:0t", "22;0:1t", "?22;0t"] {
+            let listed = shapes(format!("\x1b[{other}").as_bytes());
+            assert_eq!(listed.len(), 1, "{other:?}: {listed:?}");
+        }
         assert!(shapes(b"\x1b[14t\x1b[16t\x1b[18t").is_empty());
         // Named in the timeout note by `seq.rs`, so not unsupported here.
         assert!(shapes(b"\x1b[11t\x1b[13t\x1b[19t\x1b[20t\x1b[21t").is_empty());

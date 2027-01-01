@@ -425,10 +425,10 @@ fn a_mixed_sgr_is_named_by_the_parameter_nobody_models() -> termlens::Result<()>
 )]
 fn an_empty_parameter_is_listed_as_written() -> termlens::Result<()> {
     let mut t = emit(&[
-        "--csi", "22;t", "--csi", ";5h", "--csi", "20;h", "--csi", "22;0t", "done", "--wait",
+        "--csi", "9;t", "--csi", ";5h", "--csi", "20;h", "--csi", "9;0t", "done", "--wait",
     ])?;
     t.wait_until(|s| s.contains("done"))?;
-    assert_eq!(shapes(&t), ["^[[22;t", "^[[;5h", "^[[20;h", "^[[22;0t"]);
+    assert_eq!(shapes(&t), ["^[[9;t", "^[[;5h", "^[[20;h", "^[[9;0t"]);
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())

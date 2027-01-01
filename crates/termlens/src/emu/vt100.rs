@@ -6410,22 +6410,22 @@ mod tests {
     }
 
     /// vte hands an omitted parameter on as 0, and an entry listed it as a
-    /// written `0` whenever it was not the only one: `CSI 22 ; t` was
-    /// `^[[22;0t` (#827). An entry shows what the application wrote. Whole
+    /// written `0` whenever it was not the only one: `CSI 9 ; t` was
+    /// `^[[9;0t` (#827). An entry shows what the application wrote. Whole
     /// and split at every byte, behind a sequence vt100 carries out with an
     /// omitted parameter of its own, which must lend the next entry
     /// nothing.
     #[test]
     fn an_omitted_parameter_is_listed_as_written() {
         for (sequence, shape) in [
-            ("\x1b[22;t", "^[[22;t"),
+            ("\x1b[9;t", "^[[9;t"),
             ("\x1b[;5h", "^[[;5h"),
             ("\x1b[20;h", "^[[20;h"),
             ("\x1b[?;12h", "^[[?;12h"),
             ("\x1b[1;;2;59m", "^[[1;;2;59m"),
             ("\x1b[;2 @", "^[[;2 @"),
             // Written out, a 0 is listed.
-            ("\x1b[22;0t", "^[[22;0t"),
+            ("\x1b[9;0t", "^[[9;0t"),
             ("\x1b[0;5h", "^[[0;5h"),
         ] {
             let stream = format!("\x1b[;3H{sequence}\x1b[1;h");

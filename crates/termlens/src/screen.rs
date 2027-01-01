@@ -1125,6 +1125,11 @@ impl Screen {
     /// sets one; `OSC 1` (icon name only) is ignored. termlens tracks the
     /// title itself, so it works regardless of the emulator backend.
     ///
+    /// Most full-screen programs put the title aside before they set their
+    /// own (`CSI 22 t`) and give it back at their end (`CSI 23 t`). Then it
+    /// is the one from before the program again. Ten titles can be put aside,
+    /// as in xterm.
+    ///
     /// Like all out-of-band state, the title is not part of the
     /// [`Display`](fmt::Display) rendering — assert on it directly:
     /// `wait_until(|s| s.title() == "editor — draft.txt")`.
