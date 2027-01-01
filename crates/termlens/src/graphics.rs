@@ -1944,7 +1944,7 @@ impl KittyControl {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn kitty_payload(control: &[u8], data: &[u8]) -> GraphicsPayload {
@@ -2970,12 +2970,12 @@ mod tests {
     /// by name, in order, and nothing else: what a format without field
     /// names, postcard or bincode, writes, and reads back by position.
     #[cfg(all(feature = "serde", feature = "decode"))]
-    struct FieldNames(Vec<&'static str>);
+    pub(crate) struct FieldNames(pub(crate) Vec<&'static str>);
 
     /// Anything [`FieldNames`] is handed but a struct.
     #[cfg(all(feature = "serde", feature = "decode"))]
     #[derive(Debug)]
-    struct NotAStruct;
+    pub(crate) struct NotAStruct;
 
     #[cfg(all(feature = "serde", feature = "decode"))]
     impl fmt::Display for NotAStruct {

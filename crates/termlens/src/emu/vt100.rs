@@ -1894,6 +1894,7 @@ impl Emulator for Vt100Emulator {
             // The backend's own record of a soft wrap, per row (#265).
             wrapped: screen.rows().map(crate::vt::Row::wrapped).collect(),
             insert_mode: screen.insert_mode(),
+            line_wrap: screen.line_wrap(),
             unsupported,
             unsupported_overflow,
             visual_bells,
@@ -2045,9 +2046,7 @@ impl Emulator for Vt100Emulator {
             // holds it, and the position report reads (#689). It was "not
             // recognized" though the state was held (#830).
             6 => on(self.tracker.origin_mode()),
-            // Autowrap, which is always on: vt100 has no way to turn it off,
-            // and a `CSI ? 7 l` is listed as unsupported.
-            7 => ModeState::PermanentlySet,
+            7 => on(screen.line_wrap()),
             // The blink half of the cursor's style; a cursor nobody spoke
             // of does not blink, xterm's default (#933).
             12 => on(cursor_blinks(self.tracker.cursor_style()) == Some(true)),
@@ -2195,9 +2194,9 @@ impl Emulator for Vt100Emulator {
 
 /// What `DECSTR` resets of the state vt100 holds, as the sequences vt100
 /// understands, following xterm's soft reset: insert mode off (`IRM`), cursor
-/// keys back to normal (`DECCKM`), the cursor visible (`DECTCEM`), the
-/// rendition cleared (`SGR 0`), the margins and origin mode cleared
-/// (`DECSTBM`, `DECOM`), and the cursor saved at home with all of that
+/// keys back to normal (`DECCKM`), line wrap on (`DECAWM`), the cursor visible
+/// (`DECTCEM`), the rendition cleared (`SGR 0`), the margins and origin mode
+/// cleared (`DECSTBM`, `DECOM`), and the cursor saved at home with all of that
 /// (`DECSC`), which is where xterm leaves its saved cursor.
 /// [`Vt100Emulator::soft_reset`] then puts the cursor back.
 ///
@@ -2206,7 +2205,7 @@ impl Emulator for Vt100Emulator {
 /// and bracketed paste only on `RIS` (#687). The keypad mode is not replayed,
 /// since nothing on `Screen` reads it and a replay nothing can check is a
 /// claim nothing can catch.
-const SOFT_RESET_REPLAY: &[u8] = b"\x1b[4l\x1b[?1l\x1b[?25h\x1b[0m\x1b[r\x1b[?6l\x1b7";
+const SOFT_RESET_REPLAY: &[u8] = b"\x1b[4l\x1b[?1l\x1b[?7h\x1b[?25h\x1b[0m\x1b[r\x1b[?6l\x1b7";
 
 /// The rows that have scrolled off the top, oldest first, as snapshots share
 /// them: in sealed chunks, so that one costs a refcount until the history next
@@ -7521,6 +7520,8 @@ mod tests {
             "\x1b[58;5;1;7m",
             "\x1b[4h",
             "\x1b[4l",
+            "\x1b[?7l",
+            "\x1b[?7h",
             "\x1b(0lqqk",
             "\x1b(B",
             "\x1b]8;;http://x/\x1b\\a link",
@@ -7874,20 +7875,26 @@ mod tests {
         assert_eq!(emu.mode_state(6), ModeState::Reset, "back from `47`");
     }
 
-    /// Autowrap is always on here and `CSI ? 7 l` cannot turn it off, so
-    /// DECRQM reports it permanently set, 3, before and after one. It was
-    /// "not recognized", though termlens knows the mode (#959).
+    /// DECRQM reports line wrap as it stands, on every screen. It was
+    /// "permanently set" while nothing could switch it off (#959).
     #[test]
-    fn decrqm_reports_autowrap_permanently_set() {
+    fn decrqm_reports_line_wrap_as_it_stands() {
         let mut emu = emu_with(b"");
-        assert_eq!(emu.mode_state(7), ModeState::PermanentlySet);
-        for set in [&b"\x1b[?7l"[..], b"\x1b[?7h", b"\x1b[?7l\x1b[!p"] {
-            feed_all(&mut emu, set);
-            assert_eq!(emu.mode_state(7).report_value(), 3, "{set:?}");
+        assert_eq!(emu.mode_state(7), ModeState::Set);
+        for (sent, state) in [
+            (&b"\x1b[?7l"[..], ModeState::Reset),
+            (b"\x1b[?1049h", ModeState::Reset),
+            (b"\x1b[?7h", ModeState::Set),
+            (b"\x1b[?25;7l\x1b[?1049l", ModeState::Reset),
+            (b"\x1b[?7:1h", ModeState::Reset),
+            (b"\x1b[!p", ModeState::Set),
+            (b"\x1b[?7l\x1bc", ModeState::Set),
+        ] {
+            feed_all(&mut emu, sent);
+            assert_eq!(emu.mode_state(7), state, "{}", sent.escape_ascii());
+            let on = state == ModeState::Set;
+            assert_eq!(emu.snapshot().line_wrap(), on, "{}", sent.escape_ascii());
         }
-        // The reset did nothing, which is what the 3 says.
-        feed_all(&mut emu, b"0123456789ab");
-        assert_eq!(emu.snapshot().text(), "0123456789\nab\n\n");
     }
 
     /// Mode 12 is the blink half of the cursor `DECSCUSR` asks for: xterm

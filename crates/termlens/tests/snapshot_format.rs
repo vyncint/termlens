@@ -541,7 +541,7 @@ mod json {
         "--raw",
         r"\e[46h\e[47h\e[48h\e[49h\e[50h\e[51h\e[52h\e[53h\e[54h\e[55h",
         "--raw",
-        r"\e[3;1Ha line of more than twenty columns\e[4hREADY",
+        r"\e[3;1Ha line of more than twenty columns\e[4h\e[?7lREADY",
         "--wait",
     ];
 
@@ -574,17 +574,23 @@ mod json {
         let mut first = state(&new).into_iter();
         let mut after = state(&s).into_iter();
         let mut page = Table::nth_under(PAGE, "### The state", 0);
+        const NOT_THERE: &str = "not there";
         // What the page says of a key, what the key has on each of the two
         // screens, and what the method says of the second.
         let mut row = |key: &str, at_first: &str, what: &str, methods: &[&str], now: Value| {
             let methods: Vec<String> = methods.iter().map(|m| format!("`{m}`")).collect();
-            let cells = [&format!("`{key}`"), &format!("`{at_first}`"), what];
-            page.row(&[cells[0], cells[1], cells[2], &methods.join(", ")]);
-            // Four rows, and the page shows the first of them.
-            let at_first = at_first.replace('…', "false, false, false");
-            let at_first: Value = serde_json::from_str(&at_first).expect("JSON");
-            assert_eq!(first.next(), Some((key.to_owned(), at_first.clone())));
-            assert_ne!(now, at_first, "the program left no trace in {key}");
+            let value = match at_first {
+                NOT_THERE => NOT_THERE.to_owned(),
+                value => format!("`{value}`"),
+            };
+            page.row(&[&format!("`{key}`"), &value, what, &methods.join(", ")]);
+            if at_first != NOT_THERE {
+                // Four rows, and the page shows the first of them.
+                let at_first = at_first.replace('…', "false, false, false");
+                let at_first: Value = serde_json::from_str(&at_first).expect("JSON");
+                assert_eq!(first.next(), Some((key.to_owned(), at_first.clone())));
+                assert_ne!(now, at_first, "the program left no trace in {key}");
+            }
             assert_eq!(after.next(), Some((key.to_owned(), now)));
         };
 
@@ -714,6 +720,14 @@ mod json {
             "whether a character moves the rest of the row instead of replacing it",
             &["insert_mode"],
             json!(s.insert_mode()),
+        );
+        assert!(!s.line_wrap());
+        row(
+            "line_wrap",
+            NOT_THERE,
+            "only if it is `false`: what is too long for its row is cut off, and does not go on in the next row",
+            &["line_wrap"],
+            json!(s.line_wrap()),
         );
         assert_eq!(s.unsupported().len(), 32);
         row(

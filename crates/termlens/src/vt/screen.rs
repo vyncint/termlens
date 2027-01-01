@@ -5,6 +5,8 @@ const MODE_APPLICATION_CURSOR: u8 = 0b0000_0010;
 const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
 const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
+/// Line wrap is switched off. A terminal begins with it on.
+const MODE_NO_LINE_WRAP: u8 = 0b0010_0000;
 
 /// Represents the overall terminal state.
 #[derive(Clone, Debug)]
@@ -137,6 +139,12 @@ impl Screen {
         self.mode(MODE_BRACKETED_PASTE)
     }
 
+    /// Returns whether a line that is too long goes on in the next row.
+    #[must_use]
+    pub fn line_wrap(&self) -> bool {
+        !self.mode(MODE_NO_LINE_WRAP)
+    }
+
     pub(crate) fn grid(&self) -> &super::grid::Grid {
         if self.mode(MODE_ALTERNATE_SCREEN) {
             &self.alternate_grid
@@ -255,6 +263,23 @@ impl Screen {
         wrap
     }
 
+    /// Without line wrap, makes ready for a character of this width in the
+    /// cursor's row, and returns whether it has room there.
+    ///
+    /// If the row is full, the character takes the place of the last one. One
+    /// of two columns is not drawn where there is only one. xterm does so too
+    /// (`dotext`, charproc.c 7047-7151), and then no wrap is to come any more.
+    /// But xterm also drops what follows such a character in the same read.
+    /// That depends on where a read ends, so it is left out here.
+    fn stay_in_row(&mut self, width: u16) -> bool {
+        let grid = self.grid_mut();
+        let cols = grid.size().cols();
+        if grid.pos().col == cols {
+            grid.col_set(cols - 1);
+        }
+        grid.pos().col + width <= cols
+    }
+
     // draws as many of these characters, each one column wide, as the row has
     // room for after the cursor, and returns how many that is
     fn draw_narrow(&mut self, run: &[char]) -> usize {
@@ -338,7 +363,13 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             let drawn = self.screen.draw_narrow(left);
             left = &left[drawn..];
             if drawn == 0 {
-                // The row is full, and this one starts the next.
+                // The row is full, and this one starts the next. Or without
+                // line wrap each takes the place of the one before, so it is
+                // the last that stays.
+                if !self.screen.line_wrap() {
+                    self.text(last);
+                    break;
+                }
                 self.text(first);
                 left = &left[1..];
             }
@@ -358,8 +389,11 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             self.combine(c);
             return;
         }
-        let wrap = screen.new_character_should_wrap(width);
         screen.last_char = Some(c);
+        if !screen.line_wrap() && !screen.stay_in_row(width) {
+            return;
+        }
+        let wrap = screen.new_character_should_wrap(width);
         let mut cell = super::Cell::new();
         cell.set(c, screen.attrs);
         self.draw(cell, wrap);
@@ -388,14 +422,18 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
     /// U+FE0F asks for the emoji of a character, which takes two columns
     /// where the character took one. In the last column there is no second
     /// one, so the emoji moves to the next row, as a wide character does that
-    /// has too little room.
+    /// has too little room. Without line wrap it cannot, and the character
+    /// stays as it was.
     fn combine(&mut self, c: char) {
         let (attrs, blank) = (self.screen.attrs, self.screen.blank());
-        let insert = self.screen.insert_mode();
+        let (insert, line_wrap) = (self.screen.insert_mode(), self.screen.line_wrap());
         let grid = self.screen.grid_mut();
         let (end, cols) = (grid.pos().col, grid.size().cols());
         let row = grid.current_row_mut();
         // There is a column before the cursor: see `calculate_width`.
+        let Some(&before) = row.get(end - 1) else {
+            return;
+        };
         let Some(col) = row.add(end - 1, c) else {
             return;
         };
@@ -405,6 +443,10 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             }
             row.widen(col, blank);
             grid.col_inc(1);
+            return;
+        }
+        if !line_wrap {
+            row.put(col, before, blank);
             return;
         }
         let Some(mut emoji) = row.get(col).copied() else {
@@ -640,6 +682,9 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             match param {
                 [1] => screen.set_mode(MODE_APPLICATION_CURSOR),
                 [6] => screen.grid_mut().set_origin_mode(true),
+                // A wrap that is still to come stays so, here and in
+                // `decrst`: xterm switches its flag alone (charproc.c 7598).
+                [7] => screen.clear_mode(MODE_NO_LINE_WRAP),
                 [25] => screen.clear_mode(MODE_HIDE_CURSOR),
                 [47] => screen.enter_alternate_grid(),
                 // The mouse modes are the tracker's.
@@ -674,6 +719,7 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             match param {
                 [1] => screen.clear_mode(MODE_APPLICATION_CURSOR),
                 [6] => screen.grid_mut().set_origin_mode(false),
+                [7] => screen.set_mode(MODE_NO_LINE_WRAP),
                 [25] => screen.set_mode(MODE_HIDE_CURSOR),
                 [47] => {
                     screen.exit_alternate_grid();

@@ -469,6 +469,59 @@ impl<'de> Deserialize<'de> for Screen {
     }
 }
 
+/// The derive's shape, key for key, but for `line_wrap`: the JSON has it only
+/// where it is off. So every other screen is written as releases before 0.12
+/// wrote it, and a snapshot of one in JSON stays as it is. A format without
+/// names, such as postcard, reads the fields by position, so it gets them all.
+impl Serialize for TermState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        // Named one by one, so that a new field is an error here until it is
+        // written below.
+        let Self {
+            title,
+            alternate_screen,
+            bracketed_paste,
+            application_cursor,
+            mouse,
+            mouse_modes,
+            clipboard,
+            bells,
+            focus_events,
+            cursor_style,
+            links,
+            graphics,
+            repaints,
+            scrollback,
+            scrollback_cells,
+            wrapped,
+            insert_mode,
+            line_wrap,
+            unsupported,
+            unsupported_overflow,
+            visual_bells,
+        } = self;
+        let left_out = *line_wrap && serializer.is_human_readable();
+        let mut state = serializer.serialize_struct("TermState", 21 - usize::from(left_out))?;
+        macro_rules! put {
+            ($($key:ident),+) => {
+                $(state.serialize_field(stringify!($key), $key)?;)+
+            };
+        }
+        put!(title, alternate_screen, bracketed_paste, application_cursor);
+        put!(mouse, mouse_modes, clipboard, bells, focus_events);
+        put!(cursor_style, links, graphics, repaints);
+        put!(scrollback, scrollback_cells, wrapped, insert_mode);
+        if left_out {
+            state.skip_field("line_wrap")?;
+        } else {
+            put!(line_wrap);
+        }
+        put!(unsupported, unsupported_overflow, visual_bells);
+        state.end()
+    }
+}
+
 /// Only the four tracking modes, whatever the file says (#582). The derive
 /// took any byte, and a stray bit made `len()` count a mode `iter()` never
 /// yields: 8 against 4 for `255`. No termlens wrote one — the tracker sets
@@ -604,6 +657,11 @@ pub(super) fn history_text<'de, D: Deserializer<'de>>(
 ) -> Result<HistoryRows<Arc<str>>, D::Error> {
     let _spare = Spare::hold();
     deserializer.deserialize_seq(HistoryText)
+}
+
+/// What `state.line_wrap` is where a file does not have it.
+pub(super) fn line_wrap() -> bool {
+    true
 }
 
 /// Styled history as a `Screen` holds it: shared rows of cells.
@@ -1401,6 +1459,54 @@ mod tests {
             .remove("scrollback_cells");
         let read: Screen = serde_json::from_value(document).expect("a missing field is None");
         assert!(!read.styled_scrollback());
+    }
+
+    /// Line wrap is in the JSON only where the application has switched it
+    /// off, so every other document is the one that 0.11 wrote, and one of
+    /// those reads as a screen with it on.
+    #[test]
+    fn the_json_says_only_that_line_wrap_is_off() {
+        let on = Screen::parse("size: 1x1  cursor: 0,0\nx").unwrap();
+        assert!(on.line_wrap());
+        let json = serde_json::to_string(&on).unwrap();
+        assert!(!json.contains("line_wrap"), "{json}");
+        assert_eq!(serde_json::from_str::<Screen>(&json).unwrap(), on);
+
+        let off = read_state("line_wrap", serde_json::json!(false)).unwrap();
+        assert!(!off.line_wrap());
+        let json = serde_json::to_string(&off).unwrap();
+        let written = r#""insert_mode":false,"line_wrap":false,"unsupported":[]"#;
+        assert!(json.contains(written), "{json}");
+        assert_eq!(serde_json::from_str::<Screen>(&json).unwrap(), off);
+        let on_in_words = read_state("line_wrap", serde_json::json!(true)).unwrap();
+        assert!(on_in_words.line_wrap());
+    }
+
+    /// A format without names gets every field of the state, in the order in
+    /// which the derived `Deserialize` reads them.
+    #[cfg(feature = "decode")]
+    #[test]
+    fn a_format_without_names_gets_the_whole_state() {
+        use crate::graphics::tests::FieldNames;
+        for line_wrap in [true, false] {
+            let state = TermState {
+                line_wrap,
+                title: Arc::from("a title"),
+                visual_bells: 7,
+                ..TermState::default()
+            };
+            let mut names = FieldNames(Vec::new());
+            state.serialize(&mut names).expect("a struct");
+            assert_eq!(names.0.len(), 21);
+            let named = serde_json::to_value(&state).unwrap();
+            let by_position = names.0.iter().map(|&name| match named.get(name) {
+                Some(value) => value.clone(),
+                None => serde_json::json!(line_wrap),
+            });
+            let read = serde_json::Value::Array(by_position.collect());
+            let read: TermState = serde_json::from_value(read).expect("all of it");
+            assert_eq!(read, state);
+        }
     }
 
     /// The two lists a terminal keeps a fixed number of are read to that

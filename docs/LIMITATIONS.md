@@ -156,11 +156,6 @@ fresh random token for each run.
   column held something: a wide character that does not fit in an empty
   last column moves to the next row unrecorded, so on six columns
   `abcde漢fg` reads as `abcde` and `漢fg` there.
-- **Autowrap cannot be turned off.** `CSI ? 7 l` (DECAWM reset) is not
-  modelled: text past the right margin still wraps, and `unsupported()`
-  names the sequence. `CSI ? 7 h`, which every ncurses program sends, asks
-  for what the emulator already does and is not named. `DECRQM` reports the
-  mode permanently set (`CSI ? 7 ; 3 $ y`, #959).
 - **A pending wrap is xterm's, but for five corners.** After a character
   in the last column, xterm keeps the cursor on that column with the wrap
   pending. `CUU`, `CUD`, `VPA`, `CUB`, `BS`, `ICH`, `DCH`, `RI`, a line

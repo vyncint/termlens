@@ -174,6 +174,7 @@ red, green and blue such as `{"rgb": [30, 30, 46]}`.
 | `scrollback_cells` | `null` | the same rows as cells, with `scrollback_styles(true)` | `scrollback_cell` |
 | `wrapped` | `[false, …]` | for each row, whether its line goes on in the next row | `row_wrapped` |
 | `insert_mode` | `false` | whether a character moves the rest of the row instead of replacing it | `insert_mode` |
+| `line_wrap` | not there | only if it is `false`: what is too long for its row is cut off, and does not go on in the next row | `line_wrap` |
 | `unsupported` | `[]` | the sequences that termlens did not carry out, 32 at most | `unsupported` |
 | `unsupported_overflow` | `0` | how many more there were | `unsupported().overflow` |
 | `visual_bells` | `0` | how often the program made the screen flash instead | `visual_bells` |

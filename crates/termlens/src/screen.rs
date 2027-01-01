@@ -605,7 +605,8 @@ impl Link {
 /// bumps one refcount instead of copying every field, which matters because
 /// a clone happens on each wait evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+// `Serialize` is written out in `serde_impl.rs`.
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 pub(crate) struct TermState {
     pub(crate) title: Arc<str>,
     pub(crate) alternate_screen: bool,
@@ -668,6 +669,10 @@ pub(crate) struct TermState {
     pub(crate) wrapped: Arc<[bool]>,
     /// `IRM` is set: the application left the terminal in insert mode.
     pub(crate) insert_mode: bool,
+    /// `DECAWM` is set, as it is at the start. The JSON says so only where
+    /// it is not.
+    #[cfg_attr(feature = "serde", serde(default = "serde_impl::line_wrap"))]
+    pub(crate) line_wrap: bool,
     /// Escape sequences nobody honoured, distinct, first seen first (#266).
     #[cfg_attr(feature = "serde", serde(deserialize_with = "serde_impl::unsupported"))]
     pub(crate) unsupported: Arc<[Arc<str>]>,
@@ -697,6 +702,7 @@ impl Default for TermState {
             scrollback_cells: None,
             wrapped: Arc::from([] as [bool; 0]),
             insert_mode: false,
+            line_wrap: true,
             unsupported: Arc::from([] as [Arc<str>; 0]),
             unsupported_overflow: 0,
             visual_bells: 0,
@@ -1398,6 +1404,20 @@ impl Screen {
     #[must_use]
     pub fn insert_mode(&self) -> bool {
         self.state.insert_mode
+    }
+
+    /// Whether a line that is too long goes on in the next row (`DECAWM`).
+    /// It does so at first, and an application can switch that off with
+    /// `CSI ? 7 l`. What is too long then ends in the last column, where each
+    /// character takes the place of the one before.
+    ///
+    /// Some programs, such as `fzf`, switch it off while they draw. One that
+    /// ends without switching it on again leaves its user a shell that cuts
+    /// long lines off. `assert!(screen.line_wrap())` after the program's end
+    /// finds that. `RIS` and `DECSTR` switch it on.
+    #[must_use]
+    pub fn line_wrap(&self) -> bool {
+        self.state.line_wrap
     }
 
     /// Whether `row` ended in a **soft wrap** — the application wrote past

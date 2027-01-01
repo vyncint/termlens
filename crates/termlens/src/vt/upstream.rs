@@ -559,6 +559,11 @@ fn the_copy_differs_where_it_means_to() {
         let seen = handed_over(format!("\x1b[{sgr}m").as_bytes());
         assert_eq!(seen, (0, 1), "SGR {sgr}");
     }
+    // Line wrap can be switched off here.
+    for mode in ["7h", "7l"] {
+        let seen = handed_over(format!("\x1b[?{mode}").as_bytes());
+        assert_eq!(seen, (0, 1), "mode {mode}");
+    }
     // A colour cut short or malformed is handed over here. The crate drops it,
     // and the rest of the sequence with it, and says nothing.
     for sgr in ["38", "48;5", "38;2;1;2", "48;5;300", "38;2;1:1;2;3"] {

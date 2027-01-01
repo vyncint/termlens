@@ -68,6 +68,37 @@ fn a_full_row_ended_by_a_newline_is_not_a_wrap() -> termlens::Result<()> {
     Ok(())
 }
 
+/// A program can switch the wrap off. What is too long for its row then ends
+/// in the last column, and no row goes on in the next. One that ends without
+/// switching it on again leaves the shell like that, and `line_wrap` tells.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "the console wraps the lines itself, and the mode may not reach termlens: not tried there (#149)"
+)]
+fn a_line_ends_at_the_edge_while_line_wrap_is_off() -> termlens::Result<()> {
+    let long = "the quick brown fox jumps\n";
+    let mut t = emit(&[
+        "--csi", "?7l", long, "OFF", "--wait", "--csi", "?7h", long, "ON", "--wait",
+    ])?;
+    let s = t.wait_until(|s| s.contains("OFF"))?;
+    assert!(!s.line_wrap(), "{s}");
+    assert_eq!(s.text(), "the quick brown foxs\nOFF\n\n", "{s}");
+    assert!(!s.row_wrapped(0), "{s}");
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+
+    t.send(Key::Enter)?;
+    let s = t.wait_until(|s| s.contains("ON"))?;
+    assert!(s.line_wrap(), "{s}");
+    assert!(
+        s.logical_text().contains("the quick brown fox jumps\nON"),
+        "{s}"
+    );
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
 /// With nothing wrapped there is nothing to undo, so the two accessors
 /// agree on the whole grid — leading blank rows and an all-blank screen
 /// included (#377).

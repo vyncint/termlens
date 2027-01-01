@@ -22,6 +22,9 @@ section 4 says why termlens carries a copy.
   escape sequences.
 - Blink, conceal and strikethrough are attributes of a cell, where the crate
   hands them to `unhandled_csi`.
+- Line wrap can be switched off (`CSI ? 7 l`). A character that comes when the
+  row is full then takes the place of the last one there. The crate has no such
+  mode and hands the sequence to `unhandled_csi`.
 - A colour that is cut short or malformed (`CSI 48 m`) is handed to
   `unhandled_csi`, where the crate drops it without a word.
 - `attrs` and `set_attrs` read and set the colours and attributes of the text

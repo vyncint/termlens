@@ -120,6 +120,18 @@ error of `spawn`. Before, a test could pass with it.
   | `assert_eq!(s.unsupported(), ["^[[22;0;0t", "^[[23;0;0t"]);` after a curses program | `assert!(s.unsupported().is_empty());` |
   | `s.title()` after such a program is the title that it had set | the title from before it |
 
+- **Breaking:** a program can switch line wrap off (`CSI ? 7 l`), as `fzf` and
+  many programs written in Go do. What is too long for its row then ends in the
+  last column, where each character takes the place of the one before, as in
+  xterm. In termlens it went on in the next row, over what stood there, and
+  `Screen::unsupported()` listed the sequence. A program that asks for the mode
+  (`CSI ? 7 $ p`) is told whether it is on, and no longer that it always is.
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | `assert_eq!(s.unsupported(), ["^[[?7l"]);` after such a program | `assert!(s.unsupported().is_empty());` |
+  | a line that such a program writes past the edge goes on in the next row | it is cut off. A snapshot can change: look at the difference, then accept the new one |
+
 - A saved screen in JSON is refused over a key that termlens does not know in
   a cell or a style. The message names the key and says that a newer termlens
   may have written the file, and so does the one for an unknown token in the
@@ -212,6 +224,11 @@ error of `spawn`. Before, a test could pass with it.
 
 ### Added
 
+- `Screen::line_wrap()` says whether a line that is too long goes on in the next
+  row. A program that switches this off and ends without switching it on again
+  leaves its user a shell that cuts long lines off. A test finds that with
+  `assert!(s.line_wrap())`. A saved screen in JSON has the key `line_wrap` only
+  where it is off.
 - The README begins with a table of what one may want to do and where it is
   described, and `docs/README.md` is an index of all documents. Every long
   page begins with links to its sections. The pages on crates.io and docs.rs,

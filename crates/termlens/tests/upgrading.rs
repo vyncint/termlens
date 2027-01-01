@@ -179,6 +179,21 @@ fn what_a_run_shows() -> termlens::Result<()> {
     if !cfg!(windows) {
         assert_eq!(s.title(), "shell");
     }
+
+    page.row(&[
+        "`s.unsupported()` lists `^[[?7l` after a program such as `fzf`",
+        "It is not on the list. What such a program writes past the edge is cut off there, and \
+         does not go on in the next row.",
+    ]);
+    let long = format!(r"\e[?7l{:<40}!\e[?7h\r\ndone", "long");
+    let mut t = emit(&["--raw", &long, "--wait"])?;
+    let s = t.wait_until(|s| s.contains("done"))?;
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+    // On Windows the console draws the row, and termlens what it makes of it.
+    if !cfg!(windows) {
+        assert_eq!(s.row_text(0), format!("{:<39}!", "long"));
+        assert_eq!(s.find("done"), Some((1, 0)), "{s}");
+    }
     page.end();
     Ok(())
 }

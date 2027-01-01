@@ -102,6 +102,7 @@ A `Screen` is one moment and never changes. Nothing here returns a `Result`.
 | `size()`, `cols()`, `rows()` | `(cols, rows)`, or one of them |
 | `cursor()`, `cursor_visible()`, `cursor_shape()`, `cursor_blink()` | `(row, col, visible)`, and the rest |
 | `alternate_screen()`, `bracketed_paste()`, `focus_events()`, `application_cursor()`, `insert_mode()` | what the program has switched on |
+| `line_wrap()` | whether a long line goes on in the next row. It is so at first; `false` after the program's end means that the shell now cuts long lines |
 | `mouse_mode()`, `mouse_modes()` | which mouse it asked for |
 | `title()`, `clipboard()`, `links()` | window title, what it copied, hyperlinks |
 | `bells()`, `visual_bells()` | how often it rang, how often it flashed |

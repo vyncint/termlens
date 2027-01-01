@@ -729,12 +729,12 @@ fn mode_reports_are_truthful() -> termlens::Result<()> {
         "?2004h",
         // 2004 was just set -> `;1$y`; 1 (DECCKM) is untouched -> `;2$y`;
         // 69 (left and right margins) is not tracked at all -> `;0$y`; 12
-        // (cursor blink) was set by the DECSCUSR -> `;1$y`; 7 (autowrap) is
-        // always on and cannot be reset -> `;3$y`.
+        // (cursor blink) was set by the DECSCUSR -> `;1$y`; 7 (line wrap) was
+        // just reset -> `;2$y`.
         "--raw",
         r"\e[?2004$p\e[?1$p\e[?69$p\e[5 q\e[?12$p\e[?7l\e[?7$p",
         // The five replies are 11 + 8 + 9 + 9 + 8 = 45 bytes:
-        // ESC[?2004;1$y  ESC[?1;2$y  ESC[?69;0$y  ESC[?12;1$y  ESC[?7;3$y
+        // ESC[?2004;1$y  ESC[?1;2$y  ESC[?69;0$y  ESC[?12;1$y  ESC[?7;2$y
         "got:",
         "--read",
         "45",
@@ -747,10 +747,7 @@ fn mode_reports_are_truthful() -> termlens::Result<()> {
     assert!(row.contains("E[?1;2$y"), "DECCKM should be reset: {row}");
     assert!(row.contains("E[?69;0$y"), "69 is not tracked: {row}");
     assert!(row.contains("E[?12;1$y"), "the cursor blinks: {row}");
-    assert!(
-        row.contains("E[?7;3$y"),
-        "autowrap is permanently set: {row}"
-    );
+    assert!(row.contains("E[?7;2$y"), "line wrap should be reset: {row}");
 
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());

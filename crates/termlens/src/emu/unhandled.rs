@@ -456,12 +456,7 @@ const TRACKED_PRIVATE_MODES: &[u16] =
 /// hands the whole list to `unhandled_csi` for each mode in it that it
 /// declines, so a list that pairs one of these with a tracked mode reaches
 /// the record though every mode in it took effect (#829).
-const VT100_PRIVATE_MODES: &[u16] = &[1, 6, 9, 25, 47, 1000, 1002, 1003, 1005, 1006, 1049, 2004];
-
-/// DECAWM, autowrap. Setting it asks for the only behaviour the emulator
-/// has, so `CSI ? 7 h` — which ncurses sends at every start (`smam`) — is
-/// honoured; resetting it is not modelled, and stays on record (#581).
-const AUTOWRAP: u16 = 7;
+const VT100_PRIVATE_MODES: &[u16] = &[1, 6, 7, 9, 25, 47, 1000, 1002, 1003, 1005, 1006, 1049, 2004];
 
 /// Highlight tracking, a mouse mode termlens does not implement: setting it
 /// stays on record. Resetting it is carried out, since that ends mouse
@@ -634,7 +629,6 @@ impl Callbacks for Unhandled {
             (Some(b'?'), None, 'h' | 'l') => params.iter().flat_map(|p| p.iter()).all(|m| {
                 TRACKED_PRIVATE_MODES.contains(m)
                     || VT100_PRIVATE_MODES.contains(m)
-                    || (c == 'h' && *m == AUTOWRAP)
                     || (c == 'l' && *m == HIGHLIGHT_TRACKING)
             }),
             _ => false,
@@ -763,16 +757,18 @@ mod tests {
     }
 
     #[test]
-    fn autowrap_on_is_honoured_and_autowrap_off_is_on_record() {
-        // Every ncurses program sends `CSI ? 7 h` at startup, and it asks
-        // for the only behaviour there is: naming it made an empty
-        // `unsupported()` impossible for any of them (#581). Turning wrap
-        // off is not modelled, so that still is named.
-        assert_eq!(shapes(b"\x1b[?7hready"), [] as [String; 0]);
-        assert_eq!(shapes(b"\x1b[?7l"), ["^[[?7l"]);
-        // In a list, the set is honoured with the others it is set with.
-        assert_eq!(shapes(b"\x1b[?7;1000h"), [] as [String; 0]);
-        assert_eq!(shapes(b"\x1b[?7;69h"), ["^[[?7;69h"]);
+    fn line_wrap_is_honoured_on_and_off() {
+        // Every ncurses program sends `CSI ? 7 h` at startup (`smam`), and
+        // naming it made an empty `unsupported()` impossible for any of them
+        // (#581). Off was named until the grid could do without the wrap.
+        for both in ["?7", "?7;1000", "?1004;7;25"] {
+            let bytes = format!("\x1b[{both}h\x1b[{both}l");
+            assert_eq!(shapes(bytes.as_bytes()), [] as [String; 0], "{both}");
+        }
+        assert_eq!(
+            shapes(b"\x1b[?7;69h\x1b[?69;7l"),
+            ["^[[?7;69h", "^[[?69;7l"]
+        );
     }
 
     /// vt100 hands the whole list on for each mode it declines, so a list
@@ -783,7 +779,7 @@ mod tests {
         for list in [
             &b"\x1b[?2004;1004h"[..],
             b"\x1b[?25;2026h\x1b[?2026l",
-            b"\x1b[?7;25h",
+            b"\x1b[?7;25h\x1b[?7;25l",
             b"\x1b[?1;1015h",
             b"\x1b[?1049;1004h",
             b"\x1b[?6;9;47;1004l",
@@ -797,7 +793,7 @@ mod tests {
         }
         // A mode nobody honours still puts its list on record.
         assert_eq!(shapes(b"\x1b[?25;69h"), ["^[[?25;69h"]);
-        assert_eq!(shapes(b"\x1b[?7;25l"), ["^[[?7;25l"]);
+        assert_eq!(shapes(b"\x1b[?69;7l"), ["^[[?69;7l"]);
     }
 
     #[test]
