@@ -247,6 +247,11 @@ pub(crate) trait Emulator: Send {
         ModeState::NotRecognized
     }
 
+    /// What follows comes through a Windows console that passes a program's
+    /// output on, and asks for focus reports itself: next, and again behind
+    /// whatever ends them. Those requests are not the program's (#978).
+    fn console_asks_for_focus(&mut self) {}
+
     /// Resize the emulated grid to `rows` × `cols`.
     fn set_size(&mut self, rows: u16, cols: u16);
 }

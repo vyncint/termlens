@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use portable_pty::{native_pty_system, CommandBuilder, PtyPair, PtySize};
 
+use crate::console::{Console, Kind};
 use crate::emu::{
     Emulator, InputModes, KittyLoad, MouseEncoding, Query, Stop, Vt100Emulator, TERMCAP_NAMES_MAX,
 };
@@ -1746,6 +1747,8 @@ thread_local! {
 /// Shared between the test thread and the PTY reader thread.
 struct EmuState {
     emu: Box<dyn Emulator>,
+    /// What stands between the program and the emulator on Windows.
+    console: Console,
     /// When the last byte arrived (or the terminal was spawned/resized).
     last_activity: Instant,
     /// Set once the PTY read side reaches EOF; nothing more can arrive.
@@ -1945,6 +1948,7 @@ impl EmuState {
         let printed = emu.printed();
         Self {
             emu,
+            console: Console::of_this_system(),
             last_input_modes,
             printed,
             last_activity: Instant::now(),
@@ -2248,6 +2252,16 @@ impl EmuState {
             }
         };
         Some(reply)
+    }
+
+    /// Answer what the console asks before it starts the program. It waits
+    /// for that, so a test that leaves the program without answers
+    /// (`answer_queries(false)`) does not leave the console without them.
+    fn answer_the_console(&mut self, question: &Query) -> Option<Vec<u8>> {
+        let respond = std::mem::replace(&mut self.respond, true);
+        let reply = self.answer(question);
+        self.respond = respond;
+        reply
     }
 
     /// Record a state change: waiters must re-evaluate, snapshots rebuild.
@@ -4184,7 +4198,7 @@ fn reader_loop(
         let Piece {
             taken,
             read,
-            chunk,
+            mut chunk,
             utf8_pending,
             pause,
             emptied,
@@ -4227,7 +4241,17 @@ fn reader_loop(
             // At least how many frames the rest of the read completes
             // after the next frame end, once a frame end has asked.
             let mut ahead: Option<u64> = None;
+            // What a Windows console says for itself before it starts the
+            // program goes no further than here.
+            let questions = state.console.opening(&mut chunk);
             state.emulate(|state| {
+                for question in &questions {
+                    replies.extend(state.answer_the_console(question));
+                    asked = chunk.is_empty();
+                }
+                if !questions.is_empty() && state.console.kind() == Kind::PassesOn {
+                    state.emu.console_asks_for_focus();
+                }
                 while offset < chunk.len() {
                     intake.catch_up();
                     let rest = &chunk[offset..];
@@ -9294,6 +9318,87 @@ mod tests {
         assert_eq!(reply.bytes, b"\x1b[1;6R");
         drop(state);
         reader.join().expect("the reader ends at EOF");
+    }
+
+    /// What `reads` come to, read one after the other from a Windows console
+    /// that has just been opened: the screen, what was typed in reply, and
+    /// what a wait that runs out would say of questions.
+    fn through_a_console(respond: bool, reads: &[&[u8]]) -> (Screen, Vec<u8>, String) {
+        struct Reads(std::collections::VecDeque<Vec<u8>>);
+
+        impl std::io::Read for Reads {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.0.pop_front().unwrap_or_default();
+                buf[..read.len()].copy_from_slice(&read);
+                Ok(read.len())
+            }
+        }
+
+        let mut state = kitty_responder();
+        state.respond = respond;
+        state.console = super::Console::starting();
+        let shared = Monitor::new(state);
+        let (tx, rx) = std::sync::mpsc::channel::<super::WriteRequest>();
+        let reads = reads.iter().map(|read| read.to_vec()).collect();
+        let nothing = AtomicUsize::new(0);
+        reader_loop(
+            Box::new(ReadOnly(Reads(reads))),
+            &shared,
+            &tx,
+            &nothing,
+            &nothing,
+        );
+        let state = shared.lock();
+        let replies = rx.try_iter().flat_map(|reply| reply.bytes).collect();
+        (state.build_snapshot(), replies, state.query_note())
+    }
+
+    /// The console's questions are answered, also where the program's are
+    /// not to be, and nothing that it says for itself reads as something the
+    /// program said (#978).
+    #[test]
+    fn what_a_console_says_for_itself_is_not_the_program_s() {
+        let newer: [&[u8]; 3] = [
+            b"\x1b[1t",
+            b"\x1b[6n\x1b[c\x1b[?1004h\x1b[?9001h",
+            b"\x1b[1;1Hhello",
+        ];
+        let drawing: [&[u8]; 2] = [
+            b"\x1b[6n",
+            b"\x1b[m\x1b]0;C:\\Windows\\system32\\cmd.exe\x07\x1b[?25hhello",
+        ];
+        for respond in [true, false] {
+            let (screen, replies, note) = through_a_console(respond, &newer);
+            assert_eq!(screen.row_text(0).trim_end(), "hello");
+            assert_eq!(replies, b"\x1b[1;1R\x1b[?62;22c", "respond: {respond}");
+            assert_eq!(note, "", "respond: {respond}");
+            assert!(!screen.focus_events());
+            assert!(
+                screen.unsupported().is_empty(),
+                "{:?}",
+                screen.unsupported()
+            );
+
+            let (screen, replies, note) = through_a_console(respond, &drawing);
+            assert_eq!(screen.row_text(0).trim_end(), "hello");
+            assert_eq!(replies, b"\x1b[1;1R", "respond: {respond}");
+            assert_eq!(note, "", "respond: {respond}");
+            assert_eq!(screen.title(), "");
+        }
+    }
+
+    /// The program's own question is answered or not as the test chose, and
+    /// named if not.
+    #[test]
+    fn what_a_program_asks_behind_a_console_is_the_program_s() {
+        let asks: [&[u8]; 2] = [b"\x1b[6n\x1b[c", b"\x1b[?1004h\x1b[?9001hhi\x1b[6n"];
+        let console = b"\x1b[1;1R\x1b[?62;22c".to_vec();
+        let (_, replies, note) = through_a_console(true, &asks);
+        assert_eq!(replies, [console.clone(), b"\x1b[1;3R".to_vec()].concat());
+        assert_eq!(note, "");
+        let (_, replies, note) = through_a_console(false, &asks);
+        assert_eq!(replies, console);
+        assert!(note.contains("(^[[6n)"), "{note}");
     }
 
     /// A writer that finishes a burst only when the test lets it, as a PTY

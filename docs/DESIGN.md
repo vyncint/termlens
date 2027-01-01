@@ -436,14 +436,22 @@ slave, that terminal reports no EOF until the child exits. It is measured
 at a few in a thousand concurrent spawns, and only alongside processes the
 test starts itself.
 
-### Windows: ConPTY renders, and that decides what is claimed
+### Windows: a console stands between, and it decides what is claimed
 
 `portable-pty` gives the same four layers a ConPTY backend, and the crate
-builds and runs its suite on `windows-latest`. But ConPTY is a terminal
-emulator of its own standing between the child and layer 1: it renders the
-child's bytes into a screen and re-emits *its* rendering, and `portable-pty`
-creates it without `PSEUDOCONSOLE_PASSTHROUGH_MODE`. Measured with
-`tests/conpty_probe.rs` (twenty-one sequences in, six out verbatim):
+builds and runs its suite on `windows-latest`. But there a console stands
+between the child and layer 1, a program of its own, and there are two:
+
+- **Windows' own**, `conhost.exe`, is a terminal emulator. It renders the
+  child's bytes into a screen and re-emits *its* rendering.
+- **The newer one** is a package that Microsoft publishes, `conpty.dll` with
+  `OpenConsole.exe`. It sends the child's bytes on as they are. termlens uses
+  it when its folder is on PATH, and the `conpty` action puts it there
+  (#978).
+
+Measured with `tests/conpty_probe.rs`, twenty-one sequences in: Windows' own
+sends five on verbatim on Windows Server 2025 and seven on 2022, and the
+newer one all twenty-one on both. What Windows' own does with the others:
 
 - **Eaten:** DA1, OSC 10/11, XTGETTCAP, DECRQM, mouse and focus mode sets,
   kitty and sixel payloads, HTS/TBC. The responder never sees the question,
@@ -455,22 +463,45 @@ creates it without `PSEUDOCONSOLE_PASSTHROUGH_MODE`. Measured with
 - **Rewritten but equivalent:** SGR split and reordered, OSC 2 as OSC 0, DEC
   Special Graphics already translated to UTF-8, a tab as `CUF`, an OSC 8
   link with an id ConPTY chose.
-- **A preamble every child gets:** `CSI 6 n`, `?9001h`, `?1004h`, a title of
-  the executable path, `?25h`. Two of those bind the harness: the console
-  does **not start the child until the `6n` is answered** — the responder
-  answers it as it would any query, which is why the harness runs there at
-  all — and `?1004h` means `focus_events()` is true from the first byte.
-- **Child exit is not EOF.** The output pipe stays open until the console is
-  closed, whoever has exited. Every liveness decision reads EOF off the
-  master on Unix, so on Windows the reaped child plus the drain grace is the
-  signal instead, once the reader has caught up with the output
-  (`EXIT_CLOSES_THE_TERMINAL`, `ExitWatch`).
+
+**What a console says for itself is kept apart from what the child says**
+(`console.rs`, #978). Both put questions to the terminal and do **not start
+the child until they are answered**, so what comes first is the console's:
+
+| | Windows' own | the newer one |
+| --- | --- | --- |
+| asks first | where the cursor is, `CSI 6 n` | that, and what the terminal is, `CSI c` |
+| says next | on Server 2025 `?9001h ?1004h`; then a title, the path of the executable, and `?25h` | `?1004h ?9001h` |
+
+- **`CSI c` at the start tells the newer one.** Windows' own never asks it,
+  and never passes on a child's. termlens does not look for the files: a
+  later Windows may come with the newer console, and the first bytes say
+  what is there.
+- **Those questions are always answered**, with `answer_queries(false)` too,
+  and a timeout never names them. Left unanswered, Windows' own kept back
+  every byte the child wrote.
+- **The first title of Windows' own is dropped** if it is the path of a
+  program, so `Screen::title` is empty until the child sets one.
+- **The newer one asks for focus reports again** behind whatever ends them,
+  a hard reset or the child's `?1004l`. It writes its request together with
+  what that follows, so the child's own can only come after it, and
+  `SeqTracker` passes over the first one.
+- **Windows' own keeps the child's `?1004h` back** and, on Server 2025, asks
+  for itself. So there `focus_events()` is true from the first byte whatever
+  the child did, and it stays so: `focus_in` would refuse a child that did
+  ask.
+
+**Child exit is not EOF**, on either console. The output pipe stays open until
+the console is closed, whoever has exited. Every liveness decision reads EOF
+off the master on Unix, so on Windows the reaped child plus the drain grace is
+the signal instead, once the reader has caught up with the output
+(`EXIT_CLOSES_THE_TERMINAL`, `ExitWatch`).
 
 Each test a row above makes impossible is `#[cfg_attr(windows, ignore)]`
 with that row as its reason; `docs/LIMITATIONS.md` carries the user-facing
 list. The `windows` workflow re-runs the probe and the whole suite on
-demand, and the `windows-check` gate keeps the build compiling from a
-Linux runner.
+demand, on both consoles, and the `windows-check` gate keeps the build
+compiling from a Linux runner.
 
 ## 2. Wait semantics
 

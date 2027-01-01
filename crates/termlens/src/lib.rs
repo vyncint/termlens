@@ -113,6 +113,7 @@
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod console;
 mod emu;
 mod error;
 mod graphics;

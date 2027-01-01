@@ -1263,6 +1263,11 @@ pub(crate) struct SeqTracker {
     /// Tracked here because vt100 does not model 1004 at all — the same
     /// reason the window title is tracked here.
     focus_events: bool,
+    /// Whether the next request for focus reports is the one that a Windows
+    /// console makes for itself. `None` where no such console stands between
+    /// (#978). The newer console asks at its start, and again right behind
+    /// whatever ends the reports, before anything else the program writes.
+    console_asks: Option<bool>,
     /// The mouse tracking modes the application has enabled since reporting
     /// was last turned off, as [`mouse_bit`]s. vt100 collapses the four
     /// into the one protocol it would report in — correct for the input
@@ -1475,6 +1480,7 @@ impl SeqTracker {
             frame_printable: 0,
             printed_count: 0,
             focus_events: false,
+            console_asks: None,
             mouse_tracking: 0,
             mouse_protocol: MouseMode::None,
             mouse_encoding: MouseEncoding::Legacy,
@@ -1981,6 +1987,23 @@ impl SeqTracker {
     /// True while the application has focus reporting (mode 1004) enabled.
     pub(crate) fn focus_events(&self) -> bool {
         self.focus_events
+    }
+
+    /// From here on a console asks for focus reports itself: see the
+    /// `console_asks` field.
+    pub(crate) fn console_asks_for_focus(&mut self) {
+        self.console_asks = Some(true);
+    }
+
+    /// Something in the stream asks for focus reports, or ends them.
+    fn set_focus_events(&mut self, on: bool) {
+        if let Some(next) = &mut self.console_asks {
+            if on && std::mem::take(next) {
+                return;
+            }
+            *next |= !on;
+        }
+        self.focus_events = on;
     }
 
     /// The mouse tracking modes the application has enabled and not yet
@@ -2533,8 +2556,8 @@ impl SeqTracker {
         // asked for, exactly as `click` refuses without mouse tracking.
         if self.csi_prefix == b'?' && self.csi_saw_1004 {
             match b {
-                b'h' => self.focus_events = true,
-                b'l' => self.focus_events = false,
+                b'h' => self.set_focus_events(true),
+                b'l' => self.set_focus_events(false),
                 _ => {}
             }
         }
@@ -3663,7 +3686,7 @@ impl SeqTracker {
                     // never ended, so `wait_stable` could not succeed
                     // (#623). The half-drawn frame is dropped, not
                     // completed: nothing after the reset belongs to it.
-                    self.focus_events = false;
+                    self.set_focus_events(false);
                     self.sync_update = false;
                     self.frame_printable = 0;
                     self.mouse_tracking = 0;
@@ -5926,6 +5949,33 @@ mod tests {
     /// history, so the emulator must hear about it to save what scrolled
     /// before it (#391). `CSI c` is a device-attributes query, not the
     /// reset, and the same final byte must not fire the event.
+    /// The newer Windows console asks for focus reports at its start and
+    /// right behind whatever ends them, and a program behind it asks for its
+    /// own (#978). What the console adds is in brackets here.
+    #[test]
+    fn a_console_s_requests_for_focus_reports_are_not_the_program_s() {
+        let after = |stream: &str| {
+            let mut t = fed(b"");
+            t.console_asks_for_focus();
+            let stream = format!("[\x1b[?1004h\x1b[?9001h]{stream}");
+            for b in stream.bytes() {
+                t.step(b);
+            }
+            t.focus_events()
+        };
+        assert!(!after(""), "the console's own, at its start");
+        assert!(after("\x1b[?1004h"), "the program's");
+        assert!(after("\x1b[?2004;1004h"), "the program's, in a list");
+        let ended = "\x1b[?1004h\x1b[?1004l[\x1b[?1004h]";
+        assert!(!after(ended), "the console's, behind the program's end");
+        assert!(after(&format!("{ended}\x1b[?1004h")), "asked for again");
+        let reset = "\x1b[?1004h\x1bc[\x1b[?1004h\x1b[?9001h]";
+        assert!(!after(reset), "the console's, behind a hard reset");
+        assert!(after(&format!("{reset}\x1b[?1004h")), "asked for again");
+        let twice = "\x1b[?1004l[\x1b[?1004h]\x1b[?1004l[\x1b[?1004h]";
+        assert!(!after(twice), "ended twice");
+    }
+
     #[test]
     fn hard_reset_fires_an_event_and_csi_c_does_not() {
         let mut t = SeqTracker::new(crate::graphics::DEFAULT_CAPTURE, TEST_ROWS, TEST_COLS);

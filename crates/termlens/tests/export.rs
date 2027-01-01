@@ -21,11 +21,7 @@ fn emit(steps: &[&str]) -> termlens::Result<Terminal> {
 /// character and an RGB background.
 ///
 /// It sets its window title too, and to something holding `<` and `&`: the
-/// SVG names itself with it (#316), so the rendering has to escape it. The
-/// title is set explicitly rather than left unset because ConPTY sets one of
-/// its own when the application does not, and the snapshots below are shared
-/// with the Windows leg — an application that sets its own title reads back
-/// exactly as set there (`observe.rs` asserts that on every platform).
+/// SVG names itself with it (#316), so the rendering has to escape it.
 fn styled() -> termlens::Result<Terminal> {
     emit(&[
         "--raw",

@@ -61,6 +61,74 @@ fn screen_reports_title_alternate_screen_and_input_modes() -> termlens::Result<(
     Ok(())
 }
 
+/// `--cfg newer_conpty` decides which tests are skipped on Windows, and PATH
+/// decides which console they run on. Set for one and not for the other, a
+/// run would skip what it could test, or fail where nothing is wrong. Only
+/// the newer console passes a mouse mode on (#978).
+#[cfg(windows)]
+#[test]
+fn the_tests_are_built_for_the_console_they_run_on() -> termlens::Result<()> {
+    let mut t = emit(&["--csi", "?1000h", "ready", "--wait"])?;
+    t.wait_until(|s| s.contains("ready"))?;
+    let newer = t.screen().mouse_mode() != MouseMode::None;
+    assert_eq!(
+        newer,
+        cfg!(newer_conpty),
+        "the newer console needs its folder on PATH and RUSTFLAGS='--cfg newer_conpty', \
+         Windows' own needs neither"
+    );
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// A Windows console speaks before the program does. Its own gives itself
+/// the path of the program for a title, and the newer one asks what the
+/// terminal is, shows its window and asks for focus reports. None of it is
+/// the program's (#978). Windows' own may ask for focus reports as well, and
+/// keeps the program's request back, so there it stays visible.
+#[test]
+fn a_program_that_sets_nothing_has_nothing_set() -> termlens::Result<()> {
+    let mut t = emit(&["ready", "--wait"])?;
+    t.wait_until(|s| s.contains("ready"))?;
+    let s = t.screen();
+    assert_eq!(s.title(), "");
+    assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
+    assert!(!s.focus_events() || cfg!(all(windows, not(newer_conpty))));
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+    Ok(())
+}
+
+/// The newer Windows console asks for focus reports again behind whatever
+/// ends them, and ends them as it closes. What a test sees is the program's
+/// own all the same, after the program is gone as well (#978).
+#[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console keeps a program's request for focus reports back (#978)"
+)]
+fn focus_reports_are_on_only_while_the_program_has_them_on() -> termlens::Result<()> {
+    let mut t = emit(&[
+        "--csi", "?1004h", "on", "--wait", "--csi", "?1004l", "ended", "--wait", "--csi", "?1004h",
+        "again", "--wait", "--esc", "c", "reset", "--wait", "--csi", "?1004h", "last",
+    ])?;
+    for (text, on) in [
+        ("on", true),
+        ("ended", false),
+        ("again", true),
+        ("reset", false),
+    ] {
+        t.wait_until(|s| s.contains(text))?;
+        assert_eq!(t.screen().focus_events(), on, "at {text:?}");
+        t.send(Key::Enter)?;
+    }
+    assert!(t.wait_exit()?.success());
+    assert!(t.screen().contains("last"));
+    assert!(t.screen().focus_events(), "as the program left it");
+    Ok(())
+}
+
 /// The tracking mode the app enabled is reported by name, not collapsed.
 /// `DECSCUSR` leaves the grid identical, so without an accessor a screen
 /// where the application asked for a bar and one where it never asked are

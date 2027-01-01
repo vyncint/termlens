@@ -53,6 +53,12 @@ reads that marker.
   output, a table of every option and how to read a saved screen, and the
   README links it. (#1027)
 
+- **Breaking:** on Windows, `Screen::title()` is empty until the program sets
+  a title, as its documentation says. It began with the path of the program,
+  which Windows' own console gives itself. An SVG or JSON snapshot of a
+  program that sets no title held that path, so accept it once more on
+  Windows. (#978)
+
 ### Added
 
 - **Windows with Microsoft's newer console.** The console that ships with
@@ -86,6 +92,10 @@ reads that marker.
 
 ### Fixed
 
+- On Windows, a program started with `answer_queries(false)` never showed
+  anything: the console asks the terminal a question of its own before it
+  starts the program, and that went unanswered too. termlens now answers the
+  console's own questions always, and no timeout names them. (#978)
 - The `report` action reads regular files only. A link named like a new
   snapshot, `*.snap.new`, put the first line of the file it points at into the
   log of the job. (#1010)

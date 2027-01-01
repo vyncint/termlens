@@ -1104,6 +1104,11 @@ impl Screen {
     /// [`Terminal::focus_out`](crate::Terminal::focus_out) consult the same
     /// state, so a test can assert the application asked for focus events
     /// before trying to deliver one.
+    ///
+    /// On Windows this needs Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)).
+    /// Windows' own keeps the request back, and on recent versions makes one
+    /// of its own, so it says nothing about the application there.
     #[must_use]
     pub fn focus_events(&self) -> bool {
         self.state.focus_events
@@ -1302,8 +1307,9 @@ impl Screen {
     /// # }
     /// ```
     ///
-    /// On Windows the record is the console's: ConPTY drops such a sequence
-    /// before termlens sees it.
+    /// On Windows this needs Microsoft's newer console
+    /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
+    /// Windows' own drops such a sequence before termlens sees it.
     // `no_run` for that reason: the doctest suite also runs on Windows. The
     // behaviour is pinned in `tests/unsupported.rs`, which is `ignore`d there.
     #[must_use]

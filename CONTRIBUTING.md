@@ -133,8 +133,8 @@ cargo insta review            # inspect and accept/reject each diff
   the PTY and through `TestBackend`, diffed cell by cell.
 - `docs/DESIGN.md` — the architecture in four layers, wait semantics, and the
   snapshot format spec. **Read this before touching `wait.rs`,
-  `stillness.rs`, `intake.rs`, `output.rs`, `terminal.rs`, or the
-  emulator.**
+  `stillness.rs`, `intake.rs`, `output.rs`, `console.rs`, `terminal.rs`, or
+  the emulator.**
 - `docs/STABILITY.md` — what 1.0 means: three decisions (Windows, backend,
   styled history) with their measurements, and what the promise covers.
   `docs/BACKENDS.md` is the emulator comparison behind the second.

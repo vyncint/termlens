@@ -2979,6 +2979,10 @@ impl Emulator for Vt100Emulator {
         }
     }
 
+    fn console_asks_for_focus(&mut self) {
+        self.tracker.console_asks_for_focus();
+    }
+
     fn set_size(&mut self, rows: u16, cols: u16) {
         // While the alternate screen is up the main grid is resized too,
         // out of sight, and every accessor reads the grid on display: the
