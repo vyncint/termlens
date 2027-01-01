@@ -1,0 +1,44 @@
+# Temporary: what does a real xterm answer on a runner, and how fast? The
+# comparison (#980) is designed from what this prints, and this file and its
+# script go away with the next commit that no longer needs them.
+name: xterm-first-run
+
+on:
+  push:
+    branches: [ci/compare-with-xterm]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xterm-first-run-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    name: measure
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: What the image has already
+        run: |
+          nproc; free -h | head -2
+          command -v xterm Xvfb xvfb-run xauth || true
+          dpkg -l | grep -E 'xterm|xvfb|xfonts-base|x11-utils|xauth' || true
+          apt-cache policy xterm xvfb
+      - name: Install without refreshing the package lists
+        run: time sudo apt-get install -y --no-install-recommends xterm xvfb xfonts-base
+        continue-on-error: true
+      - name: Refresh the package lists and install
+        run: |
+          time sudo apt-get update
+          time sudo apt-get install -y --no-install-recommends xterm xvfb xfonts-base
+          xterm -version
+          dpkg -l | grep -E 'xterm|xvfb|xfonts-base|xauth'
+      - name: Ask xterm
+        env:
+          LC_ALL: C.UTF-8
+        run: xvfb-run -a -s '-screen 0 1280x1024x24 -nolisten tcp' python3 tools/xterm-first-run/measure.py run
