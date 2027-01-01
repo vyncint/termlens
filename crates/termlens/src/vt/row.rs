@@ -1,5 +1,3 @@
-use super::term::BufWrite as _;
-
 #[derive(Clone, Debug)]
 pub struct Row {
     cells: Vec<super::Cell>,
@@ -36,6 +34,10 @@ impl Row {
 
     fn cells(&self) -> impl Iterator<Item = &super::Cell> {
         self.cells.iter()
+    }
+
+    pub fn as_cells(&self) -> &[super::Cell] {
+        &self.cells
     }
 
     pub fn get(&self, col: u16) -> Option<&super::Cell> {
@@ -224,134 +226,6 @@ impl Row {
         if prev_col == start && wrapping {
             contents.push('\n');
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn write_contents_formatted(
-        &self,
-        contents: &mut String,
-        start: u16,
-        width: u16,
-        row: u16,
-        wrapping: bool,
-        prev_pos: Option<super::grid::Pos>,
-        prev_attrs: Option<super::attrs::Attrs>,
-    ) -> (super::grid::Pos, super::attrs::Attrs) {
-        let mut prev_was_wide = false;
-
-        let mut prev_pos = prev_pos.unwrap_or_else(|| {
-            if wrapping {
-                super::grid::Pos {
-                    row: row - 1,
-                    col: self.cols(),
-                }
-            } else {
-                super::grid::Pos { row, col: start }
-            }
-        });
-        let mut prev_attrs = prev_attrs.unwrap_or_default();
-
-        let first_cell = &self.cells[usize::from(start)];
-        if wrapping && first_cell == &super::cell::Cell::DEFAULT {
-            let default_attrs = super::cell::Cell::DEFAULT.attrs();
-            if prev_attrs != *default_attrs {
-                default_attrs.write_escape_code_diff(contents, &prev_attrs);
-                prev_attrs = *default_attrs;
-            }
-            contents.push(' ');
-            super::term::Backspace.write_buf(contents);
-            super::term::EraseChar::new(1).write_buf(contents);
-            prev_pos = super::grid::Pos { row, col: 0 };
-        }
-
-        let mut erase: Option<(u16, &super::attrs::Attrs)> = None;
-        for (col, cell) in self
-            .cells()
-            .enumerate()
-            .skip(usize::from(start))
-            .take(usize::from(width))
-        {
-            if prev_was_wide {
-                prev_was_wide = false;
-                continue;
-            }
-            prev_was_wide = cell.is_wide();
-
-            // we limit the number of cols to a u16 (see Size)
-            let col: u16 = col.try_into().unwrap();
-            let pos = super::grid::Pos { row, col };
-
-            if let Some((prev_col, attrs)) = erase {
-                if cell.has_contents() || cell.attrs() != attrs {
-                    let new_pos = super::grid::Pos { row, col: prev_col };
-                    if wrapping && prev_pos.row + 1 == new_pos.row && prev_pos.col >= self.cols() {
-                        if new_pos.col > 0 {
-                            contents.push_str(&" ".repeat(usize::from(new_pos.col)));
-                        } else {
-                            contents.push(' ');
-                            super::term::Backspace.write_buf(contents);
-                        }
-                    } else {
-                        super::term::MoveFromTo::new(prev_pos, new_pos).write_buf(contents);
-                    }
-                    prev_pos = new_pos;
-                    if &prev_attrs != attrs {
-                        attrs.write_escape_code_diff(contents, &prev_attrs);
-                        prev_attrs = *attrs;
-                    }
-                    super::term::EraseChar::new(pos.col - prev_col).write_buf(contents);
-                    erase = None;
-                }
-            }
-
-            if *cell != super::cell::Cell::DEFAULT {
-                let attrs = cell.attrs();
-                if cell.has_contents() {
-                    if pos != prev_pos {
-                        if !wrapping
-                            || prev_pos.row + 1 != pos.row
-                            || prev_pos.col < self.cols() - u16::from(cell.is_wide())
-                            || pos.col != 0
-                        {
-                            super::term::MoveFromTo::new(prev_pos, pos).write_buf(contents);
-                        }
-                        prev_pos = pos;
-                    }
-
-                    if &prev_attrs != attrs {
-                        attrs.write_escape_code_diff(contents, &prev_attrs);
-                        prev_attrs = *attrs;
-                    }
-
-                    prev_pos.col += if cell.is_wide() { 2 } else { 1 };
-                    let cell_contents = cell.contents();
-                    contents.push_str(cell_contents);
-                } else if erase.is_none() {
-                    erase = Some((pos.col, attrs));
-                }
-            }
-        }
-        if let Some((prev_col, attrs)) = erase {
-            let new_pos = super::grid::Pos { row, col: prev_col };
-            if wrapping && prev_pos.row + 1 == new_pos.row && prev_pos.col >= self.cols() {
-                if new_pos.col > 0 {
-                    contents.push_str(&" ".repeat(usize::from(new_pos.col)));
-                } else {
-                    contents.push(' ');
-                    super::term::Backspace.write_buf(contents);
-                }
-            } else {
-                super::term::MoveFromTo::new(prev_pos, new_pos).write_buf(contents);
-            }
-            prev_pos = new_pos;
-            if &prev_attrs != attrs {
-                attrs.write_escape_code_diff(contents, &prev_attrs);
-                prev_attrs = *attrs;
-            }
-            super::term::ClearRowForward.write_buf(contents);
-        }
-
-        (prev_pos, prev_attrs)
     }
 }
 

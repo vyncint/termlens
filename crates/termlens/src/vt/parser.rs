@@ -1,21 +1,8 @@
 /// A parser for terminal output which produces an in-memory representation of
 /// the terminal contents.
-pub struct Parser<CB: super::Callbacks = ()> {
+pub struct Parser<CB: super::Callbacks> {
     parser: vte::Parser,
     screen: super::screen::WrappedScreen<CB>,
-}
-
-impl Parser {
-    /// Creates a new terminal parser of the given size and with the given
-    /// amount of scrollback.
-    #[must_use]
-    pub fn new(
-        rows: core::num::NonZeroU16,
-        cols: core::num::NonZeroU16,
-        scrollback_capacity: usize,
-    ) -> Self {
-        Self::new_with_callbacks(rows, cols, scrollback_capacity, ())
-    }
 }
 
 impl<CB: super::Callbacks> Parser<CB> {

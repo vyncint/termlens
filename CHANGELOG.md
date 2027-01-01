@@ -94,6 +94,11 @@ reads that marker.
   reads `(MIT OR Apache-2.0) AND MIT`. If your `Cargo.toml` has the lines
   `[profile.dev.package.vt100]`, take them out: Cargo warns that they match
   nothing, and `[profile.dev.package.termlens]` alone is as fast. (#987)
+- `Screen::unsupported()` names a colour that is cut short or malformed, such
+  as `CSI 48 m`. Such a colour changes nothing, and the list said so only when
+  blink, conceal or strikethrough stood in the same sequence. These three are
+  now read like bold and the other attributes: not behind such a colour, and
+  not past the 32nd parameter of a sequence. (#987)
 
 ## [0.11.16] - 2026-12-23
 

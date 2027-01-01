@@ -9,7 +9,9 @@ use core::num::NonZeroU16;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// What one cell shows, in either crate: its text, whether it is the first or
-/// the second half of a wide character, its attributes and its colours.
+/// the second half of a wide character, its attributes and its colours. The
+/// attributes the crate does not have are left out (see
+/// [`the_copy_differs_where_it_means_to`]).
 pub(crate) type Shown<'a> = (&'a str, [bool; 7], super::Color, super::Color);
 
 macro_rules! shown {
@@ -40,6 +42,9 @@ pub(crate) fn ours(cell: &super::Cell) -> Shown<'_> {
 pub(crate) fn theirs(cell: &::vt100::Cell) -> Shown<'_> {
     shown!(cell, same_color)
 }
+
+/// A cell that nothing was drawn on.
+const BLANK: Shown<'_> = ("", [false; 7], super::Color::Default, super::Color::Default);
 
 fn same_color(color: ::vt100::Color) -> super::Color {
     match color {
@@ -79,7 +84,10 @@ macro_rules! record_calls {
                 params: &[&[u16]],
                 c: char,
             ) {
-                self.0.push(format!("csi {i1:?} {i2:?} {params:?} {c}"));
+                // Which SGR is handed over differs on purpose.
+                if (i1, i2, c) != (None, None, 'm') {
+                    self.0.push(format!("csi {i1:?} {i2:?} {params:?} {c}"));
+                }
             }
             fn unhandled_osc(&mut self, _: &mut $screen, params: &[&[u8]]) {
                 // A clipboard string, which the crate hands to callbacks of
@@ -109,15 +117,31 @@ struct State<'a> {
     /// Alternate screen, application cursor keys, bracketed paste, hidden
     /// cursor.
     modes: [bool; 4],
-    /// The attributes that text drawn now would have.
-    pen: String,
+    /// The attributes and colours that text drawn now would have.
+    pen: ([bool; 5], super::Color, super::Color),
     history: usize,
     /// Each row: whether it wraps into the next, and its cells.
     rows: Vec<(bool, Vec<Shown<'a>>)>,
 }
 
+macro_rules! pen {
+    ($pen:expr, $fg:expr, $bg:expr) => {
+        (
+            [
+                $pen.bold(),
+                $pen.dim(),
+                $pen.italic(),
+                $pen.underline(),
+                $pen.inverse(),
+            ],
+            $fg,
+            $bg,
+        )
+    };
+}
+
 macro_rules! state {
-    ($screen:expr, $shown:expr) => {{
+    ($screen:expr, $pen:expr, $shown:expr) => {{
         let screen = $screen;
         let (rows, cols) = screen.size();
         State {
@@ -128,7 +152,7 @@ macro_rules! state {
                 screen.bracketed_paste(),
                 screen.hide_cursor(),
             ],
-            pen: screen.attributes_formatted(),
+            pen: $pen,
             history: screen.scrollback_len(),
             rows: (0..rows.get())
                 .map(|row| {
@@ -141,8 +165,11 @@ macro_rules! state {
 }
 
 /// Every row of the history, oldest first: whether it wraps into the next, and
-/// its cells. Both move their view over it, which can widen a row, so it is
-/// read from a copy.
+/// its cells up to the last that shows something. The blank ones after it are
+/// not compared: both cut them off a row that goes into the history, but one
+/// erased while blink was on is kept here, and the crate has no blink. Both
+/// move their view over the history, which can widen a row, so it is read from
+/// a copy.
 macro_rules! history {
     ($screen:expr, $shown:expr) => {{
         let mut screen = $screen.clone();
@@ -154,8 +181,12 @@ macro_rules! history {
             let take = left.min(usize::from(rows.get()));
             for row in 0..u16::try_from(take).unwrap() {
                 let cells = (0..).map_while(|col| screen.cell(row, col)).map($shown);
+                let mut cells: Vec<_> = cells.collect();
+                while cells.last().is_some_and(|cell| *cell == BLANK) {
+                    cells.pop();
+                }
                 let wrapped = screen.row_wrapped(row);
-                read.push(format!("{wrapped} {:?}", cells.collect::<Vec<_>>()));
+                read.push(format!("{wrapped} {cells:?}"));
             }
         }
         read
@@ -195,11 +226,14 @@ impl Pair {
     }
 
     fn assert_same(&mut self, whence: &dyn Fn() -> String) {
-        let (a, b) = (
-            state!(self.ours.screen(), ours),
-            state!(self.theirs.screen(), theirs),
+        let (a, b) = (self.ours.screen(), self.theirs.screen());
+        let (pen, fg, bg) = (a.attrs(), same_color(b.fgcolor()), same_color(b.bgcolor()));
+        assert_eq!(
+            state!(a, pen!(pen, pen.fgcolor, pen.bgcolor), ours),
+            state!(b, pen!(b, fg, bg), theirs),
+            "{}",
+            whence()
         );
-        assert_eq!(a, b, "{}", whence());
         let calls = core::mem::take(&mut self.ours.callbacks_mut().0);
         let their_calls = core::mem::take(&mut self.theirs.callbacks_mut().0);
         assert_eq!(calls, their_calls, "{}", whence());
@@ -413,4 +447,59 @@ fn the_module_draws_what_the_crate_draws() {
 #[ignore = "a long random search, run by hand when upstream has a new version"]
 fn the_module_draws_what_the_crate_draws_for_long() {
     compare(200_000, 2);
+}
+
+/// How many CSI sequences were handed over as not carried out.
+#[derive(Default)]
+struct HandedOver(usize);
+
+impl super::Callbacks for HandedOver {
+    fn unhandled_csi(
+        &mut self,
+        _: &mut super::Screen,
+        _: Option<u8>,
+        _: Option<u8>,
+        _: &[&[u16]],
+        _: char,
+    ) {
+        self.0 += 1;
+    }
+}
+
+impl ::vt100::Callbacks for HandedOver {
+    fn unhandled_csi(
+        &mut self,
+        _: &mut ::vt100::Screen,
+        _: Option<u8>,
+        _: Option<u8>,
+        _: &[&[u16]],
+        _: char,
+    ) {
+        self.0 += 1;
+    }
+}
+
+/// What this copy does on purpose and the crate does not. A line that fails
+/// says that the crate does it now too, so the change here can go.
+#[test]
+fn the_copy_differs_where_it_means_to() {
+    let handed_over = |bytes: &[u8]| {
+        let (rows, cols) = (nz(2), nz(4));
+        let mut ours = super::Parser::new_with_callbacks(rows, cols, 0, HandedOver::default());
+        ours.process(bytes);
+        let mut theirs = ::vt100::Parser::new_with_callbacks(rows, cols, 0, HandedOver::default());
+        theirs.process(bytes);
+        (ours.callbacks().0, theirs.callbacks().0)
+    };
+    // Blink, conceal and strikethrough are attributes of a cell here.
+    for sgr in ["5", "6", "8", "9", "25", "28", "29"] {
+        let seen = handed_over(format!("\x1b[{sgr}m").as_bytes());
+        assert_eq!(seen, (0, 1), "SGR {sgr}");
+    }
+    // A colour cut short or malformed is handed over here. The crate drops it,
+    // and the rest of the sequence with it, and says nothing.
+    for sgr in ["38", "48;5", "38;2;1;2", "48;5;300", "38;2;1:1;2;3"] {
+        let seen = handed_over(format!("\x1b[{sgr}m").as_bytes());
+        assert_eq!(seen, (1, 0), "SGR {sgr}");
+    }
 }

@@ -1,4 +1,3 @@
-use super::term::BufWrite as _;
 use unicode_width::UnicodeWidthChar as _;
 
 const MODE_APPLICATION_CURSOR: u8 = 0b0000_0010;
@@ -82,21 +81,6 @@ impl Screen {
         self.grid_mut().erase_all_scrollback(|_| {});
     }
 
-    /// Returns the text contents of the terminal.
-    ///
-    /// This will not include any formatting information, and will be in plain
-    /// text format.
-    #[must_use]
-    pub fn contents(&self) -> String {
-        let mut contents = String::new();
-        self.write_contents(&mut contents);
-        contents
-    }
-
-    fn write_contents(&self, contents: &mut String) {
-        self.grid().write_contents(contents);
-    }
-
     /// Returns the text contents of the terminal by row, restricted to the
     /// given subset of columns.
     ///
@@ -112,59 +96,21 @@ impl Screen {
         })
     }
 
-    /// Returns the formatted visible contents of the terminal by row,
-    /// restricted to the given subset of columns.
-    ///
-    /// Formatting information will be included inline as terminal escape
-    /// codes. The result will be suitable for feeding directly to a raw
-    /// terminal parser, and will result in the same visual output.
-    ///
-    /// You are responsible for positioning the cursor before printing each
-    /// row, and the final cursor position after displaying each row is
-    /// unspecified.
-    // the unwraps in this method shouldn't be reachable
-    #[allow(clippy::missing_panics_doc)]
-    pub fn rows_formatted(&self, start: u16, width: u16) -> impl Iterator<Item = String> + '_ {
-        let mut wrapping = false;
-        self.grid().visible_rows().enumerate().map(move |(i, row)| {
-            // number of rows in a grid is stored in a u16 (see Size), so
-            // visible_rows can never return enough rows to overflow here
-            let i = i.try_into().unwrap();
-            let mut contents = String::new();
-            row.write_contents_formatted(&mut contents, start, width, i, wrapping, None, None);
-            if start == 0 && width == self.grid.size().cols() {
-                wrapping = row.wrapped();
-            }
-            contents
-        })
+    /// Returns the cells of the terminal by row.
+    pub fn visible_cells(&self) -> impl Iterator<Item = &[super::Cell]> {
+        self.grid().visible_rows().map(super::row::Row::as_cells)
     }
 
-    /// Returns terminal escape sequences sufficient to set the current
-    /// terminal's drawing attributes.
-    ///
-    /// Supported drawing attributes are:
-    /// * fgcolor
-    /// * bgcolor
-    /// * bold
-    /// * dim
-    /// * italic
-    /// * underline
-    /// * inverse
-    ///
-    /// This can be useful in the case of drawing additional things on top of
-    /// a terminal output, since you will need to restore the terminal state
-    /// without the terminal contents necessarily being the same.
+    /// Returns the colors and text attributes that newly drawn text has.
     #[must_use]
-    pub fn attributes_formatted(&self) -> String {
-        let mut contents = String::new();
-        self.write_attributes_formatted(&mut contents);
-        contents
+    pub fn attrs(&self) -> super::Attrs {
+        self.attrs
     }
 
-    fn write_attributes_formatted(&self, contents: &mut String) {
-        super::term::ClearAttrs.write_buf(contents);
-        self.attrs
-            .write_escape_code_diff(contents, &super::attrs::Attrs::default());
+    /// Sets the colors and text attributes that newly drawn text has, as an
+    /// SGR would.
+    pub fn set_attrs(&mut self, attrs: super::Attrs) {
+        self.attrs = attrs;
     }
 
     /// Returns the current cursor position of the terminal.
@@ -213,53 +159,6 @@ impl Screen {
     #[must_use]
     pub fn bracketed_paste(&self) -> bool {
         self.mode(MODE_BRACKETED_PASTE)
-    }
-
-    /// Returns the currently active foreground color.
-    #[must_use]
-    pub fn fgcolor(&self) -> super::Color {
-        self.attrs.fgcolor
-    }
-
-    /// Returns the currently active background color.
-    #[must_use]
-    pub fn bgcolor(&self) -> super::Color {
-        self.attrs.bgcolor
-    }
-
-    /// Returns whether newly drawn text should be rendered with the bold text
-    /// attribute.
-    #[must_use]
-    pub fn bold(&self) -> bool {
-        self.attrs.bold()
-    }
-
-    /// Returns whether newly drawn text should be rendered with the dim text
-    /// attribute.
-    #[must_use]
-    pub fn dim(&self) -> bool {
-        self.attrs.dim()
-    }
-
-    /// Returns whether newly drawn text should be rendered with the italic
-    /// text attribute.
-    #[must_use]
-    pub fn italic(&self) -> bool {
-        self.attrs.italic()
-    }
-
-    /// Returns whether newly drawn text should be rendered with the
-    /// underlined text attribute.
-    #[must_use]
-    pub fn underline(&self) -> bool {
-        self.attrs.underline()
-    }
-
-    /// Returns whether newly drawn text should be rendered with the inverse
-    /// text attribute.
-    #[must_use]
-    pub fn inverse(&self) -> bool {
-        self.attrs.inverse()
     }
 
     pub(crate) fn grid(&self) -> &super::grid::Grid {
@@ -863,11 +762,14 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
             };
         }
 
+        // a color that is cut short or malformed is reported, and ends the
+        // sequence
         macro_rules! to_u8 {
             ($n:expr) => {
                 if let Some(n) = u16_to_u8($n) {
                     n
                 } else {
+                    unhandled(self);
                     return;
                 }
             };
@@ -875,9 +777,10 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
 
         macro_rules! next_param_u8 {
             () => {
-                if let &[n] = next_param!() {
+                if let Some(&[n]) = iter.next() {
                     to_u8!(n)
                 } else {
+                    unhandled(self);
                     return;
                 }
             };
@@ -891,11 +794,17 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
                 [2] => screen.attrs.set_dim(),
                 [3] => screen.attrs.set_italic(true),
                 [4] => screen.attrs.set_underline(true),
+                [5 | 6] => screen.attrs.set_blink(true),
                 [7] => screen.attrs.set_inverse(true),
+                [8] => screen.attrs.set_conceal(true),
+                [9] => screen.attrs.set_strikethrough(true),
                 [22] => screen.attrs.set_normal_intensity(),
                 [23] => screen.attrs.set_italic(false),
                 [24] => screen.attrs.set_underline(false),
+                [25] => screen.attrs.set_blink(false),
                 [27] => screen.attrs.set_inverse(false),
+                [28] => screen.attrs.set_conceal(false),
+                [29] => screen.attrs.set_strikethrough(false),
                 [n] if (30..=37).contains(n) => {
                     screen.attrs.fgcolor = super::Color::Idx(to_u8!(*n) - 30);
                 }
@@ -905,14 +814,14 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
                 [38, 5, i] => {
                     screen.attrs.fgcolor = super::Color::Idx(to_u8!(*i));
                 }
-                [38] => match next_param!() {
-                    [2] => {
+                [38] => match iter.next() {
+                    Some([2]) => {
                         let r = next_param_u8!();
                         let g = next_param_u8!();
                         let b = next_param_u8!();
                         screen.attrs.fgcolor = super::Color::Rgb(r, g, b);
                     }
-                    [5] => {
+                    Some([5]) => {
                         screen.attrs.fgcolor = super::Color::Idx(next_param_u8!());
                     }
                     _ => {
@@ -932,14 +841,14 @@ impl<CB: super::Callbacks> WrappedScreen<CB> {
                 [48, 5, i] => {
                     screen.attrs.bgcolor = super::Color::Idx(to_u8!(*i));
                 }
-                [48] => match next_param!() {
-                    [2] => {
+                [48] => match iter.next() {
+                    Some([2]) => {
                         let r = next_param_u8!();
                         let g = next_param_u8!();
                         let b = next_param_u8!();
                         screen.attrs.bgcolor = super::Color::Rgb(r, g, b);
                     }
-                    [5] => {
+                    Some([5]) => {
                         screen.attrs.bgcolor = super::Color::Idx(next_param_u8!());
                     }
                     _ => {

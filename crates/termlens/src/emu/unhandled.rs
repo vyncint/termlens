@@ -448,63 +448,6 @@ const AUTOWRAP: u16 = 7;
 /// reporting whichever tracking mode is in force, as in xterm (#962).
 const HIGHLIGHT_TRACKING: u16 = 1001;
 
-/// The SGR parameters [`shadow`](super::shadow) recovers: blink, conceal,
-/// strikethrough and their three "off" forms.
-///
-/// vt100 drops these, so they arrive here as unhandled — and the shadow
-/// parser then puts the attribute on the cell anyway, which is the whole
-/// reason it exists. Recording them said the emulator did not implement a
-/// sequence whose effect `Style::blink` reports on the same `Screen`
-/// (#320): the accessor names *the emulator's* gaps, and this is the
-/// backend's, in front of which termlens does the work.
-///
-/// Kept in step with `shadow::sgr_substitute` by a test.
-pub(super) const SHADOW_SGR_PARAMS: &[u16] = &[5, 6, 8, 9, 25, 28, 29];
-
-/// Whether every parameter of an SGR is honoured: by vt100's own `sgr`, or
-/// by the shadow ([`SHADOW_SGR_PARAMS`]).
-///
-/// vt100 reports the whole sequence as soon as one parameter is unknown to
-/// it, so a sequence that mixes the two — `ESC[0;5m` and `ESC[0;8m`, which
-/// ncurses's `sgr` writes for blinking and for invisible text — arrives
-/// here though the cell shows all of it. Requiring every parameter to be
-/// the shadow's listed those beside the attribute they set (#754).
-///
-/// One parameter that is neither still puts the whole sequence on record:
-/// dropping it would hide a genuine gap, and `^[[5;59m` — blink recovered,
-/// underline colour modelled by nobody — is exactly that shape. A
-/// parameter with a sub-parameter is neither, whatever its values, save
-/// the extended colours vt100 reads in that form: the shadow carries none
-/// (#688), so `^[[5:6m` is a gap too. The extended colours are read as
-/// vt100 reads them, a form and its arguments together, and one vt100
-/// cannot read — no colour form, an argument missing — is a gap. One with
-/// an index or a channel past 255 does not get here: the emulator drops
-/// it before vt100 reads the SGR, as xterm ignores it (#823).
-fn sgr_honoured(params: &[&[u16]]) -> bool {
-    let byte = |value: u16| value <= u16::from(u8::MAX);
-    let mut rest = params;
-    while let Some((param, tail)) = rest.split_first() {
-        rest = tail;
-        match **param {
-            [0..=4 | 7 | 22..=24 | 27 | 30..=37 | 39 | 40..=47 | 49 | 90..=97 | 100..=107] => {}
-            [value] if SHADOW_SGR_PARAMS.contains(&value) => {}
-            // vt100's own two forms: the arguments as sub-parameters, or
-            // as the parameters after the one that names the form.
-            [38 | 48, 2, r, g, b] if [r, g, b].into_iter().all(byte) => {}
-            [38 | 48, 5, index] if byte(index) => {}
-            [38 | 48] => match *rest {
-                [&[2], &[r], &[g], &[b], ref after @ ..] if [r, g, b].into_iter().all(byte) => {
-                    rest = after;
-                }
-                [&[5], &[index], ref after @ ..] if byte(index) => rest = after,
-                _ => return false,
-            },
-            _ => return false,
-        }
-    }
-    true
-}
-
 impl Callbacks for Unhandled {
     fn visual_bell(&mut self, _: &mut crate::vt::Screen) {
         self.visual_bells = self.visual_bells.saturating_add(1);
@@ -618,11 +561,10 @@ impl Callbacks for Unhandled {
         };
         let first = params.first().and_then(|p| p.first()).copied();
         let handled = match (prefix, intermediate, c) {
-            // An SGR every one of whose parameters is honoured, by vt100 or
-            // by the shadow, is implemented, and naming it here would
-            // contradict the cell (#320, #754). See `sgr_honoured`, which
-            // reads the sub-parameters vt100 reads.
-            (None, None, 'm') => sgr_honoured(params),
+            // The emulator carries out every SGR parameter it knows and
+            // hands the sequence over for the others, so one that comes here
+            // holds a parameter that took no effect.
+            (None, None, 'm') => false,
             // Nothing below is the tracker's with a sub-parameter: it reads
             // one only for ED, DECSTBM, IL and DL, which vt100 carries out,
             // and xterm ignores these forms. Read by their values alone,
@@ -962,25 +904,24 @@ mod tests {
     }
 
     /// An SGR parameter with a sub-parameter is read by nobody, so the
-    /// sequence is on record even when every value in it is one the shadow
-    /// recovers as a plain parameter (#688).
+    /// sequence is on record even when every value in it is one that the
+    /// emulator carries out as a plain parameter (#688).
     #[test]
     fn an_sgr_sub_parameter_is_recorded_whatever_its_values() {
         assert_eq!(
             shapes(b"\x1b[5:6m\x1b[9:9:9m\x1b[5;8:8m"),
             ["^[[5:6m", "^[[9:9:9m", "^[[5;8:8m"]
         );
-        // The plain forms are the shadow's, as before (#320).
+        // The plain forms are carried out (#320).
         assert!(shapes(b"\x1b[5m\x1b[5;6;8;9;25;28;29m").is_empty());
     }
 
-    /// An SGR is honoured when each of its parameters is, by vt100 or by
-    /// the shadow. ncurses's `sgr` for `xterm-256color` writes blinking
-    /// text as `ESC[0;5m` and invisible text as `ESC[0;8m`, and both were
-    /// listed beside a cell showing them, because vt100 reports the whole
-    /// sequence and its `0` is not one the shadow carries (#754).
+    /// An SGR is honoured when each of its parameters is. ncurses's `sgr`
+    /// for `xterm-256color` writes blinking text as `ESC[0;5m` and invisible
+    /// text as `ESC[0;8m`, and both were listed beside a cell showing them
+    /// (#754).
     #[test]
-    fn an_sgr_mixing_the_shadows_parameters_with_vt100s_is_not_recorded() {
+    fn an_sgr_is_recorded_only_for_a_parameter_nobody_honours() {
         let mut listed = Vec::new();
         for sgr in [
             &b"\x1b(B\x1b[0;5m"[..],

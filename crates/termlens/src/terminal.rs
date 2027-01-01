@@ -2940,10 +2940,8 @@ impl TerminalBuilder {
     /// history. It used to pay one refcount per retained row, about 10 µs
     /// for every 1,000 rows.
     ///
-    /// The attributes only the shadow parser sees — blink, conceal and
-    /// strikethrough — are retained too: the shadow keeps the same history
-    /// and is read in lockstep, so a concealed field is still concealed in
-    /// row 700 of history.
+    /// Every attribute is retained, so a concealed field is still concealed
+    /// in row 700 of history.
     #[must_use]
     pub fn scrollback_styles(mut self, retain: bool) -> Self {
         self.scrollback_styles = retain;

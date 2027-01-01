@@ -18,8 +18,14 @@ section 4 says why termlens carries a copy.
   `alloc::`.
 - What termlens never calls is gone: the mouse modes, the cursor's style, the
   keypad mode, the title, the bell and the clipboard, all of which
-  `src/emu/seq.rs` keeps track of, and most of what writes a screen as escape
-  sequences.
+  `src/emu/seq.rs` keeps track of, and everything that writes a screen as
+  escape sequences.
+- Blink, conceal and strikethrough are attributes of a cell, where the crate
+  hands them to `unhandled_csi`.
+- A colour that is cut short or malformed (`CSI 48 m`) is handed to
+  `unhandled_csi`, where the crate drops it without a word.
+- `attrs` and `set_attrs` read and set the colours and attributes of the text
+  drawn next, and `visible_cells` gives the cells of whole rows.
 - `on_scroll` says that a row was dropped and from which screen, no longer what
   was in it.
 - `upstream.rs` is new. It is a test that feeds this copy and the published

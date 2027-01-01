@@ -269,21 +269,6 @@ impl Grid {
         Self::grow_visible_scrollback(scrollback, self.size);
     }
 
-    pub fn write_contents(&self, contents: &mut String) {
-        let mut wrapping = false;
-        for row in self.visible_rows() {
-            row.write_contents(contents, 0, self.size.cols(), wrapping);
-            if !row.wrapped() {
-                contents.push('\n');
-            }
-            wrapping = row.wrapped();
-        }
-
-        while contents.ends_with('\n') {
-            contents.truncate(contents.len() - 1);
-        }
-    }
-
     pub fn erase_all(&mut self, attrs: super::attrs::Attrs) {
         for row in self.drawing_rows_mut() {
             row.clear(attrs);

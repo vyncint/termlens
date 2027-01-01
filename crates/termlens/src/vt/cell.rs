@@ -144,6 +144,7 @@ impl Cell {
         }
     }
 
+    /// Returns the colors and the text attributes of the cell.
     pub(crate) fn attrs(&self) -> &super::attrs::Attrs {
         &self.attrs
     }
@@ -193,5 +194,23 @@ impl Cell {
     #[must_use]
     pub fn inverse(&self) -> bool {
         self.attrs.inverse()
+    }
+
+    /// Returns whether the cell should be rendered blinking.
+    #[must_use]
+    pub fn blink(&self) -> bool {
+        self.attrs.blink()
+    }
+
+    /// Returns whether the cell should be rendered hidden.
+    #[must_use]
+    pub fn conceal(&self) -> bool {
+        self.attrs.conceal()
+    }
+
+    /// Returns whether the cell should be rendered struck through.
+    #[must_use]
+    pub fn strikethrough(&self) -> bool {
+        self.attrs.strikethrough()
     }
 }

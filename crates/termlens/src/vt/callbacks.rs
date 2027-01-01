@@ -67,5 +67,3 @@ pub trait Callbacks {
     #[allow(unused_variables)]
     fn on_scroll(&mut self, alternate_screen: bool) {}
 }
-
-impl Callbacks for () {}

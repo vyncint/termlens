@@ -82,8 +82,8 @@ cells kept too when `scrollback_styles(true)` is set. At most 8 completed
 frames and 512 frame timings are retained. A captured `OSC 52` payload is
 dropped past 64 KiB; an OSC string is kept to its first 64 KiB, and the
 rest of its body never reaches the emulator, which
-otherwise holds an unterminated one whole; the attribute rewriters hold at
-most 256 bytes of a CSI while they wait for its final byte; **undelivered
+otherwise holds an unterminated one whole; the rewriter of colours holds at
+most 256 bytes of a CSI while it waits for the final byte; **undelivered
 query replies are capped at 1 MiB** and discarded past it, counted and named
 in the next wait's error; the capture of a DCS-class header is fixed at 128
 bytes, and a kitty control block is kept to its first 256 KiB, the length at

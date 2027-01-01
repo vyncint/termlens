@@ -1267,12 +1267,13 @@ impl Screen {
     /// (`CSI 59 m`) on every frame, so `unsupported()` is `["^[[59m"]`
     /// rather than empty — pin it with `assert_eq!(s.unsupported(),
     /// ["^[[59m"])` instead of `is_empty()`.
+    ///
     /// Sequences termlens handles itself — the character sets, tab stops,
-    /// insert mode, the queries it answers or names, the modes it tracks,
-    /// the SGR attributes the shadow parser recovers — are not listed,
-    /// since the screen does show their effect. A request to resize the
-    /// window (`CSI 8 ; rows ; cols t`) *is* listed: the grid's size is the
-    /// test's to set, so the request is recorded rather than honoured.
+    /// insert mode, the queries it answers or names, the modes it tracks —
+    /// are not listed, since the screen does show their effect. A request to
+    /// resize the window (`CSI 8 ; rows ; cols t`) *is* listed: the grid's
+    /// size is the test's to set, so the request is recorded rather than
+    /// honoured.
     ///
     /// An operating system command (`OSC`) is kept to the first 64 bytes of
     /// its content, which hold its number and first parameters, and to its

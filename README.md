@@ -210,9 +210,8 @@ immutable snapshot taken under the same lock the reader writes through, so
 an assertion sees one consistent instant. The emulator sits behind a small
 internal trait. It is the source of the crate
 [`vt100`](https://crates.io/crates/vt100) by Jesse Luehrs, carried inside
-termlens, with a second parser recovering the three style attributes it drops
-(blink, conceal, strikethrough). The mechanics, and the reasoning behind each
-decision, are in
+termlens, where blink, conceal and strikethrough were added. The mechanics, and
+the reasoning behind each decision, are in
 [docs/DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md).
 
 ## Waiting without flakes

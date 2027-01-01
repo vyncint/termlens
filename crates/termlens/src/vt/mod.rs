@@ -13,11 +13,10 @@ mod parser;
 mod perform;
 mod row;
 mod screen;
-mod term;
 #[cfg(test)]
 pub(crate) mod upstream;
 
-pub use attrs::Color;
+pub use attrs::{Attrs, Color};
 pub use callbacks::Callbacks;
 pub use cell::Cell;
 pub use parser::Parser;

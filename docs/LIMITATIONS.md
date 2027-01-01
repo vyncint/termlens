@@ -198,9 +198,9 @@ fresh random token for each run.
   drawn past the right margin on the bottom margin scrolls a row in too,
   and there the backend leaves the rest of the row past the character in
   the default background, where xterm fills it; so does a line feed
-  written inside an escape sequence, which both parsers are still
-  reading. Telling the wrap that scrolls would mean reading the cursor
-  after every character drawn while a colour is in force.
+  written inside an escape sequence, which the parser is still reading.
+  Telling the wrap that scrolls would mean reading the cursor after every
+  character drawn while a colour is in force.
 - **A wide character's stranded half keeps the attributes in force.** A
   character drawn on a wide character's second half erases the whole
   character in the colours in force, as xterm does; only the first

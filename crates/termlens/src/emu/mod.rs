@@ -4,13 +4,12 @@
 //! the VT emulator sits behind this small internal trait so the backend can
 //! be swapped (e.g. for `wezterm-term` or `alacritty_terminal`) without any
 //! public API change. There is one backend: the source of the crate `vt100`, in
-//! [`crate::vt`], plus the attribute shadow in `shadow.rs` that recovers the
-//! three SGR attributes vt100 drops.
+//! [`crate::vt`].
 
+mod colors;
 mod lookahead;
 mod picture;
 mod seq;
-mod shadow;
 mod unhandled;
 mod vt100;
 
