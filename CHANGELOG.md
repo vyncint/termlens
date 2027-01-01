@@ -19,6 +19,10 @@ reads that marker.
 
 ### Changed
 
+- The `report` action installs the version of the `termlens` command that it
+  was released with, where it installed the newest one. An action pinned to a
+  commit or a tag now runs the same program every day. `cli-version: latest`
+  asks for the newest release. (#1010)
 - A failed wait names the file and line that called it at the end of its
   first line, so a test with several waits that ends in `?` says which one
   failed; with `assert_screen_snapshot!` it is the line of the macro, and a
@@ -74,6 +78,9 @@ reads that marker.
 
 ### Fixed
 
+- The `report` action reads regular files only. A link named like a new
+  snapshot, `*.snap.new`, put the first line of the file it points at into the
+  log of the job. (#1010)
 - Corrected fourteen documentation inaccuracies and omissions across
   `README.md`, `skills/termlens/SKILL.md`, `docs/LIMITATIONS.md`,
   `docs/STABILITY.md`, and the rustdoc of `Screen` and `Terminal`

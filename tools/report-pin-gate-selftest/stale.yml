@@ -1,0 +1,10 @@
+inputs:
+  cli:
+    description: Where the command comes from.
+    default: crates.io
+  cli-version:
+    description: The version to install.
+    required: false
+    default: "9.9.8"
+  name:
+    default: termlens-report

@@ -64,12 +64,20 @@ jobs:
       contents: read
       pull-requests: read # ci.yml semver job: the `breaking` label (#655)
 
+  # This job compiles nothing (#1010). `cargo publish` builds the package to
+  # see whether it compiles, and with it every dependency: 13 build scripts
+  # and 3 proc macros ran with the publish token in their environment. The
+  # `package` job of ci.yml builds the same two packages and holds no token;
+  # `needs: ci` has waited for it. So every step here that publishes says
+  # --no-verify, and nothing else may run cargo in this job.
   publish:
     name: publish to crates.io
     needs: ci
     runs-on: ubuntu-latest
-    # The `release` environment only deploys from v* tags, so an OIDC
-    # publish token can never be minted from a branch.
+    # The `release` environment only deploys from v* tags. On this side alone
+    # that is a convention: crates.io accepts a token from any job of this
+    # file, unless the environment is entered there as well
+    # (docs/RELEASING.md, "Prerequisites").
     environment: release
     permissions:
       contents: read
@@ -86,7 +94,7 @@ jobs:
       # token. No stored secrets remain on the repository.
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
-      - run: cargo publish -p termlens --locked
+      - run: cargo publish -p termlens --locked --no-verify
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
       # termlens-cli (#255), on crates.io since 0.10.0. Trusted Publishing
@@ -100,7 +108,7 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          cargo publish -p termlens-cli --locked || {
+          cargo publish -p termlens-cli --locked --no-verify || {
             echo "::error::termlens-cli did not publish. If this is an authentication failure, termlens-cli has no Trusted Publishing link yet: crates.io -> termlens-cli -> Settings -> Trusted Publishing -> GitHub, repository vyncint/termlens, workflow release.yml, environment release. See docs/RELEASING.md. NOTE: termlens is already on crates.io for this tag, so re-running this job will fail on that crate instead — publish termlens-cli on its own once the link exists."
             exit 1
           }
