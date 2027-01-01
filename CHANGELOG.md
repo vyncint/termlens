@@ -515,13 +515,15 @@ shows what to write instead.
   given. Windows' shell runs it, and read some characters for itself: of
   `http://localhost/?a=1&b=2` the program got what stands before the `&`, and
   `react@^18` lost its `^`. termlens writes them now as `std::process::Command`
-  does. One with a line end in it is an error, since a batch file can have none.
+  does. An argument with a line end in it is an error, and so are more than 8,191
+  characters in all: a batch file takes neither.
 - On Windows, the program and its folder can be paths that `std::fs::canonicalize`
   has returned, `\\?\C:\…`. Windows' shell and many programs cannot read those.
   termlens takes the `\\?\` away where the path means the same without it, as
   `std::process::Command` does.
-- On Windows, a zero byte in a variable of `env` ended all variables behind it
-  without a word. `spawn` returns an error, as on the other systems.
+- On Windows, a zero byte in a variable of `env` cut it off without a word, and
+  could end all variables behind it too. `spawn` returns an error, as on the other
+  systems.
 - On Windows, a test process could end without a word (0xc0000409) when two
   tests at once started a file that is called `.exe` and is no program, as a
   failed download leaves one. That is a fault of Windows, in what it does for

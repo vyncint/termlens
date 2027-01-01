@@ -66,8 +66,8 @@ pub(crate) fn open_terminal<T, E>(open: impl FnOnce() -> Result<T, E>) -> Result
 struct WithoutCurrentFolder {
     /// Whether it did before.
     searched: bool,
-    /// PATH as it was, if something in it was left out.
-    path: Option<OsString>,
+    /// PATH as it was and as it is now, if something in it was left out.
+    path: Option<(OsString, OsString)>,
 }
 
 impl WithoutCurrentFolder {
@@ -78,20 +78,22 @@ impl WithoutCurrentFolder {
         if searched {
             search_current_folder(false);
         }
-        let path = std::env::var_os("PATH");
-        let whole = path.as_deref().and_then(whole_entries);
-        if let Some(whole) = &whole {
-            std::env::set_var("PATH", whole);
-        }
-        let path = path.filter(|_| whole.is_some());
+        let path = std::env::var_os("PATH").and_then(|path| {
+            let whole = whole_entries(&path)?;
+            std::env::set_var("PATH", &whole);
+            Some((path, whole))
+        });
         Self { searched, path }
     }
 }
 
 impl Drop for WithoutCurrentFolder {
     fn drop(&mut self) {
-        if let Some(path) = &self.path {
-            std::env::set_var("PATH", path);
+        if let Some((path, whole)) = &self.path {
+            // Another thread may have set it meanwhile, and that stays.
+            if std::env::var_os("PATH").as_ref() == Some(whole) {
+                std::env::set_var("PATH", path);
+            }
         }
         if self.searched {
             search_current_folder(true);
@@ -100,12 +102,17 @@ impl Drop for WithoutCurrentFolder {
 }
 
 /// `path` with those of its entries that are whole paths, or `None` if all are.
+/// An entry can stand in quotes, and have a `;` in it then.
 fn whole_entries(path: &OsStr) -> Option<OsString> {
     const BETWEEN: u16 = b';' as u16;
     const QUOTE: u16 = b'"' as u16;
     let path: Vec<u16> = path.encode_wide().collect();
-    let (whole, others): (Vec<_>, Vec<_>) = path.split(|&c| c == BETWEEN).partition(|entry| {
-        // A folder can stand in quotes there.
+    let mut quoted = false;
+    let entries = path.split(|&c| {
+        quoted ^= c == QUOTE;
+        c == BETWEEN && !quoted
+    });
+    let (whole, others): (Vec<_>, Vec<_>) = entries.partition(|entry| {
         let entry = entry.strip_prefix(&[QUOTE]).unwrap_or(entry);
         Path::new(&OsString::from_wide(entry)).is_absolute()
     });

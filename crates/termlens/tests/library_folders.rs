@@ -15,7 +15,7 @@ const LIBRARY: &str = "termlens-test-library.dll";
 
 /// PATH in the process that looks for it. One of its entries is the current
 /// folder, two are empty, and one stands in quotes.
-const PATH: &str = r#"C:\Windows;;.;"C:\Program Files";C:\Windows\System32;"#;
+const PATH: &str = r#"C:\Windows;;.;"C:\Program Files;x";C:\Windows\System32;"#;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -90,7 +90,7 @@ fn the_current_folder_is_left_out_until_the_first_terminal_is_open() {
         assert!(!found(LIBRARY), "not while the first one is opened");
         assert_eq!(
             std::env::var("PATH").as_deref(),
-            Ok(r#"C:\Windows;"C:\Program Files";C:\Windows\System32"#)
+            Ok(r#"C:\Windows;"C:\Program Files;x";C:\Windows\System32"#)
         );
         // A second thread is about to start a program, which gets the whole PATH.
         another = Some(std::thread::spawn(|| {
@@ -107,15 +107,14 @@ fn the_current_folder_is_left_out_until_the_first_terminal_is_open() {
     assert_eq!(std::env::var("PATH").as_deref(), Ok(PATH), "and PATH too");
     library_folders::open_terminal(|| {
         assert!(!found(LIBRARY), "not at the second try");
+        // As another thread could do it in this moment.
+        std::env::set_var("PATH", r"C:\Windows");
         Ok::<_, &str>(())
     })
     .unwrap();
     assert!(found(LIBRARY), "a program started now looks there as usual");
-    assert_eq!(
-        std::env::var("PATH").as_deref(),
-        Ok(PATH),
-        "on the same PATH"
-    );
+    let path = std::env::var("PATH");
+    assert_eq!(path.as_deref(), Ok(r"C:\Windows"), "nobody takes it back");
     // Nothing is looked for any more, so nothing is changed.
     library_folders::open_terminal(|| {
         assert!(found(LIBRARY), "left alone once a terminal was open");

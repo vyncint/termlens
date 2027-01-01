@@ -198,6 +198,10 @@ fn what_a_run_shows() -> termlens::Result<()> {
          such as `usage: target/debug/myapp.exe`",
         "It shows the whole path. Look for the end of it, `myapp.exe`.",
     ]);
+    page.row(&[
+        r"on Windows, a program shows `\\?\C:\…` as its folder, because `current_dir` got a path from `std::fs::canonicalize`",
+        r"It shows `C:\…`, as with `std::process::Command`. Take the `\\?\` off the path that the test looks for.",
+    ]);
     // `the_variables_and_the_path_are_those_of_the_test_process`, in
     // `basic.rs`, has both, in a test process with variables of its own.
     page.row(&[

@@ -362,12 +362,14 @@ happened in 17 of 24 runs on Windows Server 2025, and in 3 of 24 on Server 2022.
 reads the beginning of the file first.
 
 **A batch file gets its arguments as they were given.** `cmd.exe` runs it, and reads the line
-first. So termlens writes each word as `std::process::Command` does: in quotes, with a quote
-inside doubled, and with an empty piece of a variable behind each `%`. But portable-pty
-writes the line, and puts a `\` before a quote, where the quotes then end for `cmd.exe`. So
-it gets none to see. Each quote comes out of a variable, `%=quote%`, whose name begins with
-`=`: `set` does not list such a one, and only a batch file that needs it has it. The test
-hands on 274 arguments, among them every pair of the characters that `cmd.exe` reads.
+first. So termlens writes the line as `std::process::Command` does: an argument stands in
+quotes, unless each of its characters is harmless, and a quote inside is two. A test hands on
+275 arguments, with every pair of the characters that `cmd.exe` reads.
+
+But portable-pty makes the line of a program from its words, and puts a `\` before a quote,
+where the quotes then end for `cmd.exe`. So that gets `/c %=line%`, and the line is in this
+variable. It puts the variable in first, and does not look for a `%` in it again. The name
+begins with `=`, so `set` does not list it.
 
 **`spawn` does not wait for a click** (`no_box.rs`). Of a program for another processor
 Windows can show a box that says so, and its call returns once somebody has clicked. In the

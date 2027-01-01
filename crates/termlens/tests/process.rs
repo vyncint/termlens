@@ -1444,9 +1444,13 @@ fn current_dir_runs_the_child_where_asked() -> termlens::Result<()> {
         Terminal::builder()
             .timeout(Duration::from_secs(10))
             .current_dir(&dir),
-        &["--cwd", "--wait"],
+        &["in ", "--cwd", "--wait"],
     )?;
-    t.wait_until(|s| s.contains(dir.to_str().expect("utf-8 temp dir")))?;
+    // On Windows that begins with `\\?\`. termlens takes it away, as
+    // `std::process::Command` does.
+    let dir = dir.to_str().expect("utf-8 temp dir");
+    let shown = format!("in {}", dir.strip_prefix(r"\\?\").unwrap_or(dir));
+    t.wait_until(|s| s.contains(&shown))?;
     t.send(Key::Enter)?;
     assert!(t.wait_exit()?.success());
     Ok(())
@@ -1807,11 +1811,7 @@ fn a_batch_file_is_started_by_its_name_alone() -> termlens::Result<()> {
 fn a_batch_file_gets_its_arguments_as_they_are() -> termlens::Result<()> {
     let folder = std::env::temp_dir().join(format!("termlens-arguments-{}", std::process::id()));
     std::fs::create_dir_all(&folder)?;
-    let emit = common::fixture_bin("emit").display().to_string();
-    std::fs::write(
-        folder.join("hand on.cmd"),
-        format!("@echo off\r\nif exist \"{emit}\" (\r\n  \"{emit}\" %*\r\n)\r\n"),
-    )?;
+    let hands_on = hands_its_arguments_on(&folder)?;
 
     let mut texts: Vec<String> = [
         "http://localhost/?a=1&b=2",
@@ -1856,11 +1856,11 @@ fn a_batch_file_gets_its_arguments_as_they_are() -> termlens::Result<()> {
             .current_dir(&folder)
             .args(args)
             .args(["that was all", "--wait"])
-            .spawn(folder.join("hand on.cmd"))?;
+            .spawn(&hands_on)?;
         let screen = t.wait_until(|s| s.contains("that was all"))?;
         for (row, text) in (0..).zip(texts) {
             assert_eq!(
-                screen.row_text(row),
+                screen.row_text(row).trim_end(),
                 format!("{text}."),
                 "{text:?} in {screen}"
             );
@@ -1871,17 +1871,47 @@ fn a_batch_file_gets_its_arguments_as_they_are() -> termlens::Result<()> {
     let files = std::fs::read_dir(&folder)?.count();
     assert_eq!(files, 1, "the batch file is there, and nothing else");
 
-    let refused = Terminal::builder()
-        .args(["one", "two\nlines"])
-        .spawn(folder.join("hand on.cmd"))
-        .expect_err("no batch file can be given a line end")
-        .to_string();
-    assert!(
-        refused.contains("argument 2 has a line end in it"),
-        "{refused}"
-    );
+    // A long one too: Windows' shell takes 8,191 characters in a line, and each
+    // quote in an argument is two there.
+    let pairs: Vec<String> = (0..500).map(|n| format!(r#""k{n}":"v""#)).collect();
+    let text = format!("{{{}}}", pairs.join(","));
+    let mut t = Terminal::builder()
+        .size(250, 30)
+        .timeout(Duration::from_secs(30))
+        .args(["--text", &text, ".", "NL", "that was all", "--wait"])
+        .spawn(&hands_on)?;
+    let screen = t.wait_until(|s| s.contains("that was all"))?;
+    let shown: String = (0..30).map(|row| screen.row_text(row)).collect();
+    assert!(shown.starts_with(&format!("{text}.")), "{screen}");
+    t.send(Key::Enter)?;
+    assert!(t.wait_exit()?.success());
+
+    let long = "a".repeat(8191);
+    for (arg, why) in [
+        ("two\nlines", "argument 2 has a line end in it"),
+        (&long, "characters, and a batch file takes 8191"),
+    ] {
+        let refused = Terminal::builder()
+            .args(["one", arg])
+            .spawn(&hands_on)
+            .expect_err("no batch file can be given this")
+            .to_string();
+        assert!(refused.contains(why), "{refused}");
+    }
     std::fs::remove_dir_all(&folder)?;
     Ok(())
+}
+
+/// A batch file in `folder` that runs `emit` with all its arguments.
+#[cfg(windows)]
+fn hands_its_arguments_on(folder: &std::path::Path) -> termlens::Result<std::path::PathBuf> {
+    let emit = common::fixture_bin("emit").display().to_string();
+    let file = folder.join("hand on.cmd");
+    std::fs::write(
+        &file,
+        format!("@echo off\r\nif exist \"{emit}\" (\r\n  \"{emit}\" %*\r\n)\r\n"),
+    )?;
+    Ok(file)
 }
 
 /// `std::fs::canonicalize` returns a path that begins with `\\?\`, which
@@ -1910,7 +1940,7 @@ fn a_path_from_canonicalize_names_a_batch_file_and_a_folder() -> termlens::Resul
             .current_dir(&whole)
             .args(steps)
             .spawn(&program)?;
-        t.wait_until(|s| s.row_text(0) == format!("in {plain}."))?;
+        t.wait_until(|s| s.row_text(0).trim_end() == format!("in {plain}."))?;
         t.send(Key::Enter)?;
         t.wait_exit()?;
     }

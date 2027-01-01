@@ -135,9 +135,11 @@ shows how to get it.
 - **The tests have to be built for 64 bits.** A 32-bit program cannot open a
   terminal there, and `spawn` says so.
 - **Windows' shell runs a batch file, and many tools are one,** such as `npm`. The
-  arguments arrive as they are, but one with a line end in it is an error. After
-  Ctrl+C the shell asks "Terminate batch job (Y/N)?" and waits. Send `y` and Enter
-  before you call `wait_exit`.
+  program behind it gets the arguments as they are. In the batch file itself, `%~1`
+  has each quote twice. An argument with a line end in it is an error, and so are
+  more than 8,191 characters in all.
+- **After Ctrl+C a batch file asks** "Terminate batch job (Y/N)?" and waits. Send `y`
+  and Enter before you call `wait_exit`.
 - **There are no signals.** `signal` exists on Linux and macOS only, so a test
   that uses it needs `#[cfg(unix)]` to compile on Windows. To interrupt a program,
   press Ctrl+C: `send(Key::Ctrl('c'))` works everywhere.
