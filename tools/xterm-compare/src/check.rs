@@ -62,7 +62,7 @@ fn first(differences: &[Difference]) -> Option<Part> {
 /// Whether `entry` of the list is still true.
 pub(crate) fn still_there(terminals: &mut impl Terminals, entry: &Known) -> io::Result<bool> {
     Ok(differences(terminals, &entry.stream, entry.size)?
-        .is_some_and(|all| all.iter().any(|d| entry.parts.contains(&d.part))))
+        .is_some_and(|differences| entry.is_shown_by(&differences)))
 }
 
 /// Compares `stream`. If it differs, it is made shorter until only what
@@ -98,10 +98,10 @@ pub(crate) fn examine(
                     .is_some_and(|all| all.iter().any(|d| d.part == part)),
             )
         })?;
-        let all = differences(terminals, &shortest, size)?.unwrap_or_default();
-        let cause = known::cause(known, &shortest, part, all.iter().map(|d| d.part));
-        // It differs in nothing when it did so only once.
-        let Some(cause) = cause.filter(|_| !all.is_empty()) else {
+        let found = differences(terminals, &shortest, size)?.unwrap_or_default();
+        let cause = known::cause(known, &shortest, part, &found);
+        // One that differed only once has nothing more to say.
+        let Some(cause) = cause.filter(|_| found.iter().any(|d| d.part == part)) else {
             return confirmed(terminals, shortest, size, part);
         };
         if !causes.contains(&cause) {

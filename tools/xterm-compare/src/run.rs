@@ -456,7 +456,7 @@ fn told(found: &Finding) -> String {
     out.push_str(&format!(
         "  the shortest stream that shows it, on {} cells:\n    printf '{quoted}'\n  \
          to see it again:\n    \
-         cargo run -p xterm-compare -- --size {} --stream '{quoted}'\n",
+         tools/xterm-compare/run.sh --size {} --stream '{quoted}'\n",
         found.size, found.size
     ));
     out.push_str(&found.xterm.drawn("  xterm"));

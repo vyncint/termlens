@@ -603,13 +603,27 @@ mod tests {
     }
 
     /// The job's seeds are fixed. A change that gives other streams for them
-    /// is not wrong, but it is seen here and not only in the job.
+    /// is not wrong, but it can bring up differences that the list does not
+    /// have yet. Then it is seen here first, and not only in the job.
     #[test]
     fn the_streams_of_a_seed_stay_as_they_are() {
-        let (stream, size) = all().stream(1, 0);
+        let generator = all();
+        let (stream, size) = generator.stream(1, 0);
+        let first = (stream.quoted(), size.to_string());
+        // FNV-1a over the first ones.
+        let mut sum = 0xcbf2_9ce4_8422_2325_u64;
+        for number in 0..500 {
+            for byte in generator.stream(1, number).0.bytes() {
+                sum = (sum ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
         assert_eq!(
-            (stream.quoted().as_str(), size.to_string().as_str()),
-            ("", "")
+            (first.0.as_str(), first.1.as_str(), sum),
+            (
+                r"ab東\033[42m\033[?47h京\016q\017q\tX",
+                "20x6",
+                2_050_337_861_161_943_432
+            )
         );
     }
 

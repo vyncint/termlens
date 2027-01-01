@@ -21,6 +21,10 @@ if [ "${#missing[@]}" -gt 0 ]; then
   exit 2
 fi
 
-cargo build --locked --quiet -p xterm-compare || exit 2
+# The list of known differences is about one version of xterm.
+xterm -version
+
+# Optimised, which takes longer to build and saves more than that.
+cargo build --locked --quiet --release -p xterm-compare || exit 2
 exec xvfb-run -a -s '-screen 0 1280x1024x24 -nolisten tcp' \
-  cargo run --locked --quiet -p xterm-compare -- "$@"
+  cargo run --locked --quiet --release -p xterm-compare -- "$@"

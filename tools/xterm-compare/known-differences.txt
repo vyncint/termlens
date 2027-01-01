@@ -12,21 +12,28 @@
 #            stream to look for more behind it.
 #   with:    other pieces that may be in the shortest stream. Any piece that
 #            neither line names makes it another difference.
+#   shows:   what the comparison says of it, where that tells it from another
+#            difference with the same pieces. ` | ` stands between two sentences.
 #   why:     a sentence. A line that begins with a blank goes on with it.
 #
 # A piece is one character, one control or one sequence. In a pattern `*` is
-# any bytes, and `a|b` is one of the two. <letter> is a printable ASCII
+# anything, and `a|b` is one of the two. <letter> is a printable ASCII
 # character, <wide> one of two columns, <mark> one without a column of its own.
 # <move> is whatever puts the cursor somewhere or says where it can go: also a
 # saved cursor, a tab stop, the margins and origin mode.
+#
+# The shortest stream has no piece too many. So an entry hides less the more it
+# needs: a colour and two characters are a wrap, and a colour and one character
+# could be a fault of that colour.
 
-# ---- What docs/LIMITATIONS.md says ----------------------------------------
+# ---- Faults and limits of termlens; docs/LIMITATIONS.md has most of them ----
 
 [bold-and-dim-in-one-sequence]
 size: 20x6
 stream: \033[1;2ma
 parts: look
 needs: \033[1;2m|\033[2;1m <letter>
+shows: * is bold dim in xterm, *
 why: termlens keeps one intensity, the last of bold and dim, where xterm keeps
   both.
 
@@ -35,6 +42,7 @@ size: 20x6
 stream: \033[1m\033[2ma
 parts: look
 needs: \033[1m \033[2m <letter>
+shows: * is bold dim in xterm, *
 why: termlens keeps one intensity, the last of bold and dim, where xterm keeps
   both.
 
@@ -44,35 +52,23 @@ stream: \033[1;20H漢
 parts: wrap history
 needs: <wide>
 with: <wide> <letter> <move> \033[*b \033[*S \033[*M \033[*L \033[?1049l
+shows: row * goes on in the next row in xterm, and ends there in termlens | the
+  history *
 why: The backend notes a wrap only where the last column held something, and a
   wide character that does not fit leaves it empty (issue 994).
 
-[a-wrap-after-a-soft-reset]
-size: 20x6
-stream: \033[2;20Ha\033[!p\0338b
-parts: wrap history
-needs: \033[!p \0338 <letter> <letter>
-with: <letter> <wide> <move> \033[*b
-why: A soft reset saves the cursor in the first row with its pending wrap. The
-  next character wraps from there, where the last column is empty (issue 994).
-
-[a-wrap-after-a-switch-of-screens]
-size: 11x5
-stream: \033[?1049h\033[1;11Ha\033[?47lb
-parts: wrap history
-needs: \033[?*47*|\033[?*1049* \033[?*47*|\033[?*1049* <letter>|<wide> <letter>|<wide>
-with: <letter> <wide> <move> \033[*b
-why: A switch of screens keeps a pending wrap, and the next character wraps
-  from a row of the other screen whose last column is empty (issue 994).
-
-[a-wrap-after-a-scroll]
+[a-pending-wrap-that-outlives-its-character]
 size: 20x6
 stream: \033[1;20Ha\033[Sb
 parts: wrap history
-needs: \033[*S|\033[*T <letter>|<wide> <letter>|<wide>
-with: <letter> <wide> <move> \033[*b
-why: The same for a scroll that takes the row away and leaves the cursor where
-  it is, with its pending wrap (issue 994).
+needs: \033[*S|\033[*T|\033[?*47*|\033[?*1049*|\0338|\033[u <letter>|<wide>
+  <letter>|<wide>|\033[*b
+with: <letter> <wide> <move> \033[*b \033[!p \033[?*47* \033[?*1049*
+shows: row * goes on in the next row in xterm, and ends there in termlens | the
+  history *
+why: A scroll, a switch of screens or a saved cursor can leave a pending wrap
+  where the last column is empty, and the next character wraps from there
+  (issue 994).
 
 [insert-mode-ends-a-wrap]
 size: 11x5
@@ -80,35 +76,10 @@ stream: abcdefghijkl\033[4h\033[Hm
 parts: wrap history
 needs: \033[4h|\033[*@ <letter>
 with: <letter> <wide> <move> \033[*b \033[?1049l
+shows: row * goes on in the next row in xterm, and ends there in termlens | the
+  history *
 why: The backend forgets that a row wrapped when a character or a blank is
   put into it, and xterm does not (issue 994).
-
-[an-erase-of-the-row-ends-a-wrap]
-size: 11x5
-stream: abcdefghijkl\033[H\033[2K
-parts: wrap history
-needs: \033[2*K|\033[?2*K <letter>
-with: <letter> <wide> <move> \033[*b \033[?1049l
-why: xterm leaves the note of a wrap on a row that is erased whole, and the
-  backend takes it away, which reads better.
-
-[a-character-erase-keeps-a-wrap]
-size: 8x3
-stream: abcdefghi\033[H\033[X
-parts: wrap history
-needs: \033[*X <letter>
-with: <letter> <wide> <move> \033[*b \033[?1049l
-why: xterm ends the wrap of a row with any ECH in it, as with an erase to the
-  right, even where the end of the row is left as it was.
-
-[a-wrapped-row-loses-the-next-one]
-size: 11x5
-stream: \033[4;11Hab\033[H\033M\033[5H\n
-parts: wrap history
-needs: \033M|\033[*T|\033[*L <letter> <letter>
-with: <letter> <wide> <move> \033[*b \033[*S \033[*M
-why: A row goes on nowhere once a scroll has pushed the next one out at the
-  bottom. xterm leaves the note that it wrapped.
 
 [a-row-scrolled-in-by-a-wrap]
 size: 20x6
@@ -116,15 +87,26 @@ stream: \033[40m\033[6;20Hab
 parts: look
 needs: \033[*m <letter>|<wide> <letter>|<wide>|\033[*b
 with: <letter> <wide> <move> \033[*b \033[4h
+shows: * is *=* in xterm, plain in termlens
 why: The backend fills a row that a character's wrap scrolls in with the
   default colours, and xterm with the ones in force.
+
+[a-row-scrolled-in-by-a-wide-character]
+size: 20x6
+stream: \033[40m\033[6;20H漢
+parts: look
+needs: \033[*m <wide> <move>
+with: <letter> <wide> <move> \033[*b
+shows: * is *=* in xterm, plain in termlens
+why: The same for a wide character in the last column, which wraps by itself.
 
 [a-row-scrolled-in-inside-a-sequence]
 size: 20x6
 stream: \033[40m\033[6H\033[\nC
 parts: look
-needs: \033[*m \033[*\n*|\033[*\013*|\033[*\014*
+needs: \033[*m \033*\n*|\033*\013*|\033*\014*
 with: <move>
+shows: * is *=* in xterm, plain in termlens
 why: The same for a line feed inside a sequence, which a terminal carries out
   in passing.
 
@@ -133,6 +115,7 @@ size: 20x6
 stream: \033[40m\033[?1049h
 parts: look
 needs: \033[*m \033[?*1049h
+shows: * is *=* in xterm, plain in termlens
 why: xterm clears the alternate screen for the switch to it in the colours in
   force, as any erase, and the backend leaves it in the default ones.
 
@@ -141,15 +124,24 @@ size: 20x6
 stream: a\033[4h\033[Hb\033[b
 parts: text look wrap history
 needs: \033[*b \033[4h <letter>|<wide>
-with: <letter> <wide> <move> \033[*@ \033[*L \033[*m
+with: <letter> <wide> <move> \033[*@ \033[*L \033[*m \033[*J \033[*K \033[*X
 why: The characters that REP repeats overwrite the row even in insert mode,
   where xterm inserts them.
+
+[a-wrap-in-insert-mode-below-the-margins]
+size: 20x6
+stream: \033[4h\033[1;2r\033[6;20Hab
+parts: text look
+needs: \033[4h \033[*r <letter>|<wide> <letter>|<wide>
+with: <letter> <wide> <move> \033[*b \033[*m
+why: A wrap below the margins stays in the last row of the screen, and the
+  backend then overwrites that row, where xterm inserts.
 
 [a-back-tab-ends-a-pending-wrap]
 size: 11x5
 stream: abcdefghijk\033[Zl
 parts: text cursor wrap history
-needs: \033[*Z <letter>
+needs: \033[*Z <letter>|<wide> <letter>|<wide>|\033[*b
 with: <letter> <wide> <move> \033[*b
 why: The backend has no pending wrap anywhere but after the last column, so a
   back-tab ends it, where xterm keeps it at the stop.
@@ -158,7 +150,7 @@ why: The backend has no pending wrap anywhere but after the last column, so a
 size: 11x5
 stream: abcdefghijk\033[\010m
 parts: text cursor wrap history
-needs: \033[*\010*|\033[*\n*|\033[*\013*|\033[*\014* <letter>
+needs: \033*\010*|\033*\n*|\033*\013*|\033*\014* <letter>|<wide>
 with: <letter> <wide> <move> \033[*b
 why: The backend carries a backspace or a line feed inside a sequence out by
   itself, and counts from the column past the last one.
@@ -171,15 +163,6 @@ needs: \033[?6;47*|\033[?47;6*|\033[?6;1049*|\033[?1049;6*
 with: <letter> <move> \033[?*47* \033[?*1049*
 why: In one list with a switch of screens, origin mode does not home the cursor
   here (issue 820).
-
-[the-history-outlives-a-reset]
-size: 20x6
-stream: \033[S\033c
-parts: history
-needs: \033c|\033[3J|\033[?3J
-with: *
-why: A test can still look at the rows that had left the screen when a program
-  clears the history of its terminal, by choice.
 
 [half-a-wide-character-keeps-its-look]
 size: 20x6
@@ -199,24 +182,6 @@ with: é <letter>
 why: xterm reads a character from U+00A0 to U+00FF inside a sequence as the
   ASCII character 128 below it, and termlens waits for the end of the sequence.
 
-[two-mouse-modes]
-size: 20x6
-stream: \033[?1000h\033[?1002h
-parts: mode
-needs: \033[?9h|\033[?100*h \033[?9h|\033[?100*h
-why: termlens reports each mouse mode that was set and not reset, and xterm
-  only the last one (docs/DESIGN.md says why).
-
-[two-mouse-modes-in-one-list]
-size: 20x6
-stream: \033[?1002;9h
-parts: mode
-needs: \033[?9;100*h|\033[?100*;9h|\033[?100*;100*h
-why: termlens reports each mouse mode that was set and not reset, and xterm
-  only the last one (docs/DESIGN.md says why).
-
-# ---- What is not written down there ----------------------------------------
-
 [a-soft-hyphen-has-no-column]
 size: 20x6
 stream: \302\255
@@ -225,6 +190,68 @@ needs: \302\255
 with: *
 why: The table of widths that termlens draws by gives U+00AD no column, and
   xterm and the C library give it one.
+
+# ---- What nobody has to change ----------------------------------------------
+
+[the-history-outlives-a-reset]
+size: 20x6
+stream: \033[S\033c
+parts: history
+needs: \033c|\033[3J|\033[?3J
+with: *
+why: A test can still look at the rows that had left the screen when a program
+  clears the history of its terminal, by choice.
+
+[two-mouse-modes]
+size: 20x6
+stream: \033[?1000h\033[?1002h
+parts: mode
+needs: \033[?9h|\033[?100*h \033[?9h|\033[?100*h
+shows: mode * is off in xterm, on in termlens
+why: termlens reports each mouse mode that was set and not reset, and xterm
+  only the last one (docs/DESIGN.md says why).
+
+[two-mouse-modes-in-one-list]
+size: 20x6
+stream: \033[?1002;9h
+parts: mode
+needs: \033[?9;100*h|\033[?100*;9h|\033[?100*;100*h
+shows: mode * is off in xterm, on in termlens
+why: termlens reports each mouse mode that was set and not reset, and xterm
+  only the last one (docs/DESIGN.md says why).
+
+[an-erase-of-the-row-ends-a-wrap]
+size: 11x5
+stream: abcdefghijkl\033[H\033[2K
+parts: wrap history
+needs: \033[2*K|\033[?2*K <letter>
+with: <letter> <wide> <move> \033[*b \033[?1049l
+shows: row * goes on in the next row in xterm, and ends there in termlens | the
+  history *
+why: xterm leaves the note of a wrap on a row that is erased whole, and the
+  backend takes it away, which reads better.
+
+[a-character-erase-keeps-a-wrap]
+size: 8x3
+stream: abcdefghi\033[H\033[X
+parts: wrap history
+needs: \033[*X <letter>
+with: <letter> <wide> <move> \033[*b \033[?1049l
+shows: row * goes on in the next row in termlens, and ends there in xterm | the
+  history *
+why: xterm ends the wrap of a row with any ECH in it, as with an erase to the
+  right, even where the end of the row is left as it was.
+
+[a-wrapped-row-loses-the-next-one]
+size: 11x5
+stream: \033[4;11Hab\033[H\033M\033[5H\n
+parts: wrap history
+needs: \033M|\033[*T|\033[*L <letter> <letter>
+with: <letter> <wide> <move> \033[*b \033[*S \033[*M
+shows: row * goes on in the next row in xterm, and ends there in termlens | the
+  history *
+why: A row goes on nowhere once a scroll has pushed the next one out at the
+  bottom. xterm leaves the note that it wrapped.
 
 [an-emoji-with-a-selector]
 size: 20x6
@@ -240,17 +267,29 @@ why: A selector for the colourful form makes a narrow character two columns
 size: 20x6
 stream: \033[1;2H\314\201
 parts: text history
-needs: <mark>
-with: <move> <letter> <wide> \033[*J \033[*K \033[*X \033[*@ \033[*P \033[*L \033[*M
-  \033[*S \033[*T
+needs: <mark> <move>|\033[*@|\033[*J|\033[*K|\033[*L|\033[*M|\033[*P|
+  \033[*S|\033[*T|\033[*X|\033[?*47*|\033[?*1049*
+with: <move> <letter> <wide> \033[*@ \033[*J \033[*K \033[*L \033[*M \033[*P
+  \033[*S \033[*T \033[*X \033[?*47* \033[?*1049*
 why: A mark joins the character before the cursor here, and in xterm the one
   under the cursor when the cursor has been moved since the last character.
 
-[a-repeat-after-a-joiner]
+[a-mark-on-a-new-row]
+size: 20x6
+stream: \033D\033[L\314\210
+parts: text cursor wrap history
+needs: <mark> \n|\033D|\033M|\033[*L|\033[*M|\033[*S|\033[*T
+with: <move> <letter> <wide> \033[*L \033[*M \033[*S \033[*T \033[?*47*
+  \033[?*1049*
+why: In a row that was just scrolled in xterm draws a mark as a character of
+  its own, since the cell under the cursor has never been written.
+
+[a-repeat-after-a-mark]
 size: 20x6
 stream: a\342\200\215\033[b
-parts: text cursor wrap history
-needs: \342\200\215|\342\200\213|\357\270\216 \033[*b <letter>
+parts: text look cursor wrap history
+needs: <mark> \033[*b <letter>|<wide>
+with: <letter> <wide> <move> \033[*m \033[*M \033[*S
 why: REP repeats the last character that took a column here, and nothing in
   xterm when one without a column came after it.
 
@@ -258,7 +297,7 @@ why: REP repeats the last character that took a column here, and nothing in
 size: 20x6
 stream: \033(A#
 parts: text history
-needs: \033(A|\033)A \043
+needs: \033(A|\033)A #
 with: \016 <move>
 why: A program that asks for the British set gets its pound sign here, and in
   xterm only once it has allowed national sets.
@@ -277,10 +316,11 @@ size: 20x6
 stream: \033]0;a\001b\007
 parts: title
 needs: \033]*
+shows: the title is "*?*" in xterm, *
 why: termlens gives a title as the program wrote it, and xterm puts a question
   mark for a control character.
 
-# ---- Faults of xterm -------------------------------------------------------
+# ---- Faults of xterm --------------------------------------------------------
 
 [a-control-between-numbers-with-a-colon]
 size: 20x6
@@ -303,9 +343,9 @@ why: Only SGR has such numbers. xterm means to leave out any other sequence
 [a-single-shift-after-a-wide-character]
 size: 20x6
 stream: 漢\033N
-parts: text cursor wrap history
+parts: text look cursor wrap history
 needs: \033N <wide>
-with: <letter> <wide> <move>
+with: <letter> <wide> <move> \033[*m
 why: xterm prints the wide character once more, since it has not yet forgotten
   what it printed last.
 
@@ -313,7 +353,8 @@ why: xterm prints the wide character once more, since it has not yet forgotten
 size: 20x6
 stream: \033[2m\033[!pa
 parts: look
-needs: \033[!p \033[*m <letter>
+needs: \033[!p \033[2m|\033[9m|\033[21m <letter>
+shows: * in xterm, plain in termlens
 why: A soft reset ends all attributes, and xterm forgets dim, strikethrough
   and double underline.
 
@@ -332,6 +373,7 @@ stream: \033[?6h\0337\033[2r\0338
 parts: cursor
 needs: \033[*r \033[?6h
 with: <move> \033[?*1049*
+shows: `CSI 6 n` is answered 0;* by xterm, *
 why: xterm answers that the cursor is in row 0, which is no row, when origin
   mode counts from a margin below it.
 
@@ -341,6 +383,7 @@ stream: \033[40m\0338\033[27ma
 parts: look
 needs: \0338 \033[*m \033[*m
 with: <letter>
+shows: * is *bg=* in xterm, * in termlens
 why: ESC 8 without a save ends the colours, and the next SGR brings the
   background back in xterm, which has no place for it in a save.
 

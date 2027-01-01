@@ -118,7 +118,8 @@ fn octal(out: &mut String, c: char) {
 /// one is drawn. The marks the comparison itself writes, and the blocks most
 /// of the others are in; it only decides how a byte is printed here.
 pub(crate) fn joins(c: char) -> bool {
-    matches!(c, '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}')
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}' | '\u{3099}' | '\u{309a}'
+        | '\u{fe00}'..='\u{fe0f}')
 }
 
 /// Whether a piece is one character that takes two columns. Only the blocks
