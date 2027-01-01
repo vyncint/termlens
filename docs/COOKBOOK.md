@@ -182,6 +182,10 @@ fn the_password_stays_hidden() -> termlens::Result<()> {
 answer, the test looks before the program has had the chance to show the
 password. Then it passes, whatever the program does.
 
+**When the test fails only now and then,** with the password on the screen, the
+program asks before it hides. What is typed in between can be read, by people
+too. Switch off the display of what is typed first, and ask then.
+
 ## 5. The selected row, by its colour
 
 Many programs mark the selected row with a colour alone. This is the same

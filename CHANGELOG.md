@@ -31,6 +31,10 @@ wait, or look for a letter without the mark on it.
 [docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md)
 shows what to write instead.
 
+**Better without a change of yours:** a terminal starts and ends faster on
+Linux. A program file that is empty, or built for another processor, is an
+error of `spawn`. Before, a test could pass with it.
+
 ### Changed
 
 - **Breaking:** a needle matches whole characters. `contains`, `find`,
@@ -171,6 +175,19 @@ shows what to write instead.
   --help` had 34 lines. The command's page is in a new order, with real
   output, a table of every option and how to read a saved screen, and the
   README links it. (#1027)
+- A terminal starts faster on Linux with glibc 2.34 or newer: in 1.4 ms,
+  where it took 2 ms in a small test process and 29 ms in one that held a
+  gigabyte, and no other terminal could start or end meanwhile. termlens used
+  to `fork`, which copies the memory tables of the test process. It now lets
+  the C library do the whole start, with `posix_spawn`. macOS, musl and older
+  systems still `fork`. (#1003)
+- A terminal ends faster too. `wait_exit` returns 0.1 to 0.3 ms after the
+  program's end, where that could take 20 ms, because the thread that reads
+  the output notices the end first and now wakes the wait. Windows, macOS,
+  musl and a glibc before 2.34 keep the old intervals. On Linux, dropping a
+  `Terminal` whose program still waits for input takes 0.9 ms instead of 4.3,
+  in a debug build on a machine with 540 processes. 300 terminals on 12
+  threads take 0.7 s instead of 2.1 with this and the faster start. (#1008)
 - With Microsoft's newer console on Windows, `wait_exit` returns a tenth of a
   second after the program has ended, where it took half a second, and
   `wait_stable` goes by the same short pauses as on Linux and macOS. Windows'
@@ -292,6 +309,50 @@ shows what to write instead.
   `mask_rect` with a backwards range, and `mask_matching` and
   `mask_matches` with a fill that is not one column wide. `send` and
   `send_after` now document their panic. (#999)
+- `spawn` no longer hangs in a test binary whose memory allocator takes a
+  lock, as a heap profiler's does. Between `fork` and the start of the
+  program, termlens asked that allocator for memory. When another thread held
+  its lock at that moment, the new process waited for ever, `spawn` with it,
+  and every other test that wanted a terminal. No timeout covers that. Nothing
+  there asks for memory now, on any system. (#1003)
+- On musl, a script without a `#!` line runs. `/bin/sh` reads it, as on every
+  other system, where `spawn` gave `Exec format error`. (#1003)
+- A file that is no program for this machine is an error of `spawn`. An empty
+  file, as an interrupted build leaves it, "started" and exited with code 0,
+  so a test that asked no more passed. A program built for another processor
+  "started" and ended in a syntax error of the shell. Both now say `Exec
+  format error` and why. A script without a `#!` line still runs. (#1002)
+- `spawn` no longer says "it does not exist" of a program that is there. With
+  `./x` or an absolute path it did so when a directory on the way may not be
+  entered, and when the path is a link to itself. The error now has the
+  system's own reason, as with `sub/x` since 0.11.8. (#1002)
+- In a test process that ignores `SIGCHLD`, a program that cannot be executed
+  is an error of `spawn` on Linux with glibc 2.34 or newer. It looked like a
+  program that had started and died. (#1003)
+- On Linux, a helper that a program's `SIGHUP` handler starts to save the state
+  has the same 200 ms at the drop of the `Terminal` as the handler itself. If
+  the program had no other process, the helper was killed at once, and the
+  state was lost. And helpers that the handler starts in process groups of
+  their own are stopped now, where they ran on. (#1009)
+- On Linux, dropping a `Terminal` no longer signals a program that has nothing
+  to do with it. That could happen in two cases. One is a sandbox with process
+  numbers of its own that shows the `/proc` of the system outside. The other is
+  a test process that ignores `SIGCHLD`, once the number of a program that had
+  ended belonged to another, even to the program of another terminal.
+  `Terminal::signal` could reach that one too. For the same reason a helper
+  that the program starts only as it is hung up is left alone in such a test
+  process. (#1009, #1008)
+- Dropping a `Terminal` runs the `SIGHUP` handler of a program that is stopped
+  at that moment. A stopped program handles a signal only once it goes on, and
+  nothing continued it. So it was killed 200 ms later, its state unsaved. The
+  drop continues it now, as the system does when a terminal window closes.
+  (#1000)
+- A program that the test may not signal, such as one started through `sudo`,
+  no longer makes every drop take two seconds and leave a zombie process. The
+  drop now closes its terminal first, which tells it to end. And
+  `Terminal::signal` says which signal it could not deliver to which program,
+  where it only said `Operation not permitted`. Compare the `kind()` of that
+  error, which is as before: its `raw_os_error()` is `None` now. (#1000)
 - `cargo add --dev termlens` works in a project with `ratatui` 0.29. It ended
   in ``failed to select a version for `unicode-width` ``, because that version
   of `ratatui` allows `unicode-width` 0.2.0 only and the crate `vt100`, which

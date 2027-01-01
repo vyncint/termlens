@@ -214,7 +214,7 @@ fn the_program_did_not_start() -> termlens::Result<()> {
     let mut table = Table::under(PAGE, "### The program did not start");
     row(
         &mut table,
-        "`failed to spawn …: Unable to spawn … because it does not exist`",
+        "`failed to spawn …: cannot execute …: No such file or directory …`",
         builder().spawn("./myapp"),
     );
     row(
@@ -325,6 +325,13 @@ fn rarer_messages() -> termlens::Result<()> {
         &mut table,
         "`failed to spawn …: cannot execute …: its #! interpreter \"/bin/zsh\" does not exist`",
         builder().spawn(script.to_str().expect("a UTF-8 path")),
+    );
+    let empty = dir.join("empty");
+    common::write_script(&empty, "");
+    row(
+        &mut table,
+        "`failed to spawn …: cannot execute …: Exec format error …`",
+        builder().spawn(empty.to_str().expect("a UTF-8 path")),
     );
     let plain = dir.join("plain");
     std::fs::write(&plain, "no program")?;

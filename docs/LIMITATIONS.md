@@ -697,14 +697,21 @@ get it. This is decision 1 of [STABILITY.md](STABILITY.md), and
   `select(2)` can ask about: past that a dropped terminal such a helper
   keeps open is closed as the helper writes or exits. A program still
   running at the drop is the other case: where SIGCHLD is ignored, the
-  drop's hang-up ends it and the kernel reaps it at once, and the group is
-  killed all the same, since a member still running keeps the group's id
-  from being reused (#774).
+  drop's hang-up ends it and the kernel reaps it at once. What was there
+  before the hang-up is killed all the same, since it keeps the group's id
+  from being reused (#774). On Linux, a helper that the program starts only
+  as it is hung up is left alone there, because nothing tells its group from
+  another program's (#1009).
 - **A hang-up handler has 200 ms at the drop** (Unix). `Drop` hangs the
   program and its helpers up and kills what still runs 200 ms later, so a
   program that saves its state on SIGHUP and needs longer is cut off in
   the middle. Have it quit and `wait_exit` for it before the drop. A
-  helper that ignores the hang-up makes the drop take those 200 ms (#920).
+  helper that ignores the hang-up makes the drop take those 200 ms (#920),
+  and so does one that the handler starts to save the state (#1009).
+- **A program that the test may not signal can outlive the drop** (Unix). One
+  that `sudo` started belongs to another user. The drop closes its terminal,
+  which hangs it up. If it ignores that, the drop gives up after two seconds,
+  and the program runs on. Have such a program quit before the drop (#1000).
 - **Off Linux, a job in a process group of its own outlives the drop.** A
   shell with job control (an interactive one, or `sh` after `set -m`)
   starts each job in a group of its own in the program's session. On
@@ -712,8 +719,14 @@ get it. This is decision 1 of [STABILITY.md](STABILITY.md), and
   on macOS and the other Unixes it stops the program's own group only, so
   such a job that ignores SIGHUP runs on, on a PTY nobody holds. End the
   jobs before the drop (`kill %1`, or `exit` twice at a bash prompt), or
-  start the shell without job control. On Linux, a first job started
-  while the drop is hanging the program up is missed too (#835).
+  start the shell without job control (#835).
+- **On Linux, a job in a process group of its own can outlive the drop in two
+  cases** (#1009). One forks every few milliseconds and takes a new group
+  each time: it is often gone when the drop asks about it, and its successor
+  was not listed yet. The other runs in a container with process numbers of
+  its own that shows the `/proc` of the system outside: the drop finds it
+  only if its number happens to be in use outside too. Mount a `/proc` for
+  the container, or end such a job before the drop.
 - Exotic grapheme clusters render as the emulator renders them, whose source
   is that of the crate `vt100`; the unicode-torture fixture pins the current
   behaviour.

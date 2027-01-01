@@ -380,14 +380,22 @@ wezterm/wezterm#7893). The usual causes are a missing `#!` interpreter (a
 `\r` left by CRLF line endings counts), a missing dynamic loader, and an
 argument list over the kernel's limit.
 
-`src/spawn.rs` builds the command portable-pty 0.9.0 would build and runs
-it with `std::process::Command`:
+`src/spawn.rs` builds the command portable-pty 0.9.0 would build, and has
+two ways to start it:
+
+- **`posix_spawn`**, where the C library can do all of it in one call: glibc
+  2.34 or newer. No code of the test process runs in the child then.
+- **`fork` and `execve`** everywhere else (macOS, musl, an older glibc),
+  through `std::process::Command`.
+
+Both give the child the same:
 
 - **Resolution** finds the same file by the same rules. `./x` and `../x`
-  are looked up in the working directory alone. Any other relative name is
-  searched for along the child's `PATH`, each entry taken from the working
-  directory. A candidate must pass `access(X_OK)` and must not be a
-  directory. `argv[0]` is the name as given.
+  are looked up in the working directory alone, and a bare name along the
+  child's `PATH`, each entry taken from the working directory. There a
+  candidate must pass `access(X_OK)` and must not be a directory. `sub/x` is
+  looked up in the working directory first and then along `PATH` (#592).
+  `argv[0]` is the name as given.
 - **The working directory** is the test process's unless the builder names
   one, and a child is never started anywhere else. portable-pty gives way
   to the child's `HOME` when the directory it is handed is not there; here
@@ -399,24 +407,57 @@ it with `std::process::Command`:
   less `COLUMNS` and `LINES` (§5), plus the `SHELL` that portable-pty fills
   in from the login shell when the process has none, then termlens's pins
   and the test's own variables.
-- **The session** gets the same `pre_exec` steps. Six signals go back to
-  their defaults and the mask is emptied. `setsid` gives the child a
-  session of its own, and `TIOCSCTTY` makes the PTY its controlling
-  terminal. portable-pty's umask step is left out, because it acts only on
-  a umask termlens never sets.
-- **Descriptors** above stdio are marked close-on-exec rather than closed.
-  A successful exec closes exactly what portable-pty closed, and a failed
-  one still has std's pipe to report through.
+- **The session** is the child's own, with the PTY as its controlling
+  terminal. Seven signals go back to their defaults and the mask is emptied.
+  portable-pty's umask step is left out, because it acts only on a umask
+  termlens never sets.
+- **Descriptors** above stdio do not reach the program. `posix_spawn` closes
+  them. After a `fork` they are marked close-on-exec: a successful exec
+  closes exactly what portable-pty closed, and a failed one still has std's
+  pipe to report through.
+- **A script without a `#!` line** is run by `/bin/sh`, as in every shell.
+  The kernel does not execute such a file (`ENOEXEC`). Nor does it execute
+  an empty one or a program for another processor, and the C library's
+  `execvp` hands those to the shell too: a binary then ended in a syntax
+  error, and an empty file with exit code 0. So termlens looks at the
+  beginning of the file (#1002). The shell gets it only when it is not empty,
+  has no NUL byte in its first line, as every binary has, and names no other
+  interpreter. After a `fork` the same child tries the file and then the
+  shell. macOS closes the terminal as the first child that had it exits, so a
+  second one would find it dead.
 
-A unit test in `spawn.rs` starts one probe both ways and requires the same
-answers about argv[0], directory, environment, descriptors, umask, process
-group and controlling terminal. A portable-pty release that changes its
-own spawn fails that test instead of drifting apart from this one.
+A unit test in `spawn.rs` starts one probe each way, and once through
+portable-pty, and requires the same answers about argv[0], signals,
+directory, environment, descriptors, umask, process group and controlling
+terminal. A portable-pty release that changes its own spawn fails that test
+instead of drifting apart from this one.
+
+**Why not `fork` everywhere (#1003).** A forked child has a copy of the test
+process with one thread in it. A lock that another thread held at that moment
+is held there for ever. The child used to list its descriptors with memory
+from Rust's allocator. In a test binary whose allocator takes a lock, as a heap
+profiler's does, the child could wait for that lock without end, `spawn` for
+the child, and every other terminal for `spawn`. What runs in the child now
+takes no such memory: the strings are made before the `fork`, `close_range`
+marks the descriptors in one call, and where the kernel has no such call the C
+library's `opendir` lists them.
+
+`fork` is also slow in a large process, because it copies the page tables, and
+every other start and end of a terminal waits for it. Measured in a debug
+build, on Linux with glibc 2.43:
+
+| Memory the test process holds | `spawn` with `fork` | with `posix_spawn` |
+|---|---|---|
+| next to nothing | 2.1 ms | 1.4 ms |
+| 100 MB | 3.9 ms | 1.4 ms |
+| 300 MB | 8.4 ms | 1.4 ms |
+| 1 GB | 29 ms | 1.4 ms |
 
 The error names the culprit where the kernel's errno would point at the
 wrong file. `ENOENT` for a script that is plainly there means a missing
 `#!` interpreter, which is named. For a binary it means a missing loader.
-`EACCES` from an interpreter that cannot be run names the interpreter.
+`EACCES` from an interpreter that cannot be run names the interpreter, and
+for a file without its executable bit says that.
 `EACCES` for a path that is not a regular file says what the path is, a
 directory (#839) or a named pipe, and such a path is never opened to look
 for a `#!` line: opening a named pipe waits for a writer, and the spawn
@@ -424,24 +465,51 @@ holds the lifecycle lock (#951). A failure before the exec, such as a NUL
 in an argument or a directory that cannot be entered, reads as std reports
 it, with the directory named in the second case.
 
-Reporting the exec has a price. std's `spawn` now returns only once the
-exec has happened, so a spawn holds the lifecycle lock about a quarter of a
-millisecond longer on Linux. On a machine whose security software inspects
-every exec, it is held for the length of that inspection.
+Reporting the exec has a price. Either way returns only once the exec has
+happened, and holds the lifecycle lock until then. On a machine whose
+security software inspects every exec, it is held for the length of that
+inspection.
+
+**When `posix_spawn` is not used.** Three things are looked at:
+
+- Two of the calls it takes are newer than the glibc that Rust itself asks
+  for: `posix_spawn_file_actions_addchdir_np` (2.29) and
+  `posix_spawn_file_actions_addclosefrom_np` (2.34). They are looked up at
+  run time. A binary that named them would not even start on an older system.
+- Under qemu's user mode, which `cross test` uses, and under valgrind, a
+  program that could not be executed is reported as started. So one that
+  cannot be (`/dev/null/x`) is tried, once in a test process. Unless that
+  gives the one right error, `fork` is used for all.
+- A program named by a descriptor (`/proc/self/fd/9`) is not found, because
+  the descriptors are closed before the exec. It is started with `fork`. Any
+  other error of `posix_spawn` is the answer, since nothing was started.
+
+One difference is known. With glibc 2.34 to 2.37, and where a sandbox refuses
+`clone3`, a program started with `posix_spawn`, by anybody, finds the C
+library's two internal signals (32 and 33) ignored. No effect is known.
+
+**Why not on macOS.** Its `posix_spawn` has a flag for a session of the
+child's own too. But its kernel makes that session after it has opened the
+child's files, and only a session's leader gets a controlling terminal by
+opening one. The child would have no controlling terminal: no Ctrl-C, and no
+hang-up when the terminal closes. (From the source of its kernel,
+`exec_handle_file_actions` and `setsid_internal` in `kern_exec.c`.) A trial
+with `sh` seems to show the opposite, because `sh` is bash there, and bash opens
+its terminal once more by itself when it starts.
 
 The slave is opened by name (`tty_name`, `O_NOCTTY`), because portable-pty
 does not expose its own handle. Three cases still go to portable-pty
 unchanged:
 
 - a process whose children the kernel reaps, because SIGCHLD is ignored
-  or carries `SA_NOCLDWAIT`. std panics when it cannot reap a failed exec,
-  and every wait fails there anyway;
-- a program that does not resolve. portable-pty's diagnosis is what
-  termlens has always reported, word for word. A name with a directory part
-  (`target/debug/app`) is the exception: it is a file in the working
-  directory however that file stands, so its exec reports the OS's reason,
-  `EACCES` or `ENOENT`, rather than a PATH search that was never the place
-  to look (#631);
+  or carries `SA_NOCLDWAIT`, where only the `fork` is left. std panics when
+  it cannot reap a failed exec, and every wait fails there anyway;
+- a bare name that is not on `PATH`. portable-pty's diagnosis is what
+  termlens has always reported, word for word. Any other name is a file,
+  however that file stands, so its exec reports the OS's reason. Until then
+  `target/debug/app` was said to be missing from `PATH`, which was never the
+  place to look (#631), and a file behind a locked directory not to exist
+  (#1002);
 - a slave that cannot be named or opened.
 
 These are the old behaviour, not new risk. On Windows ConPTY reports a
@@ -796,8 +864,20 @@ is.
   drawn nothing since it was started". Of the 38 places in 21 public projects
   that settle (2026-12-22), none depended on ending before the first drawing,
   and two asserted on a screen from before an input.
-- `wait_exit()` — polls `try_wait` on a capped backoff ladder (1→20ms),
-  then waits until the screen shows all that the child wrote. EOF says so,
+- `wait_exit()` — asks `try_wait` after 1, 2, 4 and so on up to 20 ms.
+  The reader thread knows sooner: a program that ends closes its terminal. So
+  it wakes the wait as it meets the end of the output, and the questions then
+  come after 20 µs, 40 µs and so on (`ExitPoll`). The wait returns 0.1 to
+  0.3 ms after the program's end, where it took from 0.7 to 20 ms (#1008).
+  Two kinds of systems keep the old steps. On Windows the output does not end
+  with the program. And where a start is a `fork` (macOS, musl, glibc before
+  2.34), terminals that end sooner make more starts meet, which slows each of
+  them down. There 300 terminals on 12 threads, every third with 5,000 rows of
+  history, took 2.1 s before, and 1.6 s with the faster drop described below.
+  On a busy machine it was 3.8 s before and 4.3 s after. The wake-up gained
+  nothing in either case. With `posix_spawn` they take 0.7 s, and 1.3 s on the
+  busy machine.
+  Then it waits until the screen shows all that the child wrote. EOF says so,
   right after the exit where nothing else has the PTY open. A descendant
   that does holds it back, and gets 500ms (`Kind::grace`) for output of its
   own. After that the wait lasts, up to its deadline, until the reader has
@@ -835,15 +915,30 @@ the group's id, and a member that ignores SIGHUP, a `nohup`ed helper or a
 background job that traps it, ignores the kernel's hang-up as the session
 leader exits too and would run on, on a PTY nobody holds. The group is
 hung up; whatever is left of it once `HANGUP_GRACE` is over gets SIGKILL;
-then the child is reaped. A group id is safe to signal only while the
-child is unreaped, since its zombie holds the id, so `Drop` reaps nothing
-before the last signal (it polls the exit with `waitid(WNOWAIT)`), and
-signals nothing once the child is reaped: after `wait_exit`, or where the
-kernel reaped it before the drop. One the kernel reaps during it, where
-SIGCHLD is ignored and the hang-up ends the child, is the exception: the
-group is killed all the same, since POSIX reuses no process group id while
-a member of the group exists, and a member that ignored the hang-up is
-what the kill is for (#774). `signal` still reaches the child alone.
+then the child is reaped. `signal` still reaches the child alone.
+
+A group id is safe to signal only while nobody else can have it. Linux gives
+a number away once nothing uses it as a process, group or session id. The
+child holds its number until it is reaped, as a zombie too, so on Linux
+`Drop` reaps nothing before the last signal (it polls the exit with
+`waitid(WNOWAIT)`). It signals nothing if the child was reaped before: by
+`wait_exit`, or by the kernel where SIGCHLD is ignored. Where SIGCHLD is
+ignored and the hang-up itself ends the child, the kernel reaps it in the
+middle of the drop. What was there before the hang-up, and ignored it, is
+killed all the same (#774), because such a process holds the number. It is
+known by its pid and its start time, and nothing less proves that the number
+is still the terminal's (`Session::is_the_childs`). That no process has the
+number does not: in a sandbox with 700 process numbers, all in use, it went
+to a program that made a session of its own, started two helpers and ended,
+and 5 of 720 drops killed such helpers (#1008). So a helper that the program
+starts only as it is hung up is left alone in this one case.
+
+The number can also go to a later child of the test process itself, such as
+the program of another terminal. `waitid` answers for that one then. So the
+child too is known by its start time, which is read right after the start
+(`ChildId`). In the same sandbox, dropping a terminal whose program had ended
+killed the other terminal's program, 7 of 7 times, and `signal` reached it as
+well. Only Linux has this check.
 
 An error that says how the program ended looks at its status the same way,
 and leaves it where it is (#996). The first try took it with `try_wait`, and
@@ -861,27 +956,67 @@ The grace is for a program's SIGHUP handler, which may save its state, so
 it lasts until nothing in the group is left running, not until the child
 has exited (#920). Where a shell started the program (`sh -c 'app; true'`,
 a wrapper script), the shell is the child and dies of the hang-up at once,
-and the kill used to follow within milliseconds. On Linux the drop polls
-the state in `/proc/<pid>/stat` of the processes it found in the session
-before the hang-up, zombies left out, and once those are gone it scans
-again for what they started meanwhile. When it found the child alone there
-is nothing to wait for, and the second scan is spared. Elsewhere there is
-no such list, so the child is reaped as soon as it has exited and the
-group asked for with signal 0 until it is empty; from then on it is the
-other members that hold its id. A member that ignores the hang-up makes
-the drop take the whole grace.
+and the kill used to follow within milliseconds. On Linux the drop waits for
+the processes it found in the session before the hang-up, zombies left out.
+Once those are gone, it always looks at the session again. A handler can
+leave the saving to a helper and exit, and where the program had been alone
+in its session, the drop used to spare itself that look and killed the helper
+within a millisecond (#1009). Elsewhere there is no such list, so the child
+is reaped as soon as it has exited and the group asked for with signal 0
+until it is empty; from then on it is the other members that hold its id. A
+member that ignores the hang-up makes the drop take the whole grace.
+
+`SIGCONT` follows each SIGHUP, as the kernel has it when a terminal closes. A
+stopped program handles a signal only once it goes on. So its handler never
+ran, and it was killed when the grace was over (#1000). Between the two the
+drop asks whether the group still has its number, because the hang-up can have
+ended it.
+
+A program that the test process may not signal, such as one that `sudo`
+started, has to be hung up by its terminal (#1000). `kill` answers "not
+permitted" for it. The child is asked about alone as well, with signal 0,
+because a group takes a signal if anyone in it may get it. Nobody needs a
+permission to close the terminal, so the drop then closes it before it waits,
+and not after. Each such drop used to wait two seconds in vain and to leave a
+zombie. Three things have to come before that wait:
+
+- The lifecycle lock is given back. The reader thread takes it to close its
+  copy of the master, and the kernel hangs up only when the last copy closes.
+- The writer's queue is ended. The writer thread has a copy too, for as long
+  as anybody could send it something.
+- The other groups of the session are hung up, and killed after the grace like
+  any others.
+
+The reader looks for a drop every 50 ms, so this drop can take that much
+longer than others. A program that ignores the hang-up as well cannot be
+stopped by anybody here: the drop gives up after two seconds (LIMITATIONS).
 
 On Linux the other process groups of the child's session are hung up and
 killed with it (#835). A shell with job control, every interactive one
 and `sh` after `set -m`, starts each job in a group of its own, and the
 kernel's hang-up as the session leader exits reaches the foreground group
 only, so a job that ignores SIGHUP was never a member the group kill
-reached. The session's groups are read from `/proc/<pid>/stat` before the
-hang-up and again before the kill, the session's id being the child's
-pid, which no other process takes while the child is unreaped or a member
-lives. The scan reads every process's `stat`, about 2 ms with 500
-processes, so the second is skipped when the first found no other group:
-a first job started during the hang-up grace then outlives the drop.
+reached. The drop asks the kernel for the session of every process that
+`/proc` lists, with `getsid`, before the hang-up and again after it. That is
+one call for most processes, where their `/proc/<pid>/stat` takes three, and a
+text to write and to read: a drop with both looks takes 0.9 ms in a debug
+build on a machine with 540 processes, where one with a look at the files took
+4.3 (#1008). And the kernel answers for the numbers that `kill` takes. The files
+need not: in a sandbox with process ids of its own that shows the `/proc` of
+the system outside, they led the hang-up to a program that had nothing to do
+with the terminal (#1009). Three details:
+
+- `getsid` is asked again after `getpgid`. A helper that leaves the session
+  between the two, with `setsid`, has a group of its own that is not the
+  drop's to signal.
+- A sandbox can refuse `getsid`. If it does so for the child itself, the files
+  are read after all, provided that they are about the processes this one
+  sees.
+- A look can miss a helper that forks all the time: it is gone when it is
+  asked about, and its successor was not listed yet. So the child's group is
+  killed even if nobody was found in it. One that takes a new group each time
+  can still get away (LIMITATIONS).
+
 macOS would list the session through `sysctl` with `KERN_PROC_SESSION`;
 that is not done, and elsewhere such a job is neither waited for nor
 killed, and outlives the drop (LIMITATIONS).
