@@ -370,8 +370,11 @@ workspace_section() {
   ver="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$1" | head -1)"
   [ -n "$ver" ] || { echo "no version in $1"; return 1; }
   "$extract" "$ver" "$2" > "$scratch/section.md" || return 1
+  # `1.0.0-rc.1` is a candidate of 1.0.
+  minor="${ver%%-*}"
+  minor="${minor%.*}"
   if grep -q '^- \*\*Breaking:\*\*' "$scratch/section.md" \
-    && ! grep -q "^## From [0-9.]* to ${ver%.*}\$" "${3:-$root/docs/UPGRADING.md}"; then
+    && ! grep -q "^## From [0-9.]* to ${minor}\$" "${3:-$root/docs/UPGRADING.md}"; then
     echo "$ver has a breaking change, and docs/UPGRADING.md has no table for it"
     return 1
   fi
@@ -396,11 +399,12 @@ section_case "a workspace version with no section fails (#857)" nonzero 9.9.9 "$
 section_case "a workspace version with an empty section fails" nonzero 0.0.1 "$fixture"
 section_case "a workspace version with a section passes" zero 0.6.0 "$fixture"
 printf '# Changelog\n\n' > "$scratch/breaking.md"
-for version in 7.0.0 0.11.0; do
+for version in 7.0.0 0.11.0 0.11.0-rc.1; do
   printf '## [%s] - 2027-01-01\n\n### In short\n\nWords.\n\n### Changed\n\n- **Breaking:** a thing.\n\n' "$version"
 done >> "$scratch/breaking.md"
 section_case "a breaking change without its table fails (#1030)" nonzero 7.0.0 "$scratch/breaking.md"
 section_case "...and with its table in docs/UPGRADING.md passes" zero 0.11.0 "$scratch/breaking.md"
+section_case "...and so does a candidate of that version" zero 0.11.0-rc.1 "$scratch/breaking.md"
 got=0
 workspace_section "$root/Cargo.toml" "$root/CHANGELOG.md" > "$scratch/out.log" 2>&1 || got=$?
 if [ "$got" -eq 0 ]; then
