@@ -22,7 +22,7 @@ pub(crate) struct Known {
     with: Vec<Pattern>,
     /// What is said of it, where that tells it from another difference that
     /// needs the same pieces. Empty where anything may be said.
-    shows: Vec<Like>,
+    shows: Vec<Sentence>,
     pub(crate) why: String,
 }
 
@@ -47,6 +47,52 @@ impl Like {
         }
         left.ends_with(last)
     }
+}
+
+/// What the comparison says, with `*` for anything and with the number of a
+/// column where that follows from the screen and the stream. `<last>` is the
+/// last column and `<last-1>` the one before it. `<last-n>` is as many before
+/// it as the sequence says that the first of `needs` finds: 2 for `CSI 2 P`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Sentence(String);
+
+impl Sentence {
+    fn read(text: &str) -> Result<Self, String> {
+        let places = ["<last>", "<last-1>", "<last-n>"];
+        let rest = places
+            .iter()
+            .fold(text.to_owned(), |rest, place| rest.replace(place, ""));
+        if rest.contains("<last") {
+            return Err(format!("no such place in `{text}`"));
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    fn is(&self, says: &str, cols: u16, numbers: &[u16]) -> bool {
+        let column = |before: u16| cols.saturating_sub(before).to_string();
+        let text = self.0.replace("<last>", &column(0));
+        let text = text.replace("<last-1>", &column(1));
+        let like = |text: &str| {
+            let parts = text.split('*').map(|part| part.as_bytes().to_vec());
+            Like(parts.collect()).matches(says.as_bytes())
+        };
+        if !text.contains("<last-n>") {
+            return like(&text);
+        }
+        let mut each = numbers.iter();
+        each.any(|n| like(&text.replace("<last-n>", &column(*n))))
+    }
+}
+
+/// The number in a sequence that takes one, where none and 0 stand for 1.
+fn number_in(piece: &[u8]) -> u16 {
+    let digits = piece.iter().skip_while(|b| !b.is_ascii_digit());
+    digits
+        .take_while(|b| b.is_ascii_digit())
+        .fold(0u16, |n, digit| {
+            n.saturating_mul(10).saturating_add(u16::from(digit - b'0'))
+        })
+        .max(1)
 }
 
 /// Which pieces of a stream are meant.
@@ -166,9 +212,16 @@ fn each_finds_one(needs: &[Pattern], pieces: &[&[u8]]) -> bool {
 
 impl Known {
     /// Whether all that differs in `part` can come from this, when `stream`
-    /// shows `differences`.
-    fn can_change(&self, part: Part, stream: &Stream, differences: &[Difference]) -> bool {
-        self.parts.contains(&part) && self.says(differences.iter().filter(|d| d.part == part)) && {
+    /// shows `differences` on `size`.
+    fn can_change(
+        &self,
+        part: Part,
+        stream: &Stream,
+        size: Size,
+        differences: &[Difference],
+    ) -> bool {
+        let in_part = differences.iter().filter(|d| d.part == part);
+        self.parts.contains(&part) && self.says(stream, size, in_part) && {
             let pieces: Vec<&[u8]> = stream.0.iter().map(Vec::as_slice).collect();
             each_finds_one(&self.needs, &pieces)
         }
@@ -182,30 +235,41 @@ impl Known {
         })
     }
 
-    fn says<'a>(&self, mut differences: impl Iterator<Item = &'a Difference>) -> bool {
+    fn says<'a>(
+        &self,
+        stream: &Stream,
+        size: Size,
+        mut differences: impl Iterator<Item = &'a Difference>,
+    ) -> bool {
+        let first = stream.0.iter().filter(|piece| self.needs[0].matches(piece));
+        let numbers: Vec<u16> = first.map(|piece| number_in(piece)).collect();
         self.shows.is_empty()
             || differences.all(|d| {
-                self.shows
-                    .iter()
-                    .any(|like| like.matches(d.says.as_bytes()))
+                let mut shows = self.shows.iter();
+                shows.any(|sentence| sentence.is(&d.says, size.cols, &numbers))
             })
     }
 
     /// Whether `differences`, which its own stream shows, are still these.
     pub(crate) fn is_shown_by(&self, differences: &[Difference]) -> bool {
         let mut mine = differences.iter().filter(|d| self.parts.contains(&d.part));
-        mine.clone().next().is_some() && self.says(&mut mine)
+        mine.clone().next().is_some() && self.says(&self.stream, self.size, &mut mine)
     }
 
     /// Whether this is in `stream` and can be why all of `differences` are
     /// there, whatever else the stream holds: `with` takes any piece. Then
     /// nothing would be learned from making the stream shorter.
-    pub(crate) fn explains_all(&self, stream: &Stream, differences: &[Difference]) -> bool {
+    pub(crate) fn explains_all(
+        &self,
+        stream: &Stream,
+        size: Size,
+        differences: &[Difference],
+    ) -> bool {
         let anything = Pattern::Like(Like(vec![Vec::new(), Vec::new()]));
         self.with.contains(&anything)
             && differences
                 .iter()
-                .all(|d| self.can_change(d.part, stream, differences))
+                .all(|d| self.can_change(d.part, stream, size, differences))
     }
 
     /// `stream` without the pieces that bring this difference about, so that
@@ -217,24 +281,23 @@ impl Known {
     }
 }
 
-/// Which entry of `list` is why `shortest` differs in `part`. It was made as
-/// short as it can be for that, so every piece of it must be named by the
-/// entry. What differs besides must be what some entry says too. That need
-/// not be the same one: a wrap that a wide character makes at the last row
-/// shows two differences.
+/// Which entry of `list` is why `shortest` differs in `part`, on a screen of
+/// `size`. It was made as short as it can be for that, so every piece of it
+/// must be named by the entry. What differs besides must be what some entry
+/// says too. That need not be the same one: a wrap that a wide character makes
+/// at the last row shows two differences.
 pub(crate) fn cause(
     list: &[Known],
     shortest: &Stream,
+    size: Size,
     part: Part,
     differences: &[Difference],
 ) -> Option<usize> {
-    let known = |part: Part| {
-        list.iter()
-            .any(|k| k.can_change(part, shortest, differences))
-    };
+    let can = |k: &Known, part: Part| k.can_change(part, shortest, size, differences);
+    let known = |part: Part| list.iter().any(|k| can(k, part));
     let cause = list
         .iter()
-        .position(|k| k.names_all(shortest) && k.can_change(part, shortest, differences))?;
+        .position(|k| k.names_all(shortest) && can(k, part))?;
     differences.iter().all(|d| known(d.part)).then_some(cause)
 }
 
@@ -288,14 +351,6 @@ pub(crate) fn read(list: &str) -> Result<Vec<Known>, String> {
         .collect()
 }
 
-fn sentence(text: &str) -> Like {
-    Like(
-        text.split('*')
-            .map(|part| part.as_bytes().to_vec())
-            .collect(),
-    )
-}
-
 fn entry(name: &str, fields: &[(String, String)]) -> Result<Known, String> {
     let field = |key: &str| {
         fields
@@ -325,11 +380,12 @@ fn entry(name: &str, fields: &[(String, String)]) -> Result<Known, String> {
         // Most need nothing else.
         with: patterns(field("with").unwrap_or_default())?,
         shows: field("shows")
-            .map(|all| all.split(" | ").map(sentence).collect())
-            .unwrap_or_default(),
+            .map(|all| all.split(" | ").map(Sentence::read).collect())
+            .unwrap_or(Ok(Vec::new()))?,
         why: field("why")?.to_owned(),
     };
-    if !(known.names_all(&known.stream) && known.can_change(known.parts[0], &known.stream, &[])) {
+    let fits = |part: Part| known.can_change(part, &known.stream, known.size, &[]);
+    if !(known.names_all(&known.stream) && fits(known.parts[0])) {
         return Err("`needs` and `with` do not fit its own stream".to_owned());
     }
     Ok(known)
@@ -341,6 +397,8 @@ mod tests {
 
     const ENTRY: &str = "# a comment\n\n[one]\nsize: 20x6\nstream: a\\n\\033[2;3Hb\n\
         parts: text look\nneeds: \\033[*H a\nwith: \\n|\n  \\r b\nwhy: It is\n  meant.\n";
+
+    const SIZE: Size = Size { cols: 20, rows: 6 };
 
     fn stream(text: &str) -> Stream {
         Stream::read(text).unwrap()
@@ -366,7 +424,8 @@ mod tests {
     /// else.
     fn explained(list: &str, part: Part, shortest: &str) -> bool {
         let list = read(list).unwrap();
-        cause(&list, &stream(shortest), part, &[differs(part, "so")]).is_some()
+        let all = [differs(part, "so")];
+        cause(&list, &stream(shortest), SIZE, part, &all).is_some()
     }
 
     #[test]
@@ -405,7 +464,7 @@ mod tests {
         let list = read(&format!("{ENTRY}\n{another}")).unwrap();
         let asked = |shortest: &str, parts: &[Part]| {
             let all: Vec<Difference> = parts.iter().map(|part| differs(*part, "so")).collect();
-            cause(&list, &stream(shortest), parts[0], &all)
+            cause(&list, &stream(shortest), SIZE, parts[0], &all)
         };
         assert_eq!(asked(r"a\033[H", &[Part::Text, Part::Wrap]), Some(0));
         assert_eq!(asked(r"a\033[H", &[Part::Wrap, Part::Look]), Some(1));
@@ -418,7 +477,8 @@ mod tests {
         let list = read(&list).unwrap();
         let asked = |says: &[&str]| {
             let all: Vec<Difference> = says.iter().map(|says| differs(Part::Look, says)).collect();
-            let known = cause(&list, &stream(r"a\033[H"), Part::Look, &all).is_some();
+            let shortest = stream(r"a\033[H");
+            let known = cause(&list, &shortest, SIZE, Part::Look, &all).is_some();
             assert_eq!(list[0].is_shown_by(&all), known, "{says:?}");
             known
         };
@@ -430,6 +490,42 @@ mod tests {
         // Nothing differs in its parts any more.
         assert!(!list[0].is_shown_by(&[]));
         assert!(!list[0].is_shown_by(&[differs(Part::Title, "gone")]));
+    }
+
+    /// What xterm does in one column is no reason for a difference in another.
+    /// Two entries without a place hid that termlens left half of a wide
+    /// character standing, in any column.
+    #[test]
+    fn a_sentence_can_name_a_column_of_the_screen() {
+        for (shows, stream, column) in [
+            ("column <last>", r"\033[4h", 20),
+            ("column <last-1>", r"\033[4h", 19),
+            ("column <last-n>", r"\033[P", 19),
+            ("column <last-n>", r"\033[0P", 19),
+            ("column <last-n>", r"\033[2P", 18),
+            ("column <last-n>", r"\033[2P\033[11P", 18),
+            ("column <last-n>", r"\033[2P\033[11P", 9),
+            ("column <last-n>", r"\033[99P", 0),
+            ("column <last> | column <last-n>", r"\033[3P", 17),
+            ("column <last> | column <last-n>", r"\033[3P", 20),
+        ] {
+            let list = format!(
+                "[one]\nsize: 20x6\nstream: \\033[4h\nparts: look\n\
+                 needs: \\033[*P|\\033[4h\nshows: {shows}\nwhy: So.\n"
+            );
+            let list = read(&list).unwrap();
+            let stream = Stream::read(stream).unwrap();
+            for asked in 0..=20 {
+                let all = [differs(Part::Look, &format!("column {asked}"))];
+                let known = cause(&list, &stream, SIZE, Part::Look, &all).is_some();
+                let meant = match column {
+                    18 | 9 if stream.0.len() == 2 => [18, 9].contains(&asked),
+                    17 | 20 if shows.contains('|') => [17, 20].contains(&asked),
+                    _ => asked == column,
+                };
+                assert_eq!(known, meant, "{shows}, {stream:?}: {asked}");
+            }
+        }
     }
 
     #[test]
@@ -498,6 +594,10 @@ mod tests {
             (
                 &ENTRY.replace("*H a", "*H <big>"),
                 "no such pattern as `<big>`",
+            ),
+            (
+                &ENTRY.replace("why: ", "shows: column <last-2>\nwhy: "),
+                "no such place in `column <last-2>`",
             ),
             (&format!("{ENTRY}{ENTRY}"), "there twice"),
         ] {

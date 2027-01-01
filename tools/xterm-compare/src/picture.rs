@@ -313,28 +313,28 @@ impl Picture {
         found
     }
 
-    /// How the characters of a row differ: what it reads, or the first cell
-    /// when both read the same.
+    /// How the characters of a row differ: what it reads, and the first
+    /// column that is not the same. That one alone when both read the same.
     fn text_of_row(&self, other: &Picture, row: usize) -> Option<String> {
         let (a, b) = (&self.lines[row], &other.lines[row]);
+        let cell = (0..usize::from(self.cols))
+            .map(|col| (col, self.cell(row, col).code, other.cell(row, col).code))
+            .find(|(_, a, b)| base(*a) != base(*b));
+        let (row, column) = (row + 1, cell.map(|(col, ..)| col + 1).unwrap_or_default());
         if a != b {
+            // Two that differ in an accent alone have the same cells.
+            let from = match column {
+                0 => String::new(),
+                _ => format!(" (from column {column})"),
+            };
             return Some(format!(
-                "row {} reads {a:?} in xterm, {b:?} in termlens",
-                row + 1
+                "row {row} reads {a:?} in xterm, {b:?} in termlens{from}"
             ));
         }
-        (0..usize::from(self.cols))
-            .map(|col| (col, self.cell(row, col).code, other.cell(row, col).code))
-            .find(|(_, a, b)| base(*a) != base(*b))
-            .map(|(col, a, b)| {
-                format!(
-                    "row {}, column {} holds {} in xterm, {} in termlens",
-                    row + 1,
-                    col + 1,
-                    code(a),
-                    code(b)
-                )
-            })
+        cell.map(|(_, a, b)| {
+            let (a, b) = (code(a), code(b));
+            format!("row {row}, column {column} holds {a} in xterm, {b} in termlens")
+        })
     }
 
     /// The columns of a row that are drawn in another way, side by side ones
@@ -619,6 +619,26 @@ mod tests {
                 part.name()
             );
         }
+    }
+
+    /// A wide character takes two columns, so the place cannot be counted
+    /// from what a row reads.
+    #[test]
+    fn a_row_that_reads_differently_says_from_which_column() {
+        let mut a = plain(6, &["漢", "ab"]);
+        a.cells[1].code = 0;
+        let mut b = a.clone();
+        b.lines[0] = "漢x".to_owned();
+        b.cells[2].code = 0x78;
+        b.lines[1] = "ab\u{353}".to_owned();
+        let says: Vec<String> = a.differences(&b).into_iter().map(|d| d.says).collect();
+        assert_eq!(
+            says,
+            [
+                "row 1 reads \"漢\" in xterm, \"漢x\" in termlens (from column 3)",
+                "row 2 reads \"ab\" in xterm, \"ab\\u{353}\" in termlens"
+            ]
+        );
     }
 
     #[test]

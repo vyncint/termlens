@@ -110,7 +110,8 @@ pub(crate) fn examine(
                 Verdict::Known(causes)
             });
         };
-        let at_once = known.iter().position(|k| k.explains_all(&stream, &found));
+        let mut all = known.iter();
+        let at_once = all.position(|k| k.explains_all(&stream, size, &found));
         let cause = if let Some(entry) = at_once {
             Explained {
                 entry,
@@ -124,7 +125,8 @@ pub(crate) fn examine(
                 Ok::<_, io::Error>(all.is_some_and(|all| in_part(&all)))
             })?;
             let found = differences(terminals, &shorter, size)?.unwrap_or_default();
-            let why = |stream: &Stream, all: &[Difference]| known::cause(known, stream, part, all);
+            let why =
+                |stream: &Stream, all: &[Difference]| known::cause(known, stream, size, part, all);
             // One that differed only once has nothing more to say.
             let Some(entry) = why(&shorter, &found).filter(|_| in_part(&found)) else {
                 let shortest = shrink(&shorter, size.cols, |smaller| {

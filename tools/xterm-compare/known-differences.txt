@@ -14,6 +14,9 @@
 #            neither line names makes it another difference.
 #   shows:   what the comparison says of it, where that tells it from another
 #            difference with the same pieces. ` | ` stands between two sentences.
+#            <last> is the number of the last column, and <last-1> that of the
+#            one before it. <last-n> is further left by the number in the
+#            sequence that the first of `needs` finds, so by 2 for `\033[2P`.
 #   why:     a sentence. A line that begins with a blank goes on with it.
 #
 # A piece is one character, one control or one sequence. In a pattern `*` is
@@ -78,7 +81,7 @@ size: 20x6
 stream: \033[40m\033[6;20Hab
 parts: look
 needs: \033[*m <letter>|<wide> <letter>|<wide>|\033[*b
-with: <letter> <wide> <move> \033[4h \033[*b
+with: <letter> <wide> <move> <edit> \033[4h \033[*b
 shows: * is *=* in xterm, plain in termlens
 why: termlens fills a row that a character's wrap scrolls in with the default
   colours, and xterm with the ones in force.
@@ -159,7 +162,7 @@ why: A soft reset saves the cursor in the corner together with its pending
 [a-list-with-origin-mode-and-a-switch]
 size: 20x6
 stream: \033[?1049ha\033[?47;6l
-parts: text look cursor
+parts: text look cursor history
 needs: \033[?6;47*|\033[?47;6*|\033[?6;1049*|\033[?1049;6*
 with: <letter> <wide> <move> <edit> <switch> \033[*m
 why: In one list with a switch of screens, origin mode does not home the cursor
@@ -346,7 +349,7 @@ size: 20x6
 stream: \033(A#
 parts: text history
 needs: \033(A|\033)A #
-with: \016 <letter> <wide> <move> <edit>
+with: \016 <letter> <wide> <move> <edit> \033[!p
 shows: *#* in xterm, *£* in termlens
 why: A program that asks for the British set gets its pound sign here, and in
   xterm only once it has allowed national sets.
@@ -358,7 +361,7 @@ parts: text history
 needs: _ \033(0|\033)0|\033\0520|\033+0
 with: \016 \033n \033o \033N \033O <letter> <move> <edit>
 shows: row *, column * holds the second half of a wide character in xterm, a
-  blank in termlens | row * reads "*" in xterm, "*" in termlens |
+  blank in termlens | row * reads "*" in xterm, "*" in termlens* |
   the history prints as *
 why: The set has a blank there, and both show one. xterm keeps a zero in that
   cell, as in the second half of a wide character, and leaves it out of the
@@ -443,7 +446,7 @@ why: A reset clears both screens, and xterm only the one it shows.
 size: 20x6
 stream: \033[?6h\0337\033[2r\0338
 parts: cursor
-needs: \033[*r \033[?6h
+needs: \033[*r \033[?6h|\033[?6;*h|\033[?*;6h|\033[?*;6;*h
 with: <move> <switch>
 shows: `CSI 6 n` is answered 0;* by xterm, * |
   `CSI 6 n` is answered 655*;* by xterm, *
@@ -463,9 +466,11 @@ why: ESC 8 without a save ends the colours, and the next SGR brings the
 [half-a-character-cut-at-the-margin]
 size: 8x3
 stream: 漢漢漢漢\033[4h\033[Ha
-parts: text look wrap history
+parts: text look history
 needs: \033[4h|\033[*@ <wide>
 with: <letter> <wide> <move> <edit> <switch> \033[*m
+shows: row * reads "*" in xterm, "*" in termlens (from column <last>)
+  | row *, column <last> is * in xterm, * in termlens | the history prints as *
 why: xterm looks for the second half of a wide character everywhere but in the
   last column, so it leaves the first one of a character pushed half off.
 
@@ -475,8 +480,7 @@ stream: abcd漢\033[41m漢\033[m\033[8Ge
 parts: look
 needs: <wide> \033[*m <letter>
 with: <letter> <wide> <move> <edit> <switch> \033[*m
-shows: row *, column 7 is * | row *, column 10 is * | row *, column 19 is * |
-  row *, column 79 is *
+shows: row *, column <last-1> is * in xterm, * in termlens
 why: For the same reason the first half keeps its old colour there when the
   second one is overwritten.
 
@@ -485,10 +489,12 @@ size: 8x3
 stream: 漢漢漢漢\033[H\033[P
 parts: text look history
 needs: \033[*P <wide>
-with: <letter> <wide> <move> <edit> <switch> \033[*m \033[4h
-shows: * holds a blank in xterm, the second half of a wide character in termlens
-  | row * reads "*" in xterm, "*" in termlens
-  | row *, column * is * in xterm, * in termlens | the history prints as *
+with: <letter> <wide> <move> <edit> <switch> \033[*m \033[4h \033[*b
+shows: row *, column <last-n> holds a blank in xterm, the second half of a wide
+  character in termlens
+  | row * reads "*" in xterm, "*" in termlens (from column <last-n>)
+  | row *, column <last-n> is * in xterm, * in termlens
+  | the history prints as *
 why: xterm moves the rest of the row and then clears the end of it, and one
   cell more when the first of these still holds half of a wide character.
 

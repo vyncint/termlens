@@ -153,10 +153,17 @@ MISTAKES = [
     ("wide characters: DCH clears one that it cuts in two", EMU + "vt100.rs",
      "let leaves = wide_continuation(end);",
      "let leaves = false && wide_continuation(end);"),
-    ("wide characters: ECH clears both halves", VT + "row.rs",
-     """        self.clear_wide(i);
+    # Two places clear the other half, and without one of them nothing changes.
+    ("wide characters: ECH clears both halves", [
+        (VT + "row.rs",
+         """        self.clear_wide(i);
         self.cells[usize::from(i)].clear(attrs);""",
-     "        self.cells[usize::from(i)].clear(attrs);"),
+         "        self.cells[usize::from(i)].clear(attrs);"),
+        (EMU + "vt100.rs", "if split != [None; 2] {", "if false && split != [None; 2] {"),
+    ], None, None),
+    ("wide characters: ECH takes no character that it does not reach", EMU + "vt100.rs",
+     "(b'X', count) => (at, at + count.clamp(1, cols - at) - 1),",
+     "(b'X', count) => (at, at + count.clamp(1, cols - at)),"),
     ("scrolls: a line feed fills with the colour in force", EMU + "vt100.rs",
      """            Motion::LineFeed if scrolls => {
                 let bottom = self.tracker.bottom_margin();
@@ -197,15 +204,18 @@ def write(path, text):
 
 
 def with_mistake(path, old, new, run):
-    before = text_of(path)
-    found = before.count(old)
-    if found != 1:
-        return f"found {found} times"
-    write(path, before.replace(old, new))
+    edits = [(path, old, new)] if isinstance(path, str) else path
+    before = {file: text_of(file) for file, _, _ in edits}
     try:
+        for file, old, new in edits:
+            text = text_of(file)
+            if text.count(old) != 1:
+                return f"found {text.count(old)} times"
+            write(file, text.replace(old, new))
         return run()
     finally:
-        write(path, before)
+        for file, text in before.items():
+            write(file, text)
 
 
 def check():

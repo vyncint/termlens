@@ -44,7 +44,7 @@ it was:
 
 ```text
 A NEW DIFFERENCE, from the table of sequences
-  text: row 1 reads "" in xterm, "7" in termlens
+  text: row 1 reads "" in xterm, "7" in termlens (from column 1)
   the shortest stream that shows it, on 11x5 cells:
     printf '7\033[H\033[1J'
   to see it again:
@@ -102,8 +102,10 @@ why: termlens reports each mouse mode that was set and not reset, and xterm
 ```
 
 Be strict. An entry with too few `needs` hides faults that have nothing to do
-with it. `shows` narrows it further: it is what the comparison must say. Then
-run `--known-only`, and the stream from the failure.
+with it. `shows` narrows it further: it is what the comparison must say. If the
+difference is always in the last column, say so with `<last>`, and a fault in
+another column is still found. Then run `--known-only`, and the stream from the
+failure.
 
 ## What is compared
 
