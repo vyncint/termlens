@@ -258,9 +258,14 @@ impl Xterm {
 /// there, and the title.
 const CLEAN: &[u8] = b"\x18\x1bc\x1b[?47h\x1b[2J\x1b7\x1b[?47l\x1b]2;\x1b\\\x1bc";
 
-/// The connection of a program that `child` starts. `log` is what `child`
-/// has written to its standard error.
-fn accept(from: &UnixListener, child: &mut Child, log: &Path, who: &str) -> io::Result<UnixStream> {
+/// The connection of a program that `xterm` starts. `log` is where its
+/// standard error goes.
+fn accept(
+    from: &UnixListener,
+    xterm: &mut Running,
+    log: &Path,
+    who: &str,
+) -> io::Result<UnixStream> {
     from.set_nonblocking(true)?;
     let until = Instant::now() + START;
     loop {
