@@ -148,7 +148,9 @@ cargo insta review            # inspect and accept/reject each diff
 - `tools/` — contributor tooling. `preflight.sh` runs §1's gate list in
   order, one line per gate (`--fast` for fmt, clippy and the tests), and
   each `*-selftest/run.sh` proves that a gate — or the runner itself — goes
-  red when it should, before a green run of it is trusted.
+  red when it should, before a green run of it is trusted. `speed/run.sh`
+  measures what a test waits for in termlens, for several versions side by
+  side.
 - `.github/` — CI, commit policy enforcement, release automation.
 
 ## 3. Testing policy
@@ -165,6 +167,12 @@ cargo insta review            # inspect and accept/reject each diff
   spawns: three of the tests added on one day in September 2026 passed
   locally and went red only under stress, and stress on `main` is what told
   one author's flake apart from an inherited one.
+- **A change to the emulator, the reader or a snapshot is measured.**
+  `tools/speed/run.sh 0.11.16 .` takes the time of one step of a test, one
+  look at the screen, one large paint and output taken in, for that release
+  and for your checkout, and prints them side by side. No gate does that: a
+  shared runner's clock says too little. Put the table into the pull request
+  if a figure moved.
 - **No `sleep` as a wait.** A sleep is either too short and flaky under
   load, or too long and slow on every run, and it names nothing: when it
   fails, the log says only that time passed. Wait on what you mean —

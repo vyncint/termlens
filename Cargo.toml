@@ -2,10 +2,12 @@
 #
 # `crates/` holds publishable members; `fixtures/` holds deterministic test
 # programs that the integration suite spawns inside real PTYs (publish = false).
+# `tools/speed` measures releases beside each other and is a member so that it
+# keeps compiling (publish = false).
 
 [workspace]
 resolver = "2"
-members = ["crates/termlens", "crates/termlens-cli", "fixtures/*"]
+members = ["crates/termlens", "crates/termlens-cli", "fixtures/*", "tools/speed"]
 
 [workspace.package]
 version = "0.11.16"
