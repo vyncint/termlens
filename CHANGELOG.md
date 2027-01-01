@@ -34,6 +34,21 @@ reads that marker.
   | `s.contains("\u{353}")` looks for a mark alone | `s.text().contains('\u{353}')` |
   | `s.contains("⚠ Low")` is false where the screen shows `⚠️ Low` | true |
 
+- **Breaking:** `GraphicsTransmission` is `#[non_exhaustive]`, like
+  `GraphicsProtocol`, `GraphicsAction` and `GraphicsFormat` (#984). It came
+  later than the three (#429) and missed the attribute, so a variant for a
+  medium that kitty adds would have broken every exhaustive `match` on it.
+  None of the 21 public projects that use termlens (2026-12-22) matches on
+  it.
+
+  | 0.11 | 0.12 |
+  | --- | --- |
+  | a `match` on a `GraphicsTransmission` that names all five variants | needs a `_` arm: a minor release can add a variant |
+
+- The JSON of a `GraphicsTransmission` reads in both spellings, `"File"`
+  and the `"file"` that the other graphics enums use (#984). It is still
+  written as `"File"`, because 0.11.2 to 0.11.16 refuse a whole saved
+  screen over the other one.
 - The `report` action installs the version of the `termlens` command that it
   was released with, where it installed the newest one. An action pinned to a
   commit or a tag now runs the same program every day. `cli-version: latest`
