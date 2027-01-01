@@ -112,7 +112,10 @@ $EDITOR .github/ISSUE_TEMPLATE/bug_report.yml # placeholder: "X.Y.Z (or git SHA)
 cargo check --workspace                       # refreshes Cargo.lock
 
 # 2. Move the CHANGELOG section. A `- **Breaking:**` bullet moves with it,
-#    which is what lets the tag's semver run pass (see above). Then add the
+#    which is what lets the tag's semver run pass (see above). Read its part
+#    "In short" as somebody who only uses termlens: is every change that can
+#    turn a test or a snapshot red in it, in plain words (CONTRIBUTING.md §9)?
+#    A breaking change also needs its table in docs/UPGRADING.md. Then add the
 #    new version's link definition at the foot of the file and repoint
 #    [Unreleased] at the tag about to be cut — a Keep a Changelog convention
 #    that is not in this checklist decays on its first release (#319):

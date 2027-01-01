@@ -580,6 +580,80 @@ fn all_unanswered_queries_are_named() {
     assert!(msg.contains("^[[14t"), "second query missing from: {msg}");
 }
 
+/// A question that termlens has no table entry for is named as well, while
+/// the program waits for its answer: nobody carried the sequence out, and it
+/// is the last thing the program wrote (#993). The six are the issue's; one
+/// is asked with text before it in the same write, and one is spelled
+/// otherwise than the record of unsupported sequences lists it.
+#[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn a_question_termlens_does_not_know_is_named_while_the_program_waits() {
+    std::thread::scope(|scope| {
+        for (question, listed) in [
+            (r"\e[?4m", "^[[?4m"),
+            (r"\e[0x", "^[[x"),
+            (r"and \e[1$w", "^[[1$w"),
+            (r"\x05", "^E"),
+            (r"\e]21;foreground=?\a", "^[]21;foreground=?"),
+            (r"\e]1337;ReportCellSize\e\\", "^[]1337;ReportCellSize"),
+        ] {
+            scope.spawn(move || {
+                let mut t = alive_then_blocked(
+                    Terminal::builder().timeout(Duration::from_secs(10)),
+                    &["--raw", question, "--wait", "never"],
+                );
+                let msg = expire_until_named(&[listed], || {
+                    t.wait_until_for(|s| s.contains("never"), Duration::from_millis(400))
+                        .unwrap_err()
+                        .to_string()
+                });
+                assert!(
+                    msg.contains(&format!(
+                        " — note: the last thing the application wrote was `{listed}`, which \
+                         termlens does not carry out; if it waits for an answer to that, none \
+                         will come"
+                    )),
+                    "{question} is not named: {msg}"
+                );
+                t.send(Key::Enter).unwrap();
+                t.wait_until(|s| s.contains("never")).unwrap();
+            });
+        }
+    });
+}
+
+/// A program that goes on after such a sequence does not wait for an answer
+/// to it, whether the rest came in the same write or later, and neither does
+/// one whose question termlens knows, which the older note names.
+#[test]
+#[cfg_attr(
+    all(windows, not(newer_conpty)),
+    ignore = "Windows' own console answers or eats the child's queries itself, so they never reach the responder (#149)"
+)]
+fn a_program_that_goes_on_is_not_said_to_wait_for_an_answer() {
+    std::thread::scope(|scope| {
+        for steps in [
+            &["--raw", r"\e[?4mDONE", "--wait"][..],
+            &["--raw", r"\e[?4m", "--sleep", "100ms", "DONE", "--wait"],
+            &["--raw", r"\e[?4m\e[>qDONE", "--wait"],
+        ] {
+            scope.spawn(move || {
+                let mut t = probe(steps).unwrap();
+                t.wait_until(|s| s.contains("DONE")).unwrap();
+                assert!(t.screen().unsupported().contains("^[[?4m"));
+                let msg = t
+                    .wait_until_for(|s| s.contains("never"), Duration::from_millis(400))
+                    .unwrap_err()
+                    .to_string();
+                assert!(!msg.contains("the last thing"), "{steps:?}: {msg}");
+            });
+        }
+    });
+}
+
 /// `wait_frame` used to build its message from its own strings and never
 /// surface the note — the worst place to withhold it, since an app
 /// blocked on a probe never reaches its first repaint and the message

@@ -84,6 +84,9 @@ pub(crate) struct Vt100Emulator {
     /// feed. A line feed or a backspace is read against the grid, which
     /// splits the feed, only when this is clear (#814).
     wrap_settled: bool,
+    /// Whether what the grid was fed last ends in a sequence that nobody
+    /// carried out — see [`feed_end`](Self::feed_end).
+    ends_unheeded: bool,
     /// The cursor save of each screen, main then alternate, as xterm keeps
     /// one per screen (`screen->sc[screen->whichBuf]`, cursor.c 419):
     /// vt100 keeps the position per grid but the rendition in one slot for
@@ -224,6 +227,7 @@ impl Vt100Emulator {
             lent: [None, None],
             pending_saves: [None, None],
             wrap_settled: false,
+            ends_unheeded: false,
         }
     }
 
@@ -448,15 +452,32 @@ impl Vt100Emulator {
         for (fin, shape) in self.colors.take_written() {
             self.parser.process(&normalized[from..fin]);
             self.parser.callbacks_mut().expect_written(shape);
-            self.parser.process(&normalized[fin..=fin]);
+            self.feed_end(&normalized[fin..=fin]);
             self.parser.callbacks_mut().forget_written();
             from = fin + 1;
         }
-        self.parser.process(&normalized[from..]);
+        let rest = &normalized[from..];
+        if !rest.is_empty() {
+            // The last byte ends a sequence, but for ST, whose ESC ends the
+            // string. The rewriters hand both on together.
+            let end = if rest.ends_with(b"\x1b\\") { 2 } else { 1 };
+            let (before, end) = rest.split_at(rest.len() - end);
+            self.parser.process(before);
+            self.feed_end(end);
+        }
         // What the emulator told the record of a CSI this feed carried ends
         // here, taken or not.
         self.parser.callbacks_mut().settle();
         self.capture_scrolled_rows();
+    }
+
+    /// Feed the end of what the grid is fed, and note whether that put a
+    /// sequence on record: then the stream ends in one that nobody carried
+    /// out.
+    fn feed_end(&mut self, end: &[u8]) {
+        let reports = self.parser.callbacks().reports();
+        self.parser.process(end);
+        self.ends_unheeded = self.parser.callbacks().reports() > reports;
     }
 
     /// Hand the grid everything staged so far followed by `tail`, in order.
@@ -648,6 +669,8 @@ impl Vt100Emulator {
         self.parser
             .callbacks_mut()
             .record_string(introducer, head, len);
+        // Until something else is fed.
+        self.ends_unheeded = true;
     }
 
     /// Feed `before`, then `last` — the byte that completes RIS (`hard`) or
@@ -2557,6 +2580,12 @@ impl Emulator for Vt100Emulator {
         self.tracker.open_sequence()
     }
 
+    fn ends_unheeded(&self) -> Option<&str> {
+        // The rewriters may hold the start of the next sequence back.
+        (self.ends_unheeded && !self.tracker.mid_sequence())
+            .then(|| self.parser.callbacks().newest())
+    }
+
     fn in_sync_update(&self) -> bool {
         self.tracker.in_sync_update()
     }
@@ -4066,6 +4095,61 @@ mod tests {
         assert!(!emu.update_ends_in(rest), "no update is open");
         assert!(emu.process(rest).stop.is_none());
         assert!(emu.snapshot().contains("frame1next"));
+    }
+
+    /// The sequence a stream ends in is known, if nobody carried it out, as
+    /// the record lists it, whatever came before it in the same feed, and
+    /// however the stream was split (#993). One that something came after, a
+    /// question termlens knows, and one that it carried out are none.
+    #[test]
+    fn a_stream_that_ends_in_a_sequence_nobody_carried_out_names_it() {
+        for (stream, want) in [
+            // What the issue tried, and other questions of xterm, kitty and
+            // iTerm2 that termlens has no table for.
+            ("\x1b[?4m", Some("^[[?4m")),
+            ("\x1b[x", Some("^[[x")),
+            // The record leaves a lone zero out.
+            ("\x1b[0x", Some("^[[x")),
+            ("\x1b[1$w", Some("^[[1$w")),
+            ("\x1b[&u", Some("^[[&u")),
+            ("\x05", Some("^E")),
+            ("\x1b]21;foreground=?\x07", Some("^[]21;foreground=?")),
+            ("\x1b]21;foreground=?\x1b\\", Some("^[]21;foreground=?")),
+            (
+                "\x1b]1337;ReportCellSize\x07",
+                Some("^[]1337;ReportCellSize"),
+            ),
+            ("\x1bP?z\x1b\\", Some("^[P?z")),
+            ("\x1b_question\x1b\\", Some("^[_question")),
+            // With something before it, listed already, or after a colour
+            // that the emulator rewrites.
+            ("ab \x1b[?4m", Some("^[[?4m")),
+            ("\x1b[?4mab\x1b[?4m", Some("^[[?4m")),
+            ("\x1b[x\x1b[?4m", Some("^[[?4m")),
+            ("\x1b[38;5;3m\x1b[?4m", Some("^[[?4m")),
+            ("\x1b[58;5;3m", Some("^[[58;5;3m")),
+            // Something came after it, if only the start of a sequence.
+            ("\x1b[?4ma", None),
+            ("\x1b[?4m\r", None),
+            ("\x1b[?4m\x1b[H", None),
+            ("\x1b[?4m\x1b", None),
+            ("\x1b[?4m\x1b[", None),
+            ("\x1b_question\x1b\\a", None),
+            ("\x1b]21;foreground=?\x07\x1b]0;title\x07", None),
+            // A question termlens answers or names, and what it carries out.
+            ("\x1b[6n", None),
+            ("\x1b[>q", None),
+            ("\x1b[?4m\x1b[>q", None),
+            ("\x1b[1m", None),
+            ("\x1b[3b", None),
+            ("\x1b]0;title\x07", None),
+            ("ab", None),
+            ("", None),
+        ] {
+            let (whole, bytewise) = whole_and_bytewise(4, 20, 2, stream.as_bytes());
+            assert_eq!(whole.ends_unheeded(), want, "{stream:?}");
+            assert_eq!(bytewise.ends_unheeded(), want, "{stream:?}, by bytes");
+        }
     }
 
     /// A Begin inside an open update neither restarts the frame's clock nor

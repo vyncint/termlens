@@ -1208,7 +1208,13 @@ fn inspect_keeps_an_esc_and_the_next_key_apart() {
     let (code, out, err) = inspected(&["--press", "Esc", "--press", "x", &form]);
     assert!(!out.contains("alt:x"), "{out}{err}");
     assert_eq!(code, Some(1), "nobody is there for the `x`: {out}{err}");
-    assert!(err.contains("termlens: --press x: failed to send"), "{err}");
+    // Without a place in the source of this program, which would say nothing
+    // to who runs it (#996).
+    let why = format!(
+        "termlens: --press x: failed to send Char('x') to `{form}`: \
+         the program has ended: exit code 0\n--- screen at the failed write ---\n"
+    );
+    assert!(err.starts_with(&why), "{err}");
     assert!(err.contains("--- exited: exit code 0 ---"), "{err}");
 }
 

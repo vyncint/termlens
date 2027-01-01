@@ -59,7 +59,7 @@ printf '%s\n' \
   '```sh' 'cargo new hello' '```' '' \
   '`src/main.rs`, the program:' '' '```text' 'another language' '```' '' '```rust' 'the program' '```' '' \
   '`tests/screen.rs`, the test:' '' '```rust' 'the test' '```' '' '```rust' 'one more' '```' '' \
-  '**The first `cargo test` is red.**' '' '```text' 'the screen' '```' '' \
+  '**The first `cargo test` is red.**' '' '```text' 'the screen   ← what it is' '```' '' \
   '| To | Write |' '| --- | --- |' '| a row | `one(\|s\| s)?;`<br>`two()?;` |' '| no code | a word |' '| the next | `three()?` |' '' \
   '## Next' '' '| a row | `elsewhere()?;` |' '' '```sh' 'cargo test' '```' > "$scratch/README.md"
 got=0
@@ -96,7 +96,7 @@ refuses 'a README without the section fails' 'the section has no block for comma
 export QUICK_START_TARGET_DIR="$scratch/target"
 edit '/assert_screen_snapshot!(t, after = |s| s.contains("Hello, Ada!"))/d'
 refuses 'a first run that is green fails' 'cargo test is green the first time, and not red'
-edit 's/^1: 0-10 fg=2 bold$/1: 0-10 fg=2/'
+edit 's/^1: 0-10 fg=2 bold /1: 0-10 fg=2 /'
 refuses 'a page that prints another screen fails' 'the page prints another screen'
 edit 's/assert!(status.success(), "{status}")/assert!(!status.success(), "{status}")/'
 refuses 'a test that stays red fails' 'cargo test is red with the snapshot accepted, and not green'

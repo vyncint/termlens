@@ -1,11 +1,25 @@
 # termlens
 
 **Integration testing for terminal programs, the way you would test a web
-app.** termlens spawns your real binary in a real pseudo-terminal, renders
-its output through a VT emulator into an in-memory screen grid, and lets a
-test wait on, assert against and snapshot that grid — what a user would
-*see*, not the bytes that produced it. It can
-[test a program written in any language](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md).
+app.** Your test starts the real program in a real terminal, presses keys, and
+checks what a user would see:
+
+<img src="https://raw.githubusercontent.com/vyncint/termlens/main/docs/images/myapp.svg" width="478" alt="A terminal with a list of three tasks. The first one, Buy milk, is highlighted. The line below the list names the keys.">
+
+```rust
+let mut t = termlens::bin!("myapp")?;            // start the program
+t.wait_until(|s| s.contains("> Buy milk"))?;     // wait for its first screen
+t.send(termlens::Key::Down)?;                    // press a key
+t.wait_until(|s| s.contains("> Call Ada"))?;     // the highlight has moved
+termlens::assert_screen_snapshot!(t);            // the rest is as it was saved
+```
+
+termlens starts the program in a pseudo-terminal (PTY), the same interface that
+a terminal window gives it. It draws the output on a screen in memory, as a
+terminal would. A test waits for what should be on that screen, checks it, and
+compares it with a saved one: what a user would *see*, not the bytes that
+produced it. The program can be
+[written in any language](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md).
 
 [![CI](https://github.com/vyncint/termlens/actions/workflows/ci.yml/badge.svg)](https://github.com/vyncint/termlens/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/termlens.svg)](https://crates.io/crates/termlens)
@@ -25,11 +39,12 @@ fast and precise, and it cannot see anything between `draw` and the user's
 eyes. termlens is the second layer, for a small number of end-to-end flows
 through the real binary:
 
-- **Terminal state** — the alternate screen entered and left, the cursor
-  restored after `q` or a panic, the VT modes the application turned on and
-  whether it turned them off. (termlens does not inspect PTY raw mode
-  directly; to check that a program restored line editing and echo, run it
-  under `sh -c 'myapp; stty -a'` and look for `icanon` without a leading `-`.)
+- **Terminal state** — whether the application left the alternate screen, the
+  second page that full-screen programs draw on. Whether the cursor is back
+  after `q` or a panic, and whether the modes it turned on are off again.
+  (termlens does not look at raw mode, in which a program reads each key by
+  itself. To check that line editing and echo are back, run
+  `sh -c 'myapp; stty -a'` and look for `icanon` without a leading `-`.)
 - **What is actually drawn** — box drawing, colours, wide characters, a
   password field that is *concealed* rather than printed in clear, a stray
   `println!` or panic message that never went through the framework.
@@ -100,21 +115,18 @@ fn greets_by_name() -> termlens::Result<()> {
 ```
 
 **The first `cargo test` is red: there is no saved screen yet.** It shows the
-screen it found, with its colours below the text:
+screen it found, here with a note on each part:
 
 ```text
-size: 40x4  cursor: 2,0
-What is your name? Ada
-Hello, Ada!
+size: 40x4  cursor: 2,0        ← 40 columns, 4 rows; the cursor is in row 2, column 0
+What is your name? Ada         ← row 0: rows and columns count from 0
+Hello, Ada!                    ← row 1
 
 
 
-styles:
-1: 0-10 fg=2 bold
+styles:                        ← what is not plain text
+1: 0-10 fg=2 bold              ← row 1, columns 0 to 10: colour 2, which is green, and bold
 ```
-
-Rows and columns count from 0: the cursor is in row 2, column 0, and in row 1
-the columns 0 to 10 have colour 2, which is green, and are bold.
 
 If that is what you want to see, accept it with `cargo insta review`. From
 then on `cargo test` is green, and it turns red when the screen changes.
@@ -131,9 +143,9 @@ flowchart LR
   f --> c
 ```
 
-If the text that the test waits for is gone, the wait itself fails and shows
-the screen, and there is no snapshot to review. Correct the text in the test,
-or the program.
+**[The cookbook](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md)
+has ten more tests to copy:** keys, a form, a password, colours, another size,
+the mouse, a clock, a crash, and a program in another language.
 
 What you will need next:
 
@@ -159,6 +171,28 @@ What you will need next:
 Optional features: `decode` (inline images as pixels), `regex` (patterns over
 screen rows), `serde` (a `Screen` as JSON). `insta` is on by default and
 provides `assert_screen_snapshot!`.
+
+## When a test fails
+
+**The screen is not the saved one.** In this test, a key marked a task as done,
+and the test waited for `(done)`. That came. But the program no longer counted
+the open tasks, which nobody had thought of testing:
+
+| Saved | Now |
+| --- | --- |
+| <img src="https://raw.githubusercontent.com/vyncint/termlens/main/docs/images/saved.svg" width="478" alt="The list of tasks. Call Ada is done, and the line at the top says 2 open."> | <img src="https://raw.githubusercontent.com/vyncint/termlens/main/docs/images/now.svg" width="478" alt="The same list, but the line at the top says 3 open. A red frame is around the 3."> |
+
+`cargo test` prints the difference as text, and `cargo insta review` asks what
+is right: the new screen, or the saved one.
+
+**The text that a wait looks for does not come.** Then the wait fails at its
+deadline, and the error says what it waited for and shows the screen that was
+there instead. There is no snapshot to review. Correct the program, or the text
+in the test.
+
+**["When a test fails"](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md)
+has all messages,** each with its reason and what to do. It also explains a
+saved screen, and helps with a test that fails only now and then.
 
 ## How it works
 
@@ -199,19 +233,22 @@ flowchart LR
   style os fill:none,stroke:#9a6700,stroke-dasharray:4 3
 ```
 
-Four layers. A **reader thread** drains the PTY into the emulator
-continuously, so the kernel buffer never fills and stalls the application,
-and no output is lost between assertions. It also **answers the queries a
-real terminal answers** — cursor position, device attributes, window size,
-background colour, `DECRQM` mode probes, `XTGETTCAP` — so
-capability-probing applications run instead of hanging; anything left
-unanswered is named inside the next timeout. Every **`Screen`** is an
-immutable snapshot taken under the same lock the reader writes through, so
-an assertion sees one consistent instant. The emulator sits behind a small
-internal trait. It is the source of the crate
-[`vt100`](https://crates.io/crates/vt100) by Jesse Luehrs, carried inside
-termlens, where blink, conceal and strikethrough were added. The mechanics, and
-the reasoning behind each decision, are in
+There are four layers:
+
+- **`Terminal`** is what a test holds. Its keys, clicks, pastes and resizes go
+  to the program through the PTY.
+- **A reader thread** takes in all output as it comes, so the program never
+  stands still because nobody reads, and nothing is lost between two checks. It
+  also answers the questions that a real terminal answers, such as the cursor's
+  position, the window's size and the background colour. So a program that asks
+  first does not hang. What stays unanswered is named in the next timeout.
+- **The emulator** turns the output into a picture, as a terminal does. It is the
+  source of the crate [`vt100`](https://crates.io/crates/vt100) by Jesse Luehrs,
+  which termlens carries inside. Blink, conceal and strikethrough were added.
+- **A `Screen`** is one picture, and it never changes. It is taken while the
+  reader waits, so everything in it belongs to one moment.
+
+How each of them works, and why, is in
 [docs/DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md).
 
 ## Waiting without flakes
@@ -249,7 +286,7 @@ program   draws title   draws list    draws status             (nothing more)
 | Call | Resolves when | Reach for it when |
 | --- | --- | --- |
 | `wait_until(pred)` | `pred(&screen)` is true — re-checked on every chunk of output; returns that screen | content appears; the default |
-| `wait_frame(pred)` | a **complete** DEC 2026 frame satisfies `pred`; returns that frame, and each call sees a frame no earlier call did | the application brackets repaints in synchronized updates (crossterm's `BeginSynchronizedUpdate`) |
+| `wait_frame(pred)` | a **complete** frame satisfies `pred`; returns that frame, and each call sees a frame no earlier call did | the application marks where each picture begins and ends, with synchronized updates (DEC 2026, crossterm's `BeginSynchronizedUpdate`) |
 | `snapshot_after(pred)` | `pred` holds and the picture has then held still; returns that screen | a whole-screen snapshot — what `assert_screen_snapshot!` uses |
 | `wait_stable(quiet)` | no cell, cursor or size change for `quiet`; returns the screen | settling after a resize, or without a predicate |
 | `resize_and_wait(cols, rows, pred)` | after the resize, the application has drawn (a printable character, an image, or a changed cell) and `pred` holds; returns that screen | a resize: the old screen, still on the grid at the new size, cannot satisfy it, and output that draws nothing (a cursor hide, a query) does not count. Windows' own console repaints the old screen after the resize, so name there what only the new layout has |
@@ -292,13 +329,12 @@ line discipline's read buffer holds, it says "at least" that many.
    wait until nothing has changed for 100 ms, and use that screen.
    `snapshot_after` is all three rules in one call.
 
-On a large screen, `wait_stable` and its siblings have limits in a debug
-build that a release build does not — a repaint that keeps the reader
-busy may not settle, and a picture shown briefly between longer showings
-of another may be missed ([docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md)
-has the figures). A project need not run its tests with `--release` to
-lift them: Cargo can optimize a single dependency, in the `Cargo.toml`
-of the workspace root —
+On a large screen, `wait_stable` and its siblings have limits in a debug build
+that a release build does not have. A screen that is repainted all the time may
+never come to rest, and a picture shown briefly between two others may be
+missed. [docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md)
+has the figures. You need not run your tests with `--release` for that: Cargo can
+optimize a single dependency, in the `Cargo.toml` of the workspace root:
 
 ```toml
 [profile.dev.package.termlens]
@@ -359,13 +395,13 @@ The pattern needs the feature and the crate of that name:
 `cargo add --dev termlens --features regex` and `cargo add --dev regex`. A
 mask that finds nothing changes nothing, so look at the first snapshot.
 
-`Screen::diff(&other)` reports what changed between two screens cell by
-cell — `changed_rows()`, `style_changes()`, and a rendering of only the rows
-that changed; `Screen::parse` reads a saved snapshot back, so the text
-termlens prints — the block a wait error leaves in a log, what `termlens
-inspect` writes to stdout, the body of an insta `.snap` below its `---`
-header — is also its input format. The `termlens` command reads a whole
-`.snap`, header included.
+`Screen::diff(&other)` compares two screens cell by cell. It has
+`changed_rows()` and `style_changes()`, and prints the rows that changed.
+
+`Screen::parse` reads a screen that was saved as text: the block that a failed
+wait leaves in a log, what `termlens inspect` prints, or a `.snap` file of insta
+without its `---` header. The `termlens` command reads a whole `.snap`, header
+included.
 
 ## What a test can see
 
@@ -375,17 +411,22 @@ header — is also its input format. The `termlens` command reads a whole
 | Is it styled as claimed? | `cell(row, col).unwrap().style()` — colours, bold/dim, italic, underline, reverse, **blink**, **conceal**, **strikethrough**; `find_all_styled("beta", \|c\| c.style().reverse)` finds a text in one style (which `beta` is the selected one), `runs_where(\|c\| c.style().bold)` the stretches a style covers, with their text |
 | Where is the cursor, and what shape? | `cursor()`, `cursor_visible()`, `cursor_shape()`, `cursor_blink()` |
 | Which modes did the application turn on? | `alternate_screen()`, `bracketed_paste()`, `mouse_mode()`, `focus_events()`, `application_cursor()`, `insert_mode()` |
-| What did it tell the terminal out of band? | `title()`, `clipboard()` (`OSC 52`), `links()` (`OSC 8`) |
+| What did it tell the terminal besides the text? | `title()`, `clipboard()` (what it copied, with `OSC 52`), `links()` (`OSC 8`) |
 | Did something happen that changed no cell? | `repaints()`, `bells()`, `visual_bells()`, `graphics()`, `frame_timings()` |
 | What scrolled off? | `scrollback_text()`, `full_text()`, `locate(needle)`, `logical_text()`, `row_wrapped(row)` |
 | Did the emulator understand everything it was sent? | `unsupported()` — every sequence it did not implement, so a plausible grid can be told from a right one (a `ratatui` 0.30 app resets underline colour on every frame, so `s.unsupported()` is `["^[[59m"]`, not empty — pin it with `assert_eq!(s.unsupported(), ["^[[59m"])`) |
 
-**Input is mode-aware.** `send(Key)`, modifier chords, `paste`, `click`,
-`drag` (one motion per cell crossed), `mouse_move` (a hover) with
-`mouse_down`/`mouse_up` (a gesture a step at a time), `scroll` with
-modifiers, `focus_in`/`focus_out`, `resize` and `signal` are encoded
-exactly as the application configured its terminal — SGR mouse, bracketed
-paste, DECCKM — because the emulator knows which modes it enabled.
+**Input is sent as the application asked for it.** A terminal sends the same key
+or click in different ways, depending on the modes that the application has
+turned on. termlens knows these modes, and encodes each input for them:
+
+| To | Call |
+| --- | --- |
+| press a key, also with Ctrl, Alt or Shift | `send(Key)`, `send_str` |
+| paste | `paste` |
+| use the mouse | `click`, `drag`, `scroll`; `mouse_down`, `mouse_move` and `mouse_up` for one step at a time |
+| give the window the focus, or take it away | `focus_in`, `focus_out` |
+| resize the window, or send a signal | `resize`, `signal` |
 
 **Images are captured, not composited.** `graphics()` reports every kitty
 and sixel transmission — placement, declared size and cell extent, format,
@@ -439,7 +480,7 @@ snapshots are not rendered):
   if: failure()
   with:
     artifact-dir: ${{ runner.temp }}/termlens   # a step's env: reaches that step only
-    name: termlens-report-${{ matrix.os }}      # one artifact per matrix leg
+    name: termlens-report-${{ matrix.os }}      # a name of its own for each job of a matrix
 ```
 
 The screens are text on the run's summary page, and coloured pictures (SVG,
@@ -448,11 +489,10 @@ HTML) in a download on the same page.
 shows what you get, a whole workflow and where to click.
 
 The report step cannot see the test step's `env:`, so it is told the
-directory with `artifact-dir:`; leave that out only when
-`TERMLENS_ARTIFACT_DIR` is set for the whole job. Each matrix leg needs an
-artifact `name:` of its own: upload-artifact refuses a second artifact of
-the same name in one run, so with one name only one failing leg's screens
-are kept.
+directory with `artifact-dir:`. Leave that out only when
+`TERMLENS_ARTIFACT_DIR` is set for the whole job. Where a matrix runs the job
+several times, each run needs an artifact `name:` of its own. GitHub refuses a
+second artifact of the same name, and the screens of only one job would be kept.
 
 **Use test data you can publish.** A password drawn with SGR 8 looks
 blank in SVG and HTML, but its characters survive in plain text, failure
@@ -491,7 +531,7 @@ termlens assertion that does:
 | a masked field that is really printed in clear | `cell.style().conceal` — identical text, different picture |
 | the terminal state after exit | `t.wait_exit()?` then `t.screen()`: `!alternate_screen()`, cursor visible again |
 
-`fixtures/ratatui-app` is the worked example: one `draw` rendered through
+`fixtures/ratatui-app` shows the two side by side: one `draw` rendered through
 the PTY by termlens and in-process by `TestBackend`, diffed cell by cell
 with `Screen::diff` at two sizes with a resize between. Where they disagree,
 the bug is in the terminal layer — the layer nothing else tests.
@@ -537,17 +577,20 @@ window of the [1.0 readiness criteria](https://github.com/vyncint/termlens/blob/
 a patch release does not. 1.0 follows those criteria, not a date.
 
 [docs/STABILITY.md](https://github.com/vyncint/termlens/blob/main/docs/STABILITY.md)
-states what is promised — the documented public API in every supported
-feature configuration, the snapshot text format, the versioned JSON, the
-CLI's commands, flags, exit codes and input formats — which job or test
-checks each part, what follows a dependency's versioning instead, and what
-is deliberately not promised; and the three decisions, with their
-measurements, that 1.0 rests on.
+says what is promised, and which test checks each part:
 
-**MSRV is Rust 1.85**. The dependencies of the default `insta` feature
-need it. CI checks it against the committed lockfile, and a bump is a
-minor release. The `ratatui-app`
-fixture alone needs 1.88 and is not part of the published crate.
+- the documented public API, with every supported set of features
+- the text format of a saved screen, and the JSON
+- the command's subcommands, options, exit codes and input formats
+
+It also says what is not promised, and it has the three decisions that 1.0 rests
+on, with their measurements. [docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md)
+shows what to change in your tests when you move to a new version.
+
+**The oldest supported Rust (MSRV) is 1.85**. The dependencies of the default
+`insta` feature need it. CI checks it against the committed lockfile, and a bump
+is a minor release. Two test programs of this repository need 1.88, because
+ratatui does. They are not part of the published crate.
 
 ## Limitations
 
@@ -587,10 +630,14 @@ Other agents take the same file — a Cursor rule, or a reference from
 
 | | |
 | --- | --- |
+| [docs/COOKBOOK.md](https://github.com/vyncint/termlens/blob/main/docs/COOKBOOK.md) | ten everyday jobs, each with a complete test to copy |
+| [termlens-demo](https://github.com/vyncint/termlens-demo) | a larger example: a program with tabs, lists, a dialog and the mouse, and its tests |
 | [docs/ANY-LANGUAGE.md](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md) | test a program in any language: Python, Go, C or anything else |
+| [docs/WHEN-A-TEST-FAILS.md](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md) | what each message means and what to do, how to read a saved screen, and a test that fails now and then |
 | [docs/CHEATSHEET.md](https://github.com/vyncint/termlens/blob/main/docs/CHEATSHEET.md) | keys, coordinates, colours, environment variables and defaults on one page |
 | [docs/DESIGN.md](https://github.com/vyncint/termlens/blob/main/docs/DESIGN.md) | the four layers, wait semantics and the three rules, the snapshot text format, why the emulator is where it is |
 | [docs/STABILITY.md](https://github.com/vyncint/termlens/blob/main/docs/STABILITY.md) | what 1.0 means, and what the promise covers |
+| [docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md) | what to change in your tests for a new version: before and now |
 | [docs/LIMITATIONS.md](https://github.com/vyncint/termlens/blob/main/docs/LIMITATIONS.md) | everything termlens does not model or claim, with reasons |
 | [docs/BACKENDS.md](https://github.com/vyncint/termlens/blob/main/docs/BACKENDS.md) | the emulator comparison behind keeping `vt100` |
 | [skills/termlens/SKILL.md](https://github.com/vyncint/termlens/blob/main/skills/termlens/SKILL.md) | the agent skill: rules, API cheat sheet, recipes |

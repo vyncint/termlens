@@ -1,0 +1,17 @@
+---
+source: fixtures/cookbook/tests/recipes/clock.rs
+expression: "&screen.mask_rect(42.., ..1)"
+---
+size: 50x8  cursor: hidden
+Tasks
+┌────────────────────────────────────────────────┐
+│> Buy milk                                      │
+│  Call Ada                                      │
+│  Water the plants                              │
+│                                                │
+└────────────────────────────────────────────────┘
+Up/Down move   a add   d done   q quit
+
+styles:
+0: 0-49 fg=6 bold
+2: 1-48 reverse

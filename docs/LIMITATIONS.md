@@ -339,7 +339,8 @@ fresh random token for each run.
   text-area size, is answered, and the pixel sizes `14 t` and `16 t` are
   once a cell size is declared) — because a guessed reply is worse than
   none. An application blocked on one is **named in the next timeout** rather
-  than left to hang unexplained.
+  than left to hang unexplained. So is one blocked on a question that termlens
+  does not know, as the last thing the application wrote.
 
 ## Graphics and hyperlinks
 

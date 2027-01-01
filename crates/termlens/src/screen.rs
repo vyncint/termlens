@@ -1341,6 +1341,9 @@ impl Screen {
     /// # }
     /// ```
     ///
+    /// A wait that runs out of time names the sequence the output ends in, if
+    /// it is one of these: the application may be waiting for an answer.
+    ///
     /// On Windows this needs Microsoft's newer console
     /// ([Platform support](https://github.com/vyncint/termlens#platform-support)):
     /// Windows' own drops such a sequence before termlens sees it.

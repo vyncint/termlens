@@ -6,6 +6,7 @@
 //! (#251), so a step after the tests can render them into the pull request
 //! rather than leaving them in the log; see [`Error`].
 
+use std::panic::Location;
 use std::time::Duration;
 
 use crate::Screen;
@@ -17,8 +18,10 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 ///
 /// # What a failed test prints
 ///
-/// The first line of a failed wait ends with the file and line that called
-/// it. Mark a helper of your own `#[track_caller]` to name its caller there.
+/// The first line of an error from a [`Terminal`](crate::Terminal) ends with
+/// the file and line that called it: a wait, a key, a click or a resize, and
+/// all but an [`Io`](Error::Io) error. Mark a helper of your own
+/// `#[track_caller]` to name its caller there.
 ///
 /// `Debug` writes the same text as `Display`: the message, and under it the
 /// screen. So a test that ends in `?`, or that calls `unwrap()`, shows this
@@ -34,6 +37,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 ///
 /// The lines from `size:` on are a saved screen. `termlens render` and
 /// `termlens diff` read them as they are.
+///
+/// ["When a test fails"](https://github.com/vyncint/termlens/blob/main/docs/WHEN-A-TEST-FAILS.md)
+/// says what each message means, and what to do.
 ///
 /// # `TERMLENS_ARTIFACT_DIR`
 ///
@@ -104,14 +110,21 @@ pub enum Error {
     /// terminal) while a wait's condition was still unmet. Waiting longer
     /// can never succeed, so this fails fast instead of burning the full
     /// timeout.
+    ///
+    /// The first line says what became of the program: `the program has
+    /// ended: exit code 3`, `the program has ended: killed by signal:
+    /// Segmentation fault`, or that it closed its terminal and is still
+    /// running (#996).
+    /// [`wait_exit`](crate::Terminal::wait_exit) still returns the status
+    /// afterwards.
     #[error(
         "{}\n--- final screen ---\n{screen}",
         terminal_closed(.waiting_for)
     )]
     #[non_exhaustive]
     Eof {
-        /// Human description of what was awaited, and on its first line the
-        /// file and line of the wait.
+        /// Human description of what was awaited, and on its first line what
+        /// became of the program, and the file and line of the wait.
         waiting_for: String,
         /// The final screen contents.
         screen: Screen,
@@ -167,7 +180,8 @@ pub enum Error {
     )]
     #[non_exhaustive]
     Emulator {
-        /// The panic message from the emulator.
+        /// The panic message from the emulator, and on its first line the file
+        /// and line of the call that met it.
         detail: String,
         /// The last screen taken before the emulator failed.
         screen: Screen,
@@ -220,11 +234,14 @@ pub enum Error {
     /// what this error says (#590). A write the child released the terminal
     /// under is the exception: it fails as the terminal closes, and nothing
     /// can read what it had not written (#770).
+    ///
+    /// Of a program that has ended, the message says how it did, as
+    /// [`Error::Eof`] does.
     #[error("failed to send {what}\n--- screen at the failed write ---\n{screen}")]
     #[non_exhaustive]
     Write {
-        /// What was being sent, which command it was going to, and why the
-        /// write failed.
+        /// What was being sent, which command it was going to, why the write
+        /// failed, and the file and line of the call.
         what: Box<str>,
         /// The screen when the write failed.
         screen: Screen,
@@ -315,6 +332,32 @@ impl Error {
             | Error::Write { screen, .. } => Some(screen),
             _ => None,
         }
+    }
+
+    /// Adds the file and line of the call to the message, so that a test
+    /// ending in `?` says which of its calls it was (#995, #996). It goes at
+    /// the end of the first line: `wait_frame` can put a comparison of frames
+    /// below. [`Error::Io`] has no message of ours to add it to, and a spawn
+    /// and a parse that failed say what of.
+    pub(crate) fn placed(mut self, place: &Location<'_>) -> Self {
+        let add = |text: &mut String| {
+            let end = text.find('\n').unwrap_or(text.len());
+            text.insert_str(end, &format!(" ({}:{})", place.file(), place.line()));
+        };
+        match &mut self {
+            Error::Timeout { waiting_for, .. } | Error::Eof { waiting_for, .. } => add(waiting_for),
+            Error::Emulator { detail, .. } => add(detail),
+            Error::Pty { message } | Error::Size { message } | Error::Input { message } => {
+                add(message)
+            }
+            Error::Write { what, .. } => {
+                let mut text = std::mem::take(what).into_string();
+                add(&mut text);
+                *what = text.into();
+            }
+            Error::Io(_) | Error::Spawn { .. } | Error::Parse { .. } => {}
+        }
+        self
     }
 
     /// The `TERMLENS_ARTIFACT_DIR` hook (#251): every error that carries a

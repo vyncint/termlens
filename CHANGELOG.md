@@ -17,6 +17,20 @@ reads that marker.
 
 ## [Unreleased]
 
+### In short
+
+**New:** a wait returns the screen it accepted, and a failed one names its line
+in your test. On Windows, tests can have complete frames, pictures and the
+mouse, with Microsoft's newer console and one line in GitHub Actions.
+
+**Look at your snapshots if you** save screens as SVG or JSON on Windows. A
+title that the program never set is gone from them.
+
+**Look at your tests if they** match on `Error`, end a helper function with a
+wait, or look for a letter without the mark on it.
+[docs/UPGRADING.md](https://github.com/vyncint/termlens/blob/main/docs/UPGRADING.md)
+shows what to write instead.
+
 ### Changed
 
 - **Breaking:** a needle matches whole characters. `contains`, `find`,
@@ -111,6 +125,25 @@ reads that marker.
   `wait_until` never became true`` and ``terminal closed (EOF) before the
   condition of `wait_until` became true``. They begin as before, with
   `timed out after` and `terminal closed (EOF)`. (#995)
+- An error says how the program ended. A wait or an input that met a closed
+  terminal said the same of a program that had finished too early and of one
+  that had crashed. Now its first line says `the program has ended: exit code
+  0`, or `killed by signal: Segmentation fault`, or that the program closed its
+  terminal and is still running. A wait that runs out of time says it too,
+  where something that the program started holds the terminal open. The status
+  is only looked at: `wait_exit` returns it afterwards, and the drop stops
+  helpers that were left behind, as before. An exit code of Windows with the
+  first bit set, its way to report a crash, is written as `0xc0000005`. (#996)
+- A wait that runs out of time names the last thing the application wrote,
+  where that is a sequence that termlens does not carry out: the application
+  may be waiting for an answer to it. Only the questions that termlens knows
+  were named, and a program blocked on any other looked as if it hung by
+  itself. (#993)
+- All errors of a `Terminal` but `Error::Io` name the file and line of the
+  call, as the failed waits do: a key, a paste, the mouse, the focus, a signal
+  and a resize, and so does `Recorder::stop`. In the message of a failed send
+  the reason follows a colon: ``failed to send Char('x') to `app`: the program
+  has ended: exit code 7 (tests/app.rs:12)``. (#996)
 - The `report` action heads each screen with the name of its test and what
   happened, such as `main_screen`: changed, where it showed the path of the
   file; the path now stands below. The first screen is open, and a `styles:`
@@ -160,6 +193,20 @@ reads that marker.
 - A wait that runs out on Windows says so if the console itself never sent a
   byte. The program has then not started, and the empty screen is not your
   test's fault. (#978)
+- `docs/WHEN-A-TEST-FAILS.md` says for each message what happened and what to
+  do. It also explains a saved screen part by part, helps with a test that
+  fails only now and then, and lists which failures leave a file for the
+  report. Tests provoke the failures and compare the messages with the page.
+  (#1021)
+- The README and the start page on docs.rs begin with a picture of a program
+  and five lines of a test. The README also explains its first saved screen
+  part by part, and shows a failed test as two pictures. termlens draws them
+  itself, and CI compares them with what the program shows. (#1019)
+- A cookbook (`docs/COOKBOOK.md`): ten everyday jobs, such as a form, the
+  mouse, a clock or a crash, each with its screen, a complete test to copy and
+  what goes wrong most often. CI runs the tests on the page against a small
+  program, `fixtures/cookbook`, and compares the page's screens with what it
+  draws. (#1023)
 - `termlens inspect` reaches a screen behind a key: `--wait TEXT`, `--press KEY`
   and `--type TEXT` are done in the order in which they are written, and then
   the screen is printed. If the text does not come or a key cannot be sent, the
@@ -174,6 +221,9 @@ reads that marker.
 - A cheat sheet (`docs/CHEATSHEET.md`) covering keys, coordinate orders,
   colour numbers, environment variables and defaults on one page, backed by
   integration tests and linked from `README.md`, `docs.rs` and `SKILL.md`. (#1022)
+- `docs/UPGRADING.md` shows what to change in your tests for a new version,
+  before and now, and the notes of a release begin with a part "In short": what
+  is new, and when to look at your snapshots and tests. (#1030)
 - A page that shows how to test a program written in any language, with a
   Python program as the example. CI follows it. `termlens inspect` also asks
   whether you meant a command without quotes when you pass a whole command
@@ -193,6 +243,9 @@ reads that marker.
   then got the rest of the answer as typed text. With Microsoft's newer console
   on Windows, which asks such a question after a resize, the key was lost. The
   answer now waits until the Esc has been read, 50 ms at the most. (#978)
+- The sides of a box are unbroken lines in a screen drawn as SVG or HTML. Each
+  row was higher than a line character, so every side was a dashed line. An
+  SVG row is 16 px high now, and was 18. (#1019)
 - The `report` action reads regular files only. A link named like a new
   snapshot, `*.snap.new`, put the first line of the file it points at into the
   log of the job. (#1010)

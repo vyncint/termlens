@@ -1,0 +1,176 @@
+//! Holds the newest tables of `docs/UPGRADING.md` to what termlens does
+//! (#1030). Each row is named word for word, beside what its right half says.
+//! The left half is the release before, which cannot be compiled here.
+
+use std::time::Duration;
+
+use termlens::{Error, GraphicsTransmission, Key, Screen, Terminal};
+
+mod common;
+use common::page::Table;
+
+const PAGE: &str = "docs/UPGRADING.md";
+
+fn emit(steps: &[&str]) -> termlens::Result<Terminal> {
+    let builder = Terminal::builder()
+        .size(40, 6)
+        .env_clear()
+        .timeout(Duration::from_secs(30));
+    common::spawn_emit(builder, steps)
+}
+
+/// A helper that ends in a wait and returns nothing, and the `match` and the
+/// `map` of the page.
+fn prompt(t: &mut Terminal) -> termlens::Result<()> {
+    t.wait_until(|s| s.contains("ready")).map(drop)
+}
+
+fn arm(t: &mut Terminal) -> String {
+    match t.wait_until(|s| s.contains("ready")) {
+        Ok(_) => "drawn".into(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// Each pattern of the page, one an error matches and one it does not.
+fn told(error: &Error) -> String {
+    match error {
+        Error::Timeout {
+            waiting_for,
+            timeout,
+            screen,
+            ..
+        } => format!("{waiting_for} {timeout:?} {}", screen.size().0),
+        Error::Eof { .. } | Error::Spawn { .. } | Error::Emulator { .. } | Error::Write { .. } => {
+            "named".into()
+        }
+        Error::Input { message, .. } => message.clone(),
+        Error::Parse { line, .. } => format!("line {line:?}"),
+        Error::Size { .. } | Error::Pty { .. } => "no text".into(),
+        _ => "another".into(),
+    }
+}
+
+fn medium(transmission: GraphicsTransmission) -> &'static str {
+    match transmission {
+        GraphicsTransmission::Direct => "in the output itself",
+        _ => "somewhere else",
+    }
+}
+
+#[test]
+fn what_the_compiler_shows() -> termlens::Result<()> {
+    let mut page = Table::under(PAGE, "### The compiler shows these");
+
+    let mut t = emit(&["ready", "--wait"])?;
+    page.row(&[
+        "`t.wait_until(a)` or `t.wait_idle(q)` is the last expression of a function that returns \
+         `Result<()>`",
+        "`t.wait_until(a).map(drop)`, or let the function return the `Screen`",
+    ]);
+    prompt(&mut t)?;
+    page.row(&["`match t.wait_until(a) { Ok(()) => …`", "`Ok(_) => …`"]);
+    assert_eq!(arm(&mut t), "drawn");
+    page.row(&[
+        "`t.wait_until(a).map(|()| t.screen())`",
+        "`t.wait_until(a)`: it returns that screen",
+    ]);
+    let screen: Screen = t.wait_until(|s| s.contains("ready"))?;
+    assert!(screen.contains("ready"), "{screen}");
+
+    page.row(&[
+        "`Error::Timeout { waiting_for, timeout, screen }` in a pattern",
+        "`Error::Timeout { waiting_for, timeout, screen, .. }`",
+    ]);
+    let quick = Duration::from_millis(1);
+    let timeout = t.wait_until_for(|_| false, quick).unwrap_err();
+    assert!(told(&timeout).ends_with(" 1ms 40"), "{}", told(&timeout));
+    page.row(&[
+        "the same for `Eof`, `Spawn`, `Emulator` and `Write`",
+        "add `..`",
+    ]);
+    let absent = Terminal::builder().spawn("/no/such/program").unwrap_err();
+    assert_eq!(told(&absent), "named");
+    page.row(&[
+        "`Error::Size(_)`, `Error::Pty(_)`, `Error::Input(_)`, `Error::Parse(_)`",
+        "`Error::Size { .. }`, and so on",
+    ]);
+    let narrow = Terminal::builder().size(1, 1).spawn("x").unwrap_err();
+    assert_eq!(told(&narrow), "no text");
+    page.row(&["`Error::Input(message)`", "`Error::Input { message, .. }`"]);
+    let early = t.click(1, 1).unwrap_err();
+    assert!(told(&early).contains("mouse tracking"), "{}", told(&early));
+    page.row(&[
+        "a test that builds an `Error` itself, other than `Error::Io`",
+        "call something that fails that way",
+    ]);
+    assert_eq!(told(&std::io::Error::other("mine").into()), "another");
+    page.row(&[
+        "a `match` on `GraphicsTransmission` with all five variants",
+        "add an arm `_ => …`",
+    ]);
+    assert_eq!(medium(GraphicsTransmission::File), "somewhere else");
+    page.end();
+    Ok(())
+}
+
+#[test]
+fn what_a_run_shows() -> termlens::Result<()> {
+    let mut page = Table::under(PAGE, "### A run shows these");
+
+    page.row(&[
+        "`t.send(key)?; t.wait_stable(q)?;` could return the screen from before the key",
+        "It waits for the answer to the key. A snapshot that was recorded too early fails: \
+         look at the difference, then accept the new one.",
+    ]);
+    let quiet = Duration::from_millis(500);
+    let mut t = emit(&["menu", "--wait", "--sleep", "50ms", "answer", "--wait"])?;
+    t.wait_until(|s| s.contains("menu"))?;
+    assert!(!t.wait_stable(quiet)?.contains("answer"));
+    t.send(Key::Enter)?;
+    let screen = t.wait_stable(quiet)?;
+    assert!(screen.contains("answer"), "{screen}");
+
+    page.row(&[
+        "`t.wait_idle(q)?;` as a pause before the first input to a program that draws nothing, \
+         such as `cat`",
+        "It times out. Send at once: the terminal keeps the input until the program reads it.",
+    ]);
+    let mut t = emit(&["--wait", "read it", "--wait"])?;
+    let short = Duration::from_millis(300);
+    let error = t.wait_idle_for(Duration::from_millis(50), short);
+    assert!(matches!(error, Err(Error::Timeout { .. })), "{error:?}");
+    t.send(Key::Enter)?;
+    t.wait_until(|s| s.contains("read it"))?;
+
+    page.row(&[
+        "`s.contains(\"q\")` is true where the screen shows a `q` with a mark under it",
+        "Write the whole character: `s.contains(\"q\\u{353}\")`.",
+    ]);
+    let s = Screen::parse("size: 8x2  cursor: 0,0\nq\u{353} ⚠\u{fe0f} Low\n")?;
+    assert!(!s.contains("q") && s.contains("q\u{353}"), "{s}");
+    page.row(&[
+        "`s.contains(\"\\u{353}\")` looks for the mark alone",
+        "`s.text().contains('\\u{353}')`",
+    ]);
+    assert!(!s.contains("\u{353}") && s.text().contains('\u{353}'));
+    page.row(&[
+        "`s.contains(\"⚠ Low\")` is false where the screen shows `⚠️ Low`",
+        "It is true.",
+    ]);
+    assert!(s.contains("⚠ Low"), "{s}");
+    page.row(&[
+        "on Windows, `s.title()` is the path of the program until that sets a title",
+        "It is empty until then. A screen saved as SVG or JSON held the path: look at the \
+         difference, then accept the new one.",
+    ]);
+    assert_eq!(t.screen().title(), "");
+    page.row(&[
+        "the line number is cut out of the text of `Error::Parse`",
+        "`Error::Parse { line, .. }` has it, as an `Option<usize>`.",
+    ]);
+    let error = Screen::parse("size: 8x2  cursor: 0,0\na\n\nstyles:\n0: 0-3 pink\n").unwrap_err();
+    assert_eq!(told(&error), "line Some(5)", "{error}");
+    page.end();
+    Ok(())
+}

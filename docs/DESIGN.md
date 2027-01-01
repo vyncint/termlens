@@ -348,6 +348,18 @@ arrived in a later read than that query. `answer_queries(false)` mutes the
 responder for tests that need a silent terminal; the diagnosis still
 works.
 
+A question that is in none of those tables stood in `Screen::unsupported()`
+and not in the timeout, so the application looked as if it hung by itself
+(#993). A longer table would only move the edge, and nothing in a sequence
+tells whether it is a question. But an application that waits for an answer
+writes nothing after it. So where the output *ends* in a sequence that
+nobody carried out, a timeout names it: "the last thing the application
+wrote was `^[[?4m`, which termlens does not carry out; if it waits for an
+answer to that, none will come". It stays an "if", and a mode or a
+notification that comes last is named too: of 19 installed programs,
+`vim -u NONE` ends its first picture with that question and goes on without
+the answer.
+
 ### On Unix termlens starts the child itself
 
 portable-pty opens the PTY, but on Unix it no longer starts the child. Its
@@ -816,6 +828,18 @@ SIGCHLD is ignored and the hang-up ends the child, is the exception: the
 group is killed all the same, since POSIX reuses no process group id while
 a member of the group exists, and a member that ignored the hang-up is
 what the kill is for (#774). `signal` still reaches the child alone.
+
+An error that says how the program ended looks at its status the same way,
+and leaves it where it is (#996). The first try took it with `try_wait`, and
+so the drop after a failed wait signalled nothing any more: a helper that
+ignores the hang-up, started by a program that then failed, stayed behind in
+5 of 5 runs, and no test noticed. A program that exits closes its terminal a
+moment before it is a zombie, so the first error gives it up to 100 ms; the
+ones after it look once. What can still be said of a program is one of four
+things, in the same words in every error: it has ended with an exit code, or
+by a signal, or something else took its status, or it closed its terminal and
+is still running. A wait that runs out of time says it only of a program that
+has ended. Its terminal is open then, so a helper must have it.
 
 The grace is for a program's SIGHUP handler, which may save its state, so
 it lasts until nothing in the group is left running, not until the child

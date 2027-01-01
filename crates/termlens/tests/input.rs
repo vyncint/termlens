@@ -1384,7 +1384,7 @@ fn a_mouse_click_at_a_departed_child_blames_the_child() -> termlens::Result<()> 
             !err.to_string().contains("mouse tracking"),
             "must not blame the tracking mode: {err}"
         );
-        assert!(err.to_string().contains("the child is gone"), "{err}");
+        assert!(err.to_string().contains("the program has ended"), "{err}");
     }
     Ok(())
 }
@@ -1406,8 +1406,8 @@ fn a_departed_child_is_refused_identically_on_every_platform() -> termlens::Resu
     // to write to, and that verdict is reached before any syscall.
     let err = t.send_str("swallowed?").unwrap_err();
     assert!(
-        err.to_string().contains("the terminal is closed"),
-        "the refusal must name the closed terminal, not an OS errno: {err}"
+        err.to_string().contains("the program has ended"),
+        "the refusal must say that nobody is there, not an OS errno: {err}"
     );
     Ok(())
 }

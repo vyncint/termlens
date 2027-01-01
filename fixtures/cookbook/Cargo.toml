@@ -1,0 +1,28 @@
+[package]
+name = "cookbook"
+description = "termlens fixture: a small task list, the program that the recipes in docs/COOKBOOK.md test"
+publish = false
+version.workspace = true
+edition.workspace = true
+# ratatui 0.30 needs 1.88; the library's MSRV stays 1.85, and the msrv CI
+# job excludes this package — see the note beside that job.
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# The name that the recipes give to the reader's own program.
+[[bin]]
+name = "myapp"
+path = "src/main.rs"
+
+[dependencies]
+ratatui.workspace = true
+
+# With the default features, as a reader has them: the recipes take snapshots.
+[dev-dependencies]
+insta.workspace = true
+termlens = { path = "../../crates/termlens" }
+
+[lints]
+workspace = true
