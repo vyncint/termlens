@@ -30,10 +30,13 @@ const PRINT_END: u8 = b'\x0c';
 const NO_TITLE: &str = "xterm";
 
 /// What makes xterm answer, and nothing else.
-const SETTINGS: [(&str, &str); 9] = [
+const SETTINGS: [(&str, &str); 10] = [
     // Reading the screen back is off unless this is set, since any program
     // could do it.
     ("allowWindowOps", "true"),
+    // Colours as the program names them. Otherwise a bold red is stored as
+    // the bright red, which is a choice of colours like a palette.
+    ("boldColors", "false"),
     // All the marks on one character that it can keep. termlens keeps more.
     ("combiningChars", "5"),
     ("bellOnReset", "false"),

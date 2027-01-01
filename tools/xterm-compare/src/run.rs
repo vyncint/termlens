@@ -188,7 +188,10 @@ impl Terminals for Real {
         // Out of the list while it is asked: one that did not answer is not
         // asked again.
         let mut xterm = self.xterm(size)?;
-        let picture = xterm.show(stream)?;
+        let picture = xterm.show(stream).map_err(|e| {
+            let stream = stream.quoted();
+            io::Error::new(e.kind(), format!("after '{stream}' on {size}: {e}"))
+        })?;
         self.xterms.push((size, xterm));
         Ok(Some((picture, seen.picture)))
     }
@@ -361,7 +364,8 @@ fn work(real: &mut Real, known: &[Known], generator: &Generator, job: Job) -> Ou
 
 /// Once more with a new xterm, when one did not answer.
 fn twice<T>(real: &mut Real, run: impl Fn(&mut Real) -> io::Result<T>) -> io::Result<T> {
-    run(real).or_else(|_| {
+    run(real).or_else(|e| {
+        println!("Once more with a new xterm, because of this: {e}");
         real.renew();
         run(real)
     })

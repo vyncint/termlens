@@ -304,7 +304,7 @@ impl Picture {
                 out.push(format!(
                     "row {}, {} is {a} in xterm, {b} in termlens",
                     row + 1,
-                    columns(from, col)
+                    counted("column", from, col)
                 ));
             }
         }
@@ -340,29 +340,56 @@ impl Picture {
         if blank > 0 {
             let _ = writeln!(out, "    and {blank} blank below");
         }
-        for row in 0..usize::from(self.rows) {
-            let mut col = 0;
-            while col < usize::from(self.cols) {
-                let look = self.cell(row, col).look;
-                let from = col;
-                while col < usize::from(self.cols) && self.cell(row, col).look == look {
-                    col += 1;
-                }
-                if look != Look::default() {
-                    let _ = writeln!(out, "    row {}, {}: {look}", row + 1, columns(from, col));
-                }
+        let mut from = 0;
+        while from < usize::from(self.rows) {
+            let looks = self.looks(from);
+            let mut end = from + 1;
+            while end < usize::from(self.rows) && self.looks(end) == looks {
+                end += 1;
+            }
+            for look in looks {
+                let _ = writeln!(out, "    {}, {look}", counted("row", from, end));
+            }
+            from = end;
+        }
+        match &self.history {
+            History::Printed(text) if !text.is_empty() => {
+                let _ = writeln!(out, "    its history prints as {text:?}");
+            }
+            History::Rows(rows) if !rows.is_empty() => {
+                let _ = writeln!(out, "    its history has the rows {rows:?}");
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// The cells of a row that are not plain: which columns, and how they
+    /// are drawn.
+    fn looks(&self, row: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut col = 0;
+        while col < usize::from(self.cols) {
+            let look = self.cell(row, col).look;
+            let from = col;
+            while col < usize::from(self.cols) && self.cell(row, col).look == look {
+                col += 1;
+            }
+            if look != Look::default() {
+                out.push(format!("{}: {look}", counted("column", from, col)));
             }
         }
         out
     }
 }
 
-/// The columns from `from` to the one before `end`, which count from 0.
-fn columns(from: usize, end: usize) -> String {
+/// The rows or columns from `from` to the one before `end`, which count from
+/// 0 here and from 1 in what is said.
+fn counted(what: &str, from: usize, end: usize) -> String {
     if from + 1 == end {
-        format!("column {end}")
+        format!("{what} {end}")
     } else {
-        format!("columns {}-{end}", from + 1)
+        format!("{what}s {}-{end}", from + 1)
     }
 }
 
