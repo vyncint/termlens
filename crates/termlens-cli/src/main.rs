@@ -416,23 +416,15 @@ fn lines(text: &[u8]) -> usize {
 }
 
 /// `Screen::parse`'s error for a screen that `above` lines of its file come
-/// before, with the number of the line that the message begins with counted
-/// from the top of the file (#941). The one message without a number, for a
-/// screen of no lines, stays as it is.
-fn at_line_of_the_file(error: termlens::Error, above: usize) -> termlens::Error {
-    let termlens::Error::Parse(message) = &error else {
-        return error;
-    };
-    let numbered = message
-        .strip_prefix("line ")
-        .and_then(|message| message.split_once(':'))
-        .and_then(|(number, what)| Some((number.parse::<usize>().ok()?, what)));
-    match numbered {
-        Some((number, what)) => {
-            termlens::Error::Parse(format!("line {}:{what}", number.saturating_add(above)))
-        }
-        None => error,
+/// before, with its line counted from the top of the file (#941).
+fn at_line_of_the_file(mut error: termlens::Error, above: usize) -> termlens::Error {
+    if let termlens::Error::Parse {
+        line: Some(line), ..
+    } = &mut error
+    {
+        *line = line.saturating_add(above);
     }
+    error
 }
 
 /// Why an input's bytes are not text.
@@ -1809,7 +1801,7 @@ fn shows_something(screen: &termlens::Screen) -> bool {
 
 /// Waits until the program has drawn its screen: something is on it, and the
 /// output has been quiet for `idle`, or has ended. Both within `timeout`.
-fn wait_drawn(t: &mut Terminal, idle: Duration, timeout: Duration) -> termlens::Result<()> {
+fn wait_drawn(t: &mut Terminal, idle: Duration, timeout: Duration) -> termlens::Result<Screen> {
     let deadline = Instant::now() + timeout;
     t.wait_until_for(shows_something, timeout)?;
     t.wait_idle_for(idle, deadline.saturating_duration_since(Instant::now()))
@@ -2201,7 +2193,7 @@ fn inspect(args: Vec<OsString>) -> ExitCode {
     // is `Eof` and keeps `inspect true` instant — and only then race the
     // exit against the silence, in whatever is left of the one deadline.
     let trailer = match wait_drawn(&mut t, idle, timeout) {
-        Ok(()) => reap(&mut t),
+        Ok(_) => reap(&mut t),
         // The program went without painting anything, as `true` does.
         Err(termlens::Error::Eof { .. }) => reap(&mut t),
         // Nothing appeared before the deadline, or the output never went

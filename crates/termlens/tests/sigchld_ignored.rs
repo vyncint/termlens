@@ -70,7 +70,7 @@ fn the_cases() -> termlens::Result<()> {
         other => panic!("the kernel reaped the child, so there is no status: {other:?}"),
     }
     match t.signal(Signal::Term) {
-        Err(Error::Input(message)) => assert!(message.contains("reaped"), "{message}"),
+        Err(Error::Input { message, .. }) => assert!(message.contains("reaped"), "{message}"),
         other => panic!("the pid may be another process's now: {other:?}"),
     }
     let took = timed_drop(t);

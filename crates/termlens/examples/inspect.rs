@@ -340,10 +340,10 @@ fn main() -> ExitCode {
     // exit against the silence, in whatever is left of the one deadline.
     let deadline = Instant::now() + timeout;
     let trailer = match t.wait_until_for(shows_something, timeout) {
-        Ok(()) => {
+        Ok(_) => {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match t.wait_idle_for(idle, remaining) {
-                Ok(()) => reap(&mut t),
+                Ok(_) => reap(&mut t),
                 Err(termlens::Error::Timeout { .. }) => at_the_deadline(),
                 Err(e) => format!("--- waiting for the program failed: {e} ---"),
             }

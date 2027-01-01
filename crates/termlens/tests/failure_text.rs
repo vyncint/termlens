@@ -18,7 +18,7 @@ const ROWS: [&str; 2] = [
     "Ready ------------------- 12:30 UTC",
 ];
 
-fn wait_in_vain(fails: &str) -> termlens::Result<Option<()>> {
+fn wait_in_vain(fails: &str) -> termlens::Result<Option<termlens::Screen>> {
     if std::env::var(FAILS).as_deref() != Ok(fails) {
         return Ok(None);
     }

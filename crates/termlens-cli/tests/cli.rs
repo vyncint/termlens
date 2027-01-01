@@ -269,6 +269,52 @@ fn diff_color_keeps_a_stranded_wide_character_in_its_column() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A screen that a newer termlens saved can have an attribute that this one
+/// does not know. The JSON reader skipped it, so `diff` said "no difference"
+/// about two pictures that differ in it (#991). Now it is refused by name, as
+/// the text format always did with an unknown token. A key outside the
+/// picture, in `state` or at the top level, makes no difference.
+#[test]
+fn diff_refuses_an_attribute_it_does_not_know() {
+    const KEY: &str = "unknown field `overline` (a newer termlens may have written this file), \
+                       expected one of `";
+    let saved = data("before.snap");
+    let file = std::fs::read_to_string(&saved).expect("the saved screen");
+    let text = &file[file.find("size: ").expect("its first line")..];
+    let screen = Screen::parse(text).expect("a screen");
+    let json = serde_json::to_string(&screen).expect("serialize");
+    for (at, refused) in [
+        (r#""style":{"#, true),
+        (r#"[[{"#, true),
+        (r#""state":{"#, false),
+        ("{", false),
+    ] {
+        let newer = json.replacen(at, &format!(r#"{at}"overline":true,"#), 1);
+        assert_ne!(newer, json, "{at}");
+        let out = with_stdin(&["diff", &saved, "-"], &newer);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if refused {
+            assert_eq!(out.status.code(), Some(2), "{at}: {out:?}");
+            assert!(stderr.contains(KEY), "{at}: {stderr}");
+        } else {
+            assert_eq!(out.stdout, b"no difference\n", "{at}: {stderr}");
+            assert_eq!(out.status.code(), Some(0), "{at}");
+        }
+    }
+
+    let newer = text.replacen(" bold", " bold overline", 1);
+    assert_ne!(newer, text);
+    let out = with_stdin(&["diff", &saved, "-"], &newer);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        stderr.contains(
+            "unknown style token \"overline\" (a newer termlens may have written this file)"
+        ),
+        "{stderr}"
+    );
+}
+
 /// A text save and a JSON save of one screen are the same picture, a row
 /// ending in a no-break space or an ideographic space included (#724). The
 /// text form trims both with the padding and the JSON keeps them, so the
