@@ -33,6 +33,11 @@ impl Cells {
     ) -> &Arc<crate::screen::Row> {
         self.shown.get_or_init(|| Arc::new(make(&self.cells)))
     }
+
+    /// What was made of these cells, if anything was since the last write.
+    pub fn last_shown(&self) -> Option<&Arc<crate::screen::Row>> {
+        self.shown.get()
+    }
 }
 
 impl Deref for Cells {

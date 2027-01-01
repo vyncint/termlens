@@ -117,7 +117,8 @@ reads that marker.
   again. One step of a test, a key and a wait for the picture that follows,
   takes 0.1 ms instead of 3.1 at 80x24 in a debug build if two rows change, and
   0.3 ms instead of 50 at 300x100; a picture that is drawn anew takes 1.2 ms
-  instead of 4.1, and 16 instead of 90. Screens that a test, `wait_frame` or a
+  instead of 4.1, and 16 instead of 90. `wait_stable` compares only the rows
+  that were written to, as well. Screens that a test, `wait_frame` or a
   recording keeps share the rows that are the same. (#1006)
 - The help of the `termlens` command is shorter, shows examples and fits a
   window of 80x24, where the main help had lines of 89 columns and `inspect

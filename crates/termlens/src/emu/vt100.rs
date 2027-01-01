@@ -2579,6 +2579,7 @@ impl Emulator for Vt100Emulator {
             size(self.parser.screen()),
             self.picture_cursor(),
             &self.hot_rows,
+            self.kept.take(),
         ));
     }
 

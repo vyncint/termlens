@@ -203,8 +203,9 @@ pub(crate) trait Emulator: Send {
     /// the cursor and the size), for
     /// [`picture_changed`](Self::picture_changed) to compare the live one
     /// with (#899). Replaces the copy kept before. A stillness wait keeps
-    /// one of the picture a look found, when it goes on waiting: far cheaper
-    /// than the snapshot it took there.
+    /// one of the picture a look found, when it goes on waiting: cheaper
+    /// than the snapshot it took there, and only of the rows that were
+    /// written to since the copy before.
     fn keep_picture(&mut self);
 
     /// Drop the copy [`keep_picture`](Self::keep_picture) kept, and forget
@@ -218,8 +219,8 @@ pub(crate) trait Emulator: Send {
     /// Without `whole`, only the size, the cursor and a few rows are
     /// compared, cheaply: the cursor's row when the copy was kept, and the
     /// last rows a difference was found in, which later copies watch too.
-    /// With it, every row is, up to the first that differs, which costs
-    /// about what copying every row does when none does.
+    /// With it, every row that was written to is, up to the first that
+    /// differs.
     fn picture_changed(&mut self, whole: bool) -> bool;
 
     /// How often the application has rung the bell, and flashed the screen

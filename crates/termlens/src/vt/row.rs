@@ -48,6 +48,12 @@ impl Row {
         self.cells.shown(make)
     }
 
+    /// The same, if nothing was written to the row since it was made. So as
+    /// long as this is the same, the cells are.
+    pub fn last_shown(&self) -> Option<&std::sync::Arc<crate::screen::Row>> {
+        self.cells.last_shown()
+    }
+
     pub fn get(&self, col: u16) -> Option<&super::Cell> {
         self.cells.get(usize::from(col))
     }
