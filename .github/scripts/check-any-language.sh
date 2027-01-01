@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# check-any-language.sh — follow docs/ANY-LANGUAGE.md, steps 2 and 3 (#1024).
+# check-any-language.sh — follow docs/ANY-LANGUAGE.md, steps 1 to 3 (#1024).
 #
 # The program, the commands and the test are taken out of the page. Each step
 # has to be green with the page's program and red once its text has changed.
@@ -33,11 +33,12 @@ block() {
 }
 
 block '' python 1 > "$tmp/ask.py"
+block '1.' sh 2 > "$tmp/keys.sh"
 block '2.' sh 1 > "$tmp/save.sh"
 block '2.' sh 2 > "$tmp/compare.sh"
 block '3.' sh 1 > "$tmp/project.sh"
 block '3.' rust 1 > "$tmp/ask.rs"
-for part in ask.py save.sh compare.sh project.sh ask.rs; do
+for part in ask.py keys.sh save.sh compare.sh project.sh ask.rs; do
   [ -s "$tmp/$part" ] || fail "the page has no block for $part"
 done
 
@@ -47,6 +48,8 @@ export PATH="$target/debug:$PATH"
 export CARGO_TERM_COLOR=never
 
 cd "$tmp"
+bash -euo pipefail keys.sh > log 2>&1 || fail "step 1 cannot press the keys" log
+grep -q '^Hello, Ada!$' log || fail "step 1 does not show the answer" log
 bash -euo pipefail save.sh > log 2>&1 || fail "step 2 cannot save the screen" log
 bash -euo pipefail compare.sh > log 2>&1 || fail "step 2 finds a change at once" log
 
@@ -57,7 +60,7 @@ cd screen-tests
 mkdir -p tests
 cp ../ask.rs tests/ask.rs
 cargo test > ../log 2>&1 || fail "step 3 is red" ../log
-echo '  ok    steps 2 and 3 work as written'
+echo '  ok    steps 1 to 3 work as written'
 
 sed 's/your name/your nickname/' ../ask.py > changed.py
 mv changed.py ../ask.py

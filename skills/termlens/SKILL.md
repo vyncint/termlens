@@ -640,7 +640,9 @@ directory (see §9b).
 
 - `cargo install termlens-cli --locked` gives the harness as a command: `termlens
   inspect --size 120x40 myapp` prints what a program shows (`--ansi` for
-  colour), `termlens diff old.snap new.snap.new` prints the cell diff of two
+  colour; `--wait TEXT`, `--press KEY` and `--type TEXT`, in the order
+  written, reach a screen behind a key: `termlens inspect --wait Ready
+  --press Down myapp`), `termlens diff old.snap new.snap.new` prints the cell diff of two
   saved screens and exits 1 if anything changed, `termlens render --svg
   failing.snap` makes an image (`--html`, `--ansi`, `--text` and `--json`
   are the other formats — the last two are the ones another program can

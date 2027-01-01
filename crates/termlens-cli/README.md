@@ -60,6 +60,19 @@ no config file
 --- exited: exit code 3 ---
 ```
 
+**4. A screen behind a key.** `--wait`, `--press` and `--type` are done in the
+order in which you write them. Then `inspect` prints the screen:
+
+```console
+$ termlens inspect --size 40x3 --wait "Your name?" --type Ada --press Enter \
+    sh -c 'printf "Your name? "; read -r name; echo "Hello, $name!"'
+size: 40x3  cursor: 2,0
+Your name? Ada
+Hello, Ada!
+
+--- exited: exit code 0 ---
+```
+
 A saved screen also becomes a picture:
 
 ```sh
@@ -71,9 +84,12 @@ termlens render --svg --out app.svg before.txt
 | `inspect` | What it does |
 |---|---|
 | `--size COLSxROWS` | size of the window (80x24) |
+| `--wait TEXT` | first wait until this text is on the screen |
+| `--press KEY` | press a key: `j`, `Enter`, `Esc`, `Space`, `Up`, `F5`, `Ctrl-c`, `Alt-x` |
+| `--type TEXT` | type this text, without Enter |
 | `--ansi` | paint the screen in colour when it goes to a terminal, so that a selected entry shows |
 | `--idle MILLIS` | the screen counts as drawn once the output has been quiet this long (300) |
-| `--timeout SECONDS` | stop waiting after this time (5) |
+| `--timeout SECONDS` | the longest that each wait takes (5) |
 | `--cwd DIR` | run the program in this folder |
 | `--env KEY=VALUE` | set a variable for the program; can be repeated |
 | `--inherit-env` | hand on all your variables, not only `PATH` |
@@ -100,6 +116,7 @@ termlens render --svg --out app.svg before.txt
 | `--version` | print the version |
 
 A value can follow its option or be attached with `=`, as in `--size=100x30`.
+`--wait`, `--press` and `--type` can be repeated.
 
 ## How to read the output
 
@@ -126,7 +143,8 @@ a screen: it waits for a key, and `inspect` ends it once it has the picture.
 never went quiet, or that nothing appeared, until `--timeout`.
 
 Exit codes: `0` done, also when the program ended with an error; `1` when
-`diff` found a difference; `2` when termlens could not do it, for example
+`diff` found a difference, or when a text that `inspect` waited for never came
+or a key could not be sent; `2` when termlens could not do it, for example
 because of bad arguments, an unreadable file or a program that could not be
 started.
 
@@ -154,6 +172,29 @@ run's summary page.
 program exits, or, once it has drawn something, its output has been quiet for
 `--idle` milliseconds. `--timeout` bounds both, and a program still running
 when the wait ends is killed.
+
+**Keys and waits.** Put a `--wait` with a text of the next screen before a key
+that belongs to it. Without one, the first key waits until the program has drawn
+its screen, as above, and the others follow at once. After the last key,
+`inspect` gives the program `--idle` milliseconds to answer, and then waits as
+above. Each of these waits has its own `--timeout`.
+
+- `--wait` looks for the text as `Screen::contains` does, within one row and
+  without the blanks at the row's end, so `"> "` at an empty prompt is never
+  found and `">"` is. If the text does not come, nothing is written to standard
+  output. The message and the screen go to standard error.
+- `--press` takes one character, or one of `Enter`, `Esc`, `Tab`, `Space`,
+  `Backspace`, `Insert`, `Delete`, `Up`, `Down`, `Left`, `Right`, `Home`, `End`,
+  `PageUp`, `PageDown` and `F1` to `F12`, in capital or small letters. `Ctrl-`
+  goes before a letter, `Alt-` before any character, and both of them and
+  `Shift-` before an arrow and the keys from `Insert` on: `Ctrl-Right`,
+  `Shift-F5`. `Shift-Tab` and `Alt-Enter` work too. `Ctrl-1`, `Ctrl-Enter` and
+  `Shift-Enter` are refused, because a terminal has no code for them.
+- `--type` sends the text as it is. Enter is a key of its own.
+
+There are no conditions, loops or other checks. Whatever needs more is a test,
+in [any language](https://github.com/vyncint/termlens/blob/main/docs/ANY-LANGUAGE.md)
+or with the library.
 
 **What the program sees.** A window of 80x24 (or `--size`). Your variables are
 cleared except for `PATH`, and it gets `TERM=xterm-256color` and

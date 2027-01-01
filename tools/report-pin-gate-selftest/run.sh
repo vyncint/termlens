@@ -4,9 +4,11 @@
 #
 # Four fixtures model the ways the pin drifts: a matching ref, a stale one,
 # a listed file that lost its ref entirely, and a file with two refs where
-# only one was bumped. They are written against an injected version so they
-# do not go stale with the workspace every release; the last assertion drops
-# the injection and runs the repository's own three files against the real
+# only one was bumped. Three more model the version of the command that the
+# action installs: its own, an older one, and none, which means the newest
+# (#1010). They are written against an injected version so they do not go
+# stale with the workspace every release; the last assertion drops the
+# injection and runs the repository's own four files against the real
 # workspace version, which is what a green CI run means.
 #
 # Usage: tools/report-pin-gate-selftest/run.sh
@@ -44,11 +46,15 @@ expect 9.9.9 zero "a matching pin passes" matching.md
 expect 9.9.9 nonzero "a stale pin fails" stale.md
 expect 9.9.9 nonzero "a listed file with no pin fails" absent.md
 expect 9.9.9 nonzero "one stale ref among two fails" twice.md
-expect - zero "this repository's own three files pass" "$root/README.md" \
-  "$root/.github/actions/report/README.md" "$root/skills/termlens/SKILL.md"
+expect 9.9.9 zero "an action that installs its own version passes" matching.yml
+expect 9.9.9 nonzero "an action that installs an older version fails" stale.yml
+expect 9.9.9 nonzero "an action that installs the newest version fails" newest.yml
+expect - zero "this repository's own four files pass" "$root/README.md" \
+  "$root/.github/actions/report/README.md" "$root/skills/termlens/SKILL.md" \
+  "$root/.github/actions/report/action.yml"
 
 rm -f out.log
 if [ "$status" -eq 0 ]; then
-  echo "report-pin gate selftest: 5 expectation(s), the gate fails when it should"
+  echo "report-pin gate selftest: 8 expectation(s), the gate fails when it should"
 fi
 exit "$status"

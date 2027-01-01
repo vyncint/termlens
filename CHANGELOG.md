@@ -19,6 +19,10 @@ reads that marker.
 
 ### Changed
 
+- The `report` action installs the version of the `termlens` command that it
+  was released with, where it installed the newest one. An action pinned to a
+  commit or a tag now runs the same program every day. `cli-version: latest`
+  asks for the newest release. (#1010)
 - A failed wait names the file and line that called it at the end of its
   first line, so a test with several waits that ends in `?` says which one
   failed; with `assert_screen_snapshot!` it is the line of the macro, and a
@@ -51,6 +55,11 @@ reads that marker.
 
 ### Added
 
+- `termlens inspect` reaches a screen behind a key: `--wait TEXT`, `--press KEY`
+  and `--type TEXT` are done in the order in which they are written, and then
+  the screen is printed. If the text does not come or a key cannot be sent, the
+  exit code is 1, nothing goes to standard output, and the message and the
+  screen go to standard error. (#1034)
 - The README answers "which wait?" with a picture and a time line, states the
   three rules for race-free waits itself, and shows what to do with a screen
   that never stands still, a message that is visible only for a short time,
@@ -69,6 +78,9 @@ reads that marker.
 
 ### Fixed
 
+- The `report` action reads regular files only. A link named like a new
+  snapshot, `*.snap.new`, put the first line of the file it points at into the
+  log of the job. (#1010)
 - Corrected fourteen documentation inaccuracies and omissions across
   `README.md`, `skills/termlens/SKILL.md`, `docs/LIMITATIONS.md`,
   `docs/STABILITY.md`, and the rustdoc of `Screen` and `Terminal`

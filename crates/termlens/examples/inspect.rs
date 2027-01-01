@@ -26,6 +26,10 @@
 //! inspect itself could not run: bad arguments, or a program that could
 //! not be spawned. A viewer, not a gate: the program's own status is
 //! reported, not propagated.
+//!
+//! `termlens inspect` also has `--wait`, `--press` and `--type`. They are
+//! left out here: with the library at hand, those are `wait_until`, `send`
+//! and `send_str`.
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};

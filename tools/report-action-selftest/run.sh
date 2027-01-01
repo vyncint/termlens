@@ -45,6 +45,7 @@
 #     found none has an empty one (#948); and the upload step takes the
 #     directory the render step names
 #
+#   - a link named like a snapshot or a saved screen: not read (#1010)
 #   - headings: the test's name and what happened for a snapshot and for a
 #     screen the library wrote, the path for any other file; the first entry
 #     alone is open; and a `styles:` block with spans gets a line that says
@@ -176,6 +177,22 @@ unreadable "$artifacts/locked"
 label="an unreadable directory inside the artifact directory"
 readable_anyway "$artifacts/locked" "$label" \
   || expect "$label" "<code>$artifacts/app-1.screen.txt</code>"
+
+# A link of that name put the first line of whatever it points at into the
+# log of the job, which everybody can read in a public repository (#1010).
+workspace link
+mkdir -p "$ws/tests/snapshots"
+printf 'not for the log\n' > "$scratch/link/outside"
+ln -s "$scratch/link/outside" "$ws/tests/snapshots/app__main.snap.new"
+ln -s "$scratch/link/outside" "$artifacts/app-1.screen.txt"
+expect "a link is not read" "No \`.snap.new\` files"
+label="  and what it points at is in neither the summary nor the log"
+if grep -Fq "not for the log" "$rt/summary.md" "$rt/out.log"; then
+  printf '  FAIL  %s\n' "$label" >&2
+  status=1
+else
+  printf '  ok    %s\n' "$label"
+fi
 
 workspace nothing
 mkdir -p "$ws/target/debug"
