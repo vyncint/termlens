@@ -507,6 +507,10 @@ error of `spawn`. Before, a test could pass with it.
   has become wider, `logical_text` has no gap between the two rows. Both can
   give another answer now, and the `wrapped` of a screen saved as JSON with
   them: look at the difference, then accept the new one. (#994)
+- A saved cursor (`ESC 7`) is at its text again after the window was shorter for
+  a while. If the text was in the history meanwhile, `ESC 8` went to a row too
+  far down. And a program that has saved nothing goes to the top left corner,
+  also when a taller window has brought rows back from the history.
 - A large repeat count (`CSI n b`) does no more than a few screens full of
   characters do. 400 times `CSI 65535 b`, 4 KB in one write, held up a wait of
   500 ms for 11.7 s in a debug build. Now it takes the emulator 0.1 s. The

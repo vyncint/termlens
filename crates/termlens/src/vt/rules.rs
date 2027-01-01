@@ -1023,6 +1023,81 @@ fn a_resize_treats_the_cursor_alike_on_either_screen() {
     );
 }
 
+/// A window that is shorter for a while leaves the saved cursor at its text,
+/// also where that was in the history meanwhile. Until it is back, the top row
+/// is the nearest one. A program that has saved nothing goes to the corner,
+/// whatever the history has brought back above it.
+///
+/// xterm moves the one of the main screen only while the alternate screen is up
+/// (`AdjustSavedCursor`, cursor.c), and otherwise goes back to the same row of
+/// the window.
+#[test]
+fn a_saved_cursor_finds_its_text_after_a_shorter_window() {
+    const SIX: Step = Feed("one\r\ntwo\x1b7\r\nthree\r\nfour\r\nfive\r\nsix");
+    const BACK: Step = Feed("\x1b8X");
+    for (steps, then) in [
+        (&[SIX, Resize(3, 9), BACK][..], "fouX|five|six"),
+        (
+            &[SIX, Resize(3, 9), Resize(6, 9), BACK],
+            "one|twoX|three|four|five|six",
+        ),
+        (
+            &[SIX, Resize(4, 9), Resize(2, 9), Resize(3, 9), BACK],
+            "fouX|five|six",
+        ),
+        (
+            &[
+                SIX,
+                Resize(4, 9),
+                Resize(2, 9),
+                Resize(3, 9),
+                Resize(6, 9),
+                BACK,
+            ],
+            "one|twoX|three|four|five|six",
+        ),
+        // The history holds four rows, so the first of the five is gone.
+        (
+            &[SIX, Resize(1, 9), Resize(6, 9), BACK],
+            "twoX|three|four|five|six|",
+        ),
+        // The one of the main screen, behind the alternate screen.
+        (
+            &[
+                SIX,
+                Feed("\x1b[?47h"),
+                Resize(3, 9),
+                Resize(6, 9),
+                Feed("\x1b[?47l"),
+                BACK,
+            ],
+            "one|twoX|three|four|five|six",
+        ),
+        // The alternate screen has no history, and its text is gone.
+        (
+            &[Feed("\x1b[?47h"), SIX, Resize(3, 9), Resize(6, 9), BACK],
+            "fouX|five|six|||",
+        ),
+        // Nothing was saved, and rows have come back above the corner.
+        (
+            &[
+                Feed("one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix"),
+                Resize(3, 9),
+                Resize(6, 9),
+                BACK,
+            ],
+            "Xne|two|three|four|five|six",
+        ),
+        (
+            &[SIX, Resize(3, 9), Feed("\x1b[!p"), Resize(6, 9), BACK],
+            "Xne|two|three|four|five|six",
+        ),
+    ] {
+        let parser = after(6, 9, steps);
+        assert_eq!(text(parser.screen()), then, "{steps:?}");
+    }
+}
+
 /// A soft reset ends the region, origin mode, insert mode, the attributes and
 /// the modes of the cursor and its keys. The cursor stays where it is, with a
 /// wrap to come. What it saves is the corner, and the wrap with it, since xterm
