@@ -6,6 +6,8 @@ use std::fmt::{self, Write as _};
 
 use unicode_normalization::UnicodeNormalization;
 
+use crate::generate::Size;
+
 /// A colour as an application names it, before any theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Colour {
@@ -112,11 +114,15 @@ pub(crate) struct Picture {
     /// The cursor as `DECSCUSR` numbers it: 1 to 6.
     pub(crate) shape: u8,
     pub(crate) title: String,
+    /// The emulator panicked, with this message, and nothing else here
+    /// means anything.
+    pub(crate) panicked: Option<String>,
 }
 
 /// What can differ, in the order it is looked at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Part {
+    Panic,
     Text,
     Look,
     Cursor,
@@ -128,7 +134,8 @@ pub(crate) enum Part {
 }
 
 impl Part {
-    pub(crate) const ALL: [Part; 8] = [
+    pub(crate) const ALL: [Part; 9] = [
+        Part::Panic,
         Part::Text,
         Part::Look,
         Part::Cursor,
@@ -141,6 +148,7 @@ impl Part {
 
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Part::Panic => "panic",
             Part::Text => "text",
             Part::Look => "look",
             Part::Cursor => "cursor",
@@ -174,12 +182,41 @@ pub(crate) fn as_drawn(text: &str) -> String {
 }
 
 impl Picture {
+    /// Of an emulator that panicked.
+    pub(crate) fn none(size: Size, panicked: String) -> Self {
+        let Size { cols, rows } = size;
+        let blank = Cell {
+            code: 0x20,
+            look: Look::default(),
+        };
+        Self {
+            cols,
+            rows,
+            cells: vec![blank; usize::from(cols) * usize::from(rows)],
+            lines: vec![String::new(); usize::from(rows)],
+            wrapped: vec![false; usize::from(rows)],
+            history: History::Unknown,
+            cursor: (1, 1),
+            reported: (1, 1),
+            modes: BTreeMap::new(),
+            shape: 2,
+            title: String::new(),
+            panicked: Some(panicked),
+        }
+    }
+
     fn cell(&self, row: usize, col: usize) -> Cell {
         self.cells[row * usize::from(self.cols) + col]
     }
 
     /// What differs, `self` being xterm's picture.
     pub(crate) fn differences(&self, other: &Picture) -> Vec<Difference> {
+        if let Some(message) = &other.panicked {
+            return vec![Difference {
+                part: Part::Panic,
+                says: format!("termlens's emulator panicked: {message}"),
+            }];
+        }
         let mut found = Vec::new();
         let mut note = |part: Part, says: String| found.push(Difference { part, says });
         assert_eq!((self.cols, self.rows), (other.cols, other.rows));
@@ -314,6 +351,9 @@ impl Picture {
     /// The screen as rows between bars, for somebody to look at. A cell with
     /// a look of its own shows in the list under the rows.
     pub(crate) fn drawn(&self, name: &str) -> String {
+        if let Some(message) = &self.panicked {
+            return format!("{name}: no screen, since the emulator panicked: {message}\n");
+        }
         let mut out = String::new();
         let _ = writeln!(
             out,
@@ -474,19 +514,26 @@ mod tests {
                 look: Look::default(),
             }));
         }
-        Picture {
+        let size = Size {
             cols,
             rows: u16::try_from(rows.len()).unwrap(),
+        };
+        Picture {
             cells,
             lines: rows.iter().map(|r| (*r).to_owned()).collect(),
-            wrapped: vec![false; rows.len()],
-            history: History::Unknown,
-            cursor: (1, 1),
-            reported: (1, 1),
-            modes: BTreeMap::new(),
-            shape: 2,
-            title: String::new(),
+            panicked: None,
+            ..Picture::none(size, String::new())
         }
+    }
+
+    #[test]
+    fn a_panic_is_the_only_thing_that_is_said() {
+        let size = Size { cols: 4, rows: 2 };
+        let none = Picture::none(size, "index out of bounds".to_owned());
+        let found = plain(4, &["ab", ""]).differences(&none);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].part, Part::Panic);
+        assert!(found[0].says.ends_with("index out of bounds"), "{found:?}");
     }
 
     #[test]

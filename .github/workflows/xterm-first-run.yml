@@ -30,4 +30,4 @@ jobs:
       - name: The whole check
         run: |
           time cargo build --locked -p xterm-compare
-          time timeout 900 tools/xterm-compare/run.sh --seed 2 --seeds 1 --streams 6000
+          time timeout 900 tools/xterm-compare/run.sh --seed 3 --seeds 1 --streams 6000 --at-most 400

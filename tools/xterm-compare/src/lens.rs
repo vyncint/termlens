@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use termlens::{Color, CursorShape, Screen, Style, Terminal};
+use termlens::{Color, CursorShape, Error, Screen, Style, Terminal};
 
 use crate::ask::{self, Answer, END, FIRST_QUESTION};
 use crate::generate::Size;
@@ -42,7 +42,7 @@ impl Lens {
     }
 
     pub(crate) fn show(&self, stream: &Stream, size: Size) -> io::Result<Seen> {
-        let terminal = Terminal::builder()
+        let mut terminal = Terminal::builder()
             .size(size.cols, size.rows)
             .arg("--relay")
             .arg(&self.socket)
@@ -59,7 +59,26 @@ impl Lens {
         .concat();
         // The last answer is written once all before its question is on the
         // screen, so what the screen shows now is the whole stream.
-        let answer = relay::exchange(&mut relay, &bytes)?;
+        let answer = relay::exchange(&mut relay, &bytes, || {
+            terminal
+                .wait_until(|_| true)
+                .map(drop)
+                .map_err(io::Error::other)
+        });
+        let answer = match answer {
+            Ok(answer) => answer,
+            // A panic of the emulator, which a wait reports at once. That is
+            // no failure of this comparison, but the worst difference.
+            Err(e) => match terminal.wait_until(|_| true) {
+                Err(Error::Emulator { detail, .. }) => {
+                    return Ok(Seen {
+                        picture: Picture::none(size, detail),
+                        unsupported: Vec::new(),
+                    })
+                }
+                _ => return Err(e),
+            },
+        };
         let screen = terminal.screen();
         let answers = ask::answers(&answer)
             .map_err(|says| io::Error::other(format!("termlens's answers do not read: {says}")))?;
@@ -132,6 +151,7 @@ fn picture(screen: &Screen, answers: &[Answer]) -> Result<Picture, String> {
         modes: ask::modes(answers),
         shape: shape(screen),
         title: screen.title().to_owned(),
+        panicked: None,
     })
 }
 

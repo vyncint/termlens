@@ -1,9 +1,11 @@
 //! Makes a stream that shows a difference as short as it can be.
 
+use std::collections::HashMap;
+
 use crate::stream::Stream;
 
 /// After this many tries the best so far is good enough.
-const MOST_TRIES: u32 = 2000;
+const MOST_TRIES: usize = 2000;
 
 /// The shortest stream that still fails: first by leaving pieces out, then
 /// by writing the ones that are left in a simpler way.
@@ -11,10 +13,15 @@ pub(crate) fn shrink<E>(
     stream: &Stream,
     mut fails: impl FnMut(&Stream) -> Result<bool, E>,
 ) -> Result<Stream, E> {
-    let mut tries = 0;
+    // The last round tries everything once more, and finds most of it here.
+    let mut tried: HashMap<Stream, bool> = HashMap::new();
     let mut fails = |candidate: &Stream| {
-        tries += 1;
-        Ok(tries <= MOST_TRIES && fails(candidate)?)
+        if let Some(failed) = tried.get(candidate) {
+            return Ok(*failed);
+        }
+        let failed = tried.len() < MOST_TRIES && fails(candidate)?;
+        tried.insert(candidate.clone(), failed);
+        Ok(failed)
     };
     let mut best = stream.clone();
     loop {
@@ -108,7 +115,10 @@ fn simpler(piece: &[u8]) -> Vec<Vec<u8>> {
                 out.push(with(&fewer.join(";")));
             }
             if let Ok(number) = each[at].parse::<u32>() {
-                for less in [1, 2, number / 2, number.saturating_sub(1)] {
+                // The smallest ones first. Then what halves the way to one
+                // less, since a number often has to reach an edge.
+                let halves = (1..=16).map(|n| number - number.div_ceil(1 << n));
+                for less in [1, 2].into_iter().chain(halves) {
                     if less < number && less > 0 {
                         let less = less.to_string();
                         let mut smaller = each.clone();
@@ -187,6 +197,19 @@ mod tests {
             shortest("\x1b[?12;25;1049h", |s| s.contains("25")),
             "\\033[?25h"
         );
+    }
+
+    /// A number often has to reach an edge, and each try costs up to 20 ms.
+    #[test]
+    fn a_large_number_takes_few_tries() {
+        let calls = std::cell::Cell::new(0);
+        let got = shortest("\x1b[999G", |s| {
+            calls.set(calls.get() + 1);
+            let column = s.trim_matches(['\x1b', '[', 'G']).parse::<u32>();
+            column.is_ok_and(|c| c >= 80)
+        });
+        assert_eq!(got, "\\033[80G");
+        assert!(calls.get() < 60, "{}", calls.get());
     }
 
     #[test]

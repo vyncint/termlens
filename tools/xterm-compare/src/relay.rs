@@ -20,13 +20,25 @@ const LAST_ANSWER: &[u8] = b"\x1b[?31338;0$y";
 pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Sends `bytes` to the relay at the other end of `to`, and returns what the
-/// terminal answered.
-pub(crate) fn exchange(to: &mut UnixStream, bytes: &[u8]) -> io::Result<Vec<u8>> {
-    // The relay gives up first, so that its reason is the one reported.
-    to.set_read_timeout(Some(PATIENCE * 2))?;
+/// terminal answered. `stuck` is asked while nothing comes, and says why
+/// there is no use in waiting on.
+pub(crate) fn exchange(
+    to: &mut UnixStream,
+    bytes: &[u8],
+    mut stuck: impl FnMut() -> io::Result<()>,
+) -> io::Result<Vec<u8>> {
     send(to, bytes)?;
-    let answer = receive(to)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "the terminal ended"))?;
+    // The relay gives up first, so that its reason is the one reported.
+    let until = Instant::now() + PATIENCE * 2;
+    to.set_read_timeout(Some(Duration::from_millis(50)))?;
+    let answer = loop {
+        match receive(to) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => stuck()?,
+            answer => break answer?,
+        }
+    };
+    let answer =
+        answer.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "the terminal ended"))?;
     match answer.split_first() {
         Some((0, answer)) => Ok(answer.to_vec()),
         _ => Err(io::Error::new(
@@ -46,7 +58,8 @@ fn send(to: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
     to.write_all(bytes)
 }
 
-/// The next message, or `None` once the other end is gone.
+/// The next message, or `None` once the other end is gone. A time limit is
+/// for the beginning of a message: the rest of it follows at once.
 fn receive(from: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
     let mut length = [0; 4];
     match from.read_exact(&mut length) {
@@ -54,8 +67,11 @@ fn receive(from: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e),
     }
+    let limit = from.read_timeout()?;
+    from.set_read_timeout(Some(PATIENCE))?;
     let mut bytes = vec![0; u32::from_le_bytes(length) as usize];
     from.read_exact(&mut bytes)?;
+    from.set_read_timeout(limit)?;
     Ok(Some(bytes))
 }
 

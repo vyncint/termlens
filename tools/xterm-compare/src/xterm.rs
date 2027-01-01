@@ -123,6 +123,7 @@ impl Xterm {
                 LAST_QUESTION,
             ]
             .concat(),
+            || Ok(()),
         )?;
         let printer = accept(&printer, &mut running, &log, "xterm's printer")?;
         let mut xterm = Self {
@@ -146,7 +147,7 @@ impl Xterm {
             LAST_QUESTION,
         ]
         .concat();
-        let answer = relay::exchange(&mut self.relay, &bytes)?;
+        let answer = relay::exchange(&mut self.relay, &bytes, || Ok(()))?;
         let printed = self.printed()?;
         self.picture(&answer, &printed)
             .map_err(|says| io::Error::other(format!("xterm's answers do not read: {says}")))
@@ -269,6 +270,7 @@ impl Xterm {
             modes,
             shape: shape.ok_or("no answer about the cursor's shape")?,
             title,
+            panicked: None,
         })
     }
 }

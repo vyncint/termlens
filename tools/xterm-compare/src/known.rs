@@ -12,23 +12,46 @@ pub(crate) struct Known {
     pub(crate) stream: Stream,
     pub(crate) size: Size,
     pub(crate) parts: Vec<Part>,
-    /// What a stream must hold to show this difference: each pattern
-    /// matches a piece of it.
+    /// What a stream must hold to show this difference. Each pattern takes a
+    /// piece of its own.
     needs: Vec<Pattern>,
+    /// What it may hold besides. In a stream that cannot be made shorter
+    /// every piece counts, so one that is named nowhere is another
+    /// difference.
+    with: Vec<Pattern>,
     pub(crate) why: String,
 }
 
-/// A piece, with `*` for any bytes; or `<wide>`, any wide character.
+/// Which pieces of a stream are meant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pattern {
+    /// `a|b`: what one of them matches.
+    OneOf(Vec<Pattern>),
+    /// `<letter>`: a character of ASCII that is drawn, a blank too.
+    Letter,
+    /// `<wide>`: a character of two columns.
     Wide,
+    /// `<mark>`: a character without a column of its own.
+    Mark,
+    /// `<move>`: what puts the cursor somewhere else. A line feed is one.
+    Move,
+    /// The piece itself, with `*` for any bytes.
     Like(Vec<Vec<u8>>),
 }
 
 impl Pattern {
     fn read(text: &str) -> Result<Self, String> {
-        if text == "<wide>" {
-            return Ok(Self::Wide);
+        if text.contains('|') {
+            let all: Result<Vec<Self>, String> = text.split('|').map(Self::read).collect();
+            return all.map(Self::OneOf);
+        }
+        match text {
+            "<letter>" => return Ok(Self::Letter),
+            "<wide>" => return Ok(Self::Wide),
+            "<mark>" => return Ok(Self::Mark),
+            "<move>" => return Ok(Self::Move),
+            _ if text.starts_with('<') => return Err(format!("no such pattern as `{text}`")),
+            _ => {}
         }
         let parts: Result<Vec<Vec<u8>>, String> = text
             .split('*')
@@ -39,7 +62,12 @@ impl Pattern {
 
     fn matches(&self, piece: &[u8]) -> bool {
         match self {
+            Self::OneOf(all) => all.iter().any(|one| one.matches(piece)),
+            Self::Letter => matches!(piece, [b' '..=b'~']),
             Self::Wide => crate::stream::is_wide(piece),
+            Self::Mark => std::str::from_utf8(piece)
+                .is_ok_and(|text| text.chars().all(crate::stream::joins) && !text.is_empty()),
+            Self::Move => moves(piece),
             Self::Like(parts) => {
                 let (first, rest) = parts.split_first().expect("a split has one part");
                 let Some(mut left) = piece.strip_prefix(first.as_slice()) else {
@@ -67,19 +95,48 @@ fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
     bytes.windows(what.len()).position(|w| w == what)
 }
 
+/// See [`Pattern::Move`].
+fn moves(piece: &[u8]) -> bool {
+    match piece {
+        [0x08..=0x0d] | [0x1b, b'8' | b'D' | b'E' | b'M'] => true,
+        [0x1b, b'[', numbers @ .., last] => {
+            b"ABCDEFGHIZ`df".contains(last)
+                && numbers.iter().all(|b| b.is_ascii_digit() || *b == b';')
+        }
+        _ => false,
+    }
+}
+
+/// Whether each of `needs` finds a piece of its own.
+fn each_finds_one(needs: &[Pattern], pieces: &[&[u8]]) -> bool {
+    let Some((need, others)) = needs.split_first() else {
+        return true;
+    };
+    (0..pieces.len()).any(|at| {
+        need.matches(pieces[at]) && {
+            let mut left = pieces.to_vec();
+            left.remove(at);
+            each_finds_one(others, &left)
+        }
+    })
+}
+
 impl Known {
     /// Whether this is why `shortest`, which cannot be made shorter, differs
     /// in `part`.
     pub(crate) fn explains(&self, part: Part, shortest: &Stream) -> bool {
-        self.parts.contains(&part)
-            && self
-                .needs
-                .iter()
-                .all(|need| shortest.0.iter().any(|piece| need.matches(piece)))
+        let named = |piece: &Vec<u8>| {
+            let mut all = self.needs.iter().chain(&self.with);
+            all.any(|pattern| pattern.matches(piece))
+        };
+        self.parts.contains(&part) && shortest.0.iter().all(named) && {
+            let pieces: Vec<&[u8]> = shortest.0.iter().map(Vec::as_slice).collect();
+            each_finds_one(&self.needs, &pieces)
+        }
     }
 
     /// `stream` without the pieces that bring this difference about, so that
-    /// another one behind it shows.
+    /// another one behind it shows. The first pattern of `needs` says which.
     pub(crate) fn taken_out_of(&self, stream: &Stream) -> Stream {
         let mut out = stream.clone();
         out.0.retain(|piece| !self.needs[0].matches(piece));
@@ -119,7 +176,7 @@ pub(crate) fn read(list: &str) -> Result<Vec<Known>, String> {
         let (key, value) = line
             .split_once(':')
             .ok_or_else(|| wrong("neither `key: value` nor a name in brackets"))?;
-        if !["size", "stream", "parts", "needs", "why"].contains(&key) {
+        if !["size", "stream", "parts", "needs", "with", "why"].contains(&key) {
             return Err(wrong(&format!("no such key as `{key}`")));
         }
         if fields.iter().any(|(other, _)| other == key) {
@@ -150,20 +207,21 @@ fn entry(name: &str, fields: &[(String, String)]) -> Result<Known, String> {
                 .ok_or_else(|| format!("`{word}` is no part of a picture"))
         })
         .collect::<Result<Vec<Part>, String>>()?;
-    let needs = field("needs")?
-        .split_whitespace()
-        .map(Pattern::read)
-        .collect::<Result<Vec<Pattern>, String>>()?;
+    let patterns = |text: &str| -> Result<Vec<Pattern>, String> {
+        text.split_whitespace().map(Pattern::read).collect()
+    };
     let known = Known {
         name: name.to_owned(),
         stream: Stream::read(field("stream")?)?,
         size: field("size")?.parse()?,
         parts,
-        needs,
+        needs: patterns(field("needs")?)?,
+        // Most need nothing else.
+        with: patterns(field("with").unwrap_or_default())?,
         why: field("why")?.to_owned(),
     };
     if !known.explains(known.parts[0], &known.stream) {
-        return Err("its own stream does not hold what it `needs`".to_owned());
+        return Err("`needs` and `with` do not fit its own stream".to_owned());
     }
     Ok(known)
 }
@@ -173,7 +231,7 @@ mod tests {
     use super::*;
 
     const ENTRY: &str = "# a comment\n\n[one]\nsize: 20x6\nstream: a\\n\\033[2;3Hb\n\
-        parts: text look\nneeds: \\033[*H a\nwhy: It is\n  meant.\n";
+        parts: text look\nneeds: \\033[*H a\nwith: \\n|\\r b\nwhy: It is\n  meant.\n";
 
     fn stream(text: &str) -> Stream {
         Stream::read(text).unwrap()
@@ -193,13 +251,29 @@ mod tests {
     #[test]
     fn an_entry_explains_what_has_its_part_and_all_it_needs() {
         let one = &read(ENTRY).unwrap()[0];
-        assert!(one.explains(Part::Text, &stream(r"xa\033[H")));
-        assert!(one.explains(Part::Look, &stream(r"\033[17Ha")));
-        assert!(!one.explains(Part::Cursor, &stream(r"xa\033[H")));
-        assert!(!one.explains(Part::Text, &stream(r"xa\033[K")));
-        assert!(!one.explains(Part::Text, &stream(r"x\033[H")));
+        assert!(one.explains(Part::Text, &stream(r"a\033[H")));
+        assert!(one.explains(Part::Look, &stream(r"\033[17Hab\n\r")));
+        assert!(!one.explains(Part::Cursor, &stream(r"a\033[H")));
+        assert!(!one.explains(Part::Text, &stream(r"a\033[K")));
+        assert!(!one.explains(Part::Text, &stream(r"b\033[H")));
         let rest = one.taken_out_of(&stream(r"a\033[3Hb\033[H\033[K"));
         assert_eq!(rest, stream(r"ab\033[K"));
+    }
+
+    #[test]
+    fn a_piece_that_is_named_nowhere_is_another_difference() {
+        let one = &read(ENTRY).unwrap()[0];
+        assert!(!one.explains(Part::Text, &stream(r"a\033[H\033[K")));
+        assert!(!one.explains(Part::Text, &stream(r"xa\033[H")));
+    }
+
+    #[test]
+    fn each_need_takes_a_piece_of_its_own() {
+        let two = ENTRY.replace(r"needs: \033[*H a", "needs: <letter> a \\033[*H");
+        let two = &read(&two).unwrap()[0];
+        assert!(two.explains(Part::Text, &stream(r"a\033[Hb")));
+        assert!(two.explains(Part::Text, &stream(r"b\033[Ha")));
+        assert!(!two.explains(Part::Text, &stream(r"a\033[H")));
     }
 
     #[test]
@@ -217,6 +291,22 @@ mod tests {
             ("<wide>", "😀", true),
             ("<wide>", "é", false),
             ("<wide>", "a", false),
+            ("<letter>", "a", true),
+            ("<letter>", " ", true),
+            ("<letter>", "é", false),
+            ("<letter>", r"\n", false),
+            ("<mark>", r"\314\201", true),
+            ("<mark>", "a", false),
+            ("<move>", r"\033[2;3H", true),
+            ("<move>", r"\033[H", true),
+            ("<move>", r"\n", true),
+            ("<move>", r"\0338", true),
+            ("<move>", r"\033[3:4C", false),
+            ("<move>", r"\033[2J", false),
+            ("<move>", "A", false),
+            (r"\033[*J|<letter>", r"\033[2J", true),
+            (r"\033[*J|<letter>", "J", true),
+            (r"\033[*J|<letter>", r"\033[K", false),
         ] {
             let piece = stream(piece).bytes();
             let pattern = Pattern::read(pattern).unwrap();
@@ -235,7 +325,12 @@ mod tests {
             ("[one]\nwhy: a\n", "[one]: no `parts`"),
             (&ENTRY.replace("text", "sound"), "`sound` is no part"),
             (&ENTRY.replace("20x6", "big"), "`big` is no size"),
-            (&ENTRY.replace("*H a", "*K"), "its own stream does not"),
+            (&ENTRY.replace("*H a", "*K"), "do not fit its own stream"),
+            (&ENTRY.replace("|\\r b", ""), "do not fit its own stream"),
+            (
+                &ENTRY.replace("*H a", "*H <big>"),
+                "no such pattern as `<big>`",
+            ),
             (&format!("{ENTRY}{ENTRY}"), "there twice"),
         ] {
             let error = read(list).unwrap_err();

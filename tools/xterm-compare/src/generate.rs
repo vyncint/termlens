@@ -97,7 +97,11 @@ const FAVOURITES: [About; 22] = [
 /// termlens names in `Screen::unsupported` is then left out wherever it
 /// comes up, which leaves the rest of every stream as it is. So a sequence
 /// termlens learns is compared from that day on.
-const WORDS: [(About, &str); 154] = [
+///
+/// Numbers with a colon are only in SGRs. xterm forgets those of any other
+/// sequence and carries it out without them, by an oversight that its source
+/// has a comment against.
+const WORDS: [(About, &str); 153] = [
     (About::Text, "{w}"),
     (About::Text, "{w}"),
     (About::Text, "{W}"),
@@ -251,7 +255,6 @@ const WORDS: [(About, &str); 154] = [
     (About::Broken, "\x1b[{n}\r{k}"),
     (About::Broken, "\x1b[{n}\n{k}"),
     (About::Broken, "\x1b[{n}\x08{k}"),
-    (About::Broken, "\x1b[{n}:{n}{k}"),
 ];
 
 /// The modes `{p}` is one of.

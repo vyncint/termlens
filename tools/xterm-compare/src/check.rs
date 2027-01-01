@@ -186,6 +186,7 @@ mod tests {
             modes: BTreeMap::new(),
             shape: 2,
             title: String::new(),
+            panicked: None,
         }
     }
 

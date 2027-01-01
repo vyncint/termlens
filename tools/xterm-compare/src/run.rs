@@ -34,6 +34,7 @@ output that this repository's tests write, and random streams of fixed seeds.
   --size CxR       the screen for --stream (20x6)
   --termlens-only  with --stream or --number, and without an xterm
   --workers N      how many xterms at a time (one for each processor)
+  --at-most N      stop after so many new differences (25)
 
 It ends with 0 when nothing differs but what known-differences.txt lists, with
 1 when something else does or an entry there is no longer true, and with 2 when
@@ -51,6 +52,7 @@ struct Options {
     size: Option<Size>,
     termlens_only: bool,
     workers: usize,
+    at_most: usize,
 }
 
 impl Options {
@@ -65,6 +67,7 @@ impl Options {
             size: None,
             termlens_only: false,
             workers: std::thread::available_parallelism().map_or(1, usize::from),
+            at_most: 25,
         };
         while let Some(word) = words.next() {
             let mut value = || words.next().ok_or_else(|| format!("{word} needs a value"));
@@ -86,6 +89,10 @@ impl Options {
                         .ok()
                         .filter(|n| (1..=64).contains(n))
                         .ok_or("--workers takes 1 to 64")?;
+                }
+                "--at-most" => {
+                    out.at_most =
+                        usize::try_from(number(value()?)?).map_err(|_| "--at-most is too large")?;
                 }
                 _ => return Err(format!("no option `{word}`")),
             }
@@ -321,6 +328,14 @@ fn command(options: &Options) -> io::Result<bool> {
                 // The workers end at their next job.
                 break;
             }
+            if report.new.len() >= options.at_most {
+                println!(
+                    "\nThat makes {} new differences, and the rest is not looked at. Most of them \
+                     may have one cause.",
+                    report.new.len()
+                );
+                break;
+            }
         }
     });
     report.end()
@@ -387,7 +402,7 @@ fn one(
         for sequence in seen.unsupported {
             println!("termlens does not carry out {sequence}");
         }
-        return Ok(true);
+        return Ok(seen.picture.panicked.is_none());
     }
     let Some((xterm, termlens)) = real.show(stream, size)? else {
         let seen = real.lens.show(stream, size)?;
