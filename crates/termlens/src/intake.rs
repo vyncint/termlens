@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::output::{Output, Waited};
 use crate::stillness::Silence;
@@ -26,7 +26,7 @@ const READ_AHEAD: usize = 16 * 1024;
 
 /// How much is applied between two looks for more, for a stillness wait: half
 /// a millisecond's work in a debug build, which is little beside a pause
-/// ([`Silence::PAUSE`]).
+/// ([`Kind::pause`](crate::console::Kind::pause)).
 const LOOK_EVERY: usize = 512;
 
 /// Output to apply at once: what the application wrote without a pause, up to
@@ -83,6 +83,7 @@ impl<'a, S> Intake<'a, S> {
         monitor: &'a Monitor<S>,
         bytes_taken: Arc<AtomicU64>,
         watching: Arc<AtomicBool>,
+        pause: Duration,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -97,10 +98,16 @@ impl<'a, S> Intake<'a, S> {
             silence: Silence {
                 since: now,
                 asked: false,
+                pause,
             },
             quiet_until: now,
             at_eof: false,
         }
+    }
+
+    /// Go by this as the shortest pause, once the console is known.
+    pub(crate) fn a_pause_is(&mut self, pause: Duration) {
+        self.silence.pause = pause;
     }
 
     /// The next piece to apply, waited for if there is none yet. `None` at
@@ -207,6 +214,7 @@ impl<'a, S> Intake<'a, S> {
         self.silence = Silence {
             since: now,
             asked: false,
+            ..self.silence
         };
         self.quiet_until = now;
         if self.at_eof && chunk.is_empty() {

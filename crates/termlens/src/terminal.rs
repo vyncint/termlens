@@ -28,12 +28,12 @@ use crate::emu::{
     Emulator, InputModes, KittyLoad, MouseEncoding, Query, Stop, Vt100Emulator, TERMCAP_NAMES_MAX,
 };
 use crate::error::{Error, Result, CONDITION_OF};
-use crate::intake::{Intake, Piece, READ_AT_ONCE};
+use crate::intake::{Intake, Piece};
 use crate::keys::Input;
 use crate::keys::{mouse_legacy, mouse_sgr, mouse_urxvt, mouse_utf8};
 #[cfg(unix)]
 use crate::output::Polled;
-use crate::output::{left_to_read, Output, ReadOnly, PTY_HOLDS};
+use crate::output::{left_to_read, Output, ReadOnly};
 use crate::screen::{MouseMode, Screen};
 use crate::spawn::{spawn_child, PtyChild};
 use crate::stillness::{Silence, Watch};
@@ -41,28 +41,12 @@ use crate::wait::{
     deadline_after, next_backoff, Check, Expired, Monitor, Owed, INITIAL_BACKOFF, POLL_CAP,
 };
 
-/// How long `wait_exit` waits for EOF once the child has been reaped, for
-/// what a descendant that has the PTY open still writes. After that it waits
-/// for output written by then alone: see [`Terminal::drain`].
-const DRAIN_GRACE: Duration = Duration::from_millis(500);
-
-/// More output than can be on its way to the reader at any one time: in the
-/// PTY, and in a read that is just returning. On Windows the console keeps a
-/// picture of the screen, and may still have to draw all of it.
-fn on_its_way((cols, rows): (u16, u16)) -> u64 {
-    /// A cell with both its colours in 24 bits, its attributes and its text.
-    const CELL: u64 = 64;
-    let to_draw = if cfg!(windows) {
-        u64::from(cols) * u64::from(rows) * CELL
-    } else {
-        0
-    };
-    (PTY_HOLDS + READ_AT_ONCE) as u64 + to_draw
-}
-
-/// How long after the PTY was found empty all that the console had yet to
-/// draw has come, where nothing says whether there is more (Windows). It
-/// draws some sixty times a second.
+/// How long the reader has to find the PTY empty, once the child is reaped,
+/// before all of its output is in, where nothing says whether there is more
+/// (Windows). Windows' own console draws some sixty times a second, and may
+/// have a last drawing to send. Behind the newer one nothing is left to come
+/// by then, and the time is for the reader, which waits for its turn on a busy
+/// machine.
 const DRAWN: Duration = Duration::from_millis(50);
 
 /// Whether the child being reaped is what closes the terminal.
@@ -74,7 +58,7 @@ const DRAWN: Duration = Duration::from_millis(50);
 /// Windows the pseudoconsole's output pipe stays open until the console
 /// itself is closed, whoever has exited, so EOF never arrives while a
 /// `Terminal` is alive and the process is the only witness there is
-/// (#149). There, a reaped child plus [`DRAIN_GRACE`] of drain is the
+/// (#149). There, a reaped child plus [`Kind::grace`] of drain is the
 /// terminal closing.
 const EXIT_CLOSES_THE_TERMINAL: bool = cfg!(windows);
 
@@ -89,7 +73,7 @@ const QUIET_SLEEP: Duration = if EXIT_CLOSES_THE_TERMINAL {
 };
 
 /// Watches the child from inside a wait, on the platform where nothing
-/// else will say it is gone: once it is reaped and [`DRAIN_GRACE`] has
+/// else will say it is gone: once it is reaped and [`Kind::grace`] has
 /// passed with the terminal still open, the terminal is marked closed and
 /// every wait sees the same EOF it would have seen on Unix. Not while the
 /// reader is still busy with what the child wrote: a wait for text among it
@@ -100,11 +84,14 @@ const QUIET_SLEEP: Duration = if EXIT_CLOSES_THE_TERMINAL {
 struct ExitWatch {
     shared: Arc<Monitor<EmuState>>,
     reaped: Option<Reaped>,
+    /// Whether nothing had come for [`DRAWN`] when last asked, once the grace
+    /// was over.
+    idle: bool,
 }
 
 /// When the child was first seen reaped, and by which byte of the output all
 /// that it wrote has come: what the reader had taken in by then, and what may
-/// have been [`on_its_way`].
+/// have been on its way ([`Kind::on_its_way`]).
 #[derive(Clone, Copy)]
 struct Reaped {
     at: Instant,
@@ -116,6 +103,7 @@ impl ExitWatch {
         Self {
             shared,
             reaped: None,
+            idle: false,
         }
     }
 
@@ -138,7 +126,8 @@ impl ExitWatch {
         // terminal: a watch made per wait restarted the grace at every wait,
         // so waits shorter than it never saw the terminal close (#593).
         let reaped = self.reaped(state, Instant::now());
-        if reaped.at.elapsed() >= DRAIN_GRACE && self.output_is_in(state, None) {
+        let grace = state.console.kind().grace();
+        if reaped.at.elapsed() >= grace && self.output_is_in(state, None) {
             state.eof = true;
             // A wait that skips unchanged state must see this change: EOF
             // is a fact about the stream even when no byte carried it.
@@ -153,7 +142,8 @@ impl ExitWatch {
             state.emptied = None;
             Reaped {
                 at,
-                output_ends_by: state.bytes_taken.load(Ordering::SeqCst) + on_its_way(state.size()),
+                output_ends_by: state.bytes_taken.load(Ordering::SeqCst)
+                    + state.console.kind().on_its_way(state.size()),
             }
         })
     }
@@ -173,7 +163,13 @@ impl ExitWatch {
     /// Where nothing says what is left, the reader has caught up when it finds
     /// the PTY empty [`DRAWN`] after it had found it so before: by a read that
     /// comes back with room to spare, or because nothing comes.
-    fn output_is_in(&self, state: &EmuState, left: Option<bool>) -> bool {
+    ///
+    /// A machine can stand still for longer than the newer Windows console's
+    /// short grace. It then wakes the reader and this thread at once, and
+    /// what the reader is about to take in would pass for silence. So behind
+    /// that console it takes two looks, and the reader has its turn between
+    /// them.
+    fn output_is_in(&mut self, state: &EmuState, left: Option<bool>) -> bool {
         let Some(reaped) = self.reaped else {
             return false;
         };
@@ -184,8 +180,10 @@ impl ExitWatch {
             Some(left) => !left && !held,
             None => {
                 let idle = !held && state.last_activity.elapsed() >= DRAWN;
+                let seen_before = std::mem::replace(&mut self.idle, idle);
+                let sure = seen_before || state.console.kind() != Kind::PassesOn;
                 let twice = |(first, last): (Instant, Instant)| last.duration_since(first) >= DRAWN;
-                idle || state.emptied.is_some_and(twice)
+                (idle && sure) || state.emptied.is_some_and(twice)
             }
         };
         caught_up || state.bytes_read >= reaped.output_ends_by
@@ -4203,11 +4201,12 @@ fn reader_loop(
     pending: &AtomicUsize,
     queued_bytes: &AtomicUsize,
 ) {
-    let (bytes_taken, watching) = {
+    let mut intake = {
         let state = shared.lock();
-        (Arc::clone(&state.bytes_taken), Arc::clone(&state.watching))
+        let (bytes_taken, watching) = (Arc::clone(&state.bytes_taken), Arc::clone(&state.watching));
+        let pause = state.console.kind().pause();
+        Intake::new(output, shared, bytes_taken, watching, pause)
     };
-    let mut intake = Intake::new(output, shared, bytes_taken, watching);
     while let Some(piece) = intake.next_piece() {
         let Piece {
             taken,
@@ -4258,6 +4257,7 @@ fn reader_loop(
             // What a Windows console says for itself before it starts the
             // program goes no further than here.
             let questions = state.console.opening(&mut chunk);
+            intake.a_pause_is(state.console.kind().pause());
             state.emulate(|state| {
                 for question in &questions {
                     replies.extend(state.answer_the_console(question));
@@ -5585,7 +5585,8 @@ impl Terminal {
             // the reaped child takes to count as the terminal closing where
             // there is no EOF.
             Ok(Err(e)) => {
-                let closes = deadline.max(Instant::now() + DRAIN_GRACE);
+                let grace = self.shared.lock().console.kind().grace();
+                let closes = deadline.max(Instant::now() + grace);
                 let closed = self.shared.wait_until(closes, |state| {
                     self.exit_watch
                         .tick(&mut self.child, &mut self.exit_status, state);
@@ -6924,9 +6925,14 @@ impl Terminal {
     ///
     /// A child that has exited is `Ok` even if the deadline passes in the
     /// meantime, with the screen as far as it has come, and the next call goes
-    /// on waiting for the rest. On Windows nothing says when the output has
-    /// ended, so the wait takes the 500 ms there, and longer only while more
-    /// output is there each time some is read.
+    /// on waiting for the rest.
+    ///
+    /// On Windows nothing says when the output has ended. With the console
+    /// that ships with Windows the wait takes the 500 ms, and longer only
+    /// while more output is there each time some is read. With Microsoft's
+    /// newer console it takes about 100 ms: all that the child wrote has been
+    /// passed on before it can exit. What a descendant writes later than that
+    /// is not waited for.
     ///
     /// # Errors
     ///
@@ -7007,7 +7013,7 @@ impl Terminal {
     /// reaped (#921).
     ///
     /// EOF says so. A descendant that has the terminal open holds that back,
-    /// and has [`DRAIN_GRACE`] for output of its own. After that the wait is
+    /// and has [`Kind::grace`] for output of its own. After that the wait is
     /// for the child's alone, up to `deadline`: see
     /// [`ExitWatch::output_is_in`].
     fn drain(&mut self, deadline: Instant) {
@@ -7016,8 +7022,10 @@ impl Terminal {
         }
         // Before the lock, which can take as long as the reader holds it.
         let now = Instant::now();
-        let reaped = self.exit_watch.reaped(&mut self.shared.lock(), now);
-        let grace = reaped.at + DRAIN_GRACE;
+        let grace = {
+            let mut state = self.shared.lock();
+            self.exit_watch.reaped(&mut state, now).at + state.console.kind().grace()
+        };
         let drained = self.shared.wait_until(deadline.max(grace), |state| {
             let left = || left_to_read(self.master.as_deref()?);
             (state.eof || (Instant::now() >= grace && self.exit_watch.output_is_in(state, left())))
@@ -10378,13 +10386,28 @@ mod tests {
         use std::time::Instant;
 
         use super::super::{
-            on_its_way, reader_loop, EmuState, ExitWatch, Graphics, Monitor, Output,
-            RecordingState, Responder, Vt100Emulator, WriteRequest, DRAWN, READ_AT_ONCE,
+            reader_loop, EmuState, ExitWatch, Graphics, Monitor, Output, RecordingState, Responder,
+            Vt100Emulator, WriteRequest, DRAWN,
         };
         use super::CountingEmulator;
+        use crate::console::{Console, Kind};
         use crate::emu::Emulator;
+        use crate::intake::READ_AT_ONCE;
         use crate::output::Waited;
-        use crate::stillness::Silence;
+
+        /// The shortest pause there is on this system, before a console has
+        /// said that it is the newer one.
+        fn a_pause() -> std::time::Duration {
+            Console::of_this_system().kind().pause()
+        }
+
+        /// The newer Windows console, which has just asked what it always
+        /// asks first.
+        fn passes_on() -> Console {
+            let mut console = Console::starting();
+            console.opening(&mut b"\x1b[6n\x1b[c".to_vec());
+            console
+        }
 
         #[derive(Clone, Copy)]
         enum Step {
@@ -10412,7 +10435,7 @@ mod tests {
             fn wait_for_more(&mut self) {
                 while let Some(Pause | Reply | Busy) = self.steps.front() {
                     if let Some(Pause) = self.steps.pop_front() {
-                        thread::sleep(Silence::PAUSE * 3);
+                        thread::sleep(a_pause() * 3);
                     }
                 }
             }
@@ -10430,7 +10453,7 @@ mod tests {
 
             fn more(&mut self) -> Option<bool> {
                 if let (Some(Busy), true) = (self.steps.front(), self.asked) {
-                    thread::sleep(Silence::PAUSE * 3);
+                    thread::sleep(a_pause() * 3);
                     self.steps.pop_front();
                 }
                 self.asked = true;
@@ -10554,22 +10577,29 @@ mod tests {
         /// for (#921).
         #[test]
         fn a_child_s_output_is_in_once_all_that_can_be_its_own_is() {
-            let shared = Arc::new(showing(""));
-            let mut watch = ExitWatch::new(Arc::clone(&shared));
-            let _held = shared.take();
-            let mut state = shared.lock();
-            state.bytes_read = 1_000;
-            state.bytes_taken.store(9_000, Ordering::SeqCst);
-            watch.reaped(&mut state, Instant::now());
-            state.bytes_taken.store(9_000_000, Ordering::SeqCst);
-            let all = 9_000 + on_its_way(state.size());
-            for (applied, is_in) in [(9_000, false), (all - 1, false), (all, true)] {
-                state.bytes_read = applied;
-                assert_eq!(
-                    watch.output_is_in(&state, Some(true)),
-                    is_in,
-                    "{applied} of {all} bytes"
-                );
+            for (console, kind) in [
+                (Console::of_this_system(), Console::of_this_system().kind()),
+                (Console::starting(), Kind::Draws),
+                (passes_on(), Kind::PassesOn),
+            ] {
+                let shared = Arc::new(showing(""));
+                let mut watch = ExitWatch::new(Arc::clone(&shared));
+                let _held = shared.take();
+                let mut state = shared.lock();
+                state.console = console;
+                state.bytes_read = 1_000;
+                state.bytes_taken.store(9_000, Ordering::SeqCst);
+                watch.reaped(&mut state, Instant::now());
+                state.bytes_taken.store(9_000_000, Ordering::SeqCst);
+                let all = 9_000 + kind.on_its_way(state.size());
+                for (applied, is_in) in [(9_000, false), (all - 1, false), (all, true)] {
+                    state.bytes_read = applied;
+                    assert_eq!(
+                        watch.output_is_in(&state, Some(true)),
+                        is_in,
+                        "{applied} of {all} bytes, {kind:?}"
+                    );
+                }
             }
         }
 
@@ -10605,6 +10635,69 @@ mod tests {
             // Not while the reader has yet to apply some.
             let _held = shared.take();
             assert!(!watch.output_is_in(&state, None));
+        }
+
+        /// The newer Windows console gets a short grace, in which the machine
+        /// may have stood still. One look that finds nothing does not say
+        /// that there is nothing then, and two in a row do.
+        #[test]
+        fn a_silence_behind_the_newer_console_takes_two_looks() {
+            let shared = Arc::new(showing(""));
+            let mut watch = ExitWatch::new(Arc::clone(&shared));
+            let mut state = shared.lock();
+            state.console = passes_on();
+            let long_ago = Instant::now() - DRAWN;
+            state.last_activity = long_ago;
+            watch.reaped(&mut state, Instant::now());
+            assert!(!watch.output_is_in(&state, None));
+            // The reader was about to take some in after all.
+            state.touch();
+            assert!(!watch.output_is_in(&state, None));
+            state.last_activity = long_ago;
+            assert!(!watch.output_is_in(&state, None));
+            assert!(watch.output_is_in(&state, None));
+        }
+
+        /// How long a pause is depends on the console, which the reader knows
+        /// by what it says first, in the middle of a wait too. Here another
+        /// picture is on display for a hundredth of a second. Behind the
+        /// console that passes output on the application left it there.
+        /// Behind the one that draws it may be half a repaint; only a sleep
+        /// that took far too long makes it a pause, and not ten times in a
+        /// row.
+        #[test]
+        fn a_pause_is_shorter_behind_a_console_that_passes_output_on() {
+            /// Each a read of its own, where nothing says whether there is more.
+            struct Slowly(VecDeque<&'static str>);
+
+            impl Output for Slowly {
+                fn wait(&mut self) -> Waited {
+                    Waited::Unsaid
+                }
+
+                fn more(&mut self) -> Option<bool> {
+                    None
+                }
+
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    let text = self.0.pop_front().unwrap_or_default();
+                    thread::sleep(std::time::Duration::from_millis(10));
+                    buf[..text.len()].copy_from_slice(text.as_bytes());
+                    Ok(text.len())
+                }
+            }
+
+            let moved = |opening| {
+                let shared = showing(ONE);
+                shared.lock().console = Console::starting();
+                look_at(&shared);
+                let output = [opening, "\x1b[Hsix\x1b[2;4H", ONE];
+                read_out(Slowly(output.into()), &shared);
+                let state = shared.lock();
+                state.watch.as_ref().expect("the wait goes on").moved
+            };
+            assert!((0..10).all(|_| moved("\x1b[1t\x1b[6n\x1b[c")));
+            assert!(!(0..10).all(|_| moved("\x1b[6n\x1b[m")));
         }
 
         /// A read that comes back with room to spare has emptied the PTY,
@@ -10804,7 +10897,7 @@ mod tests {
                     look_at(&shared);
                 }
                 if !self.has_come() {
-                    thread::sleep(Silence::PAUSE * 3);
+                    thread::sleep(a_pause() * 3);
                     self.applied.store(self.comes[0].0, Ordering::SeqCst);
                 }
                 Waited::Ready
@@ -10844,7 +10937,7 @@ mod tests {
                         inner: Box::new(emu),
                         snapshots: Arc::default(),
                         applied: Arc::clone(&applied),
-                        pace: Silence::PAUSE * 2,
+                        pace: a_pause() * 2,
                     })));
                     if waits_already {
                         look_at(&shared);

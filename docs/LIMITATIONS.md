@@ -248,8 +248,8 @@ fresh random token for each run.
   change where the application paused, for 2 ms or for a reply. In the
   middle of its output it may be the first part of a repaint of the same
   screen, and counts only as time that screen was not there (#909). From
-  that follows what is not seen, and what does not settle, on Windows with
-  25 ms in place of the 2 ([Windows](#windows)):
+  that follows what is not seen, and what does not settle, with Windows' own
+  console with 25 ms in place of the 2 ([Windows](#windows)):
   - A change made and undone within one read is not seen: the bytes of a
     read are applied together, and with them those of the next ones if there
     was no pause in between, up to 8 KB. So an application that draws a
@@ -582,18 +582,24 @@ fresh random token for each run.
   which is new at once — and the tests that pin it on Linux and macOS (the
   two timeouts, and a cursor hide or a query ahead of the repaint) are
   Windows-ignored for it.
-- **On Windows, `wait_stable` takes 25 ms without output for a pause**, and
-  so do `snapshot_after` and `assert_screen_snapshot!`, where 2 ms are one
-  on Linux and macOS. What arrives is what conhost draws, and it draws a
-  repaint in two goes or more, up to 24 ms apart (measured on
-  `windows-latest` and Windows Server 2022). An unchanging screen repainted
+- **With Windows' own console, `wait_stable` takes 25 ms without output for a
+  pause**, and so do `snapshot_after` and `assert_screen_snapshot!`, where 2 ms
+  are one everywhere else. What arrives is what the console draws, and it
+  draws a repaint in two goes or more, up to 26 ms apart (measured on Windows
+  Server 2022 and 2025). An unchanging screen repainted
   every 50 ms settles that way, and hardly ever did before, with every
   first part taken for a change. The price is that a picture shown for 20
   ms between longer showings of another is not a change either. A screen
   repainted every 33 ms leaves no such pause and did not settle on an idle
-  machine, and DEC 2026 updates do not help, as ConPTY ends each before
-  what was drawn in it. Two pictures in turn faster than conhost draws can
+  machine, and DEC 2026 updates do not help, as the console ends each before
+  what was drawn in it. Two pictures in turn faster than it draws can
   settle: it shows either, by chance the same for a while.
+- **With Microsoft's newer console, `wait_exit` does not wait for a helper.**
+  A program can leave one behind that writes to its terminal once the program
+  has exited. On Linux and macOS, and with Windows' own console, such a helper
+  has half a second. Here nothing says that it is there, and the wait ends
+  after a tenth of a second (#978). Wait for the helper's text with
+  `wait_until` before the program exits.
 - **On a busy Windows machine a console may never start.** This is a known
   fault of Microsoft's newer one
   ([reported](https://redirect.github.com/microsoft/terminal/issues/20970),

@@ -52,7 +52,12 @@ reads that marker.
   --help` had 34 lines. The command's page is in a new order, with real
   output, a table of every option and how to read a saved screen, and the
   README links it. (#1027)
-
+- With Microsoft's newer console on Windows, `wait_exit` returns a tenth of a
+  second after the program has ended, where it took half a second, and
+  `wait_stable` goes by the same short pauses as on Linux and macOS. Windows'
+  own console still gets the longer times: it draws the output itself, and is
+  later with it. A helper that the program leaves behind is not waited for with
+  the newer one. (#978)
 - **Breaking:** on Windows, `Screen::title()` is empty until the program sets
   a title, as its documentation says. It began with the path of the program,
   which Windows' own console gives itself. An SVG or JSON snapshot of a

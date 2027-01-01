@@ -20,7 +20,11 @@
 //! On Unix a program writes into the terminal itself, and nothing stands
 //! between.
 
+use std::time::Duration;
+
 use crate::emu::Query;
+use crate::intake::READ_AT_ONCE;
+use crate::output::PTY_HOLDS;
 
 /// What stands between the program and termlens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +36,69 @@ pub(crate) enum Kind {
     Draws,
     /// A console that sends what the program wrote, as it wrote it.
     PassesOn,
+}
+
+/// What each of them needs time for. The figures are from
+/// `tests/conpty_probe.rs` on GitHub's runners, which have 4 processors:
+/// Windows Server 2022 and 2025, and for the newer console Windows 11 on ARM
+/// too (run 53080188560). "Busy" is with eight threads that never rest.
+impl Kind {
+    /// How long a silence is before the application has paused: long enough
+    /// for one that is writing to fill the PTY again, and short enough that
+    /// a picture shown for a hundredth of a second is one it left there.
+    ///
+    /// Windows' own console sleeps for 8 ms between two drawings, by a clock
+    /// that may tick only every 15.6 ms. So the rest of a repaint comes some
+    /// 24 ms behind its first part, and no shorter silence says that the
+    /// application left on display what is there: of 754 gaps inside a
+    /// repaint the longest was 26.3 ms, and five were over 25 ms.
+    ///
+    /// The newer one hands on each write as it is made, and is as fast as a
+    /// PTY: of 22,644 gaps between two rows, each a write of its own, 99 in
+    /// 100 were under 0.25 ms, and the longest was 0.7 ms. On a busy machine
+    /// half of them took 40 ms, which no pause can allow for.
+    pub(crate) fn pause(self) -> Duration {
+        Duration::from_millis(match self {
+            Kind::Draws => 25,
+            Kind::PassesOn | Kind::Nothing => 2,
+        })
+    }
+
+    /// How long the terminal stays open at least once the program has exited,
+    /// where no end of the output says that it has closed.
+    ///
+    /// Half a second, for what a helper that has the terminal open still
+    /// writes. On Unix only such a helper keeps the end from coming. Windows'
+    /// own console sends its last drawing in that time too, up to 19.4 ms
+    /// after the exit (400 exits).
+    ///
+    /// The newer one has nothing to send by then: it writes what the program
+    /// wrote into the pipe before the program's own write returns. In 1,000
+    /// exits, 400 of them on a busy machine, the last byte had come before
+    /// the exit was seen. So this is for the reader alone, which has to get
+    /// its turn, and a test does not wait half a second for a helper that
+    /// hardly any program has. With the second look that `output_is_in` takes
+    /// it comes to a tenth of a second.
+    pub(crate) fn grace(self) -> Duration {
+        Duration::from_millis(match self {
+            Kind::Nothing | Kind::Draws => 500,
+            Kind::PassesOn => 50,
+        })
+    }
+
+    /// More output than can be on its way to the reader at any one time on a
+    /// terminal of this size: in the PTY, and in a read that is just
+    /// returning. Windows' own console keeps a picture of the screen, and may
+    /// still have to draw all of it.
+    pub(crate) fn on_its_way(self, (cols, rows): (u16, u16)) -> u64 {
+        /// A cell with both its colours in 24 bits, its attributes and its text.
+        const CELL: u64 = 64;
+        let to_draw = match self {
+            Kind::Draws => u64::from(cols) * u64::from(rows) * CELL,
+            Kind::PassesOn | Kind::Nothing => 0,
+        };
+        (PTY_HOLDS + READ_AT_ONCE) as u64 + to_draw
+    }
 }
 
 /// What of the console's own is still to come at the start of the output.
@@ -311,6 +378,20 @@ mod tests {
         let same = String::from_utf8(stream.to_vec()).unwrap();
         assert_eq!(read(&mut console, &[stream]), (same, vec![]));
         assert_eq!(console.kind(), Kind::Nothing);
+    }
+
+    /// A screen of any size, each cell in colours of its own, is what the
+    /// console that draws may still have to send. The others have no screen.
+    #[test]
+    fn only_a_console_that_draws_has_a_screen_on_its_way() {
+        let cell = "\x1b[38;2;255;255;255;48;2;255;255;255mx".len() as u64;
+        let (small, large) = ((20, 4), (300, 100));
+        let more = Kind::Draws.on_its_way(large) - Kind::Draws.on_its_way(small);
+        assert!(more >= (300 * 100 - 20 * 4) * cell, "{more}");
+        for kind in [Kind::PassesOn, Kind::Nothing] {
+            assert_eq!(kind.on_its_way(large), kind.on_its_way(small));
+            assert!(kind.on_its_way(large) < Kind::Draws.on_its_way(small));
+        }
     }
 
     #[cfg(not(windows))]

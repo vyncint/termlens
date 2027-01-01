@@ -493,9 +493,16 @@ the child until they are answered**, so what comes first is the console's:
 
 **Child exit is not EOF**, on either console. The output pipe stays open until
 the console is closed, whoever has exited. Every liveness decision reads EOF
-off the master on Unix, so on Windows the reaped child plus the drain grace is
-the signal instead, once the reader has caught up with the output
+off the master on Unix, so on Windows the reaped child plus a grace is the
+signal instead, once the reader has caught up with the output
 (`EXIT_CLOSES_THE_TERMINAL`, `ExitWatch`).
+
+**Each console gets the time it needs, and no more.** Windows' own draws when
+it gets to it, so a pause is longer there, its last drawing comes after the
+child's exit, and a whole screen can be on its way. The newer one writes what
+the child wrote into the pipe before the child's own write returns, so it is
+as fast as a PTY. The times are the methods of `console::Kind`, each with what
+was measured, and the probe measures them again.
 
 Each test a row above makes impossible is `#[cfg_attr(windows, ignore)]`
 with that row as its reason; `docs/LIMITATIONS.md` carries the user-facing
@@ -683,10 +690,11 @@ is.
   kinds (`stillness.rs`). Where the application *paused*, nothing having
   come for 2 ms, or for a moment behind a query whose reply it may be
   waiting for, it has left on display what is there, and another picture is
-  a change. On Windows that takes 25 ms, as conhost sleeps for 8 ms between
-  two drawings, by a clock that may tick only every 15.6 ms: the parts of
-  one repaint came 8 to 24 ms apart, most of them within 10 on
-  `windows-latest`. Anywhere else another may be the first part of a
+  a change. With Windows' own console that takes 25 ms, as it sleeps for
+  8 ms between two drawings, by a clock that may tick only every 15.6 ms:
+  the parts of one repaint came up to 26 ms apart, five of 754 more than 25.
+  With Microsoft's newer one it takes the 2 ms (`Kind::pause`). Anywhere else
+  another may be the first part of a
   repaint, or one of two pictures in turn, faster than there is ever a
   pause. The pauses tell which. The picture has held still if no other was
   there for `quiet`, or if its pauses make up seven tenths of the time from
@@ -729,7 +737,7 @@ is.
 - `wait_exit()` — polls `try_wait` on a capped backoff ladder (1→20ms),
   then waits until the screen shows all that the child wrote. EOF says so,
   right after the exit where nothing else has the PTY open. A descendant
-  that does holds it back, and gets 500ms (`DRAIN_GRACE`) for output of its
+  that does holds it back, and gets 500ms (`Kind::grace`) for output of its
   own. After that the wait lasts, up to its deadline, until the reader has
   once caught up with the PTY: all the child wrote is in there by the time
   it is reaped. The grace alone returned the screen of some moment before
@@ -739,11 +747,17 @@ is.
   `poll` tells, nor held are on the screen. On Windows nothing tells what is
   in the PTY. There the reader has caught up once nothing has come for 50 ms,
   or once two of its reads that far apart have come back with room to spare:
-  conhost draws some sixty times a second, so by then it has drawn what the
-  child wrote last.
+  Windows' own console draws some sixty times a second, so by then it has
+  drawn what the child wrote last. Microsoft's newer one has nothing left to
+  send once the child has exited, so there the grace is 50ms, in which the
+  reader gets its turn. A machine can stand still for as long as that, and
+  then wakes the reader and the waiting thread at once, so two looks in a row
+  have to find nothing. That makes a tenth of a second, and a descendant gets
+  no more.
   A descendant that writes on and on never lets it, so the wait also ends
   once as much has been applied as can have been written by the reap: what
-  the reader had taken in, and what a PTY and one read hold (`on_its_way`).
+  the reader had taken in, and what a PTY and one read hold
+  (`Kind::on_its_way`).
   Where the deadline cuts it short, the next call goes on waiting. Idempotent
   via a cached status.
 
