@@ -4392,6 +4392,8 @@ mod tests {
             "\u{1f44d}\u{1f3fd}x",
             "a\u{fe0f}b",
             "\u{1f1fa}\u{1f1f8}x",
+            "\u{1f44d}\u{fe0e}\u{fe0f}x",
+            "\u{26a0}\u{fe0f}\u{fe0e}\u{fe0f}x",
         ] {
             let emu = emu_with_size(2, 30, sample.as_bytes());
             let (_, col, _) = emu.snapshot().cursor();
@@ -4400,6 +4402,25 @@ mod tests {
                 crate::width::columns(sample),
                 "{sample:?}"
             );
+        }
+    }
+
+    /// U+FE0E asks for the plain text of an emoji, and U+FE0F for its picture.
+    /// A wide character keeps its two columns behind both. It got narrow there,
+    /// and left its second half in the next column.
+    #[test]
+    fn a_wide_character_stays_wide_behind_its_selectors() {
+        for text in [
+            "\u{1f44d}",
+            "\u{1f44d}\u{fe0e}",
+            "\u{1f44d}\u{fe0e}\u{fe0f}",
+            "\u{26a0}\u{fe0f}\u{fe0e}\u{fe0f}",
+        ] {
+            let s = emu_with_size(2, 10, format!("{text}x").as_bytes()).snapshot();
+            let cell = |col| s.cell(0, col).unwrap();
+            assert!(cell(0).is_wide(), "{text:?}");
+            assert!(cell(1).is_wide_continuation(), "{text:?}");
+            assert_eq!((cell(0).contents(), cell(2).contents()), (text, "x"));
         }
     }
 

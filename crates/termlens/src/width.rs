@@ -46,10 +46,9 @@ pub(crate) fn columns(text: &str) -> usize {
             cell_width = width;
         } else if !cell.is_empty() {
             cell.push(c);
-            if c == VS16 && cell.len() <= CELL_BYTES {
-                let widened = if cell.width() > 1 { 2 } else { 1 };
-                total = total - cell_width + widened;
-                cell_width = widened;
+            if c == VS16 && cell_width == 1 && cell.len() <= CELL_BYTES && cell.width() > 1 {
+                total += 1;
+                cell_width = 2;
             }
         }
     }

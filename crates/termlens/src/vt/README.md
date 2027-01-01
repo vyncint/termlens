@@ -80,7 +80,8 @@ section 4 says why termlens carries a copy.
   the alternate screen is up.
 - U+FE0F behind the last character of a row moves it to the next one when it
   becomes wide, also where the screen has to scroll for it. The crate loses it
-  there, and then panics.
+  there, and then panics. And a character that is wide stays so behind U+FE0E and
+  U+FE0F, where the crate makes it narrow and leaves its second half alone.
 - The cells of a row are in `cells.rs`, with the row that the last snapshot
   made of them. Each change of a cell drops that row, and `shown` makes it
   again, so a snapshot reads only what has changed.

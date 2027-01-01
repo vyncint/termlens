@@ -535,6 +535,9 @@ error of `spawn`. Before, a test could pass with it.
   dim only, and after `CSI 2 ; 1 m` bold only. `CSI 22 m` ends both, as before.
   A snapshot with a `styles:` block can change: look at the difference, then
   accept the new one.
+- A wide emoji keeps its two columns behind both of its selectors, `👍` with
+  U+FE0E and then U+FE0F. It became narrow there, and left its second half alone
+  in the next column.
 - `Screen::unsupported()` names a colour that is cut short or malformed, such
   as `CSI 48 m`. Such a colour changes nothing, and the list said so only when
   blink, conceal or strikethrough stood in the same sequence. These three are
