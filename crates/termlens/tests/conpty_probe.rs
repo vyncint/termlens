@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 
@@ -448,6 +448,11 @@ impl Watched {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// What has come so far, which the next call leaves out.
+    fn take(&self) -> Reads {
+        std::mem::take(&mut *self.reads.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Wait until `text` has come `times` times.
@@ -1196,121 +1201,40 @@ impl Exits {
     }
 }
 
-/// A file that a program makes to say that it has written everything.
-struct Word(PathBuf);
-
-impl Word {
-    fn new(name: &str) -> Self {
-        let name = format!("conpty-probe-{}-{name}", std::process::id());
-        let word = Self(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name));
-        word.forget();
-        word
-    }
-
-    fn path(&self) -> String {
-        self.0.display().to_string()
-    }
-
-    /// When it was given, seen as soon as can be.
-    fn given(&self) -> io::Result<Instant> {
-        let asked = Instant::now();
-        while !self.0.exists() {
-            if asked.elapsed() > CASE_DEADLINE {
-                return Err(other("the program did not say that it has written"));
-            }
-            thread::yield_now();
-        }
-        Ok(Instant::now())
-    }
-
-    fn forget(&self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-impl Drop for Word {
-    fn drop(&mut self) {
-        self.forget();
-    }
-}
-
-/// How long after a program's word that it has written a drawing the end of
-/// that comes, `times` times. Zero where it was there first.
+/// How long after a program's write of a drawing had returned the end of that
+/// was read, `times` times. The program says by the clock when that was. Zero
+/// where the end had been read by then.
 fn behind_a_write(times: usize) -> io::Result<Vec<Duration>> {
-    let word = Word::new("drawn");
+    const SAID: &str = " o'clock";
     let mut program = steps(&["--raw-mode", "--loop"]);
-    program.extend(drawing('a', "end-a", false));
-    program.extend(steps(&["--create", &word.path(), "--wait"]));
+    program.extend(drawing('a', "end-a ", false));
+    program.extend(steps(&["--now", SAID, "--wait"]));
     let mut run = Watched::start(&program)?;
     let mut behind = Vec::new();
-    for time in 1..=times {
-        let written = word.given()?;
-        run.until("end-a", time)?;
+    for _ in 0..times {
+        run.until(SAID, 1)?;
+        let (here, clock) = (Instant::now(), SystemTime::now());
         let mut all = Vec::new();
-        let end = run.so_far().into_iter().find(|(_, bytes)| {
-            all.extend_from_slice(bytes);
-            count(&all, b"end-a") == time
-        });
-        behind.extend(end.map(|(at, _)| at.saturating_duration_since(written)));
-        word.forget();
+        let mut read = None;
+        for (at, bytes) in run.take() {
+            all.extend_from_slice(&bytes);
+            if read.is_none() && contains(&all, b"end-a ") {
+                read = Some(clock - here.duration_since(at));
+            }
+        }
+        let said = String::from_utf8_lossy(&all);
+        let returned = said
+            .split(SAID)
+            .next()
+            .and_then(|said| said.rsplit(' ').next()?.parse().ok())
+            .map(|micros| UNIX_EPOCH + Duration::from_micros(micros))
+            .ok_or_else(|| other("the program did not say what time it was"))?;
+        behind.extend(read.map(|read| read.duration_since(returned).unwrap_or_default()));
         run.type_in(b"\r")?;
     }
     run.child.kill()?;
     run.finish()?;
     Ok(behind)
-}
-
-/// How many of `runs` resizes, each right behind a program's word that it has
-/// drawn its frames, were answered by one of those, four at a time.
-fn old_frames_behind_a_resize(runs: usize) -> io::Result<usize> {
-    let line = format!(r"old {}\r\n", "x".repeat(60)).repeat(10);
-    let frames = format!(r"\e[?2026h\e[H{line}\e[?2026l").repeat(3);
-    let one = |name: String| -> io::Result<bool> {
-        let word = Word::new(&name);
-        let program = [
-            "--raw-mode",
-            "--raw",
-            &frames,
-            "--create",
-            &word.path(),
-            "--wait",
-            "--raw",
-            r"\e[?2026h\e[2J\e[Hnew\e[?2026l",
-            "--wait",
-        ];
-        let mut t = termlens::Terminal::builder()
-            .size(80, 24)
-            .timeout(CASE_DEADLINE)
-            .args(program)
-            .spawn(common::fixture_bin("emit"))
-            .map_err(other)?;
-        word.given()?;
-        t.resize(100, 30).map_err(other)?;
-        t.send(termlens::Key::Enter).map_err(other)?;
-        let frame = t.wait_frame(|_| true).map_err(other)?;
-        Ok(!frame.contains("new"))
-    };
-    let old = thread::scope(|scope| {
-        let threads: Vec<_> = (0..4)
-            .map(|n| {
-                let one = &one;
-                scope.spawn(move || -> io::Result<usize> {
-                    let mut old = 0;
-                    for run in 0..runs / 4 {
-                        old += usize::from(one(format!("{n}-{run}"))?);
-                    }
-                    Ok(old)
-                })
-            })
-            .collect();
-        let joined = threads.into_iter().map(|thread| thread.join());
-        joined.collect::<Vec<_>>()
-    });
-    let mut all = 0;
-    for one in old {
-        all += one.map_err(|_| io::Error::other("a measuring thread panicked"))??;
-    }
-    Ok(all)
 }
 
 /// Prints how long the gaps between the reads of one drawing are, how long
@@ -1359,18 +1283,10 @@ fn how_long_the_console_takes() -> io::Result<()> {
             spread(exits.silent)
         );
         println!("  programs whose last words did not come: {}", exits.lost);
-        // Windows' own console draws when it gets to it, and after a resize
-        // once more.
+        // Windows' own console draws it again, and when it gets to it.
         if cfg!(not(all(windows, not(newer_conpty)))) {
-            // A program takes seconds to start on a busy Server 2022.
-            let runs = if busy == 0 { 200 } else { 40 };
-            let behind = behind_a_write(runs)?;
-            println!(
-                "  from a program's word that it has written to its last byte: {}",
-                spread(behind)
-            );
-            let old = old_frames_behind_a_resize(runs)?;
-            println!("  resizes answered by a frame from before: {old} of {runs}");
+            let behind = spread(behind_a_write(200)?);
+            println!("  from the return of a write to the last byte of it: {behind}");
         }
     }
     Ok(())

@@ -16,6 +16,7 @@ NL  CR           a newline / a carriage return
 --seq N          the integers 1..=N, one per line
 --cwd            the current directory, as the process sees it
 --pid            this process's id, in decimal
+--now            the time of day, in microseconds since 1970
 --env NAME       the value of environment variable NAME, or `unset`
 --environ        every environment variable as NAME=VALUE, one per
                  line, sorted

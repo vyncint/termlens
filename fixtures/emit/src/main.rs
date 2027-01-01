@@ -28,7 +28,7 @@
 
 use std::io::{self, BufRead, Write};
 use std::process;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The step language, and the only copy of it: the module header above
 /// includes this same file, so `emit --help` and the doc a test author
@@ -59,6 +59,7 @@ enum Step {
     Seq(u64),
     Cwd,
     Pid,
+    Now,
     Env(String),
     Environ,
     Create(String),
@@ -198,6 +199,7 @@ fn parse(args: impl Iterator<Item = String>) -> (Vec<Step>, Option<usize>) {
             ),
             "--cwd" => Step::Cwd,
             "--pid" => Step::Pid,
+            "--now" => Step::Now,
             "--env" => Step::Env(next("--env")),
             "--environ" => Step::Environ,
             "--create" => Step::Create(next("--create")),
@@ -333,6 +335,10 @@ fn run(
                 out.write_all(dir.to_string_lossy().as_bytes())?;
             }
             Step::Pid => write!(out, "{}", process::id())?,
+            Step::Now => {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                write!(out, "{}", now.unwrap_or_default().as_micros())?;
+            }
             Step::Env(name) => match std::env::var_os(name) {
                 Some(value) => out.write_all(value.to_string_lossy().as_bytes())?,
                 None => out.write_all(b"unset")?,
