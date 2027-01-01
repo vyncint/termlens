@@ -490,12 +490,6 @@ impl Callbacks for Unhandled {
         }
     }
 
-    fn resize(&mut self, _: &mut crate::vt::Screen, (rows, cols): (u16, u16)) {
-        // The grid's size is the test's to set, so the request is not
-        // honoured — and that is exactly what makes it worth recording.
-        self.record(format!("^[[8;{rows};{cols}t"));
-    }
-
     fn unhandled_control(&mut self, _: &mut crate::vt::Screen, b: u8) {
         // SO and SI are the locking shifts the tracker handles.
         if matches!(b, 0x0e | 0x0f) {

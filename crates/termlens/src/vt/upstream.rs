@@ -79,9 +79,6 @@ macro_rules! record_calls {
             fn visual_bell(&mut self, _: &mut $screen) {
                 self.0.push("visual bell".to_owned());
             }
-            fn resize(&mut self, _: &mut $screen, request: (u16, u16)) {
-                self.0.push(format!("resize {request:?}"));
-            }
             fn set_window_icon_name(&mut self, _: &mut $screen, name: &[u8]) {
                 self.0.push(format!("icon {name:?}"));
             }
@@ -306,6 +303,9 @@ impl Pair {
             Some(b'L' | b'M') if plain_csi => piece.insert(0, b'\r'),
             // Insert mode, which the crate does not have.
             Some(b'h') if plain_csi => piece.extend(b"\x1b[4l"),
+            // A request for another size, which comes to a callback of its own
+            // there, filled in with the size there is.
+            Some(b't') if csi.is_some_and(|at| piece[at + 1..].starts_with(b"8")) => return None,
             _ => {}
         }
         Some(piece)
@@ -544,7 +544,6 @@ const SEQUENCES: &[&str] = &[
     "\x1b[3J",
     "\x1b[5 q",
     "\x1b[7 q",
-    "\x1b[8;5;20t",
     "\x1b[2;4r",
     "\x1b[r",
 ];
@@ -699,6 +698,8 @@ fn the_copy_differs_where_it_means_to() {
         let seen = handed_over(format!("\x1b[{sequence}").as_bytes());
         assert_eq!(seen, (1, 0), "{sequence:?}");
     }
+    // A request for another size of the window comes like any other.
+    assert_eq!(handed_over(b"\x1b[8;5;20t"), (1, 0));
     // IND, NEL and DECSTR are carried out here.
     for sequence in ["\x1bD", "\x1bE", "\x1b[!p"] {
         let seen = handed_over(sequence.as_bytes());

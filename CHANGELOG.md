@@ -366,6 +366,9 @@ error of `spawn`. Before, a test could pass with it.
   `None`, also where both are written as 0. So it is in the escapes about an
   animation, where the two keys are numbers of frames. A saved screen can differ
   by this. (#997)
+- `Screen::unsupported()` lists a request for another size of the window as the
+  application wrote it. `CSI 8 t` was `^[[8;6;40t` on a screen of 6 rows, with
+  numbers that nobody had sent. (#997)
 - A control with a colon among its numbers, such as `CSI 2:3 H`, is left out and
   listed by `Screen::unsupported()`. Only SGR has such numbers. termlens took the
   one before the colon and carried the control out, so a test did not notice the

@@ -108,39 +108,7 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
                     params,
                     self.screen.grid().size(),
                 )),
-                't' => {
-                    let mut params_iter = params.iter();
-                    let op = params_iter.next().and_then(|x| x.first().copied());
-                    if op == Some(8) {
-                        let (screen_rows, screen_cols) = self.screen.size();
-                        let rows = params_iter
-                            .next()
-                            .and_then(|p| p.first().copied())
-                            .unwrap_or_else(|| screen_rows.get());
-                        let cols = params_iter
-                            .next()
-                            .and_then(|p| p.first().copied())
-                            .unwrap_or_else(|| screen_cols.get());
-                        self.callbacks.resize(&mut self.screen, (rows, cols));
-                    } else {
-                        self.callbacks.unhandled_csi(
-                            &mut self.screen,
-                            None,
-                            None,
-                            &params.iter().collect::<Vec<_>>(),
-                            c,
-                        );
-                    }
-                }
-                _ => {
-                    self.callbacks.unhandled_csi(
-                        &mut self.screen,
-                        None,
-                        None,
-                        &params.iter().collect::<Vec<_>>(),
-                        c,
-                    );
-                }
+                _ => unhandled(self),
             },
             Some(b' ') => match c {
                 'q' => {

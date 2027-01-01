@@ -4493,7 +4493,14 @@ mod tests {
             ("\x1b[?;12h", "^[[?;12h"),
             ("\x1b[1;;2;59m", "^[[1;;2;59m"),
             ("\x1b[;2 @", "^[[;2 @"),
+            // A request for another size of the window had the grid's own
+            // size where it named none (#997).
+            ("\x1b[8t", "^[[8t"),
+            ("\x1b[8;30t", "^[[8;30t"),
+            ("\x1b[8;;40t", "^[[8;;40t"),
+            ("\x1b[8;30;40;1t", "^[[8;30;40;1t"),
             // Written out, a 0 is listed.
+            ("\x1b[8;0;0t", "^[[8;0;0t"),
             ("\x1b[22;0t", "^[[22;0t"),
             ("\x1b[0;5h", "^[[0;5h"),
         ] {
@@ -4510,6 +4517,7 @@ mod tests {
                     "{sequence:?} cut at {cut}"
                 );
                 assert_eq!(s.cursor(), (0, 2, true), "{sequence:?} cut at {cut}");
+                assert_eq!((s.cols(), s.rows()), (10, 4), "{sequence:?} cut at {cut}");
             }
         }
     }

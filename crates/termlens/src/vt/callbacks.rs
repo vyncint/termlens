@@ -7,9 +7,6 @@ pub trait Callbacks {
     /// This callback is called when the terminal requests a visual bell
     /// (typically with `\eg`).
     fn visual_bell(&mut self, _: &mut super::Screen) {}
-    /// This callback is called when the terminal requests a resize
-    /// (typically with `\e[8;<rows>;<cols>t`).
-    fn resize(&mut self, _: &mut super::Screen, _request: (u16, u16)) {}
     /// This callback is called when the terminal requests the window title
     /// to be set (typically with `\e]1;<icon_name>\a`)
     fn set_window_icon_name(&mut self, _: &mut super::Screen, _icon_name: &[u8]) {}
