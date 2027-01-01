@@ -1314,7 +1314,8 @@ impl Screen {
     /// 65535 is 65535. An SGR that has a `:` in it, or a colour termlens
     /// writes in another form for its backend, such as `58;5;3`, is listed
     /// with its parameters as the application wrote them, empty
-    /// sub-parameters and all.
+    /// sub-parameters and all. Any other control with a `:` in it is not
+    /// carried out, so it is always listed.
     ///
     /// Empty for an application that uses only what the emulator renders,
     /// which is what makes it worth asserting: the failure this catches is

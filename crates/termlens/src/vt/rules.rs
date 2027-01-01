@@ -290,6 +290,69 @@ fn origin_mode_counts_rows_from_the_top_margin() {
     }
 }
 
+/// The sequences that were handed over, as they came.
+#[derive(Default)]
+struct HandedOver(Vec<String>);
+
+impl super::Callbacks for HandedOver {
+    fn unhandled_csi(
+        &mut self,
+        _: &mut Screen,
+        first: Option<u8>,
+        second: Option<u8>,
+        params: &[&[u16]],
+        fin: char,
+    ) {
+        let collected = [first, second].map(|byte| byte.map_or('-', char::from));
+        self.0.push(format!("{collected:?} {params:?} {fin}"));
+    }
+}
+
+/// A number with a colon behind it is for SGR alone. Any other control with one
+/// is left out and handed over, as xterm means to do (charproc.c 3486).
+#[test]
+fn a_sub_parameter_leaves_out_every_control_but_sgr() {
+    let nz = |n| NonZeroU16::new(n).expect("a size above 0");
+    let new = || {
+        let mut parser = Parser::new_with_callbacks(nz(4), nz(6), 4, HandedOver::default());
+        parser.process(b"1\r\n2\r\n3\r\n4\r\n5\r\n\x1b[2;3r\x1b7\x1b[1m\x1b[2;3Hab");
+        parser
+    };
+    let untouched = format!("{:?}", new().screen());
+    for fin in '@'..='~' {
+        for (begin, between, collected) in [
+            ("", "", "['-', '-']"),
+            ("?", "", "['?', '-']"),
+            ("", "!", "['!', '-']"),
+            ("?", "$", "['?', '$']"),
+        ] {
+            if fin == 'm' && begin.is_empty() && between.is_empty() {
+                continue;
+            }
+            for (params, read) in [
+                ("2:1", "[[2, 1]]"),
+                ("1;4:0", "[[1], [4, 0]]"),
+                ("47:1;25", "[[47, 1], [25]]"),
+                (":", "[[0, 0]]"),
+            ] {
+                let mut parser = new();
+                let sequence = format!("\x1b[{begin}{params}{between}{fin}");
+                parser.process(sequence.as_bytes());
+                assert_eq!(format!("{:?}", parser.screen()), untouched, "{sequence:?}");
+                let handed_over = [format!("{collected} {read} {fin}")];
+                assert_eq!(parser.callbacks().0, handed_over, "{sequence:?}");
+            }
+        }
+    }
+    // SGR goes on behind a number that means nothing to it.
+    let mut parser = new();
+    parser.process(b"\x1b[3;4:3;38:5:1m");
+    let attrs = parser.screen().attrs();
+    assert!(attrs.bold() && attrs.italic() && !attrs.underline());
+    assert_eq!(attrs.fgcolor, super::Color::Idx(1));
+    assert_eq!(parser.callbacks().0.len(), 1);
+}
+
 /// Bold and dim are two attributes. Each has a number that sets it, and one
 /// number ends both (`CASE_SGR`, charproc.c 4356 to 4418).
 #[test]
@@ -662,8 +725,8 @@ fn a_soft_reset_keeps_the_cursor_and_saves_the_corner() {
         let parser = after(3, 4, &[Feed(sequence)]);
         assert_eq!(text(parser.screen()), rows, "{sequence:?}");
     }
-    // A sub-parameter, or a second intermediate, and it is none.
-    for other in ["\x1b[1:2!p", "\x1b[! p", "\x1b[p", "\x1b[?p"] {
+    // With a second intermediate, or with none, it is another one.
+    for other in ["\x1b[! p", "\x1b[p", "\x1b[?p"] {
         let parser = after(6, 4, &[Feed(before), Feed(other)]);
         assert!(parser.screen().origin_mode(), "{other:?}");
     }

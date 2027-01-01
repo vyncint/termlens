@@ -24,6 +24,8 @@ section 4 says why termlens carries a copy.
   hands them to `unhandled_csi`.
 - A colour that is cut short or malformed (`CSI 48 m`) is handed to
   `unhandled_csi`, where the crate drops it without a word.
+- So is every control but SGR that has a number with a sub-parameter
+  (`CSI 2:3 H`). The crate carries it out by the number before the colon.
 - `attrs` and `set_attrs` read and set the colours and attributes of the text
   drawn next.
 - Bold and dim are two attributes. In the crate each puts the other out.

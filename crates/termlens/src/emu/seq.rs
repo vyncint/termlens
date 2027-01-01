@@ -54,6 +54,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use super::colors::VTE_MAX_PARAMS;
 use super::MouseEncoding;
 use crate::graphics::{
     GraphicsBuilder, GraphicsCounts, GraphicsPayload, KittyControl, Placement, SixelMeter, HISTORY,
@@ -963,22 +964,21 @@ pub(crate) struct SeqTracker {
     /// both; see [`misread_csi`](Self::misread_csi).
     csi_collected: [u8; 2],
     csi_invalid: bool,
-    /// The current CSI wrote a sub-parameter (`:`). Only ED reads one —
-    /// see [`scan_csi_byte`](Self::scan_csi_byte) — so for every other
-    /// final byte this makes the sequence unrecognized, as it always was.
+    /// The current CSI wrote a sub-parameter (`:`). That is for SGR alone,
+    /// which the grid reads, so none of the sequences recognized here is one
+    /// with it.
     csi_colon: bool,
-    /// Digits now belong to a sub-parameter of the current parameter, not
-    /// to the parameter itself, until the next `;`.
-    csi_in_subparam: bool,
     csi_first: bool,
     csi_param: u32,
     csi_has_digits: bool,
     csi_first_param: u32,
-    /// The parameters of the current CSI written with nothing in them
-    /// (`CSI 22 ; t`), as bits by position, the first 32: vte hands each on
-    /// as a 0 the application did not write — see
+    /// The values of the current CSI, of its parameters and sub-parameters,
+    /// written with nothing in them (`CSI 22 ; t`), as bits by position: vte
+    /// hands each on as a 0 the application did not write — see
     /// [`omitted_params`](Self::omitted_params).
     csi_omitted: u32,
+    /// How many of them a `;` or a `:` has ended.
+    csi_value_count: u8,
     /// The second parameter, which tells the size of the text area from the
     /// whole window's in `CSI 14 ; Ps t`.
     csi_second_param: u32,
@@ -1242,12 +1242,12 @@ impl SeqTracker {
             csi_collected: [0; 2],
             csi_invalid: false,
             csi_colon: false,
-            csi_in_subparam: false,
             csi_first: true,
             csi_param: 0,
             csi_has_digits: false,
             csi_first_param: 0,
             csi_omitted: 0,
+            csi_value_count: 0,
             csi_second_param: 0,
             csi_param_count: 0,
             csi_save_modes: [0; 4],
@@ -1677,9 +1677,7 @@ impl SeqTracker {
     /// would not report that CSI as written: one whose first intermediate
     /// is `SP`, which vt100 carries out only for DECSCUSR (`q`) and hands
     /// every other one to its callback as if it had none — SL
-    /// (`CSI 2 SP @`) as ICH (#764) — and DECSCUSR with a sub-parameter,
-    /// which xterm does not take and vt100 carries out by its first value,
-    /// with no callback at all (#804). And a private mode or erase with an
+    /// (`CSI 2 SP @`) as ICH (#764). And a private mode or erase with an
     /// intermediate, which is another sequence, one xterm ignores: vt100
     /// looks at the `?` alone and carried `CSI ? 1049 $ h` out (#958). The
     /// second is 0 when there is none.
@@ -1687,7 +1685,7 @@ impl SeqTracker {
     /// Consulted **before** the byte is stepped.
     pub(crate) fn misread_csi(&self, b: u8) -> Option<[u8; 2]> {
         let misread = match self.csi_collected {
-            [b' ', _] => b != b'q' || self.csi_colon,
+            [b' ', _] => b != b'q',
             [b'?', second] => second != 0 && matches!(b, b'J' | b'K' | b'h' | b'l'),
             _ => false,
         };
@@ -1701,22 +1699,27 @@ impl SeqTracker {
     /// parameter on as 0, so the record would list `CSI 22 ; t` as
     /// `^[[22;0t`, with a 0 the application never wrote (#827). A sole
     /// omitted parameter the record already reads as none (`CSI t`).
+    /// A sub-parameter counts like one that stands alone.
     ///
     /// Consulted **before** the byte is stepped, as
     /// [`misread_csi`](Self::misread_csi) is.
     pub(crate) fn omitted_params(&self, b: u8) -> Option<u32> {
-        if self.state != State::Csi || !(0x40..=0x7e).contains(&b) || self.csi_param_count == 0 {
+        if self.state != State::Csi || !(0x40..=0x7e).contains(&b) || self.csi_value_count == 0 {
             return None;
         }
-        let mut omitted = self.csi_omitted;
-        // vte keeps the parameter being written when the final byte comes,
-        // empty or not, as it keeps one ended by `;`.
-        if !self.csi_has_digits && !self.csi_in_subparam {
-            omitted |= 1u32
-                .checked_shl(u32::from(self.csi_param_count))
-                .unwrap_or(0);
-        }
+        // vte keeps the value being written when the final byte comes, empty
+        // or not, as it keeps one that a separator has ended.
+        let omitted = self.csi_omitted | self.omitted_value();
         (omitted != 0).then_some(omitted)
+    }
+
+    /// The bit of the value being written, if nothing is in it so far.
+    fn omitted_value(&self) -> u32 {
+        if self.csi_has_digits {
+            return 0;
+        }
+        1u32.checked_shl(u32::from(self.csi_value_count))
+            .unwrap_or(0)
     }
 
     /// The glyph `b` draws in the invoked character set, when that set
@@ -1852,12 +1855,12 @@ impl SeqTracker {
         self.csi_collected = [0; 2];
         self.csi_invalid = false;
         self.csi_colon = false;
-        self.csi_in_subparam = false;
         self.csi_first = true;
         self.csi_param = 0;
         self.csi_has_digits = false;
         self.csi_first_param = 0;
         self.csi_omitted = 0;
+        self.csi_value_count = 0;
         self.csi_second_param = 0;
         self.csi_param_count = 0;
         self.csi_save_mode_count = 0;
@@ -1920,11 +1923,7 @@ impl SeqTracker {
                 self.csi_save_mode_count += 1;
             }
         }
-        if !self.csi_has_digits && !self.csi_in_subparam {
-            self.csi_omitted |= 1u32
-                .checked_shl(u32::from(self.csi_param_count))
-                .unwrap_or(0);
-        }
+        self.end_csi_value();
         match self.csi_param_count {
             0 => self.csi_first_param = self.csi_param,
             1 => self.csi_second_param = self.csi_param,
@@ -1932,8 +1931,13 @@ impl SeqTracker {
         }
         self.csi_param_count = self.csi_param_count.saturating_add(1);
         self.csi_param = 0;
+    }
+
+    /// Close the value being accumulated, of a parameter or a sub-parameter.
+    fn end_csi_value(&mut self) {
+        self.csi_omitted |= self.omitted_value();
+        self.csi_value_count = self.csi_value_count.saturating_add(1);
         self.csi_has_digits = false;
-        self.csi_in_subparam = false;
     }
 
     /// Track digits and separators of a CSI's parameters.
@@ -1949,21 +1953,18 @@ impl SeqTracker {
             self.csi_invalid = true;
         }
         for &b in run {
+            // vte keeps no more than this, and the grid reads no others.
+            if usize::from(self.csi_value_count) >= VTE_MAX_PARAMS {
+                break;
+            }
             match b {
                 b';' => self.end_csi_param(),
-                // A sub-parameter (`3:1`). vt100 reads the first value of
-                // the first parameter for ED and ignores the rest, so
-                // `CSI 3:1 J` erases the saved lines there — and a tracker
-                // that refused the shape let the erase through unseen, which
-                // cost the rows termlens had already kept (#621). Kept to
-                // the parameter it belongs to; `csi_final` decides which
-                // sequences may carry one.
+                // A sub-parameter (`3:1`). `csi_final` reads no sequence with
+                // one, so its digits need not be told from the parameter's.
                 b':' => {
                     self.csi_colon = true;
-                    self.csi_in_subparam = true;
+                    self.end_csi_value();
                 }
-                // A sub-parameter's digits are not the parameter's.
-                _ if self.csi_in_subparam => {}
                 _ => {
                     self.csi_param = self
                         .csi_param
@@ -1999,12 +2000,14 @@ impl SeqTracker {
 
     /// The event (if any) implied by a CSI final byte.
     fn csi_final(&mut self, b: u8) -> SeqEvent {
+        // The grid leaves out every sequence with a sub-parameter but SGR,
+        // and puts it on record.
+        if self.csi_invalid || self.csi_colon {
+            return SeqEvent::None;
+        }
         // REP, every form vt100 carries out: no private marker and no
-        // intermediate, whatever the parameters. A sub-parameter makes it
-        // no REP to xterm, which takes one only on SGR and XTMODKEYS, so
-        // that form draws nothing; vt100 would have repeated by its first
-        // value.
-        if b == b'b' && self.csi_collected[0] == 0 && !self.csi_invalid {
+        // intermediate, whatever the parameters.
+        if b == b'b' && self.csi_collected[0] == 0 {
             if self.csi_has_digits {
                 self.end_csi_param();
             }
@@ -2013,7 +2016,7 @@ impl SeqTracker {
             } else {
                 self.csi_first_param
             };
-            let glyph = (!self.csi_colon).then(|| self.repeated()).flatten();
+            let glyph = self.repeated();
             let count = u16::try_from(ps).unwrap_or(u16::MAX).max(1);
             // The emulator draws REP's characters, so they never pass the
             // printable path that adds text to an open `OSC 8` span's label.
@@ -2030,11 +2033,6 @@ impl SeqTracker {
                 }
             }
             return SeqEvent::Repeat { glyph, count };
-        }
-        // ED reads the first value of a parameter with sub-parameters in the
-        // grid, so it acts on one; nothing else here does.
-        if self.csi_invalid || (self.csi_colon && b != b'J') {
-            return SeqEvent::None;
         }
         // Whether a `;` was written: each one ended a parameter, so the
         // sequence has more than one, as xterm and vte count them, however
@@ -2073,8 +2071,7 @@ impl SeqTracker {
         // grid (#233). xterm reaches it from `CSI !` with or without
         // parameters, and reads none: `CSI 1 ! p` reset nothing here while
         // the shape was taken for the tracker's (#801). The `!` must be the
-        // only intermediate, as in xterm's table; a sub-parameter it
-        // rejects, above.
+        // only intermediate, as in xterm's table.
         if self.csi_intermediate == b'!' {
             if b == b'p' && self.csi_collected == [b'!', 0] {
                 self.soft_reset();
@@ -2262,9 +2259,6 @@ impl SeqTracker {
         // (#621).
         if self.csi_prefix == b'?' && b == b'J' && !params_empty && self.csi_first_param == 3 {
             return SeqEvent::ScrollbackErased;
-        }
-        if self.csi_colon {
-            return SeqEvent::None;
         }
 
         // Queries. Classification only — answering policy lives upstream.
@@ -5609,9 +5603,9 @@ mod tests {
         assert!(fed(b"x").printed_text());
     }
 
-    /// The three spellings vt100 reads as "erase the saved lines" are all
-    /// seen as that, so the rows termlens kept survive each one (#621):
-    /// DECSED 3 and the sub-parameter form erased them unseen.
+    /// Each spelling that erases the saved lines in the grid is seen as
+    /// that, so the rows termlens kept survive it (#621): DECSED 3 erased
+    /// them unseen.
     #[test]
     fn every_spelling_of_erase_saved_lines_is_seen() {
         let erased = |bytes: &[u8]| {
@@ -5621,30 +5615,38 @@ mod tests {
                 .filter(|&&b| t.step(b) == SeqEvent::ScrollbackErased)
                 .count()
         };
-        for erase in [
-            &b"\x1b[3J"[..],
-            b"\x1b[?3J",
-            b"\x1b[3:1J",
-            b"\x1b[?3:1J",
-            b"\x1b[3;1J",
-        ] {
+        for erase in [&b"\x1b[3J"[..], b"\x1b[?3J", b"\x1b[3;1J", b"\x1b[?3;1J"] {
             assert_eq!(erased(erase), 1, "{}", printable(erase));
         }
-        // Only the first value of the first parameter is read, as vt100 reads
-        // it: a sub-parameter of 3 is not an erase, and nor is another ED.
+        // Only the first parameter is read, and none with a sub-parameter.
         for other in [
             &b"\x1b[2J"[..],
             b"\x1b[?2J",
             b"\x1b[2:3J",
+            b"\x1b[3:1J",
+            b"\x1b[?3:1J",
             b"\x1b[J",
             b"\x1b[>3J",
             b"\x1b[1;3J",
         ] {
             assert_eq!(erased(other), 0, "{}", printable(other));
         }
-        // A sub-parameter still leaves every other sequence unrecognized.
+        // A sub-parameter leaves every other sequence unrecognized too.
         assert!(queries_of(b"\x1b[6:1n").is_empty());
         assert!(!fed(b"\x1b[?2026:1h").in_sync_update());
+    }
+
+    /// vte keeps 32 values of a sequence, and so the grid reads no more of
+    /// them. The tracker went on reading.
+    #[test]
+    fn a_value_that_the_grid_drops_is_not_read() {
+        let list = |before: usize, last: &str| format!("\x1b[?{}{last}h", "1;".repeat(before));
+        assert!(fed(list(31, "2026").as_bytes()).in_sync_update());
+        assert!(!fed(list(32, "2026").as_bytes()).in_sync_update());
+        // A colon as well: this sequence has none for the grid.
+        assert!(!fed(list(31, "2026:1").as_bytes()).in_sync_update());
+        let dropped = list(32, ":1").replacen("1;", "2026;", 1);
+        assert!(fed(dropped.as_bytes()).in_sync_update());
     }
 
     /// A C0 control inside an escape is executed and the escape goes on;

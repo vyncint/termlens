@@ -70,6 +70,13 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
                 c,
             );
         };
+        // A number with a colon behind it (`3:1`) is for SGR alone. Any other
+        // control with one is left out, as in DEC's parsers. So it is in xterm
+        // (charproc.c 3486), which then carries it out without its numbers.
+        if c != 'm' && !is_plain(params) {
+            unhandled(self);
+            return;
+        }
         match intermediates.first() {
             None => match c {
                 '@' => self.ich(canonicalize_params_1(params, 1)),
@@ -164,10 +171,8 @@ impl<CB: super::Callbacks> vte::Perform for super::screen::WrappedScreen<CB> {
                     );
                 }
             },
-            // DECSTR reads no parameter, and takes none with a sub-parameter.
-            Some(b'!') if c == 'p' && intermediates.len() == 1 && is_plain(params) => {
-                self.decstr();
-            }
+            // DECSTR reads no parameter.
+            Some(b'!') if c == 'p' && intermediates.len() == 1 => self.decstr(),
             Some(i) => {
                 self.callbacks.unhandled_csi(
                     &mut self.screen,

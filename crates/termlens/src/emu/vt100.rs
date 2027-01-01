@@ -665,9 +665,8 @@ impl Vt100Emulator {
 /// The final byte a CSI vt100 would carry out by misreading it reaches it
 /// with: one it has no `SP` and no `?` form of, so that it hands the
 /// sequence to its callback, and the record, told the real final, lists
-/// it. That is a DECSCUSR with a sub-parameter, which vt100 carries out by
-/// its first value and xterm does not (#804), and a private mode or erase
-/// with an intermediate, which it takes for the form without (#958).
+/// it. That is a private mode or erase with an intermediate, which it takes
+/// for the form without (#958).
 const MISREAD_STAND_IN: &[u8] = b"p";
 
 /// What ends a CSI that is not for the parser to carry out in place of its
@@ -819,16 +818,15 @@ impl Emulator for Vt100Emulator {
             // without it, so the record is told what vte collected, between
             // the bytes before the final byte and that byte (#764). A query
             // of that shape is the tracker's, below, and never listed. The
-            // ones vt100 would carry out, DECSCUSR with a sub-parameter
-            // (#804) and a private mode or erase with an intermediate
-            // (#958), get a final it reports instead.
+            // ones vt100 would carry out, a private mode or erase with an
+            // intermediate (#958), get a final it reports instead.
             if let (Some(intermediates), None) = (misread, &stop) {
                 if fed <= i {
                     self.feed_staged(&bytes[fed..i]);
                     self.parser
                         .callbacks_mut()
                         .expect_misread(intermediates, byte);
-                    let fin = if byte == b'q' || intermediates[0] == b'?' {
+                    let fin = if intermediates[0] == b'?' {
                         MISREAD_STAND_IN
                     } else {
                         &bytes[i..=i]
@@ -4026,13 +4024,13 @@ mod tests {
         }
     }
 
-    /// DECSED 3 and the sub-parameter form erase vt100's history exactly as
-    /// `CSI 3 J` does, and keep termlens's copy exactly as it does: before
-    /// #621 the tracker missed both, read the emptied history as rows pulled
-    /// back onto the screen, and popped the copy.
+    /// DECSED 3 erases vt100's history exactly as `CSI 3 J` does, and keeps
+    /// termlens's copy exactly as it does: before #621 the tracker missed it,
+    /// read the emptied history as rows pulled back onto the screen, and
+    /// popped the copy.
     #[test]
     fn every_spelling_of_erase_saved_lines_keeps_the_copy() {
-        for erase in [&b"\x1b[3J"[..], b"\x1b[?3J", b"\x1b[3:1J"] {
+        for erase in [&b"\x1b[3J"[..], b"\x1b[?3J", b"\x1b[3;1J"] {
             let mut emu = Vt100Emulator::new(3, 10, 100, crate::graphics::DEFAULT_CAPTURE, false);
             feed_all(&mut emu, b"l1\r\nl2\r\nl3\r\nl4\r\nl5");
             feed_all(&mut emu, erase);
@@ -4064,7 +4062,7 @@ mod tests {
                 kept,
                 grown,
             ),
-            ("\x1b[?47h\x1b[3:1J\x1b[?47l", "c\nd\ne", kept, grown),
+            ("\x1b[?47h\x1b[3;1J\x1b[?47l", "c\nd\ne", kept, grown),
             // Still on the alternate screen when the window grows.
             ("\x1b[?1049h\x1b[Htui\x1b[3J", "tui\n\n", kept, grown),
             // A row that scrolls off after it is copied, and pulled back.
@@ -4180,10 +4178,9 @@ mod tests {
     /// invoked now (6159-6172), with no single shift. vt100 repeated the
     /// glyph it drew last, whatever came between: an SGR, a control, a set
     /// switch, another REP. A combining character keeps the one it joins,
-    /// as xterm's combining path does (3099-3159); a sub-parameter makes
-    /// the sequence no REP to xterm. Whole, split once at every character,
-    /// and a character at a time; the attributes in force reach every
-    /// repeat, and nothing is listed.
+    /// as xterm's combining path does (3099-3159). Whole, split once at
+    /// every character, and a character at a time; the attributes in force
+    /// reach every repeat, and nothing is listed.
     #[test]
     fn rep_repeats_only_the_character_printed_just_before_it() {
         let line = "\u{2500}";
@@ -4205,7 +4202,6 @@ mod tests {
             ("x\x1b[\x072b", "xxx".to_owned()),
             ("x\x1b[0b", "xx".to_owned()),
             ("x\x1b[2;9b", "xxx".to_owned()),
-            ("x\x1b[2:1b", "x".to_owned()),
             ("e\u{301}\x1b[2b", "e\u{301}ee".to_owned()),
             ("\u{6f22}\x1b[1b", "\u{6f22}\u{6f22}".to_owned()),
             ("\u{FFFD}\x1b[1b", "\u{FFFD}\u{FFFD}".to_owned()),
@@ -4401,26 +4397,33 @@ mod tests {
         assert_eq!(s.unsupported(), ["^[[5;59m"]);
     }
 
-    /// A query or a mode written with a sub-parameter is one xterm ignores
-    /// and the tracker does not read: nothing answers it, nothing names
-    /// it, no mode changes — and `unsupported()` now says so, where it
-    /// said nothing (#757).
+    /// A number with a colon behind it is for SGR alone. Any other control
+    /// with one was carried out by the number before the colon, or left out
+    /// without a word, so a typo went unnoticed (#757, #997). Now it is left
+    /// out and listed as it was written, whole and cut at every place.
     #[test]
-    fn a_query_or_a_mode_with_a_sub_parameter_is_on_record_and_nothing_else() {
-        for shape in ["?996:1n", "6:1n", "4:4h", "?1000:1000h"] {
-            let mut emu = Vt100Emulator::new(4, 10, 0, crate::graphics::DEFAULT_CAPTURE, false);
-            let stream = format!("ab\r\x1b[{shape}X");
-            let mut off = 0;
-            while off < stream.len() {
-                let processed = emu.process(&stream.as_bytes()[off..]);
-                assert_eq!(processed.stop, None, "{shape}");
-                off += processed.consumed;
-            }
+    fn a_control_with_a_sub_parameter_is_left_out_and_on_record() {
+        let plain = "1\r\n2\r\n3\r\n4\r\n5\r\n\x1b[2;4r\x1b[2;2Hab";
+        let expected = observed(&cut_anywhere(4, 10, 9, &format!("{plain}X")));
+        let shapes = "2:1@ 2:1A 2:1B 2:1C 2:1D 2:1E 2:1F 2:3G 2:3H 2:3f 2:1I 2:J 1:0J 3:1J ?3:1J \
+                      2:K ?1:1K 2:1L 2:1M 2:1P 2:1S 2:1T 2:1X 2:1Z 2:1` 2:1b 2:1d 3:1g 4:4h \
+                      4:1l 1:3r 2;3:1r 8:4;9t 18:1t 6:1n 0:1c >0:1c =0:1c ?996:1n ?25:1l \
+                      ?1049:1h ?47;25:1h ?6:h ?1000:1000h ?2026:1h ?2026:1$p 1:2!p :H 2::3H \
+                      1;:H 2:0:;H";
+        for shape in shapes.split(' ').chain(["2:1 q"]) {
+            let stream = format!("{plain}\x1b[{shape}X");
+            let emu = cut_anywhere(4, 10, 9, &stream);
+            assert_eq!(observed(&emu), expected, "{shape}");
             let s = emu.snapshot();
-            assert_eq!(s.row_text(0).trim_end(), "Xb", "{shape}");
+            assert_eq!(s.unsupported(), [format!("^[[{shape}").as_str()], "{shape}");
             assert!(!s.insert_mode(), "{shape}");
             assert_eq!(s.mouse_mode(), MouseMode::None, "{shape}");
-            assert_eq!(s.unsupported(), [format!("^[[{shape}").as_str()], "{shape}");
+            assert_eq!(s.cursor_shape(), crate::CursorShape::Default, "{shape}");
+            // Nobody answers it, and no update begins.
+            let mut emu = Vt100Emulator::new(4, 10, 0, crate::graphics::DEFAULT_CAPTURE, false);
+            let processed = emu.process(stream.as_bytes());
+            assert_eq!(processed.stop, None, "{shape}");
+            assert_eq!(processed.consumed, stream.len(), "{shape}");
         }
     }
 
@@ -7199,13 +7202,6 @@ mod tests {
         assert!(s.unsupported().is_empty(), "{:?}", s.unsupported());
     }
 
-    /// The tracker follows vt100's margins and origin mode, which vt100
-    /// keeps per grid and does not expose, so a report is checked here
-    /// against what vt100 does with the `CUP` an application sends back:
-    /// under origin mode `CSI H` lands on the top margin, and outside it on
-    /// row 0, and the report must count from exactly that row (#689). The
-    /// streams mix every sequence that moves either — regions valid and
-    /// not, both screen switches, the saves, both resets — with resizes.
     #[test]
     fn insert_and_delete_line_move_the_cursor_to_the_left_margin() {
         // xterm's `InsertLine` and `DeleteLine` (util.c): the cursor goes
@@ -7228,7 +7224,7 @@ mod tests {
                 "abcdefghij\nX\nklmnopqrst\n",
                 (1, 1),
             ),
-            (format!("{two_rows}\x1b[1;5H\x1b[2:1MX"), "X\n\n\n", (0, 1)),
+            (format!("{two_rows}\x1b[1;5H\x1b[2;1MX"), "X\n\n\n", (0, 1)),
             // Pending wrap: X lands at the start of the inserted row and
             // the row it would have wrapped onto keeps its `a`.
             ("abcdefghij\x1b[LX".to_owned(), "X\nabcdefghij\n\n", (0, 1)),

@@ -54,7 +54,7 @@ fresh random token for each run.
   decision (`Terminal::resize` says why). The visible grid stays the
   fully-featured surface. History also outlives what clears a terminal's
   own: RIS and ED 3 (`CSI 3 J`, which `clear` sends, and its `CSI ? 3 J`
-  and `CSI 3:1 J` spellings) empty a terminal's scrollback, and termlens
+  spelling) empty a terminal's scrollback, and termlens
   keeps the rows it had already retained. A taller `resize` pulls back only
   what the terminal still has, so nothing from before an ED 3, whichever
   screen it was sent on (#954).
@@ -129,8 +129,9 @@ fresh random token for each run.
   `x`, as in xterm. kitty (0.49.2, `screen_repeat_character`) remembers
   the last character it drew through every other sequence until a reset,
   and shows `xxx` there: an application tried only on kitty can rely on
-  that and show less here. A REP written with a sub-parameter, which
-  xterm does not take for one, draws nothing.
+  that and show less here. With a colon among its numbers (`CSI 2:1 b`) it
+  is left out and listed, like every control but SGR. xterm carries such a
+  control out as if it had no numbers, so it draws one more `x`.
 - **A soft-wrapped line is two rows.** `contains` and `find` read the grid
   row by row and do not span the wrap; `Screen::row_wrapped(row)` reports
   the backend's record of where a line wrapped, and

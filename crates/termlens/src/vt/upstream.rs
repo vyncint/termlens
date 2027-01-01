@@ -259,6 +259,10 @@ impl Pair {
             let before = piece[..at].last();
             before == Some(&b'\x1b')
         });
+        // A sub-parameter leaves out every control but SGR here.
+        if csi.is_some() && piece.contains(&b':') && piece.last() != Some(&b'm') {
+            return None;
+        }
         let plain_csi = csi.is_some_and(|at| !matches!(piece[at + 1], b'<'..=b'?'));
         match piece.last() {
             // The margins stop a cursor outside them as well here, when it
@@ -688,6 +692,12 @@ fn the_copy_differs_where_it_means_to() {
     for sgr in ["38", "48;5", "38;2;1;2", "48;5;300", "38;2;1:1;2;3"] {
         let seen = handed_over(format!("\x1b[{sgr}m").as_bytes());
         assert_eq!(seen, (1, 0), "SGR {sgr}");
+    }
+    // A control other than SGR with a sub-parameter is handed over here, and
+    // carried out there by the number before the colon.
+    for sequence in ["2:1C", "1:1J", "2;3:1H", "1:3r"] {
+        let seen = handed_over(format!("\x1b[{sequence}").as_bytes());
+        assert_eq!(seen, (1, 0), "{sequence:?}");
     }
     // IND, NEL and DECSTR are carried out here.
     for sequence in ["\x1bD", "\x1bE", "\x1b[!p"] {
