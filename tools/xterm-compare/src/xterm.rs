@@ -40,18 +40,22 @@ const SETTINGS: [(&str, &str); 9] = [
     ("printerAutoClose", "false"),
 ];
 
+/// An xterm that ends when nothing holds it any more.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 pub(crate) struct Xterm {
-    child: Child,
+    /// Held for its end.
+    _running: Running,
     relay: UnixStream,
     printer: UnixStream,
     size: Size,
-}
-
-impl Drop for Xterm {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 impl Xterm {
@@ -66,7 +70,7 @@ impl Xterm {
         };
         let (relay_path, relay) = socket("relay")?;
         let (printer_path, printer) = socket("printer")?;
-        let log = std::fs::File::create(dir.join(format!("{name}-{cols}x{rows}.log")))?;
+        let log = dir.join(format!("{name}-{cols}x{rows}.log"));
 
         let mut command = Command::new("xterm");
         command.arg("-geometry").arg(format!("{cols}x{rows}"));
@@ -77,8 +81,10 @@ impl Xterm {
         }
         command
             .arg("-xrm")
+            // Without quotes around the paths: xterm looks for a program of
+            // that very name, and prints nothing when there is none.
             .arg(format!(
-                "XTerm.VT100.printerCommand: '{}' --printer '{}'",
+                "XTerm.VT100.printerCommand: {} --printer {}",
                 itself.display(),
                 printer_path.display()
             ))
@@ -90,14 +96,13 @@ impl Xterm {
             .env("LC_ALL", "C.UTF-8")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(log);
-        let mut child = command.spawn().map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("cannot start xterm: {e}; is it installed?"),
-            )
-        })?;
-        let mut relay = accept(&relay, &mut child, "the program inside xterm")?;
+            .stderr(std::fs::File::create(&log)?);
+        let mut running = Running(
+            command
+                .spawn()
+                .map_err(|e| io::Error::other(format!("cannot start xterm: {e}")))?,
+        );
+        let mut relay = accept(&relay, &mut running, &log, "the program inside xterm")?;
         // The printer starts with the first thing printed.
         relay::exchange(
             &mut relay,
@@ -109,9 +114,9 @@ impl Xterm {
             ]
             .concat(),
         )?;
-        let printer = accept(&printer, &mut child, "xterm's printer")?;
+        let printer = accept(&printer, &mut running, &log, "xterm's printer")?;
         let mut xterm = Self {
-            child,
+            _running: running,
             relay,
             printer,
             size,
@@ -253,8 +258,9 @@ impl Xterm {
 /// there, and the title.
 const CLEAN: &[u8] = b"\x18\x1bc\x1b[?47h\x1b[2J\x1b7\x1b[?47l\x1b]2;\x1b\\\x1bc";
 
-/// The connection of a program that `child` starts.
-fn accept(from: &UnixListener, child: &mut Child, who: &str) -> io::Result<UnixStream> {
+/// The connection of a program that `child` starts. `log` is what `child`
+/// has written to its standard error.
+fn accept(from: &UnixListener, child: &mut Child, log: &Path, who: &str) -> io::Result<UnixStream> {
     from.set_nonblocking(true)?;
     let until = Instant::now() + START;
     loop {
@@ -266,17 +272,15 @@ fn accept(from: &UnixListener, child: &mut Child, who: &str) -> io::Result<UnixS
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e),
         }
-        if let Some(status) = child.try_wait()? {
-            return Err(io::Error::other(format!(
-                "xterm ended ({status}) before {who} reported; is there a display?"
-            )));
-        }
-        if Instant::now() > until {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("{who} did not report within {} s", START.as_secs()),
-            ));
-        }
-        thread::sleep(Duration::from_millis(1));
+        let what = if let Some(status) = xterm.0.try_wait()? {
+            format!("xterm ended ({status}) before {who} reported")
+        } else if Instant::now() > until {
+            format!("{who} did not report within {} s", START.as_secs())
+        } else {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        };
+        let said = std::fs::read_to_string(log).unwrap_or_default();
+        return Err(io::Error::other(format!("{what}. xterm said: {said:?}")));
     }
 }
