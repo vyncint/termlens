@@ -69,7 +69,7 @@ pub(crate) fn prepare(
     }
     if !env_clear {
         #[cfg(windows)]
-        for (key, value) in std::env::vars_os() {
+        for (key, value) in crate::library_folders::variables() {
             cmd.env(key, value);
         }
         for key in NOT_INHERITED {
@@ -81,10 +81,20 @@ pub(crate) fn prepare(
     }
     #[cfg(windows)]
     {
+        // A folder on PATH can be on a drive without a disk in it.
+        let _no_box = crate::no_box::NoBox::for_a_start();
+        windows::refuse_nul(cmd.get_argv(), env)?;
         let here = std::env::current_dir().unwrap_or_default();
-        let program = windows::find(&cmd.get_argv()[0], &here, cmd.get_env("PATH"))?;
-        let words = windows::words(program, std::env::var_os("SystemRoot").as_deref());
-        cmd.get_argv_mut().splice(0..1, words);
+        let (name, args) = cmd.get_argv().split_at(1);
+        let program = windows::find(&name[0], &here, cmd.get_env("PATH"))?;
+        let words = windows::words(program, args, std::env::var_os("SystemRoot").as_deref())?;
+        if windows::have_a_quote(&words) {
+            cmd.env(windows::QUOTE, "\"");
+        }
+        *cmd.get_argv_mut() = words;
+        if let Some(folder) = cmd.get_cwd() {
+            cmd.cwd(windows::plain(folder.into()));
+        }
     }
     Ok(())
 }
@@ -224,7 +234,7 @@ mod windows {
         }
         if let Some(file) = found.or_else(|| along_path(&starts)) {
             // The PTY layer looks for what it is given, and takes a whole path.
-            return Ok(std::path::absolute(&file).unwrap_or(file));
+            return Ok(plain(std::path::absolute(&file).unwrap_or(file)));
         }
         if bare {
             let there = along_path(&|file| file.exists());
@@ -235,6 +245,28 @@ mod windows {
         let file = there.unwrap_or(file);
         let reason = why_not(&file).unwrap_or_else(|| "it was not there a moment ago".to_owned());
         Err(format!("cannot execute {}: {reason}", file.display()))
+    }
+
+    /// `path` without the `\\?\` that `std::fs::canonicalize` puts before it, where
+    /// it means the same without.
+    ///
+    /// Windows' shell knows no such path. It does not find a batch file by it, and
+    /// does not run in such a folder, but in the one of Windows. Nor do many other
+    /// programs. `std::process::Command` takes it away too.
+    pub(super) fn plain(path: PathBuf) -> PathBuf {
+        let shorter = path.to_str().and_then(|path| {
+            let rest = path.strip_prefix(r"\\?\")?;
+            match rest.strip_prefix(r"UNC\") {
+                Some(share) => Some(format!(r"\\{share}")),
+                None => (rest.get(1..3) == Some(r":\")).then(|| rest.to_owned()),
+            }
+        });
+        // Some names, such as `a.`, and those that are long need it.
+        let same = |plain: &String| {
+            plain.len() < 260
+                && std::path::absolute(plain).is_ok_and(|whole| whole.as_os_str() == plain.as_str())
+        };
+        shorter.filter(same).map_or(path, PathBuf::from)
     }
 
     /// The files that `file` can mean.
@@ -263,10 +295,9 @@ mod windows {
             ErrorKind::NotFound => "No such file or directory".to_owned(),
             _ => error.to_string(),
         };
-        let found = match file.symlink_metadata() {
-            Ok(found) => found,
-            Err(error) => return Some(said(error)),
-        };
+        if let Err(error) = file.symlink_metadata() {
+            return Some(said(error));
+        }
         if file.is_dir() {
             return Some("it is a directory".to_owned());
         }
@@ -275,7 +306,10 @@ mod windows {
         }
         match processor(file) {
             Ok(Some(_)) => None,
-            Ok(None) if found.len() == 0 => Some("the file is empty".to_owned()),
+            // Of what a link leads to, and not of the link.
+            Ok(None) if file.metadata().is_ok_and(|found| found.len() == 0) => {
+                Some("the file is empty".to_owned())
+            }
             Ok(None) => Some("Windows cannot start this kind of file".to_owned()),
             // A link that leads nowhere.
             Err(error) if error.kind() == ErrorKind::NotFound => Some(said(error)),
@@ -289,38 +323,129 @@ mod windows {
         })
     }
 
-    /// The words of a command line that start `file`, before its arguments.
+    /// The words of a command line that start `file` with `args`.
     ///
-    /// Windows' shell runs a batch file. `CreateProcess` calls it for one that it
-    /// is given, and its shell takes the first and the last quote of the line
-    /// away. So `npm` in `C:\Program Files\nodejs` was not found once an argument
-    /// had a blank too. It does not do that behind an `@`, which changes nothing
-    /// else. The options are those of `std::process::Command`.
+    /// Windows' shell runs a batch file, and reads the line first. Each word is
+    /// written for it as [`for_the_shell`] says, and arrives as it was given.
+    ///
+    /// `CreateProcess` calls the shell itself for such a file, and then that takes
+    /// the first and the last quote of the line away. So `npm` in `C:\Program
+    /// Files\nodejs` was not found once an argument had a blank too. It does not do
+    /// that behind an `@`, which changes nothing else. The options are those of
+    /// `std::process::Command`.
     ///
     /// `windows` is the folder of the system.
-    pub(super) fn words(file: PathBuf, windows: Option<&OsStr>) -> Vec<OsString> {
-        let Some(windows) = windows.filter(|_| is_batch(&file)) else {
-            return vec![file.into()];
-        };
-        let shell = Path::new(windows).join("System32").join("cmd.exe");
-        let mut words = vec![shell.into_os_string()];
+    pub(super) fn words(
+        file: PathBuf,
+        args: &[OsString],
+        windows: Option<&OsStr>,
+    ) -> Result<Vec<OsString>, String> {
+        if !is_batch(&file) {
+            return Ok([file.into()]
+                .into_iter()
+                .chain(args.iter().cloned())
+                .collect());
+        }
+        let cannot = |why: &str| format!("cannot execute {}: {why}", file.display());
+        let name =
+            for_the_shell(file.as_os_str()).map_err(|why| cannot(&format!("its name {why}")))?;
+        let windows = Path::new(windows.unwrap_or(r"C:\Windows".as_ref()));
+        let mut words = vec![windows.join("System32").join("cmd.exe").into()];
         words.extend(["/e:ON", "/v:OFF", "/d", "/c", "@"].map(OsString::from));
-        words.push(match file.to_str() {
-            // The PTY layer puts quotes around a name with a blank in it. In any
-            // other the shell would read these characters for itself.
-            Some(name) if !name.contains(' ') => {
-                let mut plain = String::new();
-                for c in name.chars() {
-                    if "&|<>^(),;=%".contains(c) {
-                        plain.push('^');
-                    }
-                    plain.push(c);
-                }
-                plain.into()
-            }
-            _ => file.into(),
-        });
+        words.push(name);
+        for (i, arg) in args.iter().enumerate() {
+            words.push(for_the_shell(arg).map_err(|why| {
+                let number = i + 1;
+                cannot(&format!(
+                    "argument {number} {why}, and a batch file takes none like that"
+                ))
+            })?);
+        }
+        Ok(words)
+    }
+
+    /// The name of a variable whose value is a quote. A name that begins with `=` is
+    /// one for Windows itself: the shell knows it, and `set` and most programs leave
+    /// it out.
+    pub(super) const QUOTE: &str = "=quote";
+
+    /// Whether the shell needs [`QUOTE`] for these words.
+    pub(super) fn have_a_quote(words: &[OsString]) -> bool {
+        let quote = format!("%{QUOTE}%");
         words
+            .iter()
+            .any(|word| word.to_string_lossy().contains(&quote))
+    }
+
+    /// `text` as a word that arrives unchanged, in a batch file and in the program
+    /// that one passes it on to. Or why there is none.
+    ///
+    /// Outside of quotes the shell reads `&`, `>` and others for itself, and `%` it
+    /// reads everywhere. So this writes what `std::process::Command` writes:
+    ///
+    /// - quotes around a word, unless each of its characters is harmless;
+    /// - two quotes for one inside, where the program reads one and the shell still
+    ///   sees a word in quotes;
+    /// - behind a `%` an empty piece of `%cd%`, which is always there. So no name of
+    ///   a variable stands between two of them.
+    ///
+    /// But the PTY layer writes the line. It puts quotes only around a word with a
+    /// blank in it, and a `\` before one inside, where the text in quotes then ends
+    /// for the shell. So this leaves it no quote to see: each one comes out of a
+    /// variable, [`QUOTE`]. The shell puts the values in first, and looks for quotes
+    /// after that.
+    fn for_the_shell(text: &OsStr) -> Result<OsString, &'static str> {
+        let Some(text) = text.to_str() else {
+            return Err("is not valid Unicode");
+        };
+        if text.contains(['\r', '\n']) {
+            return Err("has a line end in it");
+        }
+        let harmless = |c: char| c.is_alphanumeric() || r"#$*+-./:?@\_".contains(c);
+        if text.is_empty() || (text.chars().all(harmless) && !text.ends_with('\\')) {
+            return Ok(text.into());
+        }
+        let quote = format!("%{QUOTE}%");
+        let blank = text.contains([' ', '\t', '\x0b']);
+        let around = if blank { "" } else { &quote };
+        let mut word = around.to_owned();
+        // Before a quote the program reads two `\` as one.
+        let mut slashes = 0;
+        for c in text.chars() {
+            match c {
+                '"' => word.extend(["\\".repeat(slashes), quote.repeat(2)]),
+                '%' => word.push_str("%%cd:~,%"),
+                _ => word.push(c),
+            }
+            slashes = if c == '\\' { slashes + 1 } else { 0 };
+        }
+        if !blank {
+            word.push_str(&"\\".repeat(slashes));
+        }
+        word.push_str(around);
+        Ok(word.into())
+    }
+
+    /// An error for a zero byte, which would end an argument, a variable or, behind
+    /// another one, all of the variables. In the words of the other systems.
+    pub(super) fn refuse_nul(
+        args: &[OsString],
+        env: &[(OsString, OsString)],
+    ) -> Result<(), String> {
+        let has_one = |text: &OsString| text.as_encoded_bytes().contains(&0);
+        if args.iter().any(has_one) {
+            return Err("nul byte found in an argument".to_owned());
+        }
+        match env
+            .iter()
+            .find(|(name, value)| has_one(name) || has_one(value))
+        {
+            Some((name, _)) => Err(format!(
+                "nul byte found in the variable {}",
+                name.to_string_lossy().replace('\0', r"\0")
+            )),
+            None => Ok(()),
+        }
     }
 
     /// The processor that a program is built for, as its header has it, and `None`
@@ -359,10 +484,16 @@ mod windows {
         };
         // Windows says "This version of %1 is not compatible with the version of
         // Windows you're running", and nobody fills the `%1`. Only Windows knows
-        // whether it can run a program for another processor, so it was asked.
-        let hint = match processor(program) {
-            Ok(Some(processor)) if processor != HERE => "; it was built for another processor",
-            _ => "",
+        // whether it can run a program for another processor, so it was asked. It
+        // runs those of 32 bits too, and can refuse one for any other reason.
+        let of_this_kind = ["(os error 193)", "(os error 216)"]
+            .iter()
+            .any(|error| reason.ends_with(error));
+        let other = of_this_kind && matches!(processor(program), Ok(Some(its)) if its != HERE);
+        let hint = if other {
+            "; it was built for another processor"
+        } else {
+            ""
         };
         format!("cannot execute {}: {reason}{hint}", program.display())
     }
@@ -372,7 +503,7 @@ mod windows {
         use std::ffi::OsString;
         use std::path::{Path, PathBuf};
 
-        use super::{explain, find, words, HERE};
+        use super::{explain, find, have_a_quote, refuse_nul, words, HERE};
 
         /// A folder with these files in it, until it is dropped.
         struct Folder(PathBuf);
@@ -552,27 +683,102 @@ mod windows {
         /// A batch file behind the words of the shell, and a program alone.
         #[test]
         fn the_shell_runs_a_batch_file() {
-            let start = |file: &str| -> Vec<String> {
-                words(file.into(), Some("system".as_ref()))
-                    .into_iter()
-                    .map(|word| word.into_string().expect("a name"))
-                    .collect()
+            let start = |file: &str, args: &[&str], windows: Option<&str>| {
+                let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+                let words = words(file.into(), &args, windows.map(str::as_ref))?;
+                let word = |word: OsString| word.into_string().expect("it was text");
+                Ok::<Vec<String>, String>(words.into_iter().map(word).collect())
             };
-            assert_eq!(start("r&d/tool.exe"), ["r&d/tool.exe"]);
-            for (file, given) in [
-                ("Program Files (x86)/npm.cmd", "Program Files (x86)/npm.cmd"),
-                ("nodejs/NPM.CMD", "nodejs/NPM.CMD"),
-                ("r&d,(1=100%)/go.bat", "r^&d^,^(1^=100^%^)/go.bat"),
+            // Nobody but the program reads these.
+            let all = ["a b", "a&b", "\"", "%PATH%", "two\nlines"];
+            let program = start("r&d/tool.exe", &all, Some("system")).unwrap();
+            assert_eq!(program[0], "r&d/tool.exe");
+            assert_eq!(program[1..], all);
+
+            let words = start("nodejs/NPM.CMD", &["run", "dear reader"], Some("system")).unwrap();
+            assert!(
+                Path::new(&words[0]).ends_with("System32/cmd.exe"),
+                "{words:?}"
+            );
+            assert_eq!(words[1..6], ["/e:ON", "/v:OFF", "/d", "/c", "@"]);
+            assert_eq!(words[6..], ["nodejs/NPM.CMD", "run", "dear reader"]);
+            // Where Windows is, nobody has said.
+            let words = start("go.bat", &[], None).unwrap();
+            assert!(words[0].starts_with(r"C:\Windows"), "{words:?}");
+
+            // `q` is the quote.
+            for (given, word) in [
+                ("", ""),
+                (r"--no-color", r"--no-color"),
+                (r"C:\dir\a.txt", r"C:\dir\a.txt"),
+                ("--name=x", "q--name=xq"),
+                ("http://x/?a=1&b=2", "qhttp://x/?a=1&b=2q"),
+                ("^1.2 || >2", "^1.2 || >2"),
+                ("100%", "q100%%cd:~,%q"),
+                ("%PATH% x", "%%cd:~,%PATH%%cd:~,% x"),
+                (r#"{"a": 1}"#, "{qqaqq: 1}"),
+                (r#"{"a":1}"#, "q{qqaqq:1}q"),
+                // Two `\` before a quote are one. The PTY layer does it for the last.
+                (r"C:\dir\", r"qC:\dir\\q"),
+                (r"C:\my dir\", r"C:\my dir\"),
+                (r#"\" \\""#, r"\\qq \\\\qq"),
+                ("caf\u{e9}", "caf\u{e9}"),
+                ("x\u{a0}y", "qx\u{a0}yq"),
             ] {
-                let [shell, options @ .., last] = &start(file)[..] else {
-                    panic!("{file} alone");
-                };
-                assert!(Path::new(shell).ends_with("System32/cmd.exe"), "{shell}");
-                assert_eq!(options, ["/e:ON", "/v:OFF", "/d", "/c", "@"]);
-                assert_eq!(last, given);
+                let word = word.replace('q', "%=quote%");
+                let words = start("go.bat", &["first", given], None).unwrap();
+                assert_eq!(words[6..], ["go.bat", "first", &word], "{given:?}");
             }
-            // Where Windows is, nobody has said. So it has to do that itself.
-            assert_eq!(words("go.bat".into(), None), ["go.bat"]);
+            for name in ["r&d,(1=100%)/go.bat", "my %NAME%/go.bat"] {
+                let words = start(name, &[], None).unwrap();
+                let argument = start("go.bat", &[name], None).unwrap();
+                assert_eq!(words[6], argument[7], "a name is a word like any other");
+            }
+            for end in ["\n", "a\r\nb"] {
+                let refused = start("go.bat", &["a", end], None).unwrap_err();
+                assert_eq!(
+                    refused,
+                    "cannot execute go.bat: argument 2 has a line end in it, and a batch file \
+                     takes none like that"
+                );
+            }
+        }
+
+        /// The variable is there for those words that need it.
+        #[test]
+        fn a_program_gets_no_variable_that_it_does_not_need() {
+            let needs = |args: &[&str]| {
+                let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+                have_a_quote(&words("go.bat".into(), &args, None).unwrap())
+            };
+            assert!(!needs(&[
+                "run",
+                "greet",
+                "--",
+                "dear reader",
+                r"C:\a.txt",
+                "1 & 2"
+            ]));
+            assert!(needs(&["run", "a&b"]) && needs(&["say \"hi\""]));
+        }
+
+        #[test]
+        fn a_zero_byte_is_refused() {
+            let refused = |args: &[&str], env: &[(&str, &str)]| {
+                let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+                let env: Vec<_> = env.iter().map(|(a, b)| (a.into(), b.into())).collect();
+                refuse_nul(&args, &env)
+            };
+            assert_eq!(
+                refused(&["a", ""], &[("KEY", "value"), ("EMPTY", "")]),
+                Ok(())
+            );
+            let argument = refused(&["a", "b\0"], &[]).unwrap_err();
+            assert_eq!(argument, "nul byte found in an argument");
+            for (name, value, says) in [("KEY", "\0", "KEY"), ("K\0Y", "", r"K\0Y")] {
+                let variable = refused(&[], &[("OTHER", ""), (name, value)]).unwrap_err();
+                assert_eq!(variable, format!("nul byte found in the variable {says}"));
+            }
         }
 
         /// The words of the PTY layer, as it writes them.
@@ -589,8 +795,14 @@ mod windows {
             let folder = Folder::with("explain", &[("here.exe", PROGRAM)]);
             let (here, there) = (folder.0.join("here.exe"), folder.0.join("there.exe"));
             std::fs::write(&there, program(0x5064)).expect("a file");
-            assert!(!explain(said, &here).contains("processor"));
-            assert!(explain(said, &there).ends_with("; it was built for another processor"));
+            // A program of 32 bits can be refused for a reason that any other has.
+            assert!(!explain(said, &there).contains("processor"));
+            for number in ["(os error 193)", "(os error 216)"] {
+                let said = said.replace("(os error 5)", number);
+                assert!(!explain(&said, &here).contains("processor"));
+                let hint = "; it was built for another processor";
+                assert!(explain(&said, &there).ends_with(hint), "{number}");
+            }
         }
     }
 }

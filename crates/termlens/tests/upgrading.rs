@@ -193,6 +193,11 @@ fn what_a_run_shows() -> termlens::Result<()> {
         "on Windows, `.spawn(\"myapp.exe\")` starts a file in the folder of the package",
         "`.spawn(\"./myapp.exe\")`: a name alone is looked for on `PATH`.",
     ]);
+    page.row(&[
+        "on Windows, a program that was started by a relative path shows that as its own name, \
+         such as `usage: target/debug/myapp.exe`",
+        "It shows the whole path. Look for the end of it, `myapp.exe`.",
+    ]);
     // `the_variables_and_the_path_are_those_of_the_test_process`, in
     // `basic.rs`, has both, in a test process with variables of its own.
     page.row(&[

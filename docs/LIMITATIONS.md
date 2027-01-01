@@ -134,8 +134,10 @@ shows how to get it.
 
 - **The tests have to be built for 64 bits.** A 32-bit program cannot open a
   terminal there, and `spawn` says so.
-- **A batch file reads some characters of its arguments for itself:** `&`, `|`,
-  `<`, `>`, `^` and `%`. Many tools are batch files there, such as `npm`.
+- **Windows' shell runs a batch file, and many tools are one,** such as `npm`. The
+  arguments arrive as they are, but one with a line end in it is an error. After
+  Ctrl+C the shell asks "Terminate batch job (Y/N)?" and waits. Send `y` and Enter
+  before you call `wait_exit`.
 - **There are no signals.** `signal` exists on Linux and macOS only, so a test
   that uses it needs `#[cfg(unix)]` to compile on Windows. To interrupt a program,
   press Ctrl+C: `send(Key::Ctrl('c'))` works everywhere.

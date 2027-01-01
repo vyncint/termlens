@@ -1379,10 +1379,30 @@ fn a_helper_that_keeps_the_terminal_open_does_not_hold_wait_exit_up() -> termlen
     Ok(())
 }
 
+/// A NUL byte ends a text for the system. So none can be in an argument or in a
+/// variable, and `spawn` says so, and does not blame the program.
+#[test]
+fn a_nul_byte_is_refused() {
+    for builder in [
+        Terminal::builder().env("A", "a\0b"),
+        Terminal::builder().env("A\0B", "b"),
+        Terminal::builder().arg("a\0b"),
+    ] {
+        let refused = match builder.spawn(common::fixture_bin("emit")) {
+            Ok(_) => panic!("spawned"),
+            Err(Error::Spawn { reason, .. }) => reason,
+            Err(other) => panic!("not a spawn error: {other}"),
+        };
+        assert!(
+            refused.contains("nul byte") && !refused.contains("cannot execute"),
+            "{refused}"
+        );
+    }
+}
+
 /// A failure before the exec reads as std reports it, and does not blame a
-/// program that is fine. A NUL in a variable is refused before anything is
-/// forked. A working directory that cannot be entered fails in the child,
-/// before the exec, and the directory is named.
+/// program that is fine. A working directory that cannot be entered fails in the
+/// child, before the exec, and the directory is named.
 #[cfg(unix)]
 #[test]
 fn a_failure_before_the_exec_does_not_blame_the_program() -> termlens::Result<()> {
@@ -1396,12 +1416,6 @@ fn a_failure_before_the_exec_does_not_blame_the_program() -> termlens::Result<()
             Err(Error::Spawn { reason, .. }) => reason,
             Err(other) => panic!("not a spawn error: {other}"),
         };
-    let nul = reason(Terminal::builder().env("A", "a\0b"));
-    assert!(
-        nul.contains("nul byte") && !nul.contains("cannot execute"),
-        "{nul}"
-    );
-
     let scratch = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("unenterable-{}", std::process::id()));
     std::fs::create_dir_all(&scratch)?;
@@ -1777,10 +1791,160 @@ fn a_batch_file_is_started_by_its_name_alone() -> termlens::Result<()> {
         ] {
             assert_eq!(greeted(args, says)?.code(), Some(3), "{args:?}");
         }
-        // As docs/LIMITATIONS.md says: the `&` ends the command, and `rem` is another.
-        greeted(["you", "me&rem"], "good morning, you and me.")?;
         std::fs::remove_dir_all(&folder)?;
     }
+    Ok(())
+}
+
+/// A batch file gets its arguments as they were given. Windows' shell runs it,
+/// and reads them first: `&`, `>`, `%` and some others mean something to it.
+///
+/// This one hands them on with `%*`, as `npm.cmd` and its like do. So the shell
+/// reads them twice. Each text is on a row of its own, and a row more or less
+/// would be something that the shell did with one.
+#[cfg(windows)]
+#[test]
+fn a_batch_file_gets_its_arguments_as_they_are() -> termlens::Result<()> {
+    let folder = std::env::temp_dir().join(format!("termlens-arguments-{}", std::process::id()));
+    std::fs::create_dir_all(&folder)?;
+    let emit = common::fixture_bin("emit").display().to_string();
+    std::fs::write(
+        folder.join("hand on.cmd"),
+        format!("@echo off\r\nif exist \"{emit}\" (\r\n  \"{emit}\" %*\r\n)\r\n"),
+    )?;
+
+    let mut texts: Vec<String> = [
+        "http://localhost/?a=1&b=2",
+        r#"{"name": "dear reader", "tags": ["a&b", "<c>"]}"#,
+        r#"{"a":"b&c"}"#,
+        r#"say "hi"#,
+        "react@^18.2.0",
+        "foo@>=1.2 <2 || 3",
+        "--list=a,b;c",
+        "50% of %PATH%",
+        "%cd%%cd%",
+        "%1 %* %~dp0",
+        "!PATH!",
+        r"C:\dir\",
+        r"C:\my dir\",
+        r#"\\server\"share"\"#,
+        "(a) b)",
+        "'~`{x}[y]$HOME#*?",
+        "caf\u{e9} \u{65e5}\u{672c}",
+        "",
+    ]
+    .map(str::to_owned)
+    .into();
+    let read_by_the_shell: Vec<char> = "\"%^&|<>()=,;!\\ a".chars().collect();
+    for first in &read_by_the_shell {
+        texts.extend(
+            read_by_the_shell
+                .iter()
+                .map(|second| format!("{first}{second}")),
+        );
+    }
+
+    // The shell takes a line of 8,191 characters at most.
+    for texts in texts.chunks(50) {
+        let mut args = Vec::new();
+        for text in texts {
+            args.extend(["--text", text, ".", "NL"]);
+        }
+        let mut t = Terminal::builder()
+            .size(70, 60)
+            .timeout(Duration::from_secs(30))
+            .current_dir(&folder)
+            .args(args)
+            .args(["that was all", "--wait"])
+            .spawn(folder.join("hand on.cmd"))?;
+        let screen = t.wait_until(|s| s.contains("that was all"))?;
+        for (row, text) in (0..).zip(texts) {
+            assert_eq!(
+                screen.row_text(row),
+                format!("{text}."),
+                "{text:?} in {screen}"
+            );
+        }
+        t.send(Key::Enter)?;
+        assert!(t.wait_exit()?.success());
+    }
+    let files = std::fs::read_dir(&folder)?.count();
+    assert_eq!(files, 1, "the batch file is there, and nothing else");
+
+    let refused = Terminal::builder()
+        .args(["one", "two\nlines"])
+        .spawn(folder.join("hand on.cmd"))
+        .expect_err("no batch file can be given a line end")
+        .to_string();
+    assert!(
+        refused.contains("argument 2 has a line end in it"),
+        "{refused}"
+    );
+    std::fs::remove_dir_all(&folder)?;
+    Ok(())
+}
+
+/// `std::fs::canonicalize` returns a path that begins with `\\?\`, which
+/// Windows' shell does not know. As with `std::process::Command` it can name the
+/// program and the folder all the same.
+#[cfg(windows)]
+#[test]
+fn a_path_from_canonicalize_names_a_batch_file_and_a_folder() -> termlens::Result<()> {
+    let folder = std::env::temp_dir().join(format!("termlens-whole-{}", std::process::id()));
+    std::fs::create_dir_all(&folder)?;
+    std::fs::write(
+        folder.join("where.cmd"),
+        "@echo off\r\necho in %cd%.\r\nset /p line=\r\n",
+    )?;
+    let whole = std::fs::canonicalize(&folder)?;
+    let text = whole.display().to_string();
+    let plain = text.strip_prefix(r"\\?\").expect("Windows gives it so");
+    let emit = std::fs::canonicalize(common::fixture_bin("emit"))?;
+    for (program, steps) in [
+        (whole.join("where.cmd"), &[][..]),
+        (emit, &["in ", "--cwd", ".", "--wait"]),
+    ] {
+        let mut t = Terminal::builder()
+            .size(250, 10)
+            .timeout(Duration::from_secs(30))
+            .current_dir(&whole)
+            .args(steps)
+            .spawn(&program)?;
+        t.wait_until(|s| s.row_text(0) == format!("in {plain}."))?;
+        t.send(Key::Enter)?;
+        t.wait_exit()?;
+    }
+    std::fs::remove_dir_all(&folder)?;
+    Ok(())
+}
+
+/// Ctrl+C ends the program that a batch file has started, and then Windows'
+/// shell asks whether the batch file should end too, as docs/LIMITATIONS.md says.
+#[cfg(windows)]
+#[test]
+fn a_batch_file_asks_after_ctrl_c() -> termlens::Result<()> {
+    let folder = std::env::temp_dir().join(format!("termlens-ctrl-c-{}", std::process::id()));
+    std::fs::create_dir_all(&folder)?;
+    let emit = common::fixture_bin("emit");
+    std::fs::write(
+        folder.join("serve.cmd"),
+        format!("@\"{}\" ready NL --wait\r\n", emit.display()),
+    )?;
+    let mut t = Terminal::builder()
+        .timeout(Duration::from_secs(30))
+        .spawn(folder.join("serve.cmd"))?;
+    t.wait_until(|s| s.contains("ready"))?;
+    t.send(Key::Ctrl('c'))?;
+    // "Terminate batch job (Y/N)?", or the same in the language of this Windows.
+    let asks = t.wait_until(|s| s.contains("/N)"))?.text();
+    let yes = asks
+        .split("/N)")
+        .next()
+        .and_then(|before| before.chars().last());
+    t.send(Key::Char(yes.expect("a letter for yes")))?;
+    t.send(Key::Enter)?;
+    t.wait_exit()?;
+    std::fs::remove_dir_all(&folder)?;
     Ok(())
 }
 

@@ -13,6 +13,10 @@ mod library_folders;
 /// The library this test looks for: one of Windows' own, under another name.
 const LIBRARY: &str = "termlens-test-library.dll";
 
+/// PATH in the process that looks for it. One of its entries is the current
+/// folder, two are empty, and one stands in quotes.
+const PATH: &str = r#"C:\Windows;;.;"C:\Program Files";C:\Windows\System32;"#;
+
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
@@ -57,6 +61,7 @@ fn in_the_folder(test: &str) -> bool {
         .unwrap()
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env(IN_THE_FOLDER, "1")
+        .env("PATH", PATH)
         .current_dir(&folder)
         .output()
         .unwrap();
@@ -80,18 +85,37 @@ fn the_current_folder_is_left_out_until_the_first_terminal_is_open() {
         "Windows looks in the current folder by itself"
     );
     // One that fails is tried again in the same way.
+    let mut another = None;
     let failed = library_folders::open_terminal(|| {
         assert!(!found(LIBRARY), "not while the first one is opened");
+        assert_eq!(
+            std::env::var("PATH").as_deref(),
+            Ok(r#"C:\Windows;"C:\Program Files";C:\Windows\System32"#)
+        );
+        // A second thread is about to start a program, which gets the whole PATH.
+        another = Some(std::thread::spawn(|| {
+            let is_path = |name: &std::ffi::OsStr| name.eq_ignore_ascii_case("PATH");
+            library_folders::variables().find(|(name, _)| is_path(name))
+        }));
+        std::thread::sleep(std::time::Duration::from_millis(50));
         Err::<(), _>("no terminal")
     });
     assert_eq!(failed, Err("no terminal"));
+    let (_, path) = another.unwrap().join().unwrap().expect("PATH is set");
+    assert_eq!(path, PATH, "for a program that another thread starts");
     assert!(found(LIBRARY), "the setting was taken back after a failure");
+    assert_eq!(std::env::var("PATH").as_deref(), Ok(PATH), "and PATH too");
     library_folders::open_terminal(|| {
         assert!(!found(LIBRARY), "not at the second try");
         Ok::<_, &str>(())
     })
     .unwrap();
     assert!(found(LIBRARY), "a program started now looks there as usual");
+    assert_eq!(
+        std::env::var("PATH").as_deref(),
+        Ok(PATH),
+        "on the same PATH"
+    );
     // Nothing is looked for any more, so nothing is changed.
     library_folders::open_terminal(|| {
         assert!(found(LIBRARY), "left alone once a terminal was open");

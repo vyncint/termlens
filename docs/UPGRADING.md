@@ -54,6 +54,7 @@ shows, then those that only a run shows.
 | on Windows, `s.title()` is the path of the program until that sets a title | It is empty until then. A screen saved as SVG or JSON held the path: look at the difference, then accept the new one. |
 | on Windows, a program has the variables that stand in the registry, such as `PATH`, whatever the test process has | It has those of the test process, as on the other systems. |
 | on Windows, `.spawn("myapp.exe")` starts a file in the folder of the package | `.spawn("./myapp.exe")`: a name alone is looked for on `PATH`. |
+| on Windows, a program that was started by a relative path shows that as its own name, such as `usage: target/debug/myapp.exe` | It shows the whole path. Look for the end of it, `myapp.exe`. |
 | the line number is cut out of the text of `Error::Parse` | `Error::Parse { line, .. }` has it, as an `Option<usize>`. |
 | `s.unsupported()` lists `^[[22;0;0t` and `^[[23;0;0t` after a curses program, such as `less` | They are not on the list, and `s.title()` is the title from before the program. |
 | `s.unsupported()` lists `^[[?7l` after a program such as `fzf` | It is not on the list. What such a program writes past the edge is cut off there, and does not go on in the next row. |

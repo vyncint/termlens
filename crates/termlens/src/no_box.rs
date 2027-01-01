@@ -6,10 +6,10 @@
 //! ever. In the steps of a workflow on GitHub such boxes are switched off. At a
 //! desk, or for a service that runs tests, they often are not.
 //!
-//! So they are switched off for the thread that starts a program, as long as it
-//! does that, and `spawn` returns the error that the box would show. That is
-//! the setting of one thread. The program has the one of the process, and shows
-//! its own boxes or not as it does without termlens.
+//! So they are switched off for the thread that looks for a program and starts
+//! it, as long as it does that, and `spawn` returns the error that the box would
+//! show. That is the setting of one thread. The program has the one of the
+//! process, and shows its own boxes or not as it does without termlens.
 
 #[link(name = "kernel32")]
 extern "system" {
